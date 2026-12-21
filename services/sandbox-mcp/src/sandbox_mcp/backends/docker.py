@@ -1,0 +1,63 @@
+"""Docker backend: one locked-down container per sandbox, for a single host or a self-managed runner.
+
+No network, read-only root, all capabilities dropped, no privilege escalation, capped memory, CPU and
+processes, a non-root user, and /work on a size-limited tmpfs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+
+from .base import WORKDIR, Backend, ExecResult
+
+
+class DockerBackend(Backend):
+    name = "docker"
+
+    def __init__(self, image: str | None = None, docker: str = "docker") -> None:
+        self.image = image or os.environ.get("CONCLAVE_EXECUTOR_IMAGE", "conclave-executor:latest")
+        self.docker = docker
+
+    async def _docker(self, *args: str, stdin: str | None = None, timeout: int = 60) -> ExecResult:
+        proc = await asyncio.create_subprocess_exec(
+            self.docker, *args,
+            stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(stdin.encode() if stdin is not None else None), timeout + 10)
+        except TimeoutError:
+            proc.kill()
+            out, err = await proc.communicate()
+            return ExecResult(-9, out.decode(errors="replace"), err.decode(errors="replace"), timed_out=True)
+        return ExecResult(proc.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace"))
+
+    async def create(self, sandbox_id: str, template: str) -> dict:
+        name = f"conclave-sbx-{sandbox_id}"
+        r = await self._docker(
+            "run", "-d", "--name", name, "--label", f"conclave.sandbox={sandbox_id}",
+            "--network", "none", "--read-only",
+            "--tmpfs", "/tmp:rw,size=256m",
+            "--tmpfs", f"{WORKDIR}:rw,exec,size=2g,uid=10001,gid=10001",
+            "--user", "10001:10001", "--workdir", WORKDIR,
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", "256", "--memory", "2g", "--cpus", "1",
+            self.image, "sleep", "infinity",
+        )
+        if r.exit_code != 0:
+            raise RuntimeError(f"docker run failed: {r.stderr.strip()[:300]}")
+        return {"container": name}
+
+    async def run(self, handle: dict, script: str, timeout: int, stdin: str | None = None) -> ExecResult:
+        args = ["exec", "-w", WORKDIR]
+        if stdin is not None:
+            args.append("-i")
+        args += [handle["container"], "timeout", "-s", "KILL", str(timeout), "sh", "-c", script]
+        r = await self._docker(*args, stdin=stdin, timeout=timeout)
+        if r.exit_code == 137:
+            r.timed_out = True
+        return r
+
+    async def destroy(self, handle: dict) -> None:
+        await self._docker("rm", "-f", handle["container"])

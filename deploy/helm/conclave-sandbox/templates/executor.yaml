@@ -1,0 +1,81 @@
+{{- $ns := .Values.executorNamespace }}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    app.kubernetes.io/part-of: conclave
+    pod-security.kubernetes.io/enforce: restricted
+{{- range .Values.warmPools }}
+---
+# The executor pod every sandbox is cut from. No service account token, no DNS, no privileges, a read-only root,
+# and the only route out is the egress proxy (enforced by the security group below, since Fargate doesn't enforce
+# NetworkPolicy).
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: {{ .name }}
+  namespace: {{ $ns }}
+spec:
+  networkPolicyManagement: Unmanaged
+  podTemplate:
+    metadata:
+      labels: { conclave/role: sandbox, conclave/template: {{ .template }} }
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      dnsPolicy: None
+      dnsConfig: { nameservers: ["127.0.0.1"] }
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: executor
+          image: {{ $.Values.executor.image | quote }}
+          command: ["sleep", "infinity"]
+          workingDir: /work
+          env:
+            - { name: HTTPS_PROXY, value: "http://{{ $.Values.egress.clusterIP }}:3128" }
+            - { name: HTTP_PROXY, value: "http://{{ $.Values.egress.clusterIP }}:3128" }
+            - { name: NO_PROXY, value: "" }
+          resources:
+            {{- toYaml $.Values.executor.resources | nindent 12 }}
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: work, mountPath: /work }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: work
+          emptyDir: { sizeLimit: {{ $.Values.executor.workSize }} }
+        - name: tmp
+          emptyDir: { sizeLimit: 1Gi }
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: {{ .name }}
+  namespace: {{ $ns }}
+spec:
+  replicas: {{ .replicas }}
+  sandboxTemplateRef: { name: {{ .name }} }
+{{- end }}
+---
+# Security groups for pods (VPC CNI). On Fargate this, not NetworkPolicy, is what limits an executor's network.
+apiVersion: vpcresources.k8s.aws/v1beta1
+kind: SecurityGroupPolicy
+metadata:
+  name: conclave-executor
+  namespace: {{ $ns }}
+spec:
+  podSelector:
+    matchLabels: { conclave/role: sandbox }
+  securityGroups:
+    groupIds: [{{ .Values.securityGroups.executor | quote }}]
+---
+apiVersion: vpcresources.k8s.aws/v1beta1
+kind: SecurityGroupPolicy
+metadata:
+  name: conclave-egress-proxy
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: conclave-egress-proxy }
+  securityGroups:
+    groupIds: [{{ .Values.securityGroups.egressProxy | quote }}]

@@ -1,0 +1,85 @@
+# Default-deny for the sandbox namespace (EC2 nodes, where NetworkPolicy is enforced).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-mcp
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: conclave-sandbox-mcp }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: agents } } }]
+      ports: [{ port: 8080 }]
+  egress:
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: core } } }]
+      ports: [{ port: 80 }, { port: 8080 }]
+    - ports: [{ port: 443 }]     # Kubernetes API (claims, exec), S3 and STS through VPC endpoints
+    - to: [{ ipBlock: { cidr: 169.254.170.23/32 } }]
+      ports: [{ port: 80 }]      # EKS Pod Identity Agent
+    - ports: [{ port: 5432 }]    # sandbox state database
+    - ports: [{ port: 4318 }]    # OTel collector
+    - to: [{ namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-reaper
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: conclave-sandbox-reaper }
+  policyTypes: [Egress]
+  egress:
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: core } } }]
+      ports: [{ port: 80 }, { port: 8080 }]
+    - to: [{ ipBlock: { cidr: 169.254.170.23/32 } }]
+      ports: [{ port: 80 }]      # EKS Pod Identity Agent
+    - ports: [{ port: 443 }, { port: 5432 }]
+    - to: [{ namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-migrate
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: conclave-sandbox-migrate }
+  policyTypes: [Egress]
+  egress:
+    - ports: [{ port: 5432 }]
+    - to: [{ namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-proxy
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: conclave-egress-proxy }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        {{- range .Values.egress.fargateSubnetCidrs }}
+        - ipBlock: { cidr: {{ . }} }
+        {{- end }}
+      ports: [{ port: 3128 }]
+  egress:
+    # Public internet on 443 only; private ranges are excluded so an allowlisted name can't be pointed inside the
+    # VPC. To allow an internal mirror through a VPC endpoint, add its subnet here as well as to egress.allowed.
+    - ports: [{ port: 443 }]
+      to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10]
+    - to: [{ namespaceSelector: {}, podSelector: { matchLabels: { k8s-app: kube-dns } } }]
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]

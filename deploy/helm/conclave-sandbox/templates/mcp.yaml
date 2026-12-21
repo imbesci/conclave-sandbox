@@ -1,0 +1,101 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: conclave-sandbox-mcp
+  labels: { app.kubernetes.io/part-of: conclave }
+# Needs the API for claims and exec in the executor namespace (see rbac.yaml), so the token is mounted.
+automountServiceAccountToken: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: conclave-sandbox-mcp
+  labels: { app.kubernetes.io/name: conclave-sandbox-mcp, app.kubernetes.io/part-of: conclave }
+spec:
+  replicas: {{ .Values.mcp.replicas }}
+  selector:
+    matchLabels: { app.kubernetes.io/name: conclave-sandbox-mcp }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: conclave-sandbox-mcp, app.kubernetes.io/part-of: conclave }
+    spec:
+      {{- include "conclave-sandbox.pod" . | nindent 6 }}
+      containers:
+        - name: app
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sandbox-mcp"]
+          ports: [{ name: http, containerPort: 8080 }]
+          env:
+            {{- include "conclave-sandbox.env" . | nindent 12 }}
+            - { name: OTEL_SERVICE_NAME, value: conclave-sandbox-mcp }
+          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          resources: {{- toYaml .Values.mcp.resources | nindent 12 }}
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: conclave-token, mountPath: /var/run/secrets/conclave, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: conclave-sandbox-mcp
+spec:
+  selector: { app.kubernetes.io/name: conclave-sandbox-mcp }
+  ports: [{ name: http, port: 80, targetPort: http }]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: conclave-sandbox-reaper
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: conclave-sandbox-reaper, app.kubernetes.io/part-of: conclave }
+        spec:
+          restartPolicy: Never
+          {{- include "conclave-sandbox.pod" . | nindent 10 }}
+          containers:
+            - name: reaper
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              command: ["sandbox-reaper"]
+              env:
+                {{- include "conclave-sandbox.env" . | nindent 16 }}
+              securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+              volumeMounts:
+                - { name: conclave-token, mountPath: /var/run/secrets/conclave, readOnly: true }
+                - { name: tmp, mountPath: /tmp }
+{{- if .Values.migrations.enabled }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: conclave-sandbox-migrate-{{ .Release.Revision }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: conclave-sandbox-migrate, app.kubernetes.io/part-of: conclave }
+    spec:
+      restartPolicy: Never
+      {{- include "conclave-sandbox.pod" . | nindent 6 }}
+      containers:
+        - name: migrate
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          command: ["sh", "-c", 'conclave-store-migrate sandbox_mcp --create-db --url "$ADMIN_URL/{{ .Values.stateDb.name }}"']
+          env:
+            - name: ADMIN_URL
+              valueFrom: { secretKeyRef: { name: {{ .Values.stateDb.adminSecret }}, key: url } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+{{- end }}

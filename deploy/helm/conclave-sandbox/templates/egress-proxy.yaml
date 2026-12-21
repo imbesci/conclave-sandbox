@@ -1,0 +1,119 @@
+# Forward proxy for the executors: HTTPS CONNECT only, to an allowlist of host:port. Everything else gets a 403,
+# and every attempt is logged. Envoy resolves names itself, so executors need no DNS.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: conclave-egress-proxy
+data:
+  envoy.yaml: |
+    static_resources:
+      listeners:
+        - name: egress
+          address: { socket_address: { address: 0.0.0.0, port_value: 3128 } }
+          filter_chains:
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: egress
+                    access_log:
+                      - name: envoy.access_loggers.stdout
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                          log_format:
+                            json_format:
+                              start: "%START_TIME%"
+                              authority: "%REQ(:AUTHORITY)%"
+                              method: "%REQ(:METHOD)%"
+                              code: "%RESPONSE_CODE%"
+                              client: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                              bytes_out: "%BYTES_SENT%"
+                              bytes_in: "%BYTES_RECEIVED%"
+                    route_config:
+                      name: allowlist
+                      virtual_hosts:
+                        {{- if .Values.egress.allowed }}
+                        - name: allowed
+                          domains: {{ toJson .Values.egress.allowed }}
+                          routes:
+                            # Explicitly reject IP literals, localhost, and internal/cluster suffixes before CONNECT.
+                            - match:
+                                connect_matcher: {}
+                                headers:
+                                  - name: ":authority"
+                                    string_match:
+                                      safe_regex:
+                                        regex: "^(localhost|(\\[.*\\])|(\\d{1,3}\\.){3}\\d{1,3}|[^:]+\\.(internal|local|cluster\\.local))(:\\d+)?$"
+                              direct_response: { status: 403 }
+                            - match: { connect_matcher: {} }
+                              route:
+                                cluster: dynamic_forward_proxy
+                                upgrade_configs: [{ upgrade_type: CONNECT, connect_config: {} }]
+                        {{- end }}
+                        - name: denied
+                          domains: ["*"]
+                          routes:
+                            - match: { connect_matcher: {} }
+                              direct_response: { status: 403 }
+                            - match: { prefix: "/" }
+                              direct_response: { status: 403 }
+                    http_filters:
+                      - name: envoy.filters.http.dynamic_forward_proxy
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
+                          dns_cache_config: { name: egress_dns, dns_lookup_family: V4_ONLY }
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                    http_protocol_options: {}
+                    upgrade_configs: [{ upgrade_type: CONNECT }]
+      clusters:
+        - name: dynamic_forward_proxy
+          connect_timeout: 5s
+          lb_policy: CLUSTER_PROVIDED
+          cluster_type:
+            name: envoy.clusters.dynamic_forward_proxy
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
+              dns_cache_config: { name: egress_dns, dns_lookup_family: V4_ONLY }
+    admin:
+      address: { socket_address: { address: 127.0.0.1, port_value: 9901 } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: conclave-egress-proxy
+  labels: { app.kubernetes.io/name: conclave-egress-proxy, app.kubernetes.io/part-of: conclave }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app.kubernetes.io/name: conclave-egress-proxy }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: conclave-egress-proxy, app.kubernetes.io/part-of: conclave }
+      annotations:
+        checksum/config: {{ toJson .Values.egress.allowed | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 101, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: envoy
+          image: {{ .Values.egress.envoyImage | quote }}
+          args: ["-c", "/etc/envoy/envoy.yaml", "--log-level", "warn"]
+          ports: [{ name: proxy, containerPort: 3128 }]
+          readinessProbe: { tcpSocket: { port: proxy }, periodSeconds: 5 }
+          resources: { requests: { cpu: 100m, memory: 128Mi }, limits: { memory: 256Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: config, mountPath: /etc/envoy }]
+      volumes:
+        - name: config
+          configMap: { name: conclave-egress-proxy }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: conclave-egress-proxy
+spec:
+  clusterIP: {{ .Values.egress.clusterIP }}
+  selector: { app.kubernetes.io/name: conclave-egress-proxy }
+  ports: [{ name: proxy, port: 3128, targetPort: proxy }]

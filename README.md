@@ -1,0 +1,89 @@
+# conclave-sandbox
+
+The sandbox namespace of Conclave: a computer for each task, offered to agents as MCP tools (the approach Ramp
+describes for Laminar), running on Agent Sandbox warm pools on EKS Fargate.
+
+## Tools (`sandbox.*`)
+
+| Tool | What it does |
+|---|---|
+| `acquire` | Start or return this task tree's sandbox; optionally restore a snapshot artifact |
+| `load_data` | Copy an exported artifact in (default `data/<name>`) |
+| `python` | Run Python (pandas, numpy, duckdb, matplotlib, scipy, statsmodels) |
+| `exec` | Run a shell command; `background=true` returns a job id |
+| `job_status` | State, exit code and log tail of a background job |
+| `write_file`, `read_file`, `list_files` | Files in the work folder |
+| `export` | Save a file as an artifact the space can see |
+| `render_deliverable` | Generate a deterministic, provenance-watermarked `.xlsx` financial model (live safe formulas), `.pptx` IC memo deck, or multi-page `.pdf` IC memo |
+| `snapshot` | Save the whole work folder as an artifact |
+| `release` | Shut the sandbox down |
+
+## Rules
+
+- **One sandbox per task tree.** Keyed by root task and epoch: subagents share their lead's sandbox, other
+  tasks get their own, and a new epoch never reuses an old sandbox.
+- **No credentials, no route to data.** Data goes in only as artifacts the data servers exported. An
+  artifact loads only if it belongs to this space and the epoch may read every label on it; forbidden,
+  foreign and missing artifacts get the same answer.
+- **Labels follow the data.** A sandbox's label set is the union of everything that went in: loaded
+  artifacts, plus the task tree's context labels whenever the agent writes a file or runs code (what it
+  sends may contain what it has read). Everything that comes out (command output, file contents, listings,
+  exports, snapshots) carries the whole set and is reported to core as a read.
+- **Revocation stops it at once.** Every call reads the epoch fresh; the reaper releases sandboxes of revoked
+  epochs and idle ones, and each claim has a hard shutdown time as a backstop.
+- **Paths stay in `/work`.** Absolute paths and `..` are refused before anything reaches the sandbox.
+
+## Isolation on AWS
+
+```
+agents ns ──MCP──▶ sandbox-mcp (EC2) ──Kubernetes exec API──▶ executor pod (Fargate microVM, "sandboxes" ns)
+                         │                                            │
+                         └── S3 artifacts, state DB, core             └── only to egress proxy ──▶ allowlist
+```
+
+- Each executor is its own Fargate microVM: no instance metadata service, no node to escape to, no service
+  account token (`automountServiceAccountToken: false`).
+- Fargate doesn't enforce NetworkPolicy, so the executor's network is its **security group** (a
+  `SecurityGroupPolicy`): no inbound, outbound only to the egress proxy pods on 3128.
+- **No DNS.** Executors run with `dnsPolicy: None` and reach the proxy by a fixed ClusterIP, so DNS can't
+  be used to smuggle data out. The proxy (Envoy) accepts HTTPS `CONNECT` only, to `egress.allowed`
+  host:port pairs (empty by default, so nothing gets out), resolves names itself, refuses private address
+  ranges, and logs every attempt.
+- Root filesystem read-only, non-root user, all capabilities dropped, `restricted` pod security,
+  `/work` and `/tmp` on size-limited emptyDirs.
+- sandbox-mcp reaches executors only through the Kubernetes exec API. Its Role allows claims and
+  `pods/exec` in the executor namespace and nothing else.
+- Warm pools (`SandboxWarmPool`) keep executors ready, so a claim binds in about a second instead of
+  waiting for a Fargate cold start.
+
+## Backends
+
+| `CONCLAVE_SANDBOX_BACKEND` | Use |
+|---|---|
+| `kubernetes` | Production: `SandboxClaim` against a warm pool (`extensions.agents.x-k8s.io/v1beta1`) |
+| `docker` | One host: `--network none`, read-only root, capped memory, CPU and processes |
+| `local` | Laptops and tests: a folder and a subprocess, no network via a user namespace. Not a security boundary |
+
+Files move through the command channel as base64 (`head -c N | base64 -d`), so the same recipes work on
+every backend and no transport has to signal end-of-input.
+
+## Run the tests
+
+Needs Postgres on `localhost:5432` and conclave-core checked out next to this repo.
+
+```sh
+git clone https://github.com/imbesci/conclave-core ../conclave-core
+uv sync --all-packages
+uv run pytest
+```
+
+The integration tests boot core and sandbox-mcp on the local backend and check: a labeled CSV goes in,
+Python sums it, the export carries its label and core's read log records it; artifacts with labels the
+room can't read, from another space, or missing are refused identically; subagents share a sandbox and
+other tasks don't; no network; timeouts; path escapes; background jobs; snapshot and restore keep labels;
+a revocation stops a token mid-life.
+
+## Images
+
+- `Dockerfile`: sandbox-mcp and the reaper (build from the folder holding both repos).
+- `images/executor`: the executor, Python with data libraries and no pip at run time.

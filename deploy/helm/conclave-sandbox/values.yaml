@@ -1,0 +1,69 @@
+# Two namespaces: sandbox-mcp and the egress proxy run on EC2 nodes in .Release.Namespace ("sandbox");
+# executor pods run in "sandboxes", which a Fargate profile selects (see conclave-platform Terraform).
+executorNamespace: sandboxes
+
+image:
+  repository: 000000000000.dkr.ecr.us-east-1.amazonaws.com/conclave-sandbox-mcp
+  tag: latest
+  pullPolicy: IfNotPresent
+
+executor:
+  image: 000000000000.dkr.ecr.us-east-1.amazonaws.com/conclave-executor:latest
+  # Fargate sizes each pod's microVM from its requests (rounded up to the next Fargate size).
+  resources: { requests: { cpu: "1", memory: 2Gi }, limits: { cpu: "1", memory: 2Gi } }
+  workSize: 10Gi
+  maxHours: 8
+  idleMinutes: 60
+
+warmPools:
+  - template: python
+    name: conclave-python
+    replicas: 4
+
+# Security groups for pods. Fargate doesn't enforce Kubernetes NetworkPolicy, so the executor's network is set by
+# its security group: no inbound, and outbound only to the egress proxy. Created in conclave-platform Terraform.
+securityGroups:
+  executor: sg-00000000000000000
+  egressProxy: sg-11111111111111111
+
+aws:
+  region: us-east-1
+
+stateDb:
+  host: conclave-app.cluster-xxxx.us-east-1.rds.amazonaws.com
+  port: 5432
+  name: conclave_sandbox
+  user: conclave_sandbox_mcp
+  iamAuth: true
+  adminSecret: conclave-sandbox-db-admin
+
+core:
+  sessionUrl: http://conclave-session.core.svc.cluster.local
+  policyUrl: http://conclave-policy.core.svc.cluster.local
+  brokerJwksUrl: http://conclave-broker.core.svc.cluster.local/.well-known/jwks.json
+  brokerIssuer: https://broker.conclave.internal
+  mcpAudienceBase: https://mcp.conclave.internal/
+
+artifacts:
+  base: s3://conclave-artifacts-000000000000/artifacts
+
+egress:
+  # Hosts the executor may reach through the proxy, as host:port. Empty means no outbound traffic at all.
+  allowed: []
+  # e.g. ["conclave-000000000000.d.codeartifact.us-east-1.amazonaws.com:443"] for an internal PyPI mirror
+  envoyImage: envoyproxy/envoy:v1.34-latest
+  # The proxy's Service gets a fixed ClusterIP (inside the cluster's service CIDR) so executors reach it by address.
+  # Executors then get no DNS at all, which closes DNS as a way to smuggle data out.
+  clusterIP: 172.20.255.128
+  # Subnets the Fargate executor pods run in, allowed to reach the proxy.
+  fargateSubnetCidrs: ["10.0.128.0/19", "10.0.160.0/19"]
+
+mcp:
+  replicas: 2
+  resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { memory: 512Mi } }
+
+otel:
+  endpoint: http://otel-collector.observability:4318
+
+migrations:
+  enabled: true

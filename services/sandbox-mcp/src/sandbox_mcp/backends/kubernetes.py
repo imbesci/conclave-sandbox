@@ -1,0 +1,139 @@
+"""Kubernetes backend: Agent Sandbox claims, served from a warm pool of executor pods on EKS Fargate.
+
+Each sandbox is a SandboxClaim against a SandboxWarmPool (extensions.agents.x-k8s.io/v1beta1), so a ready pod is
+bound in well under a second. On Fargate every pod is its own microVM with no instance metadata service; the
+pods get no service account token, and a SecurityGroupPolicy limits their network to the egress proxy.
+
+sandbox-mcp never talks to the pod over the network. Commands go through the Kubernetes exec API, which its
+service account may use only in the sandboxes namespace.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from datetime import UTC, datetime, timedelta
+
+from .base import WORKDIR, Backend, ExecResult
+
+GROUP_EXT = "extensions.agents.x-k8s.io"
+GROUP_CORE = "agents.x-k8s.io"
+VERSION = "v1beta1"
+
+
+def claim_manifest(namespace: str, sandbox_id: str, pool: str, lifetime: timedelta) -> dict:
+    shutdown = (datetime.now(UTC) + lifetime).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "apiVersion": f"{GROUP_EXT}/{VERSION}",
+        "kind": "SandboxClaim",
+        "metadata": {"name": f"sbx-{sandbox_id}", "namespace": namespace, "labels": {"conclave/sandbox": sandbox_id}},
+        "spec": {
+            "warmPoolRef": {"name": pool},
+            # The claim deletes itself at the hard limit even if the reaper never runs.
+            "lifecycle": {"shutdownTime": shutdown, "shutdownPolicy": "Delete"},
+            "additionalPodMetadata": {"labels": {"conclave/sandbox": sandbox_id}},
+        },
+    }
+
+
+def parse_pools(spec: str) -> dict[str, str]:
+    """``python=conclave-python,analytics=conclave-analytics`` -> {template: warm pool}."""
+    out = {}
+    for part in filter(None, (p.strip() for p in spec.split(","))):
+        template, _, pool = part.partition("=")
+        out[template.strip()] = pool.strip()
+    return out
+
+
+class KubernetesBackend(Backend):
+    name = "kubernetes"
+
+    def __init__(self, namespace: str | None = None, pools: dict[str, str] | None = None,
+                 lifetime_hours: float | None = None, api=None) -> None:
+        self.namespace = namespace or os.environ.get("CONCLAVE_SANDBOX_NAMESPACE", "sandboxes")
+        self.pools = pools or parse_pools(os.environ.get("CONCLAVE_SANDBOX_POOLS", "python=conclave-python"))
+        self.lifetime = timedelta(hours=lifetime_hours or float(os.environ.get("CONCLAVE_SANDBOX_MAX_HOURS", "8")))
+        self._api = api
+
+    def _clients(self):
+        if self._api is None:
+            from kubernetes import client, config
+
+            try:
+                config.load_incluster_config()
+            except config.ConfigException:
+                config.load_kube_config()
+            self._api = (client.CustomObjectsApi(), client.CoreV1Api())
+        return self._api
+
+    async def create(self, sandbox_id: str, template: str) -> dict:
+        if template not in self.pools:
+            raise ValueError(f"unknown template {template}")
+        return await asyncio.to_thread(self._create_sync, sandbox_id, self.pools[template])
+
+    def _create_sync(self, sandbox_id: str, pool: str) -> dict:
+        custom, core = self._clients()
+        body = claim_manifest(self.namespace, sandbox_id, pool, self.lifetime)
+        name = body["metadata"]["name"]
+        custom.create_namespaced_custom_object(GROUP_EXT, VERSION, self.namespace, "sandboxclaims", body)
+        deadline = time.monotonic() + float(os.environ.get("CONCLAVE_SANDBOX_CLAIM_TIMEOUT", "90"))
+        while time.monotonic() < deadline:
+            claim = custom.get_namespaced_custom_object(GROUP_EXT, VERSION, self.namespace, "sandboxclaims", name)
+            sandbox_name = ((claim.get("status") or {}).get("sandbox") or {}).get("name")
+            if sandbox_name:
+                sandbox = custom.get_namespaced_custom_object(GROUP_CORE, VERSION, self.namespace, "sandboxes", sandbox_name)
+                selector = (sandbox.get("status") or {}).get("selector")
+                if selector:
+                    pods = core.list_namespaced_pod(self.namespace, label_selector=selector).items
+                    ready = [p for p in pods if p.status.phase == "Running"
+                             and all(c.ready for c in (p.status.container_statuses or []))]
+                    if ready:
+                        return {"claim": name, "sandbox": sandbox_name, "pod": ready[0].metadata.name, "namespace": self.namespace}
+            time.sleep(0.5)
+        custom.delete_namespaced_custom_object(GROUP_EXT, VERSION, self.namespace, "sandboxclaims", name)
+        raise TimeoutError("no sandbox became ready in time")
+
+    async def run(self, handle: dict, script: str, timeout: int, stdin: str | None = None) -> ExecResult:
+        return await asyncio.to_thread(self._run_sync, handle, script, timeout, stdin)
+
+    def _run_sync(self, handle: dict, script: str, timeout: int, stdin: str | None) -> ExecResult:
+        from kubernetes.stream import stream
+
+        _, core = self._clients()
+        resp = stream(
+            core.connect_get_namespaced_pod_exec, handle["pod"], handle["namespace"],
+            container="executor",
+            command=["timeout", "-s", "KILL", str(timeout), "sh", "-c", f"cd {WORKDIR} && {script}"],
+            stdin=stdin is not None, stdout=True, stderr=True, tty=False, _preload_content=False,
+        )
+        out: list[str] = []
+        err: list[str] = []
+        try:
+            if stdin is not None:
+                resp.write_stdin(stdin)
+            deadline = time.monotonic() + timeout + 15
+            while resp.is_open() and time.monotonic() < deadline:
+                resp.update(timeout=1)
+                if resp.peek_stdout():
+                    out.append(resp.read_stdout())
+                if resp.peek_stderr():
+                    err.append(resp.read_stderr())
+            code = resp.returncode
+        finally:
+            resp.close()
+        code = -9 if code is None else code
+        return ExecResult(code, "".join(out), "".join(err), timed_out=code in (137, -9))
+
+    async def destroy(self, handle: dict) -> None:
+        await asyncio.to_thread(self._destroy_sync, handle)
+
+    def _destroy_sync(self, handle: dict) -> None:
+        from kubernetes.client.exceptions import ApiException
+
+        custom, _ = self._clients()
+        try:
+            custom.delete_namespaced_custom_object(GROUP_EXT, VERSION, handle["namespace"], "sandboxclaims", handle["claim"])
+        except ApiException as exc:
+            if exc.status != 404:
+                raise

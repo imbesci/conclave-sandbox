@@ -1,0 +1,6 @@
+apiVersion: v2
+name: conclave-sandbox
+description: Conclave sandboxes - sandbox-mcp, the egress proxy, and Agent Sandbox templates and warm pools on EKS Fargate
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

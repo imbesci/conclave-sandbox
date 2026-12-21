@@ -1,0 +1,38 @@
+[project]
+name = "conclave-sandbox-workspace"
+version = "0.1.0"
+description = "Conclave sandbox namespace: the sandbox MCP server, its executor image and its Fargate deployment"
+requires-python = ">=3.12"
+
+[tool.uv]
+package = false
+default-groups = ["dev", "core"]
+
+[tool.uv.workspace]
+members = ["services/*"]
+
+[tool.uv.sources]
+sandbox-mcp = { workspace = true }
+conclave-mcp-kit = { path = "../conclave-core/packages/conclave-mcp-kit", editable = true }
+conclave-contracts = { path = "../conclave-core/packages/conclave-contracts", editable = true }
+conclave-labels = { path = "../conclave-core/packages/conclave-labels", editable = true }
+# Only for the integration tests, which boot a real core.
+session-svc = { path = "../conclave-core/services/session-svc", editable = true }
+policy-svc = { path = "../conclave-core/services/policy-svc", editable = true }
+broker-svc = { path = "../conclave-core/services/broker-svc", editable = true }
+conclave-db = { path = "../conclave-core/packages/conclave-db", editable = true }
+conclave-policy = { path = "../conclave-core/packages/conclave-policy", editable = true }
+conclave-service = { path = "../conclave-core/packages/conclave-service", editable = true }
+
+[dependency-groups]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.24", "ruff>=0.8", "httpx>=0.28"]
+core = ["session-svc", "policy-svc", "broker-svc", "conclave-db", "conclave-policy", "conclave-service"]
+
+[tool.pytest.ini_options]
+testpaths = ["services", "tests"]
+asyncio_mode = "auto"
+addopts = "-q --import-mode=importlib"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
