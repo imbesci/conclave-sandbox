@@ -86,11 +86,13 @@ spec:
     metadata:
       labels: { app.kubernetes.io/name: conclave-sandbox-migrate, app.kubernetes.io/part-of: conclave }
     spec:
+      automountServiceAccountToken: false
       restartPolicy: Never
-      {{- include "conclave-sandbox.pod" . | nindent 6 }}
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: migrate
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["sh", "-c", 'conclave-store-migrate sandbox_mcp --create-db --url "$ADMIN_URL/{{ .Values.stateDb.name }}"']
           env:
             - name: ADMIN_URL
@@ -98,4 +100,7 @@ spec:
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
           volumeMounts:
             - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}
 {{- end }}

@@ -25,7 +25,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - working-directory: conclave-sandbox
         run: |
-          uv sync --all-packages
+          uv sync --locked --all-packages
           uv run ruff check .
           uv run pytest
         env:
