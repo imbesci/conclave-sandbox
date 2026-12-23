@@ -235,9 +235,9 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         return call, await sandbox_for(call)
 
     async def loadable(call: Call, artifact_id: str) -> dict | None:
-        """An artifact can go in only if it belongs to this space and this epoch may read every label on it."""
+        """An artifact can go in only if it belongs to this space, meets private-room epoch bounds, and is readable."""
         try:
-            art = await core.artifact(artifact_id)
+            art = await core.artifact(artifact_id, task_id=call.claims.task_id)
         except Exception:  # noqa: BLE001 - missing and forbidden look the same
             return None
         if art["space_id"] != call.claims.space or not set(art["label_ids"]) <= set(call.permitted):
