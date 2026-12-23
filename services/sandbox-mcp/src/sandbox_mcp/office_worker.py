@@ -1,0 +1,394 @@
+"""Isolated, credential-free worker for untrusted Office parsing, calculation, and mutation (H1, N9).
+
+Supports two execution modes:
+1. **Executor Sandbox mode (`run_office_in_executor`)** — preferred for all MCP tool calls:
+   Streams an in-memory zipapp of `office.py` + `office_worker.py` and the request JSON over stdin
+   into the task's isolated executor sandbox (`KubernetesBackend` Fargate microVM with zero SA token,
+   zero `/var/run/secrets/conclave/*`, zero DNS, dedicated pod memory; `DockerBackend` `--network=none`
+   container; or `LocalBackend` with `unshare -rn`, rlimits, and empty env). Nothing is written to `/work`.
+2. **Hardened subprocess mode (`run_office_worker`)** — for standalone/unit invocation:
+   Spawns a disposable child process with stripped env, bounded Rayon/Tokio/glibc threads/arenas,
+   Linux `PR_SET_DUMPABLE=0`, OS `RLIMIT_CPU`/`RLIMIT_FSIZE`/`RLIMIT_AS`, and a parent wall-clock timeout.
+
+Both modes enforce an `asyncio.Semaphore` concurrency cap (`CONCLAVE_OFFICE_MAX_CONCURRENT_WORKERS`, default 2)
+so concurrent Office calls cannot stampede pod memory.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import ctypes
+import functools
+import io
+import json
+import os
+import resource
+import shlex
+import sys
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from .office import (
+    DeliverableProvenance,
+    create_docx,
+    create_pptx,
+    create_xlsx,
+    detect_office_family,
+    export_office_content,
+    inspect_office,
+    mutate_docx,
+    mutate_pptx,
+    mutate_xlsx,
+)
+
+DEFAULT_WORKER_TIMEOUT_S = float(os.environ.get("CONCLAVE_OFFICE_WORKER_TIMEOUT_S", "30.0"))
+DEFAULT_WORKER_MEM_MB = int(os.environ.get("CONCLAVE_OFFICE_WORKER_MEM_MB", "384"))
+DEFAULT_WORKER_CPU_S = int(os.environ.get("CONCLAVE_OFFICE_WORKER_CPU_S", "30"))
+DEFAULT_WORKER_FSIZE_MB = int(os.environ.get("CONCLAVE_OFFICE_WORKER_FSIZE_MB", "64"))
+MAX_CONCURRENT_WORKERS = max(1, int(os.environ.get("CONCLAVE_OFFICE_MAX_CONCURRENT_WORKERS", "2")))
+
+_SEMAPHORES: dict[int, asyncio.Semaphore] = {}
+
+
+def _get_semaphore() -> asyncio.Semaphore:
+    """Return a per-event-loop semaphore bounding concurrent Office worker invocations (N9)."""
+    loop_id = id(asyncio.get_running_loop())
+    sem = _SEMAPHORES.get(loop_id)
+    if sem is None:
+        sem = asyncio.Semaphore(MAX_CONCURRENT_WORKERS)
+        _SEMAPHORES[loop_id] = sem
+    return sem
+
+
+class OfficeWorkerError(RuntimeError):
+    """Sanitized failure from the isolated Office worker (never leaks raw Rust traces)."""
+
+
+def disable_process_dumpable() -> None:
+    """Set Linux `PR_SET_DUMPABLE=0` so child processes cannot read `/proc/<ppid>/environ` or ptrace (N9)."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        pr_set_dumpable = 4
+        libc.prctl(pr_set_dumpable, 0, 0, 0, 0)
+    except OSError:
+        pass
+
+
+def _apply_resource_limits() -> None:
+    disable_process_dumpable()
+    cpu_s = max(5, DEFAULT_WORKER_CPU_S)
+    fsize = max(16, DEFAULT_WORKER_FSIZE_MB) * 1024 * 1024
+    for rlimit_name, val in ((resource.RLIMIT_CPU, cpu_s), (resource.RLIMIT_FSIZE, fsize)):
+        try:
+            _soft, hard = resource.getrlimit(rlimit_name)
+            cap = val if hard in (-1, resource.RLIM_INFINITY) else min(val, hard)
+            resource.setrlimit(rlimit_name, (cap, hard))
+        except (ValueError, OSError):
+            pass
+    # On Linux, enforce hard virtual address-space cap (with RAYON_NUM_THREADS=2 & MALLOC_ARENA_MAX=2 so
+    # many-core hosts do not reserve gigabytes of per-thread glibc/Rayon arenas!).
+    if sys.platform.startswith("linux") and hasattr(resource, "RLIMIT_AS"):
+        mem_bytes = max(128, DEFAULT_WORKER_MEM_MB) * 1024 * 1024
+        try:
+            _, hard = resource.getrlimit(resource.RLIMIT_AS)
+            cap = mem_bytes if hard in (-1, resource.RLIM_INFINITY) else min(mem_bytes, hard)
+            resource.setrlimit(resource.RLIMIT_AS, (cap, hard))
+        except (ValueError, OSError):
+            pass
+
+
+def _prov_from_dict(d: dict[str, Any] | None) -> DeliverableProvenance | None:
+    if not d:
+        return None
+    return DeliverableProvenance(
+        space_id=str(d["space_id"]),
+        epoch=int(d["epoch"]),
+        task_id=str(d["task_id"]),
+        root_task_id=str(d["root_task_id"]),
+        sources=list(d.get("sources") or []),
+        generated_at=str(d.get("generated_at") or "2026-01-01T00:00:00Z"),
+    )
+
+
+def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
+    action = str(req["action"])
+    params = dict(req.get("params") or {})
+    raw_b64 = req.get("data_b64")
+    data = base64.b64decode(raw_b64) if raw_b64 is not None else b""
+    prov = _prov_from_dict(req.get("provenance"))
+
+    if action == "inspect":
+        return {"ok": True, "result": inspect_office(data, **params)}
+
+    if action == "export_content":
+        return {"ok": True, "result": export_office_content(data, **params)}
+
+    if action == "create":
+        if prov is None:
+            raise ValueError("missing provenance")
+        fmt = str(params.pop("format")).lower()
+        if fmt == "xlsx":
+            out_bytes, meta = create_xlsx(provenance=prov, **params)
+        elif fmt == "docx":
+            out_bytes, meta = create_docx(provenance=prov, **params)
+        elif fmt == "pptx":
+            out_bytes, meta = create_pptx(provenance=prov, **params)
+        else:
+            raise ValueError("unsupported format")
+        return {"ok": True, "data_b64": base64.b64encode(out_bytes).decode("ascii"), "meta": meta, "format": fmt}
+
+    if action == "mutate":
+        filename = params.pop("filename", None)
+        family = detect_office_family(data, filename)
+        if family == "excel":
+            out_bytes, meta = mutate_xlsx(data, provenance=prov, **params)
+            fmt = "xlsx"
+        elif family == "word":
+            out_bytes, meta = mutate_docx(data, provenance=prov, **params)
+            fmt = "docx"
+        else:
+            out_bytes, meta = mutate_pptx(data, provenance=prov, **params)
+            fmt = "pptx"
+        return {"ok": True, "data_b64": base64.b64encode(out_bytes).decode("ascii"), "meta": meta, "format": fmt}
+
+    raise ValueError("unknown worker action")
+
+
+def _safe_error_message(exc: Exception) -> str:
+    """Return a concise, safe error message without raw internal traces or sensitive values (M1)."""
+    if isinstance(exc, ValueError):
+        msg = str(exc)
+        safe_prefixes = (
+            "empty Office",
+            "Office file exceeds",
+            "Office archive",
+            "Office output",
+            "corrupt or unreadable",
+            "unrecognized Office",
+            "unsupported ",
+            "worksheet name",
+            "requested worksheet",
+            "cannot remove",
+            "invalid defined name",
+            "disallowed formula",
+            "workbook contains disallowed",
+            "input is not an editable",
+            "malformed .docx",
+            "insertion anchor",
+            "target ",
+            "operation requires",
+            "after_block_id",
+            "before_block_id",
+            "after_index",
+            "before_index",
+            "update_paragraph",
+            "delete_block",
+            "update_table_cell",
+            "table ",
+            "add_tracked_",
+            "tracked deletion",
+            "add_comment",
+            "in-place mutation",
+            "slide_index",
+            "table_index",
+            "cannot delete",
+            "reorder_slides",
+            "replace_text",
+            "missing provenance",
+        )
+        if any(msg.startswith(p) for p in safe_prefixes):
+            return msg
+        return "invalid Office operation or file structure"
+    return "office processing failed"
+
+
+def _run_request_safe(req: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return _dispatch(req)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": _safe_error_message(exc)}
+
+
+def _sanitized_worker_env() -> dict[str, str]:
+    """Strip ALL Conclave/AWS/DB credentials and bound thread/malloc arenas before spawning a worker (H1, N9)."""
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "RAYON_NUM_THREADS": "2",
+        "TOKIO_WORKER_THREADS": "2",
+        "MALLOC_ARENA_MAX": "2",
+        "OMP_NUM_THREADS": "1",
+        "CONCLAVE_OFFICE_MAX_INPUT_BYTES": os.environ.get("CONCLAVE_OFFICE_MAX_INPUT_BYTES", "10000000"),
+        "CONCLAVE_OFFICE_WORKER_MEM_MB": str(DEFAULT_WORKER_MEM_MB),
+        "CONCLAVE_OFFICE_WORKER_CPU_S": str(DEFAULT_WORKER_CPU_S),
+        "CONCLAVE_OFFICE_WORKER_FSIZE_MB": str(DEFAULT_WORKER_FSIZE_MB),
+    }
+    for k in ("LANG", "LC_ALL", "TMPDIR"):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    return env
+
+
+def _prov_to_dict(prov: DeliverableProvenance | None) -> dict[str, Any] | None:
+    if prov is None:
+        return None
+    return {
+        "space_id": prov.space_id,
+        "epoch": prov.epoch,
+        "task_id": prov.task_id,
+        "root_task_id": prov.root_task_id,
+        "sources": list(prov.sources),
+        "generated_at": prov.generated_at,
+    }
+
+
+@functools.lru_cache(maxsize=1)
+def _runtime_bundle_b64() -> str:
+    """Package `office.py` and `office_worker.py` in memory for zero-disk execution inside executor sandboxes."""
+    here = Path(__file__).resolve().parent
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("office.py", (here / "office.py").read_bytes())
+        zf.writestr("office_worker.py", (here / "office_worker.py").read_bytes())
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+_EXECUTOR_BOOTSTRAP = (
+    "import base64, io, json, sys, types, zipfile; "
+    "n=int(sys.argv[1]); raw=sys.stdin.buffer.read(n); "
+    "env=json.loads(raw.decode('utf-8')); "
+    "z=zipfile.ZipFile(io.BytesIO(base64.b64decode(env['code_b64']))); "
+    "pkg=types.ModuleType('sandbox_mcp'); pkg.__path__=[]; sys.modules['sandbox_mcp']=pkg; "
+    "m_off=types.ModuleType('sandbox_mcp.office'); m_off.__package__='sandbox_mcp'; "
+    "sys.modules['sandbox_mcp.office']=m_off; "
+    "exec(compile(z.read('office.py'), 'office.py', 'exec'), m_off.__dict__); "
+    "m_wrk=types.ModuleType('sandbox_mcp.office_worker'); m_wrk.__package__='sandbox_mcp'; "
+    "sys.modules['sandbox_mcp.office_worker']=m_wrk; "
+    "exec(compile(z.read('office_worker.py'), 'office_worker.py', 'exec'), m_wrk.__dict__); "
+    "m_wrk._apply_resource_limits(); "
+    "res=m_wrk._run_request_safe(env['request']); "
+    "sys.stdout.write(json.dumps(res, default=str)); sys.stdout.flush()"
+)
+
+
+def _decode_worker_response(stdout_text: str) -> dict[str, Any]:
+    try:
+        resp = json.loads(stdout_text)
+    except Exception as exc:
+        raise OfficeWorkerError("office processor returned invalid response") from exc
+    if not resp.get("ok"):
+        raise OfficeWorkerError(str(resp.get("error") or "office processing failed"))
+    if "data_b64" in resp:
+        resp["data"] = base64.b64decode(resp.pop("data_b64"))
+    return resp
+
+
+async def run_office_in_executor(
+    backend: Any,
+    handle: dict[str, Any],
+    action: str,
+    *,
+    data: bytes | None = None,
+    params: dict[str, Any] | None = None,
+    provenance: DeliverableProvenance | None = None,
+    timeout_s: float | None = None,
+) -> dict[str, Any]:
+    """Execute an Office operation inside the task's isolated executor sandbox (secretless Fargate pod /
+    Docker container / unshared local sandbox), passing code + payload strictly over stdin (H1, N9)."""
+    payload: dict[str, Any] = {
+        "action": action,
+        "params": params or {},
+        "provenance": _prov_to_dict(provenance),
+    }
+    if data is not None:
+        payload["data_b64"] = base64.b64encode(data).decode("ascii")
+
+    envelope = json.dumps({"code_b64": _runtime_bundle_b64(), "request": payload}, default=str)
+    eff_timeout = max(1, int(timeout_s if timeout_s is not None else DEFAULT_WORKER_TIMEOUT_S))
+    env_prefix = (
+        f"PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1 "
+        f"RAYON_NUM_THREADS=2 TOKIO_WORKER_THREADS=2 MALLOC_ARENA_MAX=2 OMP_NUM_THREADS=1 "
+        f"CONCLAVE_OFFICE_MAX_INPUT_BYTES={int(os.environ.get('CONCLAVE_OFFICE_MAX_INPUT_BYTES', '10000000'))} "
+        f"CONCLAVE_OFFICE_WORKER_MEM_MB={DEFAULT_WORKER_MEM_MB} "
+        f"CONCLAVE_OFFICE_WORKER_CPU_S={eff_timeout} "
+        f"CONCLAVE_OFFICE_WORKER_FSIZE_MB={DEFAULT_WORKER_FSIZE_MB}"
+    )
+    # Issue 3: Run isolated (`-I`: implies -E, -P, -s) from read-only `/` so agent-writable `/work`
+    # and `HOME=/work` user site-packages can NEVER shadow stdlib/Extend-HQ modules!
+    py_exe = shlex.quote(sys.executable) if getattr(backend, "name", "") == "local" else "python3"
+    script = f"cd / && {env_prefix} {py_exe} -I -c {shlex.quote(_EXECUTOR_BOOTSTRAP)} {len(envelope)}"
+
+    async with _get_semaphore():
+        r = await backend.run(handle, script, timeout=eff_timeout, stdin=envelope)
+
+    if r.timed_out:
+        raise OfficeWorkerError("office processing timed out")
+    if r.exit_code != 0:
+        raise OfficeWorkerError("office processor exceeded resource limits or terminated unexpectedly")
+    return _decode_worker_response(r.stdout)
+
+
+async def run_office_worker(
+    action: str,
+    *,
+    data: bytes | None = None,
+    params: dict[str, Any] | None = None,
+    provenance: DeliverableProvenance | None = None,
+    timeout_s: float | None = None,
+) -> dict[str, Any]:
+    """Execute an Office operation inside a disposable, credential-free, resource-capped subprocess."""
+    payload: dict[str, Any] = {
+        "action": action,
+        "params": params or {},
+        "provenance": _prov_to_dict(provenance),
+    }
+    if data is not None:
+        payload["data_b64"] = base64.b64encode(data).decode("ascii")
+    stdin_bytes = json.dumps(payload, default=str).encode()
+
+    eff_timeout = timeout_s if timeout_s is not None else DEFAULT_WORKER_TIMEOUT_S
+    async with _get_semaphore():
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "sandbox_mcp.office_worker",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=_sanitized_worker_env(),
+        )
+        try:
+            stdout, _stderr = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=eff_timeout)
+        except TimeoutError as exc:
+            proc.kill()
+            await proc.wait()
+            raise OfficeWorkerError("office processing timed out") from exc
+        except asyncio.CancelledError:
+            proc.kill()
+            await proc.wait()
+            raise
+
+    if proc.returncode != 0:
+        raise OfficeWorkerError("office processor exceeded resource limits or terminated unexpectedly")
+    return _decode_worker_response(stdout.decode("utf-8"))
+
+
+def main() -> None:
+    _apply_resource_limits()
+    try:
+        raw = sys.stdin.buffer.read()
+        req = json.loads(raw.decode("utf-8"))
+        res = _run_request_safe(req)
+    except Exception as exc:  # noqa: BLE001
+        res = {"ok": False, "error": _safe_error_message(exc)}
+    sys.stdout.buffer.write(json.dumps(res, default=str).encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+if __name__ == "__main__":
+    main()

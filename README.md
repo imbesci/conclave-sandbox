@@ -14,7 +14,11 @@ describes for Laminar), running on Agent Sandbox warm pools on EKS Fargate.
 | `job_status` | State, exit code and log tail of a background job |
 | `write_file`, `read_file`, `list_files` | Files in the work folder |
 | `export` | Save a file as an artifact the space can see |
-| `render_deliverable` | Generate a deterministic, provenance-watermarked `.xlsx` financial model (live safe formulas), `.pptx` IC memo deck, or multi-page `.pdf` IC memo |
+| `office_inspect` | Inspect Word (`.docx`/`.doc`/`.odt`), Excel (`.xlsx`/`.xlsm`/`.xlsb`/`.xls`/`.csv`), or PowerPoint (`.pptx`/`.ppt`/`.odp`/`.odg`) files via Extend-HQ's Rust processors (`extend-pages`, `duke-sheets`, `extend-slides`) |
+| `office_export_html` | Extract structured HTML, Markdown, or CSV tables from Word, PowerPoint, or Excel files via Extend-HQ |
+| `office_create` | Create styled `.docx`, `.xlsx` (live evaluated formulas via DukeSheets), or `.pptx` (native DrawingML tables & speaker notes) files with Conclave provenance & DLP guards |
+| `office_mutate` | Edit, update, or mutate OOXML `.docx`/`.pptx` or Excel `.xlsx`/`.xlsm`/`.xlsb`/`.xls` files (in `/work` or by `artifact_id`; legacy `.doc`/`.ppt` and `.odt`/`.odp` are inspect/extract-only) with round-trip Extend-HQ verification, live Excel recalculation & approval gating |
+| `render_deliverable` | Generate a deterministic, provenance-watermarked `.docx` Word memo, `.xlsx` financial model (live evaluated safe formulas via DukeSheets), `.pptx` IC memo deck, or multi-page `.pdf` IC memo |
 | `snapshot` | Save the whole work folder as an artifact |
 | `release` | Shut the sandbox down |
 

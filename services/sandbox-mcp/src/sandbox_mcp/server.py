@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import bz2
 import hashlib
+import html
 import io
 import json
+import lzma
 import mimetypes
 import os
 import posixpath
@@ -26,6 +29,7 @@ import time
 import uuid
 import zipfile
 import zlib
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from conclave_contracts import CONCLAVE_META_KEY, ToolResultMeta
@@ -45,10 +49,19 @@ from mcp.types import CallToolResult, TextContent
 from .backends import Backend, SandboxPathError, backend_from_env, safe_path
 from .deliverables import (
     DeliverableProvenance,
-    build_financial_model_xlsx,
     build_ic_memo_pdf,
-    build_ic_memo_pptx,
 )
+from .office import (
+    MAX_ARCHIVE_ENTRIES,
+    MAX_ARCHIVE_ENTRY_BYTES,
+    MAX_ARCHIVE_RATIO,
+    MAX_ARCHIVE_TOTAL_BYTES,
+    MAX_INSPECT_JSON_BYTES,
+    MAX_OFFICE_INPUT_BYTES,
+    validate_office_input_bounds,
+    verify_office_output_invariants,
+)
+from .office_worker import OfficeWorkerError, disable_process_dumpable, run_office_in_executor
 from .store import SandboxStore
 
 SERVER = "sandbox"
@@ -91,9 +104,257 @@ def _scan_export(data: bytes, *, extra_regex: str = "") -> str | None:
     return None
 
 
-MAX_SNAPSHOT_MEMBERS = 5_000
-MAX_SNAPSHOT_FILE_BYTES = 10_000_000
-MAX_SNAPSHOT_TOTAL_BYTES = 50_000_000
+_XML_ENC_RE = re.compile(rb'encoding\s*=\s*["\']([A-Za-z0-9._-]+)["\']', re.IGNORECASE)
+MAX_ZIP_SCAN_DEPTH = 4
+_SCAN_CHUNK_BYTES = 262_144
+_SCAN_OVERLAP_BYTES = 4_096
+
+
+def _is_zip_bytes(data: bytes) -> bool:
+    """Detect ZIP/OOXML archives even with prepended garbage bytes (SFX/prefix bypass, N3)."""
+    if len(data) < 22:
+        return False
+    return data[:4] == b"PK\x03\x04" or zipfile.is_zipfile(io.BytesIO(data))
+
+
+def _scan_text_stream_xml_stripped(text_chunks_iter, *, extra_regex: str = "") -> str | None:
+    """Stream-scan non-overlapping decoded chunks (both raw entity-decoded text AND stateful arbitrary-length
+    XML tag stripping) using `carry` as the SOLE overlap so `in_tag` state never corrupts across boundaries (Issue 1, N7)."""
+    in_tag = False
+    raw_carry = ""
+    tag_carry = ""
+    for text_chunk in text_chunks_iter:
+        if not text_chunk:
+            continue
+        # 1. Scan raw/entity-decoded stream with carry-only overlap
+        raw_window = raw_carry + text_chunk
+        scan_raw = html.unescape(raw_window) if "&" in raw_window else raw_window
+        blocked = _scan_export(scan_raw.encode("utf-8", errors="ignore"), extra_regex=extra_regex)
+        if blocked:
+            return blocked
+        raw_carry = text_chunk[-_SCAN_OVERLAP_BYTES:]
+
+        # 2. Stateful XML tag stripper over strictly non-overlapping chunks (handles tags of ANY length!)
+        out_parts: list[str] = []
+        pos = 0
+        n = len(text_chunk)
+        while pos < n:
+            if in_tag:
+                gt = text_chunk.find(">", pos)
+                if gt == -1:
+                    pos = n
+                else:
+                    in_tag = False
+                    pos = gt + 1
+            else:
+                lt = text_chunk.find("<", pos)
+                if lt == -1:
+                    out_parts.append(text_chunk[pos:])
+                    pos = n
+                else:
+                    if lt > pos:
+                        out_parts.append(text_chunk[pos:lt])
+                    in_tag = True
+                    pos = lt + 1
+        if out_parts:
+            plain = tag_carry + "".join(out_parts)
+            unesc = html.unescape(plain) if "&" in plain else plain
+            blocked = _scan_export(unesc.encode("utf-8", errors="ignore"), extra_regex=extra_regex)
+            if blocked:
+                return blocked
+            tag_carry = plain[-_SCAN_OVERLAP_BYTES:]
+    return None
+
+
+def _iter_decoded_chunks(data: bytes, encoding: str, *, byte_offset: int = 0):
+    """Yield strictly NON-OVERLAPPING decoded chunks (chunk-boundary stitching is handled by `carry` alone!)."""
+    step = _SCAN_CHUNK_BYTES
+    n = len(data)
+    pos = byte_offset
+    is_utf16 = encoding.lower().startswith("utf-16")
+    is_utf32 = encoding.lower().startswith("utf-32")
+    align = 4 if is_utf32 else (2 if is_utf16 else 1)
+    while pos < n:
+        end = min(n, pos + step)
+        if align > 1 and end < n:
+            end -= (end - byte_offset) % align
+        chunk = data[pos:end]
+        if align > 1:
+            rem = len(chunk) % align
+            if rem:
+                chunk = chunk[:-rem]
+        if chunk:
+            yield chunk.decode(encoding, errors="ignore")
+        if end <= pos:
+            break
+        pos = end
+
+
+def _scan_export_normalized(data: bytes, *, extra_regex: str = "") -> str | None:
+    """Streaming, memory-bounded DLP scanner: checks raw bytes, declared/UTF-8/UTF-16/UTF-32 encodings,
+    XML numeric/named entities, and arbitrary-length XML tag stripping one decode at a time (H4, N3, N7)."""
+    if not data:
+        return None
+    # 1. Raw byte scan in bounded chunks (zero extra multi-MB copies)
+    blocked = _scan_export(data, extra_regex=extra_regex)
+    if blocked:
+        return blocked
+
+    # 2. BOM-detected UTF-16 / UTF-32
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        enc = "utf-16-le" if data[:2] == b"\xff\xfe" else "utf-16-be"
+        return _scan_text_stream_xml_stripped(_iter_decoded_chunks(data, enc, byte_offset=2), extra_regex=extra_regex)
+    if data[:4] in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"):
+        enc = "utf-32-le" if data[:4] == b"\xff\xfe\x00\x00" else "utf-32-be"
+        return _scan_text_stream_xml_stripped(_iter_decoded_chunks(data, enc, byte_offset=4), extra_regex=extra_regex)
+
+    # 3. Declared XML encoding header (if non-UTF-8)
+    m_enc = _XML_ENC_RE.search(data[:256])
+    if m_enc:
+        enc_name = m_enc.group(1).decode("ascii", errors="ignore")
+        if enc_name and enc_name.lower() not in ("utf-8", "utf8", "ascii"):
+            try:
+                blocked = _scan_text_stream_xml_stripped(
+                    _iter_decoded_chunks(data, enc_name), extra_regex=extra_regex
+                )
+                if blocked:
+                    return blocked
+            except LookupError:
+                pass
+
+    # 4. UTF-8 entity + arbitrary-length XML tag scan (only when XML/entity markers exist!)
+    if b"&" in data or b"<" in data:
+        blocked = _scan_text_stream_xml_stripped(_iter_decoded_chunks(data, "utf-8"), extra_regex=extra_regex)
+        if blocked:
+            return blocked
+
+    # 5. NUL-interleaved UTF-16LE / UTF-16BE (e.g. `.xlsb` BIFF12 sharedStrings.bin without BOM), streamed one at a time!
+    if b"\x00" in data:
+        for offset in (0, 1):
+            for enc in ("utf-16-le", "utf-16-be"):
+                blocked = _scan_text_stream_xml_stripped(
+                    _iter_decoded_chunks(data, enc, byte_offset=offset), extra_regex=extra_regex
+                )
+                if blocked:
+                    return blocked
+    return None
+
+
+_STREAM_MAGIC: dict[str, bytes] = {"gzip": b"\x1f\x8b", "bz2": b"BZh", "xz": b"\xfd7zXZ\x00"}
+
+
+def _decompress_bounded(data: bytes, kind: Literal["gzip", "bz2", "xz"], cap: int) -> bytes | None:
+    """Decompress EVERY concatenated gzip/bz2/xz stream up to `cap` bytes; None if it exceeds cap or is corrupt.
+
+    Trailing non-stream bytes are not decompressed here: `_scan_payload` always scans the raw outer bytes."""
+    out = bytearray()
+    rest = data
+    try:
+        while rest.startswith(_STREAM_MAGIC[kind]):
+            room = cap - len(out) + 1
+            if kind == "gzip":
+                dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                out.extend(dec.decompress(rest, room))
+            elif kind == "bz2":
+                dec = bz2.BZ2Decompressor()
+                out.extend(dec.decompress(rest, max_length=room))
+            else:
+                dec = lzma.LZMADecompressor()
+                out.extend(dec.decompress(rest, max_length=room))
+            if len(out) > cap:
+                return None
+            if not dec.eof:
+                return None
+            rest = dec.unused_data.lstrip(b"\x00")
+        return bytes(out)
+    except (zlib.error, OSError, EOFError, lzma.LZMAError):
+        return None
+
+
+def _scan_payload(
+    data: bytes,
+    *,
+    extra_regex: str = "",
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> str | None:
+    """Universal recursive DLP scanner for exports & deliverables: handles EOCD/prefixed ZIPs, gzip, bz2, xz,
+    tarballs, nested OOXML embeddings, UTF-16, XML entities, and arbitrary-length XML tags (H4, N3, N7)."""
+    if _depth > MAX_ZIP_SCAN_DEPTH:
+        return "export refused: deliverable archive nesting exceeds limit"
+    budget = _budget if _budget is not None else [MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_TOTAL_BYTES]
+
+    if _is_zip_bytes(data):
+        # Issue 1: ALWAYS scan outer raw bytes (prefix before PK, trailing bytes, ZIP comment) AND ZIP entries!
+        outer_blocked = _scan_export_normalized(data, extra_regex=extra_regex)
+        if outer_blocked:
+            return outer_blocked
+        return _scan_zip_xml(data, extra_regex=extra_regex, _depth=_depth, _budget=budget)
+
+    # Compressed stream detection (gzip, bz2, xz) — N3!
+    comp_kind: Literal["gzip", "bz2", "xz"] | None = None
+    if data[:2] == b"\x1f\x8b":
+        comp_kind = "gzip"
+    elif data[:3] == b"BZh":
+        comp_kind = "bz2"
+    elif data[:6] == b"\xfd7zXZ\x00":
+        comp_kind = "xz"
+
+    is_tar = len(data) >= 265 and data[257:262] == b"ustar"
+    if comp_kind is not None or is_tar:
+        # Always scan raw outer bytes too: headers, PAX records, and anything appended after the last stream/member.
+        outer_blocked = _scan_export_normalized(data, extra_regex=extra_regex)
+        if outer_blocked:
+            return outer_blocked
+
+    if comp_kind is not None:
+        cap = min(MAX_ARCHIVE_ENTRY_BYTES, budget[1])
+        if cap <= 0:
+            return "export refused: deliverable exceeds decompressed size limit"
+        inner = _decompress_bounded(data, comp_kind, cap)
+        if inner is None:
+            return "export refused: unreadable or oversized compressed archive"
+        budget[1] -= len(inner)
+        if len(inner) > 1_000_000 and len(data) > 0 and (len(inner) / len(data)) > MAX_ARCHIVE_RATIO:
+            return "export refused: deliverable archive exceeds compression ratio limit"
+        return _scan_payload(inner, extra_regex=extra_regex, _depth=_depth + 1, _budget=budget)
+
+    # Uncompressed POSIX tar archive
+    if is_tar:
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+                for member in tf:
+                    budget[0] -= 1
+                    if budget[0] < 0:
+                        return "export refused: archive contains too many entries"
+                    if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                        return "export refused: archive contains unsupported link or device member"
+                    blocked_n = _scan_export_normalized(member.name.encode("utf-8", errors="ignore"), extra_regex=extra_regex)
+                    if blocked_n:
+                        return blocked_n
+                    if not member.isfile():
+                        continue
+                    cap = min(MAX_ARCHIVE_ENTRY_BYTES, budget[1])
+                    f = tf.extractfile(member)
+                    if f is None:
+                        continue
+                    chunk = f.read(cap + 1)
+                    if len(chunk) > cap:
+                        return "export refused: archive exceeds decompressed size limit"
+                    budget[1] -= len(chunk)
+                    blocked_m = _scan_payload(chunk, extra_regex=extra_regex, _depth=_depth + 1, _budget=budget)
+                    if blocked_m:
+                        return blocked_m
+            return None
+        except (tarfile.TarError, EOFError, OSError):
+            return "export refused: unreadable archive"
+
+    return _scan_export_normalized(data, extra_regex=extra_regex)
+
+
+MAX_SNAPSHOT_MEMBERS = MAX_ARCHIVE_ENTRIES
+MAX_SNAPSHOT_FILE_BYTES = MAX_ARCHIVE_ENTRY_BYTES
+MAX_SNAPSHOT_TOTAL_BYTES = MAX_ARCHIVE_TOTAL_BYTES
 
 
 def _scan_tar_gz(archive: bytes, *, extra_regex: str = "") -> str | None:
@@ -103,46 +364,46 @@ def _scan_tar_gz(archive: bytes, *, extra_regex: str = "") -> str | None:
 
 
 def _inspect_tar_gz(archive: bytes, *, extra_regex: str = "") -> tuple[str | None, str, int]:
-    """Scan every member of a snapshot tarball AND return a deterministic content SHA-256 + uncompressed byte count."""
-    file_digests: list[tuple[str, int, str]] = []
+    """Scan every member of a snapshot tarball (including PAX headers & nested archives) AND return a deterministic
+    content SHA-256 + uncompressed byte count (Pass2-M20)."""
+    budget = [MAX_SNAPSHOT_MEMBERS, MAX_SNAPSHOT_TOTAL_BYTES]
     total_bytes = 0
+    file_digests: list[tuple[str, int, str]] = []
     try:
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:
-            count = 0
             for member in tf:
-                count += 1
-                if count > MAX_SNAPSHOT_MEMBERS:
+                budget[0] -= 1
+                if budget[0] < 0:
                     return "export refused: snapshot contains too many files", "", 0
                 if member.issym() or member.islnk() or member.isdev() or member.isfifo():
                     return "export refused: snapshot contains unsupported link or device member", "", 0
                 norm = posixpath.normpath(member.name)
                 if member.name.startswith("/") or norm == ".." or norm.startswith("../"):
                     return "export refused: snapshot contains unsafe path", "", 0
-                # Scan member names and PAX headers for embedded credentials.
                 meta_blob = member.name.encode("utf-8", errors="ignore")
                 if member.pax_headers:
                     meta_blob += b"\n" + "\n".join(
                         f"{k}={v}" for k, v in member.pax_headers.items()
                     ).encode("utf-8", errors="ignore")
-                blocked_meta = _scan_export(meta_blob, extra_regex=extra_regex)
+                blocked_meta = _scan_export_normalized(meta_blob, extra_regex=extra_regex)
                 if blocked_meta:
                     return blocked_meta, "", 0
                 if not member.isfile():
                     continue
                 if member.size > MAX_SNAPSHOT_FILE_BYTES:
                     return "export refused: snapshot member exceeds size limit", "", 0
-                remaining = MAX_SNAPSHOT_TOTAL_BYTES - total_bytes
-                if remaining < 0:
+                if budget[1] < 0:
                     return "export refused: snapshot exceeds decompressed size limit", "", 0
                 f = tf.extractfile(member)
                 if f is None:
                     continue
-                cap = min(MAX_SNAPSHOT_FILE_BYTES, remaining)
+                cap = min(MAX_SNAPSHOT_FILE_BYTES, budget[1])
                 chunk = f.read(cap + 1)
                 if len(chunk) > cap:
                     return "export refused: snapshot exceeds decompressed size limit", "", 0
+                budget[1] -= len(chunk)
                 total_bytes += len(chunk)
-                blocked = _scan_export(chunk, extra_regex=extra_regex)
+                blocked = _scan_payload(chunk, extra_regex=extra_regex, _depth=1, _budget=budget)
                 if blocked:
                     return blocked, "", 0
                 file_digests.append((norm, len(chunk), hashlib.sha256(chunk).hexdigest()))
@@ -154,24 +415,162 @@ def _inspect_tar_gz(archive: bytes, *, extra_regex: str = "") -> tuple[str | Non
     return None, "sha256:" + h.hexdigest(), total_bytes
 
 
-def _scan_zip_xml(archive: bytes, *, extra_regex: str = "") -> str | None:
-    """Scan decompressed entries of an OOXML (.xlsx/.pptx) deliverable against credential & deny patterns."""
+def _scan_zip_xml(
+    archive: bytes,
+    *,
+    extra_regex: str = "",
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> str | None:
+    """Recursively scan all decompressed entries of any ZIP/OOXML archive (including EOCD-prefixed and nested
+    ZIP/gzip/bz2/xz payloads) with aligned size, ratio, nesting, UTF-16, and XML entity-decoded DLP checks."""
+    if _depth > MAX_ZIP_SCAN_DEPTH:
+        return "export refused: deliverable archive nesting exceeds limit"
+    # Issue 1: Scan outer archive bytes (prefix before local header, archive comment, trailing bytes) as well!
+    outer_blocked = _scan_export_normalized(archive, extra_regex=extra_regex)
+    if outer_blocked:
+        return outer_blocked
+    budget = _budget if _budget is not None else [MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_TOTAL_BYTES]
     try:
         with zipfile.ZipFile(io.BytesIO(archive), mode="r") as zf:
-            total = 0
+            if zf.comment:
+                blocked_c = _scan_export_normalized(zf.comment, extra_regex=extra_regex)
+                if blocked_c:
+                    return blocked_c
             for info in zf.infolist():
-                if info.file_size > MAX_SNAPSHOT_FILE_BYTES:
+                budget[0] -= 1
+                if budget[0] < 0:
+                    return "export refused: deliverable archive contains too many entries"
+                blocked_name = _scan_export_normalized(
+                    info.filename.encode("utf-8", errors="ignore"), extra_regex=extra_regex
+                )
+                if blocked_name:
+                    return blocked_name
+                if info.comment:
+                    blocked_ic = _scan_export_normalized(info.comment, extra_regex=extra_regex)
+                    if blocked_ic:
+                        return blocked_ic
+                if info.extra:
+                    blocked_ie = _scan_export_normalized(info.extra, extra_regex=extra_regex)
+                    if blocked_ie:
+                        return blocked_ie
+                if info.file_size > MAX_ARCHIVE_ENTRY_BYTES:
                     return "export refused: deliverable entry exceeds size limit"
-                total += info.file_size
-                if total > MAX_SNAPSHOT_TOTAL_BYTES:
+                if (
+                    info.file_size > 1_000_000
+                    and info.compress_size > 0
+                    and (info.file_size / info.compress_size) > MAX_ARCHIVE_RATIO
+                ):
+                    return "export refused: deliverable archive exceeds compression ratio limit"
+                cap = min(MAX_ARCHIVE_ENTRY_BYTES, budget[1])
+                if cap < 0:
                     return "export refused: deliverable exceeds decompressed size limit"
-                data = zf.read(info.filename)
-                blocked = _scan_export(data, extra_regex=extra_regex)
+                with zf.open(info, "r") as mf:
+                    data = mf.read(cap + 1)
+                if len(data) > cap:
+                    return "export refused: deliverable exceeds decompressed size limit"
+                budget[1] -= len(data)
+                if _is_zip_bytes(data) or data[:2] == b"\x1f\x8b" or data[:3] == b"BZh" or data[:6] == b"\xfd7zXZ\x00":
+                    nested_blocked = _scan_payload(
+                        data, extra_regex=extra_regex, _depth=_depth + 1, _budget=budget
+                    )
+                    if nested_blocked:
+                        return nested_blocked
+                blocked = _scan_export_normalized(data, extra_regex=extra_regex)
                 if blocked:
                     return blocked
-    except (zipfile.BadZipFile, zlib.error, OSError):
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError, RuntimeError, NotImplementedError):
         return "export refused: unreadable deliverable archive"
     return None
+
+
+_ALLOWED_WORKER_META_KEYS = frozenset(
+    {
+        "family",
+        "processor",
+        "sheet_names",
+        "calculation",
+        "operations_applied",
+        "neutralized_formulas",
+        "block_count",
+        "comment_count",
+        "revision_count",
+        "slide_count",
+        "parser_version",
+        "document_id",
+        "warnings",
+    }
+)
+
+
+def _whitelist_worker_meta(meta_info: Any) -> dict[str, Any]:
+    """Whitelist safe worker metadata keys so an executor can NEVER overwrite server-authoritative fields (N6, Issue 3)."""
+    if not isinstance(meta_info, dict):
+        return {}
+    return {k: v for k, v in meta_info.items() if k in _ALLOWED_WORKER_META_KEYS}
+
+
+_ALLOWED_INSPECT_KEYS = frozenset(
+    {
+        "family",
+        "format",
+        "processor",
+        "parser_version",
+        "document_id",
+        "source",
+        "block_count",
+        "blocks",
+        "comments",
+        "revisions",
+        "slide_count",
+        "slides",
+        "sheet_names",
+        "named_ranges",
+        "calculation",
+        "formula_errors",
+        "sheets",
+        "warnings",
+        "file_custom_properties",
+        "exported_html",
+        "content",
+        "total_chars",
+        "truncated",
+    }
+)
+
+
+def _cap_server_inspect_payload(obj: Any) -> dict[str, Any]:
+    """Server-side strict whitelist & hard total-size enforcement on untrusted executor inspect/export payloads
+    (M7, Issue 5): guarantees output ALWAYS fits within `MAX_INSPECT_JSON_BYTES` even against a hostile worker."""
+    if not isinstance(obj, dict):
+        return {"truncated": True}
+    clipped = {k: v for k, v in obj.items() if k in _ALLOWED_INSPECT_KEYS}
+    if len(json.dumps(clipped, default=str)) <= MAX_INSPECT_JSON_BYTES:
+        return clipped
+    clipped["truncated"] = True
+    if isinstance(clipped.get("exported_html"), str):
+        clipped["exported_html"] = ""
+    if isinstance(clipped.get("content"), str):
+        clipped["content"] = clipped["content"][: max(0, MAX_INSPECT_JSON_BYTES - 1024)]
+    if isinstance(clipped.get("file_custom_properties"), dict) and len(json.dumps(clipped["file_custom_properties"], default=str)) > 4_000:
+        clipped["file_custom_properties"] = {}
+    for key in ("slides", "blocks", "sheets", "comments", "revisions", "warnings"):
+        lst = clipped.get(key)
+        if isinstance(lst, list):
+            lst = list(lst)
+            clipped[key] = lst
+            while len(lst) > 1 and len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
+                lst.pop()
+    # Hard final fallback: if a single oversized block/field still exceeds budget, return a tiny bounded summary!
+    if len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
+        fam = clipped.get("family")
+        proc = clipped.get("processor")
+        return {
+            "family": fam[:64] if isinstance(fam, str) else None,
+            "processor": proc[:64] if isinstance(proc, str) else None,
+            "truncated": True,
+        }
+    return clipped
 
 
 def _cmd_digest(command: str) -> str:
@@ -240,6 +639,42 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             extra_object_ref=object_ref,
             extra_evidence=evidence,
         )
+
+    async def labeled_error(
+        call: Call,
+        labels: list[int],
+        message: str,
+        *,
+        object_ref: str = "office:error",
+    ) -> CallToolResult:
+        """Record labels on core and return an error carrying `_meta.conclave` labels so failures never leak
+        document structure unlabeled (M1)."""
+        unique_labels = sorted(set(labels))
+        if unique_labels:
+            await core.record_reads(
+                call.claims.task_id,
+                SERVER,
+                [{"label_id": lid, "object_ref": object_ref} for lid in unique_labels],
+            )
+        meta = ToolResultMeta(
+            label_ids=unique_labels,
+            server=SERVER,
+            epoch=call.claims.epoch,
+            task_id=call.claims.task_id,
+        )
+        return CallToolResult(
+            content=[TextContent(type="text", text=message)],
+            isError=True,
+            _meta={CONCLAVE_META_KEY: meta.model_dump()},
+        )
+
+    def _redact_evidence_text(raw_s: str, limit: int, extra_rx: str) -> str:
+        snippet = raw_s[:limit]
+        if not snippet:
+            return ""
+        if _scan_export_normalized(snippet.encode("utf-8", errors="replace"), extra_regex=extra_rx):
+            return "[REDACTED: blocked by credential or export deny policy]"
+        return snippet
 
     async def start(tool: str) -> tuple[Call, dict]:
         call = await guard.check(tool)
@@ -353,22 +788,14 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         rt_cfg = await core.runtime_config(max_age=2.0)
         extra_rx = str(rt_cfg.get("export_deny_regex") or "")
 
-        def _redact_evidence_text(raw_s: str, limit: int) -> str:
-            snippet = raw_s[:limit]
-            if not snippet:
-                return ""
-            if _scan_export(snippet.encode("utf-8", errors="replace"), extra_regex=extra_rx):
-                return "[REDACTED: blocked by credential or export deny policy]"
-            return snippet
-
         ev = {
             "kind": "sandbox_cell",
             "title": f"Python cell ({cell_ref})",
             "cell": cell,
-            "code": _redact_evidence_text(code, 8000),
+            "code": _redact_evidence_text(code, 8000, extra_rx),
             "inputs": inputs,
-            "stdout": _redact_evidence_text(clipped["stdout"], 4000),
-            "stderr": _redact_evidence_text(clipped["stderr"], 1500),
+            "stdout": _redact_evidence_text(clipped["stdout"], 4000, extra_rx),
+            "stderr": _redact_evidence_text(clipped["stderr"], 1500, extra_rx),
             "exit_code": r.exit_code,
         }
         return await out(call, sb, labels, {"cell_ref": cell_ref, **clipped}, object_ref=cell_ref, evidence=ev)
@@ -435,9 +862,9 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         except FileNotFoundError as exc:
             return text_result(str(exc), is_error=True)
         rt_cfg = await core.runtime_config(max_age=2.0)
-        blocked = await asyncio.to_thread(
-            _scan_export, data, extra_regex=str(rt_cfg.get("export_deny_regex") or "")
-        )
+        extra_rx = str(rt_cfg.get("export_deny_regex") or "")
+        # H4 & N3: Universal recursive scan handles EOCD/prefixed ZIPs, gzip, bz2, xz, tar, UTF-16, entities & XML tags!
+        blocked = await asyncio.to_thread(_scan_payload, data, extra_regex=extra_rx)
         if blocked:
             return text_result(blocked, is_error=True)
         labels = await taint(call, sb)
@@ -550,15 +977,626 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         await store.event(sb["sandbox_id"], call.claims.task_id, "snapshot", {"artifact_id": artifact_id, "bytes": len(data)})
         return await out(call, sb, labels, {"artifact_id": artifact_id, "bytes": len(data)}, artifact_ids=[artifact_id])
 
+    async def _task_created_iso(call: Call) -> str:
+        """Fetch immutable root task creation timestamp so audit trails carry a real date while remaining
+        byte-deterministic across retries and separate processes."""
+        if hasattr(core, "task"):
+            try:
+                trow = await core.task(call.claims.root_task)
+                raw_ts = trow.get("created_at") if isinstance(trow, dict) else None
+                if raw_ts:
+                    dt = datetime.fromisoformat(str(raw_ts))
+                    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except Exception:  # noqa: BLE001, S110
+                pass
+        return "2026-01-01T00:00:00Z"
+
+    async def _provenance_for(
+        call: Call,
+        *,
+        created_iso: str,
+        include_sources: bool = True,
+    ) -> tuple[DeliverableProvenance, list[str]]:
+        cited: list[str] = []
+        if include_sources and hasattr(core, "task_sources"):
+            try:
+                src_rows = await core.task_sources(call.claims.root_task)
+                cited = sorted(
+                    {
+                        f"{r['server']}:{r['object_ref']}"
+                        for r in src_rows
+                        if r.get("object_ref")
+                        and not str(r["object_ref"]).startswith(
+                            ("deliverable:", "office:create:", "office:mutate:", "office:error")
+                        )
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                cited = []
+        return (
+            DeliverableProvenance(
+                space_id=call.claims.space,
+                epoch=call.claims.epoch,
+                task_id=call.claims.task_id,
+                root_task_id=call.claims.root_task,
+                sources=cited,
+                generated_at=created_iso,
+            ),
+            cited,
+        )
+
+    def _approval_required_result(call: Call, labels: list[int], approval_id: str) -> CallToolResult:
+        meta = ToolResultMeta(
+            label_ids=sorted(set(labels)),
+            server=SERVER,
+            epoch=call.claims.epoch,
+            task_id=call.claims.task_id,
+            status="approval_required",
+            approval_id=approval_id,
+        )
+        return CallToolResult(
+            content=[
+                TextContent(
+                    type="text",
+                    text=json.dumps({"status": "approval_required", "approval_id": approval_id}),
+                )
+            ],
+            isError=False,
+            _meta={CONCLAVE_META_KEY: meta.model_dump()},
+        )
+
+    async def _load_office_input(
+        call: Call,
+        sb: dict,
+        path: str | None,
+        artifact_id: str | None,
+        *,
+        taint_now: bool = True,
+    ) -> tuple[bytes, str, list[int], dict | None]:
+        """Read Office file bytes either from `/work/<path>` or from a permitted space `artifact_id`
+        with strict input size bounds on BOTH branches (H1)."""
+        if bool(path) == bool(artifact_id):
+            raise ValueError("provide exactly one of path or artifact_id")
+        if artifact_id:
+            art = await loadable(call, artifact_id)
+            if not art:
+                raise FileNotFoundError("that artifact isn't available here")
+            declared_size = art.get("size_bytes")
+            if isinstance(declared_size, int) and declared_size > MAX_OFFICE_INPUT_BYTES:
+                raise ValueError(f"Office file exceeds maximum input size ({MAX_OFFICE_INPUT_BYTES} bytes)")
+            data = await artifacts.get(art["uri"])
+            if len(data) > MAX_OFFICE_INPUT_BYTES:
+                raise ValueError(f"Office file exceeds maximum input size ({MAX_OFFICE_INPUT_BYTES} bytes)")
+            labels = await taint(call, sb, art["label_ids"]) if taint_now else list(sb["label_ids"])
+            return data, str(art["name"]), labels, art
+        src = safe_path(path or "")
+        data = await backend.get_file(sb["handle"], src, max_bytes=MAX_OFFICE_INPUT_BYTES)
+        if len(data) > MAX_OFFICE_INPUT_BYTES:
+            raise ValueError(f"Office file exceeds maximum input size ({MAX_OFFICE_INPUT_BYTES} bytes)")
+        labels = list(sb["label_ids"])
+        return data, src, labels, None
+
+    @server.tool(
+        name="office_inspect",
+        description=(
+            "Inspect a Word (.docx/.doc/.odt), Excel (.xlsx/.xlsm/.xlsb/.xls/.csv), or PowerPoint "
+            "(.pptx/.ppt/.odp/.odg) file using Extend-HQ's Rust processors (extend-pages, duke-sheets, "
+            "extend-slides). Returns structured blocks/sheets/slides, evaluated Excel formulas, comments, "
+            "tracked revisions, and citation sourceRefs."
+        ),
+    )
+    async def office_inspect(
+        path: str | None = None,
+        artifact_id: str | None = None,
+        sheet_name: str | None = None,
+        include_revisions: bool = True,
+        include_notes: bool = True,
+        export_html: bool = False,
+        table_format: Literal["html", "markdown", "csv"] = "markdown",
+    ) -> CallToolResult:
+        try:
+            call, sb = await start("office_inspect")
+            data, src_name, pre_labels, art = await _load_office_input(
+                call, sb, path, artifact_id, taint_now=False
+            )
+        except (PermissionError, SandboxPathError) as exc:
+            return refused(exc)
+        except (FileNotFoundError, ValueError) as exc:
+            return text_result(str(exc), is_error=True)
+
+        # H2: Enforce approval policies (including sandbox.load_data when artifact_id is provided) BEFORE reading content!
+        gate_args: dict[str, Any] = {"name": src_name, "bytes": len(data)}
+        if artifact_id:
+            gate_args["artifact_id"] = artifact_id
+        else:
+            gate_args["path"] = src_name
+        gate = await core.check_tool_approval(call.claims.task_id, "sandbox.office_inspect", gate_args)
+        gstatus = gate.get("status")
+        if gstatus == "approval_required" and gate.get("approval_id"):
+            return _approval_required_result(call, pre_labels, gate["approval_id"])
+        if gstatus in ("declined", "blocked"):
+            return text_result(str(gate.get("reason") or "office inspect declined by approval policy"), is_error=True)
+        if gstatus not in ("ok", "approved"):
+            return text_result("office inspect refused: unexpected approval gate state", is_error=True)
+
+        labels = await taint(call, sb, art["label_ids"] if art else None)
+        try:
+            validate_office_input_bounds(data)
+            worker_res = await run_office_in_executor(
+                backend,
+                sb["handle"],
+                "inspect",
+                data=data,
+                params={
+                    "filename": src_name,
+                    "sheet_name": sheet_name,
+                    "include_revisions": include_revisions,
+                    "include_notes": include_notes,
+                    "export_html": export_html,
+                    "table_format": table_format,
+                },
+            )
+            inspected = _cap_server_inspect_payload(worker_res["result"])
+        except (ValueError, OfficeWorkerError) as exc:
+            return await labeled_error(call, labels, f"office inspect failed: {exc}")
+
+        await store.event(
+            sb["sandbox_id"],
+            call.claims.task_id,
+            "office_inspect",
+            {"source": src_name, "bytes": len(data)},
+        )
+        rt_cfg = await core.runtime_config(max_age=2.0)
+        extra_rx = str(rt_cfg.get("export_deny_regex") or "")
+        safe_src = _redact_evidence_text(src_name, 300, extra_rx)
+        ev = {
+            "kind": "sandbox_cell",
+            "title": _redact_evidence_text(f"Office inspect {posixpath.basename(src_name)}", 200, extra_rx),
+            "inputs": [safe_src],
+            "code": _redact_evidence_text(f"# Extend-HQ Office Inspect on {src_name}", 500, extra_rx),
+            "stdout": _redact_evidence_text(f"Inspected {posixpath.basename(src_name)} ({len(data)} bytes)", 500, extra_rx),
+            "exit_code": 0,
+        }
+        return await out(
+            call,
+            sb,
+            labels,
+            {**inspected, "source": src_name},
+            object_ref=f"office:inspect:{_name(src_name, None)}",
+            evidence=ev,
+        )
+
+    @server.tool(
+        name="office_export_html",
+        description=(
+            "Extract clean HTML, Markdown, or CSV content from a Word (.docx/.doc/.odt), PowerPoint "
+            "(.pptx/.ppt/.odp), or Excel (.xlsx/.xlsb/.xls/.csv) file via Extend-HQ's processors."
+        ),
+    )
+    async def office_export_html(
+        path: str | None = None,
+        artifact_id: str | None = None,
+        table_format: Literal["html", "markdown", "csv"] = "markdown",
+        include_revisions: bool = False,
+        include_notes: bool = True,
+        sheet_name: str | None = None,
+    ) -> CallToolResult:
+        try:
+            call, sb = await start("office_export_html")
+            data, src_name, pre_labels, art = await _load_office_input(
+                call, sb, path, artifact_id, taint_now=False
+            )
+        except (PermissionError, SandboxPathError) as exc:
+            return refused(exc)
+        except (FileNotFoundError, ValueError) as exc:
+            return text_result(str(exc), is_error=True)
+
+        gate_args: dict[str, Any] = {"name": src_name, "bytes": len(data)}
+        if artifact_id:
+            gate_args["artifact_id"] = artifact_id
+        else:
+            gate_args["path"] = src_name
+        gate = await core.check_tool_approval(call.claims.task_id, "sandbox.office_export_html", gate_args)
+        gstatus = gate.get("status")
+        if gstatus == "approval_required" and gate.get("approval_id"):
+            return _approval_required_result(call, pre_labels, gate["approval_id"])
+        if gstatus in ("declined", "blocked"):
+            return text_result(str(gate.get("reason") or "office export declined by approval policy"), is_error=True)
+        if gstatus not in ("ok", "approved"):
+            return text_result("office export refused: unexpected approval gate state", is_error=True)
+
+        labels = await taint(call, sb, art["label_ids"] if art else None)
+        try:
+            validate_office_input_bounds(data)
+            worker_res = await run_office_in_executor(
+                backend,
+                sb["handle"],
+                "export_content",
+                data=data,
+                params={
+                    "filename": src_name,
+                    "table_format": table_format,
+                    "include_revisions": include_revisions,
+                    "include_notes": include_notes,
+                    "sheet_name": sheet_name,
+                },
+            )
+            exported = _cap_server_inspect_payload(worker_res["result"])
+        except (ValueError, OfficeWorkerError) as exc:
+            return await labeled_error(call, labels, f"office export failed: {exc}")
+
+        await store.event(
+            sb["sandbox_id"],
+            call.claims.task_id,
+            "office_export_html",
+            {"source": src_name, "table_format": table_format},
+        )
+        return await out(call, sb, labels, {**exported, "source": src_name})
+
+    @server.tool(
+        name="office_create",
+        description=(
+            "Create a Word (.docx), Excel (.xlsx with live evaluated formulas via DukeSheets), or PowerPoint "
+            "(.pptx with native DrawingML tables & speaker notes) file using Extend-HQ processors, with embedded "
+            "Conclave provenance, formula-injection guards, DLP scanning, and optional artifact export."
+        ),
+    )
+    async def office_create(
+        format: Literal["docx", "xlsx", "pptx"],
+        path: str,
+        title: str,
+        subtitle: str = "",
+        sections: list[dict[str, Any]] | None = None,
+        tables: list[dict[str, Any]] | None = None,
+        assumptions: list[dict[str, Any]] | None = None,
+        sheets: list[dict[str, Any]] | None = None,
+        comments: list[dict[str, Any]] | None = None,
+        export_artifact: bool = True,
+        artifact_name: str | None = None,
+    ) -> CallToolResult:
+        try:
+            call, sb = await start("office_create")
+            dest = safe_path(path)
+        except (PermissionError, SandboxPathError) as exc:
+            return refused(exc)
+        fmt = format.lower().strip()
+        if fmt not in ("docx", "xlsx", "pptx"):
+            return text_result("unsupported Office format; choose docx, xlsx, or pptx", is_error=True)
+        if not dest.lower().endswith(f".{fmt}"):
+            dest = f"{dest}.{fmt}"
+
+        rt_cfg = await core.runtime_config(max_age=2.0)
+        extra_rx = str(rt_cfg.get("export_deny_regex") or "")
+        raw_blob = json.dumps(
+            {
+                "title": title,
+                "subtitle": subtitle,
+                "sections": sections or [],
+                "tables": tables or [],
+                "assumptions": assumptions or [],
+                "sheets": sheets or [],
+                "comments": comments or [],
+            },
+            default=str,
+        ).encode("utf-8", errors="replace")
+        raw_blocked = await asyncio.to_thread(_scan_export_normalized, raw_blob, extra_regex=extra_rx)
+        if raw_blocked:
+            return text_result(raw_blocked, is_error=True)
+
+        create_params: dict[str, Any] = {"format": fmt, "title": title, "subtitle": subtitle}
+        if fmt == "xlsx":
+            create_params.update(
+                {"tables": tables, "assumptions": assumptions, "sheets": sheets, "template": "office_create_xlsx"}
+            )
+        elif fmt == "docx":
+            create_params.update(
+                {"sections": sections, "tables": tables, "comments": comments, "template": "office_create_docx"}
+            )
+        else:
+            create_params.update({"sections": sections, "tables": tables, "template": "office_create_pptx"})
+
+        created_iso = await _task_created_iso(call)
+        # M5 + N6: Keep volatile sibling sources out of document bytes so (1) retries after sibling reads
+        # stay byte-identical AND (2) the exported bytes are 100% cryptographically identical to the approved SHA-256!
+        prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=False)
+        labels = await taint(call, sb)
+        try:
+            worker_res = await run_office_in_executor(
+                backend,
+                sb["handle"],
+                "create",
+                params=dict(create_params),
+                provenance=prov,
+            )
+            data: bytes = worker_res["data"]
+            meta_info: dict[str, Any] = _whitelist_worker_meta(worker_res.get("meta"))
+            await asyncio.to_thread(
+                verify_office_output_invariants, data, fmt=fmt, expected_provenance=prov
+            )
+        except (ValueError, OfficeWorkerError) as exc:
+            return await labeled_error(call, labels, f"office create failed: {exc}")
+
+        blocked = await asyncio.to_thread(_scan_zip_xml, data, extra_regex=extra_rx)
+        if blocked:
+            return await labeled_error(call, labels, blocked)
+
+        fname = _name(dest, artifact_name)
+        if not fname.lower().endswith(f".{fmt}"):
+            fname = f"{fname}.{fmt}"
+        content_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
+
+        gate = await core.check_tool_approval(
+            call.claims.task_id,
+            "sandbox.office_create",
+            {
+                "path": dest,
+                "name": fname,
+                "format": fmt,
+                "export_artifact": bool(export_artifact),
+                "bytes": len(data),
+                "content_sha256": content_sha256,
+            },
+        )
+        gstatus = gate.get("status")
+        if gstatus == "approval_required" and gate.get("approval_id"):
+            return _approval_required_result(call, labels, gate["approval_id"])
+        if gstatus in ("declined", "blocked"):
+            return await labeled_error(
+                call, labels, str(gate.get("reason") or "office creation declined by approval policy")
+            )
+        if gstatus not in ("ok", "approved"):
+            return await labeled_error(call, labels, "office creation refused: unexpected approval gate state")
+
+        _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
+        await backend.put_file(sb["handle"], dest, data)
+        artifact_ids: list[str] = []
+        artifact_id: str | None = None
+        if export_artifact:
+            uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
+            artifact_id = await core.create_artifact(
+                space_id=call.claims.space,
+                epoch=call.claims.epoch,
+                task_id=call.claims.task_id,
+                label_ids=labels,
+                uri=uri,
+                kind=fmt,
+                name=fname,
+                size_bytes=len(data),
+            )
+            artifact_ids.append(artifact_id)
+        await store.event(
+            sb["sandbox_id"],
+            call.claims.task_id,
+            "office_create",
+            {"path": dest, "artifact_id": artifact_id, "format": fmt, "bytes": len(data), "sources": cited[:50]},
+        )
+        ev = {
+            "kind": "sandbox_cell",
+            "title": _redact_evidence_text(f"Created {fname} ({meta_info.get('processor')})", 200, extra_rx),
+            "format": fmt,
+            "artifact_id": artifact_id,
+            "watermark": _redact_evidence_text(prov.watermark, 500, extra_rx),
+            "inputs": [_redact_evidence_text(c, 200, extra_rx) for c in cited[:20]],
+            "code": _redact_evidence_text(
+                f"# Extend-HQ Office Create ({meta_info.get('processor')}) -> {dest}", 500, extra_rx
+            ),
+            "stdout": _redact_evidence_text(
+                f"Created {dest} ({len(data)} bytes, sha256={content_sha256[:23]}…)", 500, extra_rx
+            ),
+            "exit_code": 0,
+        }
+        payload_out: dict[str, Any] = {
+            **meta_info,
+            "path": dest,
+            "name": fname,
+            "format": fmt,
+            "bytes": len(data),
+            "content_sha256": content_sha256,
+            "watermark": prov.watermark,
+            "sources": cited,
+        }
+        if artifact_id:
+            payload_out["artifact_id"] = artifact_id
+        return await out(
+            call,
+            sb,
+            labels,
+            payload_out,
+            artifact_ids=artifact_ids or None,
+            object_ref=f"office:create:{fname}",
+            evidence=ev,
+        )
+
+    @server.tool(
+        name="office_mutate",
+        description=(
+            "Edit, update, or mutate an existing Word (.docx), Excel (.xlsx/.xlsm/.xlsb/.xls), or PowerPoint "
+            "(.pptx) file in /work or by artifact_id using Extend-HQ processors (extend-pages, duke-sheets, "
+            "extend-slides). Preserves formatting, recalculates Excel formulas, enforces formula & DLP guards, "
+            "updates Conclave provenance, verifies round-trip integrity, and optionally exports as a new artifact."
+        ),
+    )
+    async def office_mutate(
+        operations: list[dict[str, Any]],
+        path: str | None = None,
+        artifact_id: str | None = None,
+        output_path: str | None = None,
+        title: str | None = None,
+        export_artifact: bool = True,
+        artifact_name: str | None = None,
+    ) -> CallToolResult:
+        try:
+            call, sb = await start("office_mutate")
+            src_bytes, src_name, src_labels, _art = await _load_office_input(
+                call, sb, path, artifact_id, taint_now=True
+            )
+            dest = safe_path(output_path or (path if path else f"mutated/{posixpath.basename(src_name)}"))
+        except (PermissionError, SandboxPathError) as exc:
+            return refused(exc)
+        except (FileNotFoundError, ValueError) as exc:
+            return text_result(str(exc), is_error=True)
+
+        labels = await taint(call, sb, src_labels)
+        if not operations:
+            return await labeled_error(call, labels, "operations list must not be empty")
+
+        rt_cfg = await core.runtime_config(max_age=2.0)
+        extra_rx = str(rt_cfg.get("export_deny_regex") or "")
+        raw_ops_blob = json.dumps({"title": title, "operations": operations}, default=str).encode(
+            "utf-8", errors="replace"
+        )
+        raw_blocked = await asyncio.to_thread(_scan_export_normalized, raw_ops_blob, extra_regex=extra_rx)
+        if raw_blocked:
+            return await labeled_error(call, labels, raw_blocked)
+
+        created_iso = await _task_created_iso(call)
+        # M5 + N6: Deterministic document bytes bound 1:1 to approved SHA-256; authoritative sources recorded in audit trail!
+        prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=False)
+        mutate_params: dict[str, Any] = {
+            "filename": src_name,
+            "operations": operations,
+            "title": title,
+        }
+        try:
+            validate_office_input_bounds(src_bytes)
+            worker_res = await run_office_in_executor(
+                backend,
+                sb["handle"],
+                "mutate",
+                data=src_bytes,
+                params=dict(mutate_params),
+                provenance=prov,
+            )
+            out_bytes: bytes = worker_res["data"]
+            meta_info: dict[str, Any] = _whitelist_worker_meta(worker_res.get("meta"))
+            fmt: str = str(worker_res["format"]).lower()
+            if fmt not in ("docx", "xlsx", "pptx"):
+                raise ValueError("unsupported Office format")
+            await asyncio.to_thread(
+                verify_office_output_invariants,
+                out_bytes,
+                original_bytes=src_bytes,
+                fmt=fmt,
+                expected_provenance=prov,
+            )
+        except (ValueError, OfficeWorkerError) as exc:
+            return await labeled_error(call, labels, f"office mutate failed: {exc}")
+
+        blocked = await asyncio.to_thread(_scan_zip_xml, out_bytes, extra_regex=extra_rx)
+        if blocked:
+            return await labeled_error(call, labels, blocked)
+
+        if not dest.lower().endswith(f".{fmt}"):
+            dest = f"{posixpath.splitext(dest)[0]}.{fmt}"
+        fname = _name(dest, artifact_name)
+        if not fname.lower().endswith(f".{fmt}"):
+            fname = f"{fname}.{fmt}"
+        content_sha256 = "sha256:" + hashlib.sha256(out_bytes).hexdigest()
+
+        gate_args: dict[str, Any] = {
+            "source": src_name,
+            "output_path": dest,
+            "name": fname,
+            "format": fmt,
+            "export_artifact": bool(export_artifact),
+            "operation_count": len(operations),
+            "bytes": len(out_bytes),
+            "content_sha256": content_sha256,
+        }
+        if artifact_id:
+            gate_args["artifact_id"] = artifact_id
+        gate = await core.check_tool_approval(call.claims.task_id, "sandbox.office_mutate", gate_args)
+        gstatus = gate.get("status")
+        if gstatus == "approval_required" and gate.get("approval_id"):
+            return _approval_required_result(call, labels, gate["approval_id"])
+        if gstatus in ("declined", "blocked"):
+            return await labeled_error(
+                call, labels, str(gate.get("reason") or "office mutation declined by approval policy")
+            )
+        if gstatus not in ("ok", "approved"):
+            return await labeled_error(call, labels, "office mutation refused: unexpected approval gate state")
+
+        _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
+        await backend.put_file(sb["handle"], dest, out_bytes)
+        artifact_ids: list[str] = []
+        new_artifact_id: str | None = None
+        if export_artifact:
+            uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, out_bytes)
+            new_artifact_id = await core.create_artifact(
+                space_id=call.claims.space,
+                epoch=call.claims.epoch,
+                task_id=call.claims.task_id,
+                label_ids=labels,
+                uri=uri,
+                kind=fmt,
+                name=fname,
+                size_bytes=len(out_bytes),
+            )
+            artifact_ids.append(new_artifact_id)
+        await store.event(
+            sb["sandbox_id"],
+            call.claims.task_id,
+            "office_mutate",
+            {
+                "source": src_name,
+                "output_path": dest,
+                "artifact_id": new_artifact_id,
+                "format": fmt,
+                "operations": len(operations),
+                "bytes": len(out_bytes),
+                "sources": cited[:50],
+            },
+        )
+        ev = {
+            "kind": "sandbox_cell",
+            "title": _redact_evidence_text(f"Mutated {fname} ({meta_info.get('processor')})", 200, extra_rx),
+            "format": fmt,
+            "artifact_id": new_artifact_id,
+            "watermark": _redact_evidence_text(prov.watermark, 500, extra_rx),
+            "inputs": [_redact_evidence_text(x, 200, extra_rx) for x in [src_name, *cited][:20]],
+            "code": _redact_evidence_text(
+                f"# Extend-HQ Office Mutate ({meta_info.get('processor')}) {src_name} -> {dest}\n# {len(operations)} operation(s)",
+                500,
+                extra_rx,
+            ),
+            "stdout": _redact_evidence_text(
+                f"Mutated {dest} ({len(out_bytes)} bytes, sha256={content_sha256[:23]}…)", 500, extra_rx
+            ),
+            "exit_code": 0,
+        }
+        payload_out: dict[str, Any] = {
+            **meta_info,
+            "source": src_name,
+            "output_path": dest,
+            "name": fname,
+            "format": fmt,
+            "bytes": len(out_bytes),
+            "content_sha256": content_sha256,
+            "watermark": prov.watermark,
+            "sources": cited,
+        }
+        if new_artifact_id:
+            payload_out["artifact_id"] = new_artifact_id
+        return await out(
+            call,
+            sb,
+            labels,
+            payload_out,
+            artifact_ids=artifact_ids or None,
+            object_ref=f"office:mutate:{fname}",
+            evidence=ev,
+        )
+
     @server.tool(
         name="render_deliverable",
         description=(
-            "Generate a board-ready deliverable (.xlsx financial model with live Excel formulas, .pptx IC memo deck, "
-            "or .pdf IC memo) carrying embedded Conclave provenance metadata & watermarks, and export it as an artifact."
+            "Generate a board-ready deliverable (.docx Word memo via extend-pages, .xlsx financial model with live "
+            "evaluated Excel formulas via DukeSheets, .pptx IC memo deck via extend-slides, or .pdf IC memo) "
+            "carrying embedded Conclave provenance metadata & watermarks, and export it as an artifact."
         ),
     )
     async def render_deliverable(
-        format: Literal["xlsx", "pptx", "pdf"],
+        format: Literal["docx", "xlsx", "pptx", "pdf"],
         title: str,
         subtitle: str = "",
         template: Literal["financial_model", "ic_memo"] = "financial_model",
@@ -572,8 +1610,8 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         except PermissionError as exc:
             return refused(exc)
         fmt = format.lower().strip()
-        if fmt not in ("xlsx", "pptx", "pdf"):
-            return text_result("unsupported deliverable format; choose xlsx, pptx, or pdf", is_error=True)
+        if fmt not in ("docx", "xlsx", "pptx", "pdf"):
+            return text_result("unsupported deliverable format; choose docx, xlsx, pptx, or pdf", is_error=True)
 
         # M11: Scan unencoded raw deliverable inputs BEFORE rendering so XML escaping (&amp;) or PDF line-wrapping
         # can never evade credential or export_deny_regex checks!
@@ -589,109 +1627,83 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             },
             default=str,
         ).encode("utf-8", errors="replace")
-        raw_blocked = await asyncio.to_thread(_scan_export, raw_input_blob, extra_regex=extra_rx)
+        raw_blocked = await asyncio.to_thread(_scan_export_normalized, raw_input_blob, extra_regex=extra_rx)
         if raw_blocked:
             return text_result(raw_blocked, is_error=True)
 
-        # Pull authoritative cited sources from core so provenance metadata cannot be forged.
-        cited: list[str] = []
-        if hasattr(core, "task_sources"):
-            try:
-                src_rows = await core.task_sources(call.claims.root_task)
-                cited = [
-                    f"{r['server']}:{r['object_ref']}"
-                    for r in src_rows
-                    if r.get("object_ref") and not str(r["object_ref"]).startswith("deliverable:")
-                ]
-            except Exception:  # noqa: BLE001
-                cited = []
-        prov = DeliverableProvenance(
-            space_id=call.claims.space,
-            epoch=call.claims.epoch,
-            task_id=call.claims.task_id,
-            root_task_id=call.claims.root_task,
-            sources=cited,
-        )
-
-        if fmt == "xlsx":
-            data = await asyncio.to_thread(
-                build_financial_model_xlsx,
-                title=title,
-                subtitle=subtitle,
-                tables=tables,
-                assumptions=assumptions,
-                provenance=prov,
-            )
-            default_name = f"{_name(title.lower().replace(' ', '-'), None)}.xlsx"
-            kind = "xlsx"
-        elif fmt == "pptx":
-            data = await asyncio.to_thread(
-                build_ic_memo_pptx,
-                title=title,
-                subtitle=subtitle,
-                sections=sections,
-                tables=tables,
-                provenance=prov,
-            )
-            default_name = f"{_name(title.lower().replace(' ', '-'), None)}.pptx"
-            kind = "pptx"
-        else:
-            data = await asyncio.to_thread(
-                build_ic_memo_pdf,
-                title=title,
-                subtitle=subtitle,
-                sections=sections,
-                tables=tables,
-                provenance=prov,
-            )
-            default_name = f"{_name(title.lower().replace(' ', '-'), None)}.pdf"
-            kind = "pdf"
-
+        default_name = f"{_name(title.lower().replace(' ', '-'), None)}.{fmt}"
         fname = _name(filename or default_name, None)
         if not fname.lower().endswith(f".{fmt}"):
             fname = f"{fname}.{fmt}"
+        kind = fmt
+
+        async def _build_bytes(prov_obj: DeliverableProvenance) -> bytes:
+            if fmt == "pdf":
+                return await asyncio.to_thread(
+                    build_ic_memo_pdf,
+                    title=title,
+                    subtitle=subtitle,
+                    sections=sections,
+                    tables=tables,
+                    provenance=prov_obj,
+                )
+            w_params: dict[str, Any] = {"format": fmt, "title": title, "subtitle": subtitle}
+            if fmt == "docx":
+                w_params.update({"sections": sections, "tables": tables, "template": "ic_memo_docx"})
+            elif fmt == "xlsx":
+                w_params.update({"tables": tables, "assumptions": assumptions, "template": "financial_model_xlsx"})
+            else:
+                w_params.update({"sections": sections, "tables": tables, "template": "ic_memo_pptx"})
+            res = await run_office_in_executor(backend, sb["handle"], "create", params=w_params, provenance=prov_obj)
+            out_b: bytes = res["data"]
+            await asyncio.to_thread(
+                verify_office_output_invariants, out_b, fmt=fmt, expected_provenance=prov_obj
+            )
+            return out_b
+
+        created_iso = await _task_created_iso(call)
+        # M5 + N6: Exact byte-level binding between approved SHA-256 and exported artifact!
+        prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=False)
+        labels = await taint(call, sb)
+        try:
+            data = await _build_bytes(prov)
+        except (ValueError, OfficeWorkerError) as exc:
+            return await labeled_error(call, labels, f"deliverable render failed: {exc}")
 
         blocked = await asyncio.to_thread(
-            _scan_zip_xml if fmt in ("xlsx", "pptx") else _scan_export,
+            _scan_zip_xml if fmt in ("docx", "xlsx", "pptx") else _scan_export_normalized,
             data,
             extra_regex=extra_rx,
         )
         if blocked:
-            return text_result(blocked, is_error=True)
+            return await labeled_error(call, labels, blocked)
 
-        labels = await taint(call, sb)
         content_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
         gate = await core.check_tool_approval(
             call.claims.task_id,
             "sandbox.render_deliverable",
-            {"name": fname, "format": fmt, "template": template, "bytes": len(data), "content_sha256": content_sha256},
+            {
+                "path": f"deliverables/{fname}",
+                "name": fname,
+                "format": fmt,
+                "template": template,
+                "export_artifact": True,
+                "bytes": len(data),
+                "content_sha256": content_sha256,
+            },
         )
         gstatus = gate.get("status")
         if gstatus == "approval_required" and gate.get("approval_id"):
-            meta = ToolResultMeta(
-                label_ids=labels,
-                server=SERVER,
-                epoch=call.claims.epoch,
-                task_id=call.claims.task_id,
-                status="approval_required",
-                approval_id=gate["approval_id"],
-            )
-            return CallToolResult(
-                content=[
-                    TextContent(
-                        type="text",
-                        text=json.dumps({"status": "approval_required", "approval_id": gate["approval_id"]}),
-                    )
-                ],
-                isError=False,
-                _meta={CONCLAVE_META_KEY: meta.model_dump()},
-            )
+            return _approval_required_result(call, labels, gate["approval_id"])
         if gstatus in ("declined", "blocked"):
-            return text_result(str(gate.get("reason") or "deliverable declined by approval policy"), is_error=True)
+            return await labeled_error(
+                call, labels, str(gate.get("reason") or "deliverable declined by approval policy")
+            )
         if gstatus not in ("ok", "approved"):
-            return text_result("deliverable refused: unexpected approval gate state", is_error=True)
+            return await labeled_error(call, labels, "deliverable refused: unexpected approval gate state")
 
-        # Save a copy in /work/deliverables and upload to ArtifactStore.
+        _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
+        # Save a copy in /work/deliverables and upload the EXACT approved bytes to ArtifactStore.
         await backend.put_file(sb["handle"], safe_path(f"deliverables/{fname}"), data)
         uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
         artifact_id = await core.create_artifact(
@@ -708,18 +1720,31 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             sb["sandbox_id"],
             call.claims.task_id,
             "render_deliverable",
-            {"artifact_id": artifact_id, "name": fname, "format": fmt, "template": template, "bytes": len(data)},
+            {
+                "artifact_id": artifact_id,
+                "name": fname,
+                "format": fmt,
+                "template": template,
+                "bytes": len(data),
+                "sources": cited[:50],
+            },
         )
         ev = {
             "kind": "sandbox_cell",
-            "title": f"Deliverable {fname} ({fmt.upper()})",
+            "title": _redact_evidence_text(f"Deliverable {fname} ({fmt.upper()})", 200, extra_rx),
             "template": template,
             "format": fmt,
             "artifact_id": artifact_id,
-            "watermark": prov.watermark,
-            "inputs": cited,
-            "code": f"# Conclave Deliverable Generator ({template} -> {fname})\n# Embedded watermark: {prov.watermark}",
-            "stdout": f"Generated {fname} ({len(data)} bytes, sha256={content_sha256[:23]}…)",
+            "watermark": _redact_evidence_text(prov.watermark, 500, extra_rx),
+            "inputs": [_redact_evidence_text(c, 200, extra_rx) for c in cited[:20]],
+            "code": _redact_evidence_text(
+                f"# Conclave Deliverable Generator ({template} -> {fname})\n# Embedded watermark: {prov.watermark}",
+                500,
+                extra_rx,
+            ),
+            "stdout": _redact_evidence_text(
+                f"Generated {fname} ({len(data)} bytes, sha256={content_sha256[:23]}…)", 500, extra_rx
+            ),
             "exit_code": 0,
         }
         return await out(
@@ -733,6 +1758,7 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
                 "bytes": len(data),
                 "watermark": prov.watermark,
                 "content_sha256": content_sha256,
+                "sources": cited,
             },
             artifact_ids=[artifact_id],
             object_ref=f"deliverable:{fname}",
@@ -757,4 +1783,5 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
 
 
 def main() -> None:
+    disable_process_dumpable()
     serve(create(), 8301)

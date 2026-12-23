@@ -401,13 +401,25 @@ async def test_render_deliverable_xlsx_pptx_pdf_provenance_and_gates(core, stack
         assert "<f>B7-10</f>" in sheet1
         assert "<f>SUM(" in sheet1
         assert "<f>AVERAGE(" in sheet1, "L5: margin column should average in total row"
-        # H5: Dangerous formulas must NEVER appear inside <f> tags — escaped as plain inlineStr!
+        # H5: Dangerous formulas must NEVER appear inside <f> tags — escaped as plain strings!
         assert "<f>WEBSERVICE" not in sheet1 and "<f>HYPERLINK" not in sheet1 and "<f>CMD" not in sheet1
-        assert "'=WEBSERVICE" in sheet1 and "'=HYPERLINK" in sheet1 and "'=CMD" in sheet1
-        sheet2 = zf.read("xl/worksheets/sheet2.xml").decode("utf-8")
-        assert "CONCLAVE VERIFIED" in sheet2 and t in sheet2
+        all_xml = sheet1 + zf.read("xl/worksheets/sheet2.xml").decode("utf-8") + (
+            zf.read("xl/sharedStrings.xml").decode("utf-8") if "xl/sharedStrings.xml" in names else ""
+        )
+        all_xml_unescaped = all_xml.replace("&apos;", "'").replace("&quot;", '"')
+        assert "'=WEBSERVICE" in all_xml_unescaped and "'=HYPERLINK" in all_xml_unescaped and "'=CMD" in all_xml_unescaped
+        assert "CONCLAVE VERIFIED" in all_xml_unescaped and t in all_xml_unescaped
         custom = zf.read("docProps/custom.xml").decode("utf-8")
-        assert "ConclaveTaskId" in custom and t in custom
+        assert "ConclaveTaskId" in custom and t in custom and "extend-hq/duke-sheets" in custom
+
+    # Verify Extend-HQ DukeSheets evaluates every live formula accurately!
+    import duke_sheets
+
+    wb_eval = duke_sheets.Workbook.from_bytes(xlsx_bytes)
+    ws_eval = wb_eval.get_sheet("Financial Model")
+    assert ws_eval.get_calculated_value("D7").as_number() == 15.0
+    assert ws_eval.get_calculated_value("B9").as_number() == 65.0
+    assert abs(ws_eval.get_calculated_value("C9").as_number() - 0.20) < 1e-6
 
     # 2. M10: Board-ready .pptx IC Memo deck with slideMaster, slideLayout, theme, sldMasterIdLst & watermark!
     pptx_res = await tool(
@@ -525,6 +537,428 @@ async def test_render_deliverable_xlsx_pptx_pdf_provenance_and_gates(core, stack
         ).raise_for_status()
 
 
+async def test_extend_hq_office_mcp_tools_lifecycle_and_ifc(core, stack, world, task):
+    """End-to-end sandbox MCP test for Extend-HQ Word/Excel/PowerPoint creation, inspection, mutation,
+    export_html, IFC taint propagation, credential blocking, and content-bound approval gating."""
+    s = stack["session"].url
+    t = task()
+    art = await artifact(core, stack, "room", epoch_of(core, stack, "room"), [world["credit"]], "positions.csv", CSV.encode())
+    await tool(core, stack, t, "load_data", {"artifact_id": art})
+
+    # 1. Word (.docx) create -> inspect -> mutate (with tracked insertion & comment) -> export_html
+    doc_create = await tool(
+        core,
+        stack,
+        t,
+        "office_create",
+        {
+            "format": "docx",
+            "path": "memos/northwind.docx",
+            "title": "Northwind Credit Memo",
+            "sections": [{"heading": "Summary", "text": "Net exposure stands at $15M."}],
+            "tables": [{"name": "Facilities", "columns": ["Facility", "Amount"], "rows": [["TLA", "10M"]]}],
+        },
+    )
+    assert not doc_create.is_error, text(doc_create)
+    doc_meta = payload(doc_create)
+    assert doc_meta["processor"] == "extend-hq/extend-pages"
+    assert world["credit"] in labels(doc_create)
+    doc_art_id = doc_meta["artifact_id"]
+
+    doc_insp = await tool(core, stack, t, "office_inspect", {"artifact_id": doc_art_id})
+    assert not doc_insp.is_error, text(doc_insp)
+    blocks = payload(doc_insp)["blocks"]
+    target_blk = next(b for b in blocks if "$15M" in b["content"])
+
+    doc_mut = await tool(
+        core,
+        stack,
+        t,
+        "office_mutate",
+        {
+            "artifact_id": doc_art_id,
+            "output_path": "memos/northwind_v2.docx",
+            "operations": [
+                {"op": "replace_text", "block_id": target_blk["id"], "find": "$15M", "replace": "$18M"},
+                {"op": "add_comment", "block_id": target_blk["id"], "text": "Approved by analyst", "author": "Ana"},
+            ],
+        },
+    )
+    assert not doc_mut.is_error, text(doc_mut)
+    assert world["credit"] in labels(doc_mut)
+    doc_html = await tool(core, stack, t, "office_export_html", {"path": "memos/northwind_v2.docx"})
+    assert not doc_html.is_error and "$18M" in payload(doc_html)["content"]
+
+    # 2. Excel (.xlsx) create -> mutate -> DukeSheets live formula recalculation!
+    xl_create = await tool(
+        core,
+        stack,
+        t,
+        "office_create",
+        {
+            "format": "xlsx",
+            "path": "models/nw.xlsx",
+            "title": "NW Model",
+            "tables": [{"name": "Book", "columns": ["Line", "Amount"], "rows": [["TLA", 10.0], ["RCF", 5.0]], "total_row": True}],
+        },
+    )
+    assert not xl_create.is_error, text(xl_create)
+    assert payload(xl_create)["processor"] == "extend-hq/duke-sheets"
+
+    xl_mut = await tool(
+        core,
+        stack,
+        t,
+        "office_mutate",
+        {
+            "path": "models/nw.xlsx",
+            "operations": [{"op": "set_cell", "sheet": "Financial Model", "cell": "B7", "value": 20.0}],
+        },
+    )
+    assert not xl_mut.is_error, text(xl_mut)
+    xl_insp = await tool(core, stack, t, "office_inspect", {"path": "models/nw.xlsx", "sheet_name": "Financial Model"})
+    assert not xl_insp.is_error
+    total_row = next(r for r in payload(xl_insp)["sheets"][0]["rows"] if r["row"] == 9)
+    total_cell = next(c for c in total_row["cells"] if c["cell"] == "B9")
+    assert total_cell["calculated"] == 25.0
+
+    # 3. PowerPoint (.pptx) create -> inspect -> mutate -> verify via extend-slides
+    ppt_create = await tool(
+        core,
+        stack,
+        t,
+        "office_create",
+        {
+            "format": "pptx",
+            "path": "decks/ic.pptx",
+            "title": "Northwind IC Deck",
+            "sections": [{"heading": "Overview", "bullets": ["Exposure $15M"]}],
+        },
+    )
+    assert not ppt_create.is_error, text(ppt_create)
+    assert payload(ppt_create)["processor"] == "extend-hq/extend-slides"
+    ppt_mut = await tool(
+        core,
+        stack,
+        t,
+        "office_mutate",
+        {
+            "path": "decks/ic.pptx",
+            "operations": [
+                {"op": "replace_text", "find": "$15M", "replace": "$25M"},
+                {"op": "add_slide", "heading": "Risks", "bullets": ["Refinancing wall 2028"]},
+            ],
+        },
+    )
+    assert not ppt_mut.is_error and payload(ppt_mut)["slide_count"] == 4
+    ppt_html = await tool(core, stack, t, "office_export_html", {"path": "decks/ic.pptx"})
+    assert not ppt_html.is_error and "$25M" in payload(ppt_html)["content"] and "Refinancing wall 2028" in payload(ppt_html)["content"]
+
+    # 4. render_deliverable also supports Word .docx!
+    rd_docx = await tool(
+        core,
+        stack,
+        t,
+        "render_deliverable",
+        {"format": "docx", "title": "Board Memo", "sections": [{"heading": "Thesis", "bullets": ["Solid cash flow"]}]},
+    )
+    assert not rd_docx.is_error and payload(rd_docx)["format"] == "docx"
+
+    # 5. Security: Credential injection inside office_mutate is blocked, AND forbidden space artifacts are hidden!
+    cred_mut = await tool(
+        core,
+        stack,
+        t,
+        "office_mutate",
+        {
+            "path": "memos/northwind.docx",
+            "operations": [{"op": "append_paragraph", "text": "Leak AKIAIOSFODNN7EXAMPLE"}],
+        },
+    )
+    assert cred_mut.is_error and "credential" in text(cred_mut).lower()
+
+    falcon_art = await artifact(core, stack, "room", epoch_of(core, stack, "room"), [world["falcon"]], "secret.docx", b"PK\x03\x04")
+    forb = await tool(core, stack, t, "office_inspect", {"artifact_id": falcon_art})
+    assert forb.is_error and "isn't available" in text(forb)
+
+    # 6. Security: Content-bound approval policy on sandbox.office_mutate enforces approval and matches SHA-256 on retry!
+    pol = core.post(
+        f"{s}/v1/approval-policies",
+        json={
+            "actor": "sb_comp",
+            "name": "Office mutation gate",
+            "owner_tier": "compliance",
+            "tool_pattern": "sandbox.office_mutate",
+            "stages": [{"role": "requester"}],
+            "enabled": True,
+        },
+    ).json()
+    try:
+        gated = await tool(
+            core,
+            stack,
+            t,
+            "office_mutate",
+            {
+                "path": "memos/northwind.docx",
+                "output_path": "memos/gated.docx",
+                "operations": [{"op": "append_paragraph", "text": "Committee sign-off pending."}],
+            },
+        )
+        assert not gated.is_error and gated.meta["conclave"]["status"] == "approval_required"
+        apr_id = gated.meta["conclave"]["approval_id"]
+        assert (
+            core.post(f"{s}/v1/approvals/{apr_id}/decide", json={"principal_id": "ana", "allow": True}).json()["status"]
+            == "approved"
+        )
+        ok_mut = await tool(
+            core,
+            stack,
+            t,
+            "office_mutate",
+            {
+                "path": "memos/northwind.docx",
+                "output_path": "memos/gated.docx",
+                "operations": [{"op": "append_paragraph", "text": "Committee sign-off pending."}],
+            },
+        )
+        assert not ok_mut.is_error and payload(ok_mut)["artifact_id"].startswith("art_")
+    finally:
+        core.patch(
+            f"{s}/v1/approval-policies/{pol['policy_id']}", json={"actor": "sb_comp", "enabled": False}
+        ).raise_for_status()
+
+
+async def test_office_audit_security_controls_h1_h2_h4_m1_m5_m9(core, stack, world, task):
+    """End-to-end security regression tests covering audit findings H1, H2, H4, M1, M5, M9, and #13."""
+    import io
+    import zipfile
+
+    s = stack["session"].url
+    t = task()
+    credit_art = await artifact(
+        core, stack, "room", epoch_of(core, stack, "room"), [world["credit"]], "positions.csv", CSV.encode()
+    )
+    await tool(core, stack, t, "load_data", {"artifact_id": credit_art})
+
+    # 1. #13: Forbidden vs missing artifact return IDENTICAL errors on office_inspect and office_mutate!
+    falcon_art = await artifact(
+        core, stack, "room", epoch_of(core, stack, "room"), [world["falcon"]], "secret.docx", b"PK\x03\x04"
+    )
+    for tname, extra in (("office_inspect", {}), ("office_mutate", {"operations": [{"op": "append_paragraph", "text": "x"}]})):
+        r_forb = await tool(core, stack, t, tname, {"artifact_id": falcon_art, **extra})
+        r_miss = await tool(core, stack, t, tname, {"artifact_id": "art_nonexistent_999", **extra})
+        assert r_forb.is_error and r_miss.is_error and text(r_forb) == text(r_miss)
+
+    # 2. H1: Oversize input (>10 MB) and zip-bomb inputs are rejected cleanly on BOTH artifact_id and path!
+    big_art = await artifact(
+        core, stack, "room", epoch_of(core, stack, "room"), [world["credit"]], "huge.xlsx", b"A" * 10_500_000
+    )
+    r_big_art = await tool(core, stack, t, "office_inspect", {"artifact_id": big_art})
+    assert r_big_art.is_error and "exceeds maximum input size" in text(r_big_art).lower()
+
+    zbomb_buf = io.BytesIO()
+    with zipfile.ZipFile(zbomb_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", b"A" * 12_000_000)
+    zb_art = await artifact(
+        core, stack, "room", epoch_of(core, stack, "room"), [world["credit"]], "bomb.docx", zbomb_buf.getvalue()
+    )
+    r_zb_art = await tool(core, stack, t, "office_inspect", {"artifact_id": zb_art})
+    assert r_zb_art.is_error and "size limit" in text(r_zb_art).lower()
+    # Same zip bomb via /work path
+    await tool(core, stack, t, "load_data", {"artifact_id": zb_art, "path": "bomb.docx"})
+    r_zb_path = await tool(core, stack, t, "office_inspect", {"path": "bomb.docx"})
+    assert r_zb_path.is_error and "size limit" in text(r_zb_path).lower()
+
+    # 3. M1: Post-load errors carry label_ids in _meta.conclave and record the read on core!
+    t_m1 = task()
+    created_xl = await tool(
+        core,
+        stack,
+        t,
+        "office_create",
+        {"format": "xlsx", "path": "m1/book.xlsx", "title": "Secret Model", "tables": [{"name": "T", "columns": ["A"], "rows": [[1.0]]}]},
+    )
+    xl_art_id = payload(created_xl)["artifact_id"]
+    err_insp = await tool(core, stack, t_m1, "office_inspect", {"artifact_id": xl_art_id, "sheet_name": "DoesNotExist"})
+    assert err_insp.is_error
+    assert world["credit"] in labels(err_insp), "M1: error result after reading labeled artifact must carry labels"
+    m1_ledger = core.get(f"{s}/v1/tasks/{t_m1}/label-set").json()["label_ids"]
+    assert world["credit"] in m1_ledger
+
+    # 4. H4 + N3 + Issue 1: Recursive nested OOXML, .docm/.xlsb/renamed ZIP, 1-byte prefixed ZIP,
+    #    secret-in-prefix-before-ZIP, ZIP archive comment, xz/gzip/bz2, UTF-16, XML entities,
+    #    >500-char split-run tag, AND 262KB chunk-boundary tag-split scans in sandbox.export!
+    await tool(
+        core,
+        stack,
+        t,
+        "python",
+        {
+            "code": (
+                "import bz2, gzip, io, lzma, zipfile\n"
+                "# Nested workbook inside word/embeddings/secret.xlsx\n"
+                "inner = io.BytesIO()\n"
+                "with zipfile.ZipFile(inner, 'w') as z:\n"
+                "    z.writestr('xl/sharedStrings.xml', '<sst><si><t>AKIAIOSFODNN7EXAMPLE</t></si></sst>')\n"
+                "with zipfile.ZipFile('nested.bin', 'w') as z:\n"
+                "    z.writestr('word/embeddings/secret.xlsx', inner.getvalue())\n"
+                "# .xlsb with UTF-16LE sharedStrings.bin (odd offset!)\n"
+                "with zipfile.ZipFile('book.xlsb', 'w') as z:\n"
+                "    z.writestr('xl/sharedStrings.bin', b'\\x01' + 'AKIAIOSFODNN7EXAMPLE'.encode('utf-16-le'))\n"
+                "# .docm with XML numeric entity encoding &#65;KIA...\n"
+                "with zipfile.ZipFile('macro.docm', 'w') as z:\n"
+                "    z.writestr('word/document.xml', '<w:t>&#65;KIAIOSFODNN7EXAMPLE</w:t>')\n"
+                "# Split XML runs with >500-char tag between parts (N3!)\n"
+                "long_tag = '<w:rPr ' + ('a=\"1\" ' * 100) + '/>'\n"
+                "split_buf = io.BytesIO()\n"
+                "with zipfile.ZipFile(split_buf, 'w') as z:\n"
+                "    z.writestr('word/document.xml', '<w:p><w:r><w:t>AKIA</w:t></w:r>' + long_tag + '<w:r><w:t>IOSFODNN7EXAMPLE</w:t></w:r></w:p>')\n"
+                "open('split.docx', 'wb').write(split_buf.getvalue())\n"
+                "# 1-byte prefixed ZIP (N3!)\n"
+                "open('prefixed.dat', 'wb').write(b'\\x00' + split_buf.getvalue())\n"
+                "# Secret in text BEFORE clean tiny ZIP (Issue 1!)\n"
+                "clean_zip = io.BytesIO()\n"
+                "with zipfile.ZipFile(clean_zip, 'w') as z:\n"
+                "    z.writestr('hello.txt', 'clean')\n"
+                "open('prefix_secret.zip', 'wb').write(b'leak AKIAIOSFODNN7EXAMPLE ' + clean_zip.getvalue())\n"
+                "# Secret in ZIP archive comment (Issue 1!)\n"
+                "with zipfile.ZipFile('comment_secret.zip', 'w') as z:\n"
+                "    z.writestr('hello.txt', 'clean')\n"
+                "    z.comment = b'comment AKIAIOSFODNN7EXAMPLE'\n"
+                "# Secret split across 262KB chunk boundary by >4KB XML tag (Issue 1!)\n"
+                "pad = 'a' * (262144 - 10)\n"
+                "huge_tag = '<w:rPr ' + ('b=\"1\" ' * 900) + '/>'\n"
+                "open('chunk_split.xml', 'w').write('<doc>' + pad + 'AK' + huge_tag + 'I<t/>AIOSFODNN7EXAMPLE</doc>')\n"
+                "# Nested prefixed ZIP inside outer ZIP (N3!)\n"
+                "with zipfile.ZipFile('nested_prefixed.zip', 'w') as z:\n"
+                "    z.writestr('inner.dat', b'\\x00' + inner.getvalue())\n"
+                "# Gzipped, bz2, and xz compressed payloads (N3/Issue 1!)\n"
+                "open('secret.gz', 'wb').write(gzip.compress(split_buf.getvalue()))\n"
+                "open('secret.bz2', 'wb').write(bz2.compress(b'key AKIAIOSFODNN7EXAMPLE'))\n"
+                "open('secret.xz', 'wb').write(lzma.compress(b'key AKIAIOSFODNN7EXAMPLE'))\n"
+            )
+        },
+    )
+    for bad_path in (
+        "nested.bin",
+        "book.xlsb",
+        "macro.docm",
+        "split.docx",
+        "prefixed.dat",
+        "prefix_secret.zip",
+        "comment_secret.zip",
+        "chunk_split.xml",
+        "nested_prefixed.zip",
+        "secret.gz",
+        "secret.bz2",
+        "secret.xz",
+    ):
+        exp_bad = await tool(core, stack, t, "export", {"path": bad_path})
+        assert exp_bad.is_error and "credential" in text(exp_bad).lower(), f"H4/N3/Issue 1 failed to block {bad_path}: {text(exp_bad)}"
+
+    # 5. H2 + M5 + N6: sandbox.export policy governs office_create/office_mutate(export_artifact=True),
+    #    toggling export_artifact=False->True invalidates approval, card shows source/output_path,
+    #    sibling task reads do NOT break approval retry, AND exported bytes match the EXACT approved SHA-256!
+    pol_exp = core.post(
+        f"{s}/v1/approval-policies",
+        json={
+            "actor": "sb_comp",
+            "name": "All sandbox exports require approval",
+            "owner_tier": "compliance",
+            "tool_pattern": "sandbox.export",
+            "stages": [{"role": "requester"}],
+            "enabled": True,
+        },
+    ).json()
+    pol_load = core.post(
+        f"{s}/v1/approval-policies",
+        json={
+            "actor": "sb_comp",
+            "name": "Load data gate",
+            "owner_tier": "compliance",
+            "tool_pattern": "sandbox.load_data",
+            "stages": [{"role": "requester"}],
+            "enabled": True,
+        },
+    ).json()
+    try:
+        # H2: sandbox.load_data policy gates office_inspect with artifact_id!
+        gated_insp = await tool(core, stack, t, "office_inspect", {"artifact_id": xl_art_id})
+        assert not gated_insp.is_error and gated_insp.meta["conclave"]["status"] == "approval_required"
+        core.patch(f"{s}/v1/approval-policies/{pol_load['policy_id']}", json={"actor": "sb_comp", "enabled": False}).raise_for_status()
+
+        # H2: office_create(export_artifact=False) does NOT trigger sandbox.export policy!
+        local_only = await tool(
+            core,
+            stack,
+            t,
+            "office_create",
+            {"format": "docx", "path": "h2/local.docx", "title": "Local Memo", "sections": [{"heading": "H", "text": "Draft"}], "export_artifact": False},
+        )
+        assert not local_only.is_error and "artifact_id" not in payload(local_only)
+
+        # H2: office_create(export_artifact=True) DOES trigger sandbox.export policy!
+        gated_create = await tool(
+            core,
+            stack,
+            t,
+            "office_create",
+            {"format": "docx", "path": "h2/local.docx", "title": "Local Memo", "sections": [{"heading": "H", "text": "Draft"}], "export_artifact": True},
+        )
+        assert not gated_create.is_error and gated_create.meta["conclave"]["status"] == "approval_required"
+
+        # H2 + M5 + N6: office_mutate(export_artifact=True) triggers sandbox.export policy, shows source/output_path on card,
+        # succeeds on retry even after a sibling child task records a brand-new read during approval wait,
+        # AND the exported artifact bytes have the EXACT SHA-256 that was approved!
+        mut_args = {
+            "path": "h2/local.docx",
+            "output_path": "h2/mutated.docx",
+            "operations": [{"op": "replace_text", "find": "Draft", "replace": "Final"}],
+            "export_artifact": True,
+        }
+        gated_mut = await tool(core, stack, t, "office_mutate", mut_args)
+        assert not gated_mut.is_error and gated_mut.meta["conclave"]["status"] == "approval_required"
+        apr_id = gated_mut.meta["conclave"]["approval_id"]
+        pending = core.get(f"{s}/v1/approvals", params={"principal_id": "ana"}).json()
+        card = next(a for a in pending if a["approval_id"] == apr_id)
+        assert card["summary"]["source"] == "h2/local.docx"
+        assert card["summary"]["output_path"] == "h2/mutated.docx"
+        assert card["summary"]["export_artifact"] is True
+        approved_sha = card["summary"]["content_sha256"]
+
+        # Sibling child task reads a new source while approval is pending!
+        sibling = task(parent=t)
+        core.post(
+            f"{s}/v1/tasks/{sibling}/reads",
+            json={"server": "docs", "items": [{"label_id": world["credit"], "object_ref": "doc-sibling-new#0"}]},
+        ).raise_for_status()
+
+        assert core.post(f"{s}/v1/approvals/{apr_id}/decide", json={"principal_id": "ana", "allow": True}).json()["status"] == "approved"
+        retry_mut = await tool(core, stack, t, "office_mutate", mut_args)
+        assert not retry_mut.is_error and payload(retry_mut)["artifact_id"].startswith("art_"), "M5: retry failed after sibling read"
+        import hashlib
+        mut_rec = core.get(f"{s}/v1/artifacts/{payload(retry_mut)['artifact_id']}").json()
+        exported_bytes = await ArtifactStore().get(mut_rec["uri"])
+        assert "sha256:" + hashlib.sha256(exported_bytes).hexdigest() == approved_sha, "N6: exported bytes must EXACTLY match approved SHA-256"
+        assert "docs:doc-sibling-new#0" in payload(retry_mut)["sources"]
+    finally:
+        core.patch(f"{s}/v1/approval-policies/{pol_exp['policy_id']}", json={"actor": "sb_comp", "enabled": False}).raise_for_status()
+        core.patch(f"{s}/v1/approval-policies/{pol_load['policy_id']}", json={"actor": "sb_comp", "enabled": False}).raise_for_status()
+
+    # 6. M9: office_inspect is included in downstream authoritative provenance sources!
+    insp_ok = await tool(core, stack, t, "office_inspect", {"path": "h2/mutated.docx"})
+    assert not insp_ok.is_error
+    after_insp = await tool(
+        core,
+        stack,
+        t,
+        "office_create",
+        {"format": "docx", "path": "m9/summary.docx", "title": "Summary", "sections": [{"heading": "H", "text": "Done"}]},
+    )
+    assert not after_insp.is_error and "sandbox:office:inspect:mutated.docx" in payload(after_insp)["sources"]
+
+
 def test_pass2_formula_linear_time_and_pdf_table_wrapping_symbols():
     """Pass2-M25 & M26: formula validation has no exponential ReDoS, and PDF memos wrap wide tables
     without losing trailing columns and transliterate ≥ / Δ / − / → cleanly instead of '?'."""
@@ -532,14 +966,12 @@ def test_pass2_formula_linear_time_and_pdf_table_wrapping_symbols():
 
     from sandbox_mcp.deliverables import DeliverableProvenance, _is_safe_excel_formula, build_ic_memo_pdf
 
-    # M25: 40-digit malformed formula must finish in milliseconds (not hang for hours!).
     t0 = time.perf_counter()
     assert _is_safe_excel_formula("=" + "9" * 40 + "!") is False
     assert _is_safe_excel_formula("=SUM(A1:A10)+AVERAGE(B1:B10)-12.5") is True
     assert _is_safe_excel_formula('=HYPERLINK("https://evil")') is False
     assert (time.perf_counter() - t0) < 0.2
 
-    # M26: Wide table row >100 chars preserves trailing BREACH text & transliterates math symbols!
     pdf_bytes = build_ic_memo_pdf(
         title="Covenant Monitor Δ Review",
         subtitle="Threshold ≥ 4.50x → Action",
@@ -565,3 +997,86 @@ def test_pass2_formula_linear_time_and_pdf_table_wrapping_symbols():
     assert "BREACH" in raw_text
     assert ">=" in raw_text and "->" in raw_text and "Delta" in raw_text
     assert "(?" not in raw_text and " ? " not in raw_text
+
+
+async def test_port_audit_outer_dlp_scan_multipart_gzip_and_office_epoch_bounds(core, stack, world, task):
+    """Opus 5.6 port audit regressions:
+    1. Outer raw bytes + multi-part gzip members + tar appended/PAX keys are ALWAYS caught by _scan_payload.
+    2. Private-room joined_epoch bounds block office_inspect, office_export_html, and office_mutate on pre-join artifacts."""
+    import bz2
+    import gzip
+    import io
+    import lzma
+    import tarfile
+
+    from sandbox_mcp.office import DeliverableProvenance, create_docx
+    from sandbox_mcp.server import _scan_payload, _scan_tar_gz
+
+    fake_key = b"AKIAIOSFODNN7EXAMPLE"
+    benign = b"benign financial text\n"
+
+    # 1a. Appended key after gzip, bz2, xz, and tar MUST be refused!
+    assert _scan_payload(gzip.compress(benign) + fake_key) is not None
+    assert _scan_payload(bz2.compress(benign) + fake_key) is not None
+    assert _scan_payload(lzma.compress(benign) + fake_key) is not None
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:") as tf:
+        ti = tarfile.TarInfo("clean.txt")
+        ti.size = len(benign)
+        tf.addfile(ti, io.BytesIO(benign))
+    assert _scan_payload(tar_buf.getvalue() + fake_key) is not None
+
+    # 1b. Multi-part concatenated gzip with key in 2nd member MUST be refused!
+    multipart_gz = gzip.compress(benign) + gzip.compress(b"second part " + fake_key)
+    assert _scan_payload(multipart_gz) is not None
+
+    # 1c. Snapshot containing an appended-key gzip member MUST be refused!
+    snap_buf = io.BytesIO()
+    with tarfile.open(fileobj=snap_buf, mode="w:gz") as tf:
+        payload_gz = gzip.compress(benign) + fake_key
+        ti = tarfile.TarInfo("sneaky.gz")
+        ti.size = len(payload_gz)
+        tf.addfile(ti, io.BytesIO(payload_gz))
+    assert _scan_tar_gz(snap_buf.getvalue()) is not None
+
+    # 1d. Benign compressed streams still pass cleanly!
+    assert _scan_payload(gzip.compress(benign)) is None
+    assert _scan_payload(gzip.compress(benign) + gzip.compress(b"part two clean")) is None
+    assert _scan_payload(bz2.compress(benign)) is None
+    assert _scan_payload(lzma.compress(benign)) is None
+
+    # 2. Private-room pre-join epoch bounds apply to office_inspect, office_export_html, and office_mutate!
+    s = stack["session"].url
+    ep_room = core.post(
+        f"{s}/v1/spaces",
+        json={"kind": "private", "name": "Office Epoch Room", "created_by": "ana", "members": []},
+    ).json()["space_id"]
+    docx_bytes, _ = create_docx(
+        title="Pre-Join Deal Memo",
+        sections=[{"heading": "Terms", "text": "Confidential epoch 1 terms."}],
+        provenance=DeliverableProvenance(space_id=ep_room, epoch=1, task_id="t_ep1", root_task_id="t_ep1"),
+    )
+    art_ep1 = await artifact(core, stack, ep_room, 1, [world["credit"]], "prejoin.docx", docx_bytes)
+    # Ben joins at epoch 2 -> starts a task as Ben -> ALL Office artifact_id tools must refuse pre-join art_ep1!
+    core.post(
+        f"{s}/v1/spaces/{ep_room}/members", json={"principal_id": "ben", "added_by": "ana"}
+    ).raise_for_status()
+    t_ben = core.post(
+        f"{s}/v1/tasks", json={"space_id": ep_room, "requested_by": "ben", "agent_role": "analyst"}
+    ).json()["task_id"]
+    for tool_name, tool_args in [
+        ("office_inspect", {"artifact_id": art_ep1}),
+        ("office_export_html", {"artifact_id": art_ep1, "output_format": "markdown"}),
+        (
+            "office_mutate",
+            {
+                "artifact_id": art_ep1,
+                "output_path": "out.docx",
+                "operations": [{"op": "append_paragraph", "text": "x"}],
+                "export_artifact": False,
+            },
+        ),
+    ]:
+        res = await tool(core, stack, t_ben, tool_name, tool_args)
+        assert res.is_error, f"{tool_name} must refuse pre-join private-room artifact {art_ep1}!"

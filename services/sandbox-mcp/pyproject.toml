@@ -3,7 +3,14 @@ name = "sandbox-mcp"
 version = "0.1.0"
 description = "Conclave sandbox MCP server: code execution in isolated sandboxes, with label tracking on everything that comes out"
 requires-python = ">=3.12"
-dependencies = ["conclave-mcp-kit", "kubernetes>=31"]
+dependencies = [
+    "conclave-mcp-kit",
+    "kubernetes>=31",
+    "lxml>=5.3",
+    "extend-pages>=0.6.7",
+    "extend-slides>=0.6.4",
+    "duke-sheets>=0.1.20",
+]
 
 [project.scripts]
 sandbox-mcp = "sandbox_mcp.server:main"
