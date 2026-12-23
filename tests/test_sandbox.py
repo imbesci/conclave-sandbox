@@ -523,3 +523,45 @@ async def test_render_deliverable_xlsx_pptx_pdf_provenance_and_gates(core, stack
         core.patch(
             f"{s}/v1/approval-policies/{pol['policy_id']}", json={"actor": "sb_comp", "enabled": False}
         ).raise_for_status()
+
+
+def test_pass2_formula_linear_time_and_pdf_table_wrapping_symbols():
+    """Pass2-M25 & M26: formula validation has no exponential ReDoS, and PDF memos wrap wide tables
+    without losing trailing columns and transliterate ≥ / Δ / − / → cleanly instead of '?'."""
+    import time
+
+    from sandbox_mcp.deliverables import DeliverableProvenance, _is_safe_excel_formula, build_ic_memo_pdf
+
+    # M25: 40-digit malformed formula must finish in milliseconds (not hang for hours!).
+    t0 = time.perf_counter()
+    assert _is_safe_excel_formula("=" + "9" * 40 + "!") is False
+    assert _is_safe_excel_formula("=SUM(A1:A10)+AVERAGE(B1:B10)-12.5") is True
+    assert _is_safe_excel_formula('=HYPERLINK("https://evil")') is False
+    assert (time.perf_counter() - t0) < 0.2
+
+    # M26: Wide table row >100 chars preserves trailing BREACH text & transliterates math symbols!
+    pdf_bytes = build_ic_memo_pdf(
+        title="Covenant Monitor Δ Review",
+        subtitle="Threshold ≥ 4.50x → Action",
+        sections=[{"heading": "Summary", "bullets": ["Leverage Δ = +0.85x (−15 bps headroom) ≥ 4.50x → review"]}],
+        tables=[
+            {
+                "name": "Covenant Table",
+                "columns": ["Issuer", "Facility Description", "Current", "Limit", "Status"],
+                "rows": [
+                    [
+                        "Northwind Industrial Holdings LLC",
+                        "Senior Secured Term Loan B Tranche 2029",
+                        "5.25x",
+                        "<= 4.50x",
+                        "BREACH",
+                    ]
+                ],
+            }
+        ],
+        provenance=DeliverableProvenance(space_id="sp_1", epoch=1, task_id="t_pass2", root_task_id="t_pass2"),
+    )
+    raw_text = pdf_bytes.decode("latin-1")
+    assert "BREACH" in raw_text
+    assert ">=" in raw_text and "->" in raw_text and "Delta" in raw_text
+    assert "(?" not in raw_text and " ? " not in raw_text

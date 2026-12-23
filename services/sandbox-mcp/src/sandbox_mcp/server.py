@@ -98,19 +98,26 @@ MAX_SNAPSHOT_TOTAL_BYTES = 50_000_000
 
 def _scan_tar_gz(archive: bytes, *, extra_regex: str = "") -> str | None:
     """Inspect every member inside a snapshot tarball with strict zip-bomb, TarSlip, link, and credential bounds."""
+    blocked, _, _ = _inspect_tar_gz(archive, extra_regex=extra_regex)
+    return blocked
+
+
+def _inspect_tar_gz(archive: bytes, *, extra_regex: str = "") -> tuple[str | None, str, int]:
+    """Scan every member of a snapshot tarball AND return a deterministic content SHA-256 + uncompressed byte count."""
+    file_digests: list[tuple[str, int, str]] = []
+    total_bytes = 0
     try:
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:
             count = 0
-            total_bytes = 0
             for member in tf:
                 count += 1
                 if count > MAX_SNAPSHOT_MEMBERS:
-                    return "export refused: snapshot contains too many files"
+                    return "export refused: snapshot contains too many files", "", 0
                 if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                    return "export refused: snapshot contains unsupported link or device member"
+                    return "export refused: snapshot contains unsupported link or device member", "", 0
                 norm = posixpath.normpath(member.name)
                 if member.name.startswith("/") or norm == ".." or norm.startswith("../"):
-                    return "export refused: snapshot contains unsafe path"
+                    return "export refused: snapshot contains unsafe path", "", 0
                 # Scan member names and PAX headers for embedded credentials.
                 meta_blob = member.name.encode("utf-8", errors="ignore")
                 if member.pax_headers:
@@ -119,28 +126,32 @@ def _scan_tar_gz(archive: bytes, *, extra_regex: str = "") -> str | None:
                     ).encode("utf-8", errors="ignore")
                 blocked_meta = _scan_export(meta_blob, extra_regex=extra_regex)
                 if blocked_meta:
-                    return blocked_meta
+                    return blocked_meta, "", 0
                 if not member.isfile():
                     continue
                 if member.size > MAX_SNAPSHOT_FILE_BYTES:
-                    return "export refused: snapshot member exceeds size limit"
+                    return "export refused: snapshot member exceeds size limit", "", 0
                 remaining = MAX_SNAPSHOT_TOTAL_BYTES - total_bytes
                 if remaining < 0:
-                    return "export refused: snapshot exceeds decompressed size limit"
+                    return "export refused: snapshot exceeds decompressed size limit", "", 0
                 f = tf.extractfile(member)
                 if f is None:
                     continue
                 cap = min(MAX_SNAPSHOT_FILE_BYTES, remaining)
                 chunk = f.read(cap + 1)
                 if len(chunk) > cap:
-                    return "export refused: snapshot exceeds decompressed size limit"
+                    return "export refused: snapshot exceeds decompressed size limit", "", 0
                 total_bytes += len(chunk)
                 blocked = _scan_export(chunk, extra_regex=extra_regex)
                 if blocked:
-                    return blocked
+                    return blocked, "", 0
+                file_digests.append((norm, len(chunk), hashlib.sha256(chunk).hexdigest()))
     except (tarfile.TarError, zlib.error, EOFError, OSError):
-        return "export refused: unreadable snapshot archive"
-    return None
+        return "export refused: unreadable snapshot archive", "", 0
+    h = hashlib.sha256()
+    for name, sz, fh in sorted(file_digests):
+        h.update(f"{name}\0{sz}\0{fh}\n".encode("utf-8", errors="surrogateescape"))
+    return None, "sha256:" + h.hexdigest(), total_bytes
 
 
 def _scan_zip_xml(archive: bytes, *, extra_regex: str = "") -> str | None:
@@ -477,7 +488,14 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             call, sb = await start("snapshot")
         except PermissionError as exc:
             return refused(exc)
-        r = await backend.run(sb["handle"], "mkdir -p .conclave && tar czf .conclave/snapshot.tgz --exclude=./.conclave .", timeout=300)
+        r = await backend.run(
+            sb["handle"],
+            "mkdir -p .conclave && rm -f .conclave/snapshot.tar .conclave/snapshot.tar.gz .conclave/snapshot.tgz "
+            "&& tar cf .conclave/snapshot.tar --exclude=./.conclave . "
+            "&& gzip -n .conclave/snapshot.tar "
+            "&& mv .conclave/snapshot.tar.gz .conclave/snapshot.tgz",
+            timeout=300,
+        )
         if r.exit_code != 0:
             return text_result(f"snapshot failed: {r.stderr[:300]}", is_error=True)
         try:
@@ -487,18 +505,18 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         except FileNotFoundError as exc:
             return text_result(str(exc), is_error=True)
         rt_cfg = await core.runtime_config(max_age=2.0)
-        blocked = await asyncio.to_thread(
-            _scan_tar_gz, data, extra_regex=str(rt_cfg.get("export_deny_regex") or "")
+        blocked, content_sha256, content_bytes = await asyncio.to_thread(
+            _inspect_tar_gz, data, extra_regex=str(rt_cfg.get("export_deny_regex") or "")
         )
         if blocked:
             return text_result(blocked, is_error=True)
         labels = await taint(call, sb)
-        content_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
         # Server-side content-bound declarative approval gate on sandbox.snapshot (H3).
+        # Digest is computed canonically over sorted file contents so approvals match across wall-clock seconds.
         gate = await core.check_tool_approval(
             call.claims.task_id,
             "sandbox.snapshot",
-            {"name": "snapshot.tgz", "bytes": len(data), "content_sha256": content_sha256},
+            {"name": "snapshot.tgz", "bytes": content_bytes, "content_sha256": content_sha256},
         )
         gstatus = gate.get("status")
         if gstatus == "approval_required" and gate.get("approval_id"):

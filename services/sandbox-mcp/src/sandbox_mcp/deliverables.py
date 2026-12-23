@@ -26,13 +26,14 @@ from xml.sax.saxutils import escape as xml_escape
 _FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 _XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _FORMULA_INJECT_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-_SAFE_FORMULA_TOKENS_RE = re.compile(
-    r"""^\s*(?:
+_FORMULA_TOKEN_RE = re.compile(
+    r"""
+        \s+ |
         (?:SUM|AVERAGE|MIN|MAX|ROUND|IF)\s*\( |
         [A-Z]{1,3}[0-9]{1,5}(?::[A-Z]{1,3}[0-9]{1,5})? |
         [0-9]+(?:\.[0-9]+)? |
-        [+\-*/(),<>=\s]
-    )+\s*$""",
+        [+\-*/(),<>=]
+    """,
     re.VERBOSE,
 )
 _DANGEROUS_FORMULA_RE = re.compile(
@@ -53,7 +54,7 @@ def _zip_write(zf: zipfile.ZipFile, name: str, data: str | bytes) -> None:
 
 
 def _is_safe_excel_formula(expr: str) -> bool:
-    """Allow ONLY safe arithmetic / same-sheet A1 aggregation formulas (H5)."""
+    """Allow ONLY safe arithmetic / same-sheet A1 aggregation formulas in linear O(N) time (H5, Pass2-#25)."""
     if not expr or len(expr) > 200 or not expr.startswith("="):
         return False
     body = expr[1:].strip()
@@ -61,7 +62,14 @@ def _is_safe_excel_formula(expr: str) -> bool:
         return False
     if body.count("(") != body.count(")"):
         return False
-    return bool(_SAFE_FORMULA_TOKENS_RE.fullmatch(body))
+    pos = 0
+    end = len(body)
+    while pos < end:
+        m = _FORMULA_TOKEN_RE.match(body, pos)
+        if not m or m.end() == pos:
+            return False
+        pos = m.end()
+    return True
 
 
 def _escape_spreadsheet_text(text: str) -> str:
@@ -691,9 +699,26 @@ def build_ic_memo_pptx(
 # ---------------------------------------------------------------- .pdf IC Memo (Multi-Page + WinAnsiEncoding)
 
 
+_PDF_ASCII_MAP = str.maketrans(
+    {
+        "≥": ">=",
+        "≤": "<=",
+        "Δ": "Delta",
+        "−": "-",
+        "–": "-",
+        "—": "-",
+        "→": "->",
+        "←": "<-",
+        "×": "x",
+        "≈": "~",
+        "≠": "!=",
+    }
+)
+
+
 def _pdf_escape(s: str) -> str:
-    """Encode using Windows-1252 (WinAnsiEncoding) and escape PDF literal string delimiters (M9)."""
-    raw = s.encode("cp1252", errors="replace")
+    """Transliterate math/finance symbols, encode as WinAnsi (cp1252), and escape PDF string delimiters."""
+    raw = s.translate(_PDF_ASCII_MAP).encode("cp1252", errors="replace")
     parts: list[str] = []
     for b in raw:
         if b in (0x5C, 0x28, 0x29):
@@ -790,14 +815,19 @@ def build_ic_memo_pdf(
         y -= 16
         cols = [str(c) for c in (tbl.get("columns") or [])]
         if cols:
-            cur_cmds.append(f"0.118 0.247 0.620 rg BT /F2 9 Tf 44 {y} Td ({_pdf_escape(' | '.join(cols)[:100])}) Tj ET")
-            y -= 13
+            for ln in _wrap_text(" | ".join(cols), 92):
+                ensure_space(14)
+                cur_cmds.append(f"0.118 0.247 0.620 rg BT /F2 9 Tf 44 {y} Td ({_pdf_escape(ln)}) Tj ET")
+                y -= 13
         for row in tbl.get("rows") or []:
-            ensure_space(14)
-            cur_cmds.append(
-                f"0.15 0.16 0.18 rg BT /F1 9 Tf 44 {y} Td ({_pdf_escape(' | '.join(str(x) for x in row)[:100])}) Tj ET"
-            )
-            y -= 12
+            row_str = " | ".join(str(x) for x in row)
+            for idx, ln in enumerate(_wrap_text(row_str, 92)):
+                ensure_space(13)
+                prefix = "  " if idx > 0 else ""
+                cur_cmds.append(
+                    f"0.15 0.16 0.18 rg BT /F1 9 Tf 44 {y} Td ({_pdf_escape(prefix + ln)}) Tj ET"
+                )
+                y -= 12
         y -= 10
 
     pages_cmds.append(cur_cmds)
