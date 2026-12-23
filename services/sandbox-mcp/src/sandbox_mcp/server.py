@@ -72,11 +72,15 @@ _CREDENTIAL_PATTERNS = [
     re.compile(rb"(?:AKIA|ASIA)[0-9A-Z]{16}"),
     re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
 ]
-_JWT_RE = re.compile(rb"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{12,}")
+# Linear O(N) possessive-quantifier JWT matcher (avoids quadratic backtracking on 256 KB of repeated 'eyJ').
+_JWT_CAND_RE = re.compile(
+    rb"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]++)(?=\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{12,})"
+)
 
 
-def _looks_like_jwt(match: bytes) -> bool:
-    head = match.split(b".", 1)[0]
+def _looks_like_jwt_header(head: bytes) -> bool:
+    if len(head) < 11 or len(head) > 4096:
+        return False
     try:
         padded = head + b"=" * (-len(head) % 4)
         obj = json.loads(base64.urlsafe_b64decode(padded))
@@ -85,14 +89,29 @@ def _looks_like_jwt(match: bytes) -> bool:
         return False
 
 
+def _has_jwt_bytes(data: bytes) -> bool:
+    if b"eyJ" not in data:
+        return False
+    for m in _JWT_CAND_RE.finditer(data):
+        seg = m[1][-4096:]
+        pos = 0
+        while True:
+            idx = seg.find(b"eyJ", pos)
+            if idx == -1 or len(seg) - idx < 11:
+                break
+            if _looks_like_jwt_header(seg[idx:]):
+                return True
+            pos = idx + 3
+    return False
+
+
 def _scan_export(data: bytes, *, extra_regex: str = "") -> str | None:
     """Block credential-like material (and env/platform configured deny regex) from leaving a sandbox."""
     for pat in _CREDENTIAL_PATTERNS:
         if pat.search(data):
             return "export refused: content looks like a credential"
-    for m in _JWT_RE.finditer(data):
-        if _looks_like_jwt(m.group(0)):
-            return "export refused: content looks like a credential"
+    if _has_jwt_bytes(data):
+        return "export refused: content looks like a credential"
     for extra in (os.environ.get("CONCLAVE_EXPORT_DENY_REGEX", "").strip(), extra_regex.strip()):
         if not extra:
             continue
@@ -118,9 +137,15 @@ def _is_zip_bytes(data: bytes) -> bool:
 
 
 def _scan_text_stream_xml_stripped(text_chunks_iter, *, extra_regex: str = "") -> str | None:
-    """Stream-scan non-overlapping decoded chunks (both raw entity-decoded text AND stateful arbitrary-length
-    XML tag stripping) using `carry` as the SOLE overlap so `in_tag` state never corrupts across boundaries (Issue 1, N7)."""
+    """Stream-scan non-overlapping decoded chunks across THREE views using carry-only overlap:
+    1. Raw / HTML-entity-decoded stream
+    2. Classic simple non-quote `<...>` tag stripper (prevents regression on prose like `EBITDA < 5 isn't met`)
+    3. Quote- & comment-aware tag stripper (catches keys split across `<b title=">">` and `<!-- > -->`, L16)."""
+    simple_in_tag = False
+    simple_carry = ""
     in_tag = False
+    in_comment = False
+    in_quote = ""
     raw_carry = ""
     tag_carry = ""
     for text_chunk in text_chunks_iter:
@@ -134,18 +159,61 @@ def _scan_text_stream_xml_stripped(text_chunks_iter, *, extra_regex: str = "") -
             return blocked
         raw_carry = text_chunk[-_SCAN_OVERLAP_BYTES:]
 
-        # 2. Stateful XML tag stripper over strictly non-overlapping chunks (handles tags of ANY length!)
+        # 2. Classic non-quote tag stripper (strictly preserves HEAD behavior on ordinary '<' + apostrophes)
+        s_parts: list[str] = []
+        s_pos = 0
+        n = len(text_chunk)
+        while s_pos < n:
+            if simple_in_tag:
+                gt = text_chunk.find(">", s_pos)
+                if gt == -1:
+                    s_pos = n
+                else:
+                    simple_in_tag = False
+                    s_pos = gt + 1
+            else:
+                lt = text_chunk.find("<", s_pos)
+                if lt == -1:
+                    s_parts.append(text_chunk[s_pos:])
+                    s_pos = n
+                else:
+                    if lt > s_pos:
+                        s_parts.append(text_chunk[s_pos:lt])
+                    simple_in_tag = True
+                    s_pos = lt + 1
+        if s_parts:
+            s_plain = simple_carry + "".join(s_parts)
+            s_unesc = html.unescape(s_plain) if "&" in s_plain else s_plain
+            blocked = _scan_export(s_unesc.encode("utf-8", errors="ignore"), extra_regex=extra_regex)
+            if blocked:
+                return blocked
+            simple_carry = s_plain[-_SCAN_OVERLAP_BYTES:]
+
+        # 3. Quote- & comment-aware tag stripper (only enters tag mode on valid tag/comment openers!)
         out_parts: list[str] = []
         pos = 0
-        n = len(text_chunk)
         while pos < n:
-            if in_tag:
-                gt = text_chunk.find(">", pos)
-                if gt == -1:
+            if in_comment:
+                end_c = text_chunk.find("-->", pos)
+                if end_c == -1:
                     pos = n
                 else:
+                    in_comment = False
+                    pos = end_c + 3
+            elif in_tag:
+                ch = text_chunk[pos]
+                if in_quote:
+                    if ch == in_quote:
+                        in_quote = ""
+                    pos += 1
+                elif ch in ('"', "'"):
+                    in_quote = ch
+                    pos += 1
+                elif ch == ">":
                     in_tag = False
-                    pos = gt + 1
+                    pos += 1
+                else:
+                    pos += 1
             else:
                 lt = text_chunk.find("<", pos)
                 if lt == -1:
@@ -154,8 +222,16 @@ def _scan_text_stream_xml_stripped(text_chunks_iter, *, extra_regex: str = "") -
                 else:
                     if lt > pos:
                         out_parts.append(text_chunk[pos:lt])
-                    in_tag = True
-                    pos = lt + 1
+                    if text_chunk.startswith("<!--", lt):
+                        in_comment = True
+                        pos = lt + 4
+                    elif lt + 1 < n and (text_chunk[lt + 1].isalpha() or text_chunk[lt + 1] in ("/", "?", "!")):
+                        in_tag = True
+                        in_quote = ""
+                        pos = lt + 1
+                    else:
+                        out_parts.append("<")
+                        pos = lt + 1
         if out_parts:
             plain = tag_carry + "".join(out_parts)
             unesc = html.unescape(plain) if "&" in plain else plain
@@ -721,7 +797,11 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             if not art:
                 return text_result("that artifact isn't available here", is_error=True)
             dest = safe_path(path or f"data/{art['name']}")
-            data = await artifacts.get(art["uri"])
+            uri = str(art.get("uri") or "")
+            if (not uri or uri.startswith("inline://")) and art.get("inline_content") is not None:
+                data = str(art["inline_content"]).encode("utf-8")
+            else:
+                data = await artifacts.get(uri)
             await backend.put_file(sb["handle"], dest, data)
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
@@ -1362,6 +1442,9 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
                 kind=fmt,
                 name=fname,
                 size_bytes=len(data),
+                content_sha256=content_sha256,
+                render_mode=fmt,
+                title=title or fname,
             )
             artifact_ids.append(artifact_id)
         await store.event(
@@ -1531,6 +1614,9 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
                 kind=fmt,
                 name=fname,
                 size_bytes=len(out_bytes),
+                content_sha256=content_sha256,
+                render_mode=fmt,
+                parent_artifact_id=artifact_id or None,
             )
             artifact_ids.append(new_artifact_id)
         await store.event(
@@ -1715,6 +1801,9 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             kind=kind,
             name=fname,
             size_bytes=len(data),
+            content_sha256=content_sha256,
+            render_mode=fmt,
+            title=title or fname,
         )
         await store.event(
             sb["sandbox_id"],

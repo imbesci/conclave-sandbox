@@ -1046,6 +1046,22 @@ async def test_port_audit_outer_dlp_scan_multipart_gzip_and_office_epoch_bounds(
     assert _scan_payload(bz2.compress(benign)) is None
     assert _scan_payload(lzma.compress(benign)) is None
 
+    # 1e. XML/HTML tag-stripping DLP catches split keys after prose `<` + apostrophe AND quoted `>` / comments,
+    # AND linear JWT matcher handles 256 KB of repeated `eyJ` in < 0.5s while blocking real JWTs!
+    import time
+
+    for tricky_xml in (
+        b"EBITDA < 5 isn't met: AKIA<b></b>IOSFODNN7EXAMPLE",
+        b'<b title=">"></b>AKIA<b title=">"></b>IOSFODNN7EXAMPLE',
+        b"AKIA<!-- > -->IOSFODNN7EXAMPLE",
+    ):
+        assert _scan_payload(tricky_xml) is not None, f"DLP missed {tricky_xml!r}"
+
+    t_j = time.monotonic()
+    assert _scan_payload(b"eyJ" * 85_000) is None
+    assert (time.monotonic() - t_j) < 0.5
+    assert _scan_payload(b"prefix eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhbmEifQ.sig_0123456789abcd") is not None
+
     # 2. Private-room pre-join epoch bounds apply to office_inspect, office_export_html, and office_mutate!
     s = stack["session"].url
     ep_room = core.post(
