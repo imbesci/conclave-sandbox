@@ -527,31 +527,51 @@ class SandboxStore:
             session_id,
         )
 
+    async def other_active_leases(self, session_id: str, exclude_lease_id: str | None = None) -> bool:
+        """Whether another live tool call holds a lease on this session right now."""
+        row = await self.one(
+            """select exists (
+                 select 1 from sandbox_lease
+                 where session_id = %s and expires_at > now()
+                   and (%s::text is null or lease_id <> %s)
+               ) as busy""",
+            session_id, exclude_lease_id, exclude_lease_id,
+        )
+        return bool(row and row["busy"])
+
     async def register_blob(self, session_id: str, sha256: str, uri: str, size: int) -> None:
         await self.one(
             """insert into sandbox_blob (session_id, sha256, uri, bytes, uploaded, last_ref_seq, last_used_at)
                values (%s, %s, %s, %s, false, 0, now())
-               on conflict (session_id, sha256) do update set last_used_at = now(), bytes = excluded.bytes""",
+               on conflict (session_id, uri) do update set last_used_at = now(), bytes = excluded.bytes""",
             session_id, sha256, uri, int(size),
         )  # fmt: skip
 
-    async def mark_blob_uploaded(self, session_id: str, sha256: str) -> None:
+    async def mark_blob_uploaded(self, session_id: str, uri: str) -> None:
         await self.one(
-            "update sandbox_blob set uploaded = true, last_used_at = now() where session_id = %s and sha256 = %s",
-            session_id, sha256,
+            "update sandbox_blob set uploaded = true, last_used_at = now() where session_id = %s and uri = %s",
+            session_id, uri,
         )
 
-    async def existing_blobs(self, session_id: str, shas: list[str]) -> set[str]:
-        """Blobs already durably uploaded for this session, touching ``last_used_at`` so GC won't reclaim them mid-save."""
+    async def invalidate_blob(self, session_id: str, uri: str) -> None:
+        """Mark a vanished storage object not uploaded so it will be re-uploaded and GC'd."""
+        await self.one(
+            "update sandbox_blob set uploaded = false where session_id = %s and uri = %s",
+            session_id, uri,
+        )
+
+    async def existing_blobs(self, session_id: str, shas: list[str]) -> dict[str, str]:
+        """Map ``sha256 -> uri`` for blobs durably uploaded for this session, touching ``last_used_at``."""
         if not shas:
-            return set()
+            return {}
         rows = await self.all(
             """update sandbox_blob set last_used_at = now()
                where session_id = %s and sha256 = any(%s) and uploaded
-               returning sha256""",
+               returning sha256, uri, last_ref_seq, created_at""",
             session_id, list(set(shas)),
         )
-        return {r["sha256"] for r in rows}
+        rows.sort(key=lambda r: (int(r.get("last_ref_seq") or 0), r.get("created_at")))
+        return {r["sha256"]: r["uri"] for r in rows}
 
     async def register_manifest(self, session_id: str, uri: str, save_seq: int) -> None:
         await self.one(
@@ -573,7 +593,7 @@ class SandboxStore:
         unsaved_files: list[str],
         save_state: str,
         save_error: str,
-        referenced_shas: list[str],
+        referenced_uris: list[str],
     ) -> tuple[str, int]:
         """Atomically switch the session's live manifest pointer if ``save_seq`` and ``sandbox_id`` still match.
 
@@ -605,13 +625,24 @@ class SandboxStore:
                     list(unsaved_files[:100]), json.dumps(manifest_files), session_id,
                 ),
             )
-            if referenced_shas:
+            if referenced_uris:
                 await conn.execute(
                     """update sandbox_blob set last_ref_seq = %s, last_used_at = now()
-                       where session_id = %s and sha256 = any(%s)""",
-                    (new_seq, session_id, list(set(referenced_shas))),
+                       where session_id = %s and uri = any(%s)""",
+                    (new_seq, session_id, list(set(referenced_uris))),
                 )
             return "ok", new_seq
+
+    async def clear_broken_snapshot(self, session_id: str) -> None:
+        """Clear an unrecoverable snapshot pointer so future restores start cleanly."""
+        await self.one(
+            """update sandbox_session set
+                 snapshot_uri = null, snapshot_sha = null, snapshot_bytes = 0, snapshot_files = 0,
+                 snapshot_manifest = '{}'::jsonb, snapshot_left_out = '{}',
+                 save_state = 'none', save_error = '', unsaved_files = '{}'
+               where session_id = %s""",
+            session_id,
+        )
 
     async def record_save_failure(
         self, session_id: str, sandbox_id: str, error: str, unsaved_files: list[str]
@@ -666,10 +697,10 @@ class SandboxStore:
             ).fetchall()
             return list(rows)
 
-    async def delete_blob_record(self, session_id: str, sha256: str) -> None:
+    async def delete_blob_record(self, session_id: str, uri: str) -> None:
         await self.one(
-            "delete from sandbox_blob where session_id = %s and sha256 = %s and not uploaded",
-            session_id, sha256,
+            "delete from sandbox_blob where session_id = %s and uri = %s and not uploaded",
+            session_id, uri,
         )
 
     async def gc_manifests(self, grace_seconds: float, limit: int = 200) -> list[dict]:
@@ -785,11 +816,25 @@ class SandboxStore:
                 )
             ).fetchone()
 
-    async def stopping(self, sandbox_id: str) -> None:
-        await self.one(
-            "update sandbox set status = 'stopping' where sandbox_id = %s and status in ('starting', 'ready', 'active')",
-            sandbox_id,
-        )
+    async def stopping(self, sandbox_id: str) -> bool:
+        """Atomically transition an unowned sandbox to ``stopping`` under ``_CAPACITY_LOCK``.
+
+        Returns ``False`` if an active session owns the sandbox (e.g. ``begin_start`` claimed a warm sandbox
+        before upkeep destroyed it), so the caller must NOT destroy it.
+        """
+        async with self.tx() as conn:
+            await conn.execute("select pg_advisory_xact_lock(%s)", (_CAPACITY_LOCK,))
+            row = await (
+                await conn.execute(
+                    """update sandbox b set status = 'stopping'
+                       where b.sandbox_id = %s
+                         and b.status in ('starting', 'ready', 'active', 'stopping', 'failed')
+                         and not exists (select 1 from sandbox_session s where s.sandbox_id = b.sandbox_id)
+                       returning 1 as ok""",
+                    (sandbox_id,),
+                )
+            ).fetchone()
+            return bool(row)
 
     async def released(self, sandbox_id: str) -> None:
         """Destroyed: the folder or container and everything in it are gone."""

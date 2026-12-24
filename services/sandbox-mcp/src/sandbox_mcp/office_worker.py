@@ -262,7 +262,12 @@ def _runtime_bundle_b64() -> str:
 
 _EXECUTOR_BOOTSTRAP = (
     "import base64, io, json, sys, types, zipfile; "
-    "n=int(sys.argv[1]); raw=sys.stdin.buffer.read(n); "
+    "n=int(sys.argv[1]); chunks=[]; got=0\n"
+    "while got<n:\n"
+    " p=sys.stdin.buffer.read(n-got)\n"
+    " if not p:break\n"
+    " chunks.append(p); got+=len(p)\n"
+    "raw=b''.join(chunks); "
     "env=json.loads(raw.decode('utf-8')); "
     "z=zipfile.ZipFile(io.BytesIO(base64.b64decode(env['code_b64']))); "
     "pkg=types.ModuleType('sandbox_mcp'); pkg.__path__=[]; sys.modules['sandbox_mcp']=pkg; "
@@ -325,8 +330,10 @@ async def run_office_in_executor(
     )
     # Issue 3: Run isolated (`-I`: implies -E, -P, -s) from read-only `/` so agent-writable `/work`
     # and `HOME=/work` user site-packages can NEVER shadow stdlib/Extend-HQ modules!
-    py_exe = shlex.quote(sys.executable) if getattr(backend, "name", "") == "local" else "python3"
-    script = f"cd / && {env_prefix} {py_exe} -I -c {shlex.quote(_EXECUTOR_BOOTSTRAP)} {len(envelope)}"
+    py_exe = shlex.quote(backend.python()) if hasattr(backend, "python") else (
+        shlex.quote(sys.executable) if getattr(backend, "name", "") == "local" else "python3"
+    )
+    script = f"cd / && {env_prefix} {py_exe} -I -c {shlex.quote(_EXECUTOR_BOOTSTRAP)} {len(envelope.encode('utf-8'))}"
 
     async with _get_semaphore():
         r = await backend.run(handle, script, timeout=eff_timeout, stdin=envelope)

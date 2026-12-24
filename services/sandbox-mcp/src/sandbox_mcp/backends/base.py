@@ -163,12 +163,12 @@ class Backend(ABC):
             print(left)
         """)
         for _ in range(5):
-            r = await self.run(handle, f"{self.python()} -I -S -c {shlex.quote(sweep)}", timeout=20, trusted=True)
+            r = await self.run(handle, f"{shlex.quote(self.python())} -I -S -c {shlex.quote(sweep)}", timeout=20, trusted=True)
             if r.exit_code == 0 and r.stdout.strip() == "0":
                 return
         raise RuntimeError("could not stop everything in the sandbox")
 
-    # Shared recipes, built on run().
+    # Shared recipes, built on run(). All run isolated (-I) so files in /work can never shadow stdlib.
 
     async def put_file(self, handle: dict, path: str, data: bytes) -> None:
         rel = safe_path(path)
@@ -196,11 +196,15 @@ class Backend(ABC):
                 sys.stderr.write('escapes work folder\\n'); sys.exit(4)
             if os.path.islink(dest):
                 sys.stderr.write('refusing symlink\\n'); sys.exit(4)
-            raw = sys.stdin.buffer.read(int(sys.argv[2]))
+            n = int(sys.argv[2]); chunks = []; got = 0
+            while got < n:
+                part = sys.stdin.buffer.read(n - got)
+                if not part: break
+                chunks.append(part); got += len(part)
             with open(dest, 'wb') as f:
-                f.write(base64.b64decode(raw))
+                f.write(base64.b64decode(b''.join(chunks)))
         """)
-        script = f"python3 -c {shlex.quote(py)} {shlex.quote(rel)} {len(encoded)}"
+        script = f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {shlex.quote(rel)} {len(encoded)}"
         r = await self.run(handle, script, timeout=120, stdin=encoded)
         if r.exit_code == 4:
             raise SandboxPathError("paths must stay inside the work folder")
@@ -226,7 +230,7 @@ class Backend(ABC):
             with open(rp, 'rb') as f:
                 sys.stdout.write(base64.b64encode(f.read()).decode())
         """)
-        script = f"python3 -c {shlex.quote(py)} {shlex.quote(rel)} {int(max_bytes)}"
+        script = f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {shlex.quote(rel)} {int(max_bytes)}"
         r = await self.run(handle, script, timeout=120)
         if r.exit_code == 4:
             raise SandboxPathError("paths must stay inside the work folder")
@@ -268,7 +272,7 @@ class Backend(ABC):
                     out.append(f'f\\t{os.path.getsize(fp)}\\t{p}')
             print('\\n'.join(out[:500]))
         """)
-        script = f"python3 -c {shlex.quote(py)} {shlex.quote(rel)}"
+        script = f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {shlex.quote(rel)}"
         r = await self.run(handle, script, timeout=30)
         if r.exit_code == 4:
             raise SandboxPathError("paths must stay inside the work folder")
@@ -303,7 +307,7 @@ class Backend(ABC):
                 tf.extractall(root, members=members)
             os.remove(arch)
         """)
-        return await self.run(handle, f"python3 -c {shlex.quote(py)} {shlex.quote(rel)}", timeout=120)
+        return await self.run(handle, f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {shlex.quote(rel)}", timeout=120)
 
     async def pack(self, handle: dict, max_bytes: int, max_files: int = 5000) -> tuple[bytes, list[str], int]:
         """The work folder as one archive: (bytes, names left out because they didn't fit, files kept).
@@ -335,7 +339,7 @@ class Backend(ABC):
                     kept += 1
             print(json.dumps({'size': os.path.getsize(out), 'skipped': skipped[:50], 'kept': kept}))
         """)
-        r = await self.run(handle, f"{self.python()} -I -c {shlex.quote(py)} {int(max_bytes)} {int(max_files)}", timeout=300)
+        r = await self.run(handle, f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {int(max_bytes)} {int(max_files)}", timeout=300)
         try:
             told = json.loads(r.stdout)
             size, kept, skipped = int(told["size"]), int(told["kept"]), [str(n)[:300] for n in told["skipped"]][:50]
@@ -360,8 +364,17 @@ class Backend(ABC):
         await self.put_file(handle, name, archive[:PART_BYTES])
         for start in range(PART_BYTES, len(archive), PART_BYTES):
             part = base64.b64encode(archive[start : start + PART_BYTES]).decode()
-            py = "import base64,sys;open(sys.argv[1],'ab').write(base64.b64decode(sys.stdin.buffer.read(int(sys.argv[2]))))"
-            r = await self.run(handle, f"python3 -I -c {shlex.quote(py)} {name} {len(part)}", timeout=120, stdin=part)
+            py = (
+                "import base64,sys;n=int(sys.argv[2]);c=[];g=0\n"
+                "while g<n:\n"
+                " p=sys.stdin.buffer.read(n-g)\n"
+                " if not p:break\n"
+                " c.append(p);g+=len(p)\n"
+                "open(sys.argv[1],'ab').write(base64.b64decode(b''.join(c)))"
+            )
+            r = await self.run(
+                handle, f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {name} {len(part)}", timeout=120, stdin=part
+            )
             if r.exit_code != 0:
                 raise RuntimeError(f"restore failed: {r.stderr.strip()[-300:]}")
         r = await self.extract_tar(handle, name)
@@ -373,7 +386,9 @@ class Backend(ABC):
             "import base64,os,sys;f=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW);os.lseek(f,int(sys.argv[2]),0)\n"
             "sys.stdout.write(base64.b64encode(os.read(f,int(sys.argv[3]))).decode())"
         )
-        r = await self.run(handle, f"python3 -I -c {shlex.quote(py)} {shlex.quote(path)} {start} {size}", timeout=120)
+        r = await self.run(
+            handle, f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {shlex.quote(path)} {start} {size}", timeout=120
+        )
         if r.exit_code != 0:
             raise RuntimeError(f"read failed: {r.stderr.strip()[-300:]}")
         return base64.b64decode(r.stdout)
@@ -389,11 +404,14 @@ class Backend(ABC):
         max_file_bytes: int = 150_000_000,
         interim: bool = False,
         settle_seconds: float = 0.35,
+        check_open_write: bool | None = None,
+        own_paths: set[str] | None = None,
     ) -> dict:
         """Compare ``/work`` against ``known`` without following symlinks or opening non-regular files.
 
         Returns ``{"unchanged", "changed", "deleted", "unstable", "over_limit"}``.
         """
+        check_open = interim if check_open_write is None else bool(check_open_write)
         known_compact = {
             p: [int(m.get("bytes", -1)), int(m.get("mtime_ns", -1))]
             for p, m in (known or {}).items()
@@ -405,21 +423,31 @@ class Backend(ABC):
                 "max_files": int(max_files),
                 "max_file_bytes": int(max_file_bytes),
                 "interim": bool(interim),
+                "check_open": bool(check_open),
+                "own_paths": sorted(own_paths or ()),
                 "settle_ns": int(max(0.0, settle_seconds) * 1_000_000_000),
             }
         )
+        payload_len = len(payload.encode("utf-8"))
         py = textwrap.dedent("""\
             import hashlib, json, os, stat, sys, time
-            cfg = json.loads(sys.stdin.read())
+            n = int(sys.argv[1]); chunks = []; got = 0
+            while got < n:
+                part = sys.stdin.buffer.read(n - got)
+                if not part: break
+                chunks.append(part); got += len(part)
+            cfg = json.loads(b''.join(chunks).decode('utf-8'))
             known = cfg['known']
             max_files = cfg['max_files']
             max_file_bytes = cfg['max_file_bytes']
             interim = cfg['interim']
+            check_open = cfg['check_open']
+            own_paths = set(cfg.get('own_paths') or ())
             settle_ns = cfg['settle_ns']
             now_ns = time.time_ns()
 
             open_write = set()
-            if interim and os.path.isdir('/proc'):
+            if check_open and os.path.isdir('/proc'):
                 me = os.getpid()
                 for name in os.listdir('/proc'):
                     if not name.isdigit() or int(name) == me:
@@ -514,14 +542,14 @@ class Backend(ABC):
 
             for rel, size, mtime_ns, mode, dev, ino in seen:
                 seen_paths.add(rel)
-                if interim and (dev, ino) in open_write:
+                if check_open and (dev, ino) in open_write:
                     unstable.append(rel)
                     continue
                 prev = known.get(rel)
                 if prev is not None and prev[0] == size and prev[1] == mtime_ns:
                     unchanged.append(rel)
                     continue
-                if interim and (now_ns - mtime_ns) < settle_ns:
+                if (interim or (check_open and rel not in own_paths)) and (now_ns - mtime_ns) < settle_ns:
                     unstable.append(rel)
                     continue
                 if size > max_file_bytes:
@@ -573,7 +601,9 @@ class Backend(ABC):
                 'unstable': unstable, 'over_limit': over_limit,
             }))
         """)
-        r = await self.run(handle, f"{self.python()} -I -c {shlex.quote(py)}", timeout=120, stdin=payload)
+        r = await self.run(
+            handle, f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {payload_len}", timeout=120, stdin=payload
+        )
         if r.exit_code != 0:
             raise RuntimeError(f"workspace scan failed: {r.stderr.strip()[-300:]}")
         raw = json.loads(r.stdout)
@@ -623,7 +653,7 @@ class Backend(ABC):
         """)
         r = await self.run(
             handle,
-            f"{self.python()} -I -c {shlex.quote(py)} {shlex.quote(rel)} {int(expected_size)} {int(expected_mtime_ns)} {int(max_bytes)}",
+            f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {shlex.quote(rel)} {int(expected_size)} {int(expected_mtime_ns)} {int(max_bytes)}",
             timeout=120,
         )
         if r.exit_code == 5:
@@ -663,7 +693,7 @@ class Backend(ABC):
         """)
         r = await self.run(
             handle,
-            f"{self.python()} -I -c {shlex.quote(py)} {shlex.quote(rel)} {int(offset)} {int(size)} {int(expected_size)} {int(expected_mtime_ns)}",
+            f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {shlex.quote(rel)} {int(offset)} {int(size)} {int(expected_size)} {int(expected_mtime_ns)}",
             timeout=120,
         )
         if r.exit_code == 5:
@@ -748,12 +778,16 @@ class Backend(ABC):
                     break
                 encoded = base64.b64encode(chunk).decode()
                 append_py = (
-                    "import base64,sys;open(sys.argv[1],'ab').write("
-                    "base64.b64decode(sys.stdin.buffer.read(int(sys.argv[2]))))"
+                    "import base64,sys;n=int(sys.argv[2]);c=[];g=0\n"
+                    "while g<n:\n"
+                    " p=sys.stdin.buffer.read(n-g)\n"
+                    " if not p:break\n"
+                    " c.append(p);g+=len(p)\n"
+                    "open(sys.argv[1],'ab').write(base64.b64decode(b''.join(c)))"
                 )
                 r = await self.run(
                     handle,
-                    f"{self.python()} -I -c {shlex.quote(append_py)} {shlex.quote(tmp_name)} {len(encoded)}",
+                    f"{shlex.quote(self.python())} -I -c {shlex.quote(append_py)} {shlex.quote(tmp_name)} {len(encoded)}",
                     timeout=120,
                     stdin=encoded,
                 )
@@ -791,7 +825,7 @@ class Backend(ABC):
         """)
         r = await self.run(
             handle,
-            f"{self.python()} -I -c {shlex.quote(place_py)} {shlex.quote(tmp_name)} {shlex.quote(rel)} {int(mtime_ns)} {safe_mode}",
+            f"{shlex.quote(self.python())} -I -c {shlex.quote(place_py)} {shlex.quote(tmp_name)} {shlex.quote(rel)} {int(mtime_ns)} {safe_mode}",
             timeout=60,
         )
         if r.exit_code == 4:
@@ -815,7 +849,7 @@ class Backend(ABC):
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, pass_fds=[lock],
             )
         """)
-        script = f"python3 -I -c {shlex.quote(py)} .conclave/jobs/{job_id} {shlex.quote(command)}"
+        script = f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} .conclave/jobs/{job_id} {shlex.quote(command)}"
         r = await self.run(handle, script, timeout=30, cpu_seconds=JOB_CPU_SECONDS)
         if r.exit_code != 0:
             raise RuntimeError(r.stderr.strip()[:300])
@@ -846,7 +880,9 @@ class Backend(ABC):
                 out.append({'state': state, 'exit_code': code, 'log_tail': log})
             print(json.dumps(out))
         """)
-        r = await self.run(handle, f"python3 -I -c {shlex.quote(py)} {shlex.quote(job_id)} {MAX_OUTPUT}", timeout=30)
+        r = await self.run(
+            handle, f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {shlex.quote(job_id)} {MAX_OUTPUT}", timeout=30
+        )
         try:
             return list(json.loads(r.stdout)) if r.exit_code == 0 else []
         except ValueError:

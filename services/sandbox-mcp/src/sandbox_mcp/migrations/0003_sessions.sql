@@ -173,7 +173,9 @@ create table sandbox_worker (
 );
 
 -- Content-addressed file copies belonging to one session, under its own isolated prefix.
--- Registered before upload so GC and close_session delete every object with DeleteObject alone (no ListBucket).
+-- Each upload gets a unique URI under blobs/{sha256}-{nonce} so GC of an old copy can never race with
+-- a concurrent re-upload of the same content. Registered before upload so GC and close_session delete
+-- every object with DeleteObject alone (no ListBucket).
 create table sandbox_blob (
   session_id   text not null references sandbox_session on delete cascade,
   sha256       text not null,
@@ -183,8 +185,9 @@ create table sandbox_blob (
   last_ref_seq int not null default 0,
   created_at   timestamptz not null default now(),
   last_used_at timestamptz not null default now(),
-  primary key (session_id, sha256)
+  primary key (session_id, uri)
 );
+create index sandbox_blob_sha on sandbox_blob (session_id, sha256) where uploaded;
 create index sandbox_blob_gc on sandbox_blob (session_id, last_ref_seq, last_used_at);
 
 -- Immutable save manifests written for one session. sandbox_session.snapshot_uri is the live atomic pointer;

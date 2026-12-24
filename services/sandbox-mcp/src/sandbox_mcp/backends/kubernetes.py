@@ -154,6 +154,10 @@ class KubernetesBackend(Backend):
                     out.append(resp.read_stdout())
                 if resp.peek_stderr():
                     err.append(resp.read_stderr())
+            if resp.peek_stdout():
+                out.append(resp.read_stdout())
+            if resp.peek_stderr():
+                err.append(resp.read_stderr())
             code = resp.returncode
         finally:
             resp.close()

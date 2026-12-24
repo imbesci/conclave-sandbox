@@ -17,7 +17,12 @@ GRACE = 5
 PREWARM = [m for m in os.environ.get("CONCLAVE_SANDBOX_PREWARM", "numpy,pandas").split(",") if m]
 
 _BOOT = (
-    "import json,sys;c=json.loads(sys.stdin.buffer.read(int(sys.argv[1])));"
+    "import json,sys;n=int(sys.argv[1]);chunks=[];g=0\n"
+    "while g<n:\n"
+    " p=sys.stdin.buffer.read(n-g)\n"
+    " if not p:break\n"
+    " chunks.append(p);g+=len(p)\n"
+    "c=json.loads(b''.join(chunks));"
     "g={'__name__':'conclave_supervisor'};exec(compile(c['code'],'<conclave>','exec'),g);g['supervisor_main'](c)"
 )
 

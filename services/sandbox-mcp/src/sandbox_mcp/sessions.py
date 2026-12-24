@@ -32,7 +32,7 @@ from conclave_mcp_kit.guard import Call
 
 from .backends import Backend
 from .config import Limits
-from .snapshots import SnapshotMissing, SnapshotStore, digest
+from .snapshots import SnapshotMissing, SnapshotStore, digest, new_blob_nonce
 from .store import HOLDS_SANDBOX, SandboxStore
 from .worker import Worker, WorkerBusy, WorkerGone
 
@@ -327,11 +327,26 @@ class SessionManager:
             if sess.get("snapshot_uri") and sess.get("snapshot_sha"):
                 try:
                     if str(sess["snapshot_uri"]).endswith(".json"):
-                        await self._restore_manifest(sess, handle)
+                        restored, missing = await self._restore_manifest(sess, handle)
+                        if missing:
+                            if not restored:
+                                await self.store.clear_broken_snapshot(session_id)
+                                await self.store.set_notice(
+                                    session_id,
+                                    "Saved files from the previous sandbox were no longer available; started with a clean workspace.",
+                                )
+                            else:
+                                shown = ", ".join(missing[:8]) + (f" (+{len(missing) - 8} more)" if len(missing) > 8 else "")
+                                await self.store.set_notice(
+                                    session_id,
+                                    f"Restored {len(restored)} saved file(s), but {len(missing)} file(s) were missing from storage "
+                                    f"and could not be restored: {shown}. Python restarted so variables were lost.",
+                                )
                     else:
                         archive = await self.snapshots.load(sess["snapshot_uri"], sess["snapshot_sha"])
                         await self.backend.unpack(handle, archive)
                 except SnapshotMissing:
+                    await self.store.clear_broken_snapshot(session_id)
                     await self.store.set_notice(
                         session_id,
                         "Saved files from the previous sandbox were no longer available; started with a clean workspace.",
@@ -341,11 +356,16 @@ class SessionManager:
                 await self._destroy_box(sandbox_id, handle)
         except Exception:
             await self.store.lose_sandbox(session_id, "", sandbox_id=sandbox_id)
-            await self._destroy_box(sandbox_id, handle or self.backend.handle_for(sandbox_id))
+            with contextlib.suppress(Exception):
+                await self._destroy_box(sandbox_id, handle or self.backend.handle_for(sandbox_id))
             raise
 
-    async def _restore_manifest(self, sess: dict, handle: dict) -> None:
-        """Load and verify the committed manifest JSON and restore every verified blob into ``/work``."""
+    async def _restore_manifest(self, sess: dict, handle: dict) -> tuple[list[str], list[str]]:
+        """Load and verify the committed manifest JSON and restore every verified blob into ``/work``.
+
+        Returns ``(restored_paths, missing_paths)``. Raises ``SnapshotMissing`` if the manifest itself is missing,
+        corrupted, or fails scope verification.
+        """
         raw = await self.snapshots.load(sess["snapshot_uri"], sess["snapshot_sha"])
         try:
             doc = json.loads(raw.decode("utf-8"))
@@ -365,20 +385,29 @@ class SessionManager:
         space_id = sess["space_id"]
         epoch = int(sess["epoch"])
         session_id = sess["session_id"]
+        restored: list[str] = []
+        missing: list[str] = []
         for rel_path, meta in sorted(files.items()):
             if not isinstance(meta, dict) or not meta.get("sha256"):
-                raise SnapshotMissing(f"invalid entry for {rel_path}")
+                missing.append(str(rel_path))
+                continue
             sha = str(meta["sha256"])
-            blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha)
-            await self.backend.restore_work_file(
-                handle,
-                rel_path,
-                uri=blob_uri,
-                sha256=sha,
-                mtime_ns=int(meta.get("mtime_ns") or 0),
-                mode=int(meta.get("mode") or 0o644),
-                snapshots=self.snapshots,
-            )
+            nonce = str(meta.get("nonce") or "") or None
+            blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha, nonce=nonce)
+            try:
+                await self.backend.restore_work_file(
+                    handle,
+                    rel_path,
+                    uri=blob_uri,
+                    sha256=sha,
+                    mtime_ns=int(meta.get("mtime_ns") or 0),
+                    mode=int(meta.get("mode") or 0o644),
+                    snapshots=self.snapshots,
+                )
+                restored.append(str(rel_path))
+            except SnapshotMissing:
+                missing.append(str(rel_path))
+        return restored, missing
 
     async def _start_worker(self, sandbox_id: str, handle: dict, gen: int) -> dict:
         key = secrets.token_hex(32)
@@ -446,12 +475,13 @@ class SessionManager:
         *,
         handle: dict | None = None,
         interim: bool = False,
+        own_paths: set[str] | None = None,
     ) -> SaveReport:
         """Incrementally save changed files in ``/work`` under the session's prefix and switch the manifest atomically.
 
-        When ``interim=True`` (mid-step), files still open for writing or modified within ``save_settle_seconds`` are
-        not saved as complete (their previous complete copy is preserved in the manifest). When ``interim=False``
-        (step end or idle check), all changed files are saved before returning.
+        When ``interim=True`` (mid-step) or another tool/background job is active on the session, files open for
+        writing or modified within ``save_settle_seconds`` (other than this call's ``own_paths``) are not saved as
+        complete; their previous complete copy is preserved in the manifest.
         """
         t0 = time.perf_counter()
         if isinstance(held_or_sess, SessionLease):
@@ -459,11 +489,13 @@ class SessionManager:
             sandbox_id = held_or_sess.sandbox_id
             box_handle = handle or held_or_sess.handle
             held_lease: SessionLease | None = held_or_sess
+            lease_id: str | None = held_or_sess.lease.get("lease_id")
         else:
             session_id = held_or_sess["session_id"]
             sandbox_id = str(held_or_sess.get("sandbox_id") or "")
             box_handle = handle or {}
             held_lease = None
+            lease_id = None
 
         if not sandbox_id or not box_handle:
             return SaveReport(state="none", elapsed_ms=round((time.perf_counter() - t0) * 1000, 2))
@@ -481,6 +513,8 @@ class SessionManager:
             prev_state = str(info.get("save_state") or "none")
             raw_known = info.get("snapshot_manifest") or {}
             known: dict[str, dict] = json.loads(raw_known) if isinstance(raw_known, str) else dict(raw_known)
+            other_active = (not interim) and await self.store.other_active_leases(session_id, exclude_lease_id=lease_id)
+            concurrent_writer = interim or other_active or bool(info.get("has_jobs"))
 
             try:
                 scan = await self.backend.scan_work(
@@ -490,6 +524,8 @@ class SessionManager:
                     max_file_bytes=self.limits.snapshot_max_file_bytes,
                     interim=interim,
                     settle_seconds=self.limits.save_settle_seconds,
+                    check_open_write=concurrent_writer,
+                    own_paths=own_paths,
                 )
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)[:300]
@@ -529,7 +565,7 @@ class SessionManager:
                     expected_mtime_ns=int(entry["mtime_ns"]),
                     max_bytes=self.limits.snapshot_max_file_bytes,
                 )
-                if hashed is None and not interim:
+                if hashed is None and not concurrent_writer:
                     # File moved right at step end: wait briefly and re-stat once so we get a clean snapshot.
                     await asyncio.sleep(0.05)
                     rescan = await self.backend.scan_work(
@@ -539,6 +575,7 @@ class SessionManager:
                         max_file_bytes=self.limits.snapshot_max_file_bytes,
                         interim=False,
                         settle_seconds=0.0,
+                        check_open_write=False,
                     )
                     match = next((c for c in rescan["changed"] if c["path"] == entry["path"]), None)
                     if match:
@@ -583,8 +620,17 @@ class SessionManager:
 
             shas_needed = sorted({e["sha256"] for e in to_include.values()})
             already = await self.store.existing_blobs(session_id, shas_needed)
+            # Verify any deduplicated blob for a changed/rewritten file actually still exists in storage.
+            for sha, existing_uri in list(already.items()):
+                try:
+                    present = await self.snapshots.exists(existing_uri)
+                except Exception:  # noqa: BLE001
+                    present = False
+                if not present:
+                    await self.store.invalidate_blob(session_id, existing_uri)
+                    already.pop(sha, None)
 
-            # Deduplicate uploads by SHA-256 within this pass.
+            # Deduplicate uploads by SHA-256 within this pass, giving each new upload a unique URI nonce.
             by_sha: dict[str, list[dict]] = {}
             for entry in to_include.values():
                 if entry["sha256"] not in already:
@@ -594,7 +640,8 @@ class SessionManager:
             storage_errors: dict[str, str] = {}
             for sha, entries in by_sha.items():
                 rep = entries[0]
-                blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha)
+                nonce = new_blob_nonce()
+                blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha, nonce=nonce)
                 await self.store.register_blob(session_id, sha, blob_uri, int(rep["bytes"]))
                 try:
                     ok = await self._retry(
@@ -621,20 +668,24 @@ class SessionManager:
                         if e["path"] in known:
                             new_files[e["path"]] = known[e["path"]]
                     continue
-                await self.store.mark_blob_uploaded(session_id, sha)
-                already.add(sha)
+                await self.store.mark_blob_uploaded(session_id, blob_uri)
+                already[sha] = blob_uri
                 uploaded_blobs += 1
 
             for p, entry in to_include.items():
                 if p in storage_errors or p in unstable_set:
                     continue
                 if entry["sha256"] in already:
-                    new_files[p] = {
+                    item_meta: dict = {
                         "sha256": entry["sha256"],
                         "bytes": int(entry["bytes"]),
                         "mtime_ns": int(entry["mtime_ns"]),
                         "mode": int(entry["mode"]),
                     }
+                    b_nonce = self.snapshots.blob_nonce_from_uri(already[entry["sha256"]])
+                    if b_nonce:
+                        item_meta["nonce"] = b_nonce
+                    new_files[p] = item_meta
 
             if storage_errors:
                 unsaved = sorted(set(storage_errors.keys()) | set(over_limit_reasons.keys()))
@@ -654,8 +705,8 @@ class SessionManager:
                     save_seq=expected_seq,
                 )
 
-            # On interim passes, if every candidate turned out unstable and nothing else changed, skip writing a manifest.
-            if interim and new_files == known and not over_limit_reasons:
+            # On interim/concurrent passes, if every candidate turned out unstable and nothing else changed, skip writing a manifest.
+            if (interim or other_active) and new_files == known and not over_limit_reasons:
                 return SaveReport(
                     state=prev_state,
                     changed=False,
@@ -668,13 +719,11 @@ class SessionManager:
 
             # Build, write, and atomically commit the immutable manifest.
             next_seq = expected_seq + 1
-            unsaved_final = sorted(
-                set(over_limit_reasons.keys()) | (set(unstable_set) if not interim else set())
-            )
+            report_unstable = set() if concurrent_writer else set(unstable_set)
+            unsaved_final = sorted(set(over_limit_reasons.keys()) | report_unstable)
             reasons = dict(over_limit_reasons)
-            if not interim:
-                for p in unstable_set:
-                    reasons.setdefault(p, "file kept changing while saving")
+            for p in report_unstable:
+                reasons.setdefault(p, "file kept changing while saving")
             save_state = "partial" if unsaved_final else "saved"
             save_error = "; ".join(f"{p}: {reasons.get(p, 'not saved')}" for p in unsaved_final[:5])
 
@@ -715,7 +764,15 @@ class SessionManager:
             if self._before_commit_hook is not None:
                 await self._before_commit_hook(session_id, next_seq, manifest_uri)
 
-            referenced_shas = sorted({str(m["sha256"]) for m in new_files.values() if m.get("sha256")})
+            referenced_uris = sorted(
+                {
+                    self.snapshots.blob_place(
+                        space_id, epoch, session_id, str(m["sha256"]), nonce=str(m.get("nonce") or "") or None
+                    )
+                    for m in new_files.values()
+                    if m.get("sha256")
+                }
+            )
             total_manifest_bytes = sum(int(m["bytes"]) for m in new_files.values())
             commit_status, committed_seq = await self.store.commit_save(
                 session_id,
@@ -728,7 +785,7 @@ class SessionManager:
                 unsaved_files=unsaved_final,
                 save_state=save_state,
                 save_error=save_error,
-                referenced_shas=referenced_shas,
+                referenced_uris=referenced_uris,
             )
             if commit_status == "conflict":
                 continue
@@ -1105,12 +1162,13 @@ class SessionManager:
                 await self.snapshots.delete(uri)
         await self.store.closed(session_id)
 
-    async def _destroy_box(self, sandbox_id: str, handle: dict) -> None:
-        await self.store.stopping(sandbox_id)
-        try:
-            await self.backend.destroy(handle)
-        finally:
-            await self.store.released(sandbox_id)
+    async def _destroy_box(self, sandbox_id: str, handle: dict) -> bool:
+        """Destroy an unowned sandbox. Returns False if an active session owns it; never marks released on failure."""
+        if not await self.store.stopping(sandbox_id):
+            return False
+        await self.backend.destroy(handle)
+        await self.store.released(sandbox_id)
+        return True
 
     # Periodic upkeep, garbage collection, & warm pool
 
@@ -1267,8 +1325,8 @@ class SessionManager:
                     seen_destroy.add(sbid)
                     try:
                         handle = sb.get("handle") or self.backend.handle_for(sbid)
-                        await self._destroy_box(sbid, handle)
-                        summary["destroyed"].append(sbid)
+                        if await self._destroy_box(sbid, handle):
+                            summary["destroyed"].append(sbid)
                     except Exception as exc:  # noqa: BLE001
                         summary["errors"].append(f"destroy:{sbid}:{exc}")
 
@@ -1276,9 +1334,11 @@ class SessionManager:
                 for blob in await self.store.claim_gc_blobs(self.limits.blob_gc_seconds):
                     try:
                         await self.snapshots.delete(blob["uri"])
-                        await self.store.delete_blob_record(blob["session_id"], blob["sha256"])
+                        await self.store.delete_blob_record(blob["session_id"], blob["uri"])
                         summary["gc_blobs"].append(blob["sha256"])
                     except Exception as exc:  # noqa: BLE001
+                        with contextlib.suppress(Exception):
+                            await self.snapshots.retire(blob["uri"])
                         summary["errors"].append(f"gc_blob:{blob['sha256'][:12]}:{exc}")
                 for man in await self.store.gc_manifests(self.limits.blob_gc_seconds):
                     try:
@@ -1286,6 +1346,8 @@ class SessionManager:
                         await self.store.delete_manifest_record(man["session_id"], man["uri"])
                         summary["gc_manifests"].append(man["uri"])
                     except Exception as exc:  # noqa: BLE001
+                        with contextlib.suppress(Exception):
+                            await self.snapshots.retire(man["uri"])
                         summary["errors"].append(f"gc_manifest:{exc}")
 
                 # 10. Refill the clean warm pool.

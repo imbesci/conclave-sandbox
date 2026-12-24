@@ -838,7 +838,7 @@ def create(
                 await sessions.taint(call, held, art["label_ids"])
                 await sessions.record_input(held, artifact_id, str(art["name"]), dest, list(art["label_ids"]))
                 await backend.put_file(held.handle, dest, data)
-                save_report = await sessions.save_workspace(held, interim=False)
+                save_report = await sessions.save_workspace(held, interim=False, own_paths={dest})
                 labels = await sessions.sync_reads(call, held)
                 await store.event(
                     held.sandbox_id,
@@ -1034,7 +1034,7 @@ def create(
                 dest = safe_path(path)
                 await sessions.taint(call, held)
                 await backend.put_file(held.handle, dest, content.encode())
-                save_report = await sessions.save_workspace(held, interim=False)
+                save_report = await sessions.save_workspace(held, interim=False, own_paths={dest})
                 labels = await sessions.sync_reads(call, held)
                 await store.event(
                     held.sandbox_id,
@@ -1680,7 +1680,7 @@ def create(
 
                 _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
                 await backend.put_file(held.handle, dest, data)
-                save_report = await sessions.save_workspace(held, interim=False)
+                save_report = await sessions.save_workspace(held, interim=False, own_paths={dest})
                 artifact_ids: list[str] = []
                 artifact_id: str | None = None
                 if export_artifact:
@@ -1798,6 +1798,19 @@ def create(
                 if raw_blocked:
                     return await labeled_error(call, prospective_labels, raw_blocked)
 
+                try:
+                    validate_office_input_bounds(src_bytes)
+                except ValueError as exc:
+                    return await labeled_error(call, prospective_labels, f"office mutate failed: {exc}")
+
+                # Permanently record session taint & input BEFORE streaming labeled bytes into the live sandbox.
+                await sessions.taint(call, held, src_art_labels or None)
+                if src_art and artifact_id:
+                    await sessions.record_input(
+                        held, artifact_id, str(src_art["name"]), str(src_art["name"]), src_art_labels
+                    )
+                labels = await sessions.sync_reads(call, held)
+
                 created_iso = await _task_created_iso(call)
                 src_sha = hashlib.sha256(src_bytes).hexdigest()[:24]
                 snap_key = f"office_mutate:{src_name}:{src_sha}:{dest}:{hashlib.sha256(raw_ops_blob).hexdigest()}"
@@ -1808,7 +1821,6 @@ def create(
                     "title": title,
                 }
                 try:
-                    validate_office_input_bounds(src_bytes)
                     worker_res = await run_office_in_executor(
                         backend,
                         held.handle,
@@ -1830,11 +1842,11 @@ def create(
                         expected_provenance=prov,
                     )
                 except (ValueError, OfficeWorkerError) as exc:
-                    return await labeled_error(call, prospective_labels, f"office mutate failed: {exc}")
+                    return await labeled_error(call, labels, f"office mutate failed: {exc}")
 
                 blocked = await asyncio.to_thread(_scan_zip_xml, out_bytes, extra_regex=extra_rx)
                 if blocked:
-                    return await labeled_error(call, prospective_labels, blocked)
+                    return await labeled_error(call, labels, blocked)
 
                 if not dest.lower().endswith(f".{fmt}"):
                     dest = f"{posixpath.splitext(dest)[0]}.{fmt}"
@@ -1858,27 +1870,19 @@ def create(
                 gate = await core.check_tool_approval(call.claims.task_id, "sandbox.office_mutate", gate_args)
                 gstatus = gate.get("status")
                 if gstatus == "approval_required" and gate.get("approval_id"):
-                    return _approval_required_result(call, prospective_labels, gate["approval_id"])
+                    return _approval_required_result(call, labels, gate["approval_id"])
                 if gstatus in ("declined", "blocked"):
                     return await labeled_error(
-                        call, prospective_labels, str(gate.get("reason") or "office mutation declined by approval policy")
+                        call, labels, str(gate.get("reason") or "office mutation declined by approval policy")
                     )
                 if gstatus not in ("ok", "approved"):
                     return await labeled_error(
-                        call, prospective_labels, "office mutation refused: unexpected approval gate state"
+                        call, labels, "office mutation refused: unexpected approval gate state"
                     )
-
-                # Approval passed: permanently record session taint & input before writing to /work or exporting.
-                await sessions.taint(call, held, src_art_labels or None)
-                if src_art and artifact_id:
-                    await sessions.record_input(
-                        held, artifact_id, str(src_art["name"]), str(src_art["name"]), src_art_labels
-                    )
-                labels = await sessions.sync_reads(call, held)
 
                 _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
                 await backend.put_file(held.handle, dest, out_bytes)
-                save_report = await sessions.save_workspace(held, interim=False)
+                save_report = await sessions.save_workspace(held, interim=False, own_paths={dest})
                 artifact_ids: list[str] = []
                 new_artifact_id: str | None = None
                 if export_artifact:
@@ -2084,8 +2088,9 @@ def create(
                     return await labeled_error(call, labels, "deliverable refused: unexpected approval gate state")
 
                 _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
-                await backend.put_file(held.handle, safe_path(f"deliverables/{fname}"), data)
-                save_report = await sessions.save_workspace(held, interim=False)
+                dest_rel = safe_path(f"deliverables/{fname}")
+                await backend.put_file(held.handle, dest_rel, data)
+                save_report = await sessions.save_workspace(held, interim=False, own_paths={dest_rel})
                 uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
                 artifact_id = await core.create_artifact(
                     space_id=call.claims.space,
