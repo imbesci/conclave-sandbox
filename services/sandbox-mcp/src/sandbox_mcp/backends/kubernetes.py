@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -55,17 +56,35 @@ class KubernetesBackend(Backend):
         self.pools = pools or parse_pools(os.environ.get("CONCLAVE_SANDBOX_POOLS", "python=conclave-python"))
         self.lifetime = timedelta(hours=lifetime_hours or float(os.environ.get("CONCLAVE_SANDBOX_MAX_HOURS", "8")))
         self._api = api
+        self._api_lock = threading.Lock()
 
     def _clients(self):
         if self._api is None:
-            from kubernetes import client, config
+            with self._api_lock:
+                if self._api is None:
+                    from kubernetes import client, config
 
-            try:
-                config.load_incluster_config()
-            except config.ConfigException:
-                config.load_kube_config()
-            self._api = (client.CustomObjectsApi(), client.CoreV1Api())
+                    try:
+                        config.load_incluster_config()
+                    except config.ConfigException:
+                        config.load_kube_config()
+                    self._api = (client.CustomObjectsApi(), client.CoreV1Api())
         return self._api
+
+    def _exec_core(self):
+        """Return ``(CoreV1Api, close_fn)`` backed by a fresh ``ApiClient`` for a single exec call.
+
+        ``kubernetes.stream.stream()`` temporarily swaps ``api_client.call_api`` while opening the
+        WebSocket. Using a dedicated ``ApiClient`` per exec keeps concurrent execs and ordinary REST
+        calls from colliding or leaving the shared client permanently swapped.
+        """
+        _, core = self._clients()
+        from kubernetes import client
+
+        if isinstance(core, client.CoreV1Api):
+            api_client = client.ApiClient(configuration=core.api_client.configuration)
+            return client.CoreV1Api(api_client=api_client), api_client.close
+        return core, (lambda: None)
 
     async def create(self, sandbox_id: str, template: str) -> dict:
         if template not in self.pools:
@@ -155,13 +174,16 @@ class KubernetesBackend(Backend):
     def _run_sync(self, handle: dict, script: str, timeout: int, stdin: str | None) -> ExecResult:
         from kubernetes.stream import stream
 
-        _, core = self._clients()
-        resp = stream(
-            core.connect_get_namespaced_pod_exec, handle["pod"], handle["namespace"],
-            container="executor",
-            command=["timeout", "-s", "KILL", str(timeout), "sh", "-c", f"cd {WORKDIR} && {script}"],
-            stdin=stdin is not None, stdout=True, stderr=True, tty=False, _preload_content=False,
-        )
+        exec_core, close_client = self._exec_core()
+        try:
+            resp = stream(
+                exec_core.connect_get_namespaced_pod_exec, handle["pod"], handle["namespace"],
+                container="executor",
+                command=["timeout", "-s", "KILL", str(timeout), "sh", "-c", f"cd {WORKDIR} && {script}"],
+                stdin=stdin is not None, stdout=True, stderr=True, tty=False, _preload_content=False,
+            )
+        finally:
+            close_client()
         out: list[str] = []
         err: list[str] = []
         try:

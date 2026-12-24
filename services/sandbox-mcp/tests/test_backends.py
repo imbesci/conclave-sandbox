@@ -301,3 +301,191 @@ async def test_docker_and_kubernetes_list_sandboxes_and_cleanup_work_config():
     kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(ListCustom(), FakeCore()))
     assert kb.runner_config({"claim": "sbx-sbx_k9", "namespace": "sandboxes"}).get("cleanup_work") is True
     assert await kb.list_sandboxes() == [("sbx_k9", {"claim": "sbx-sbx_k9", "namespace": "sandboxes"})]
+
+
+def test_kubernetes_concurrent_exec_and_rest_do_not_clobber_api_client(monkeypatch):
+    """A27: kubernetes.stream.stream() monkey-patches api_client.call_api; concurrent execs and REST calls
+    from multiple threads must each use an isolated ApiClient so the shared client is never hijacked or stuck."""
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from kubernetes import client
+    from kubernetes.stream import ws_client
+
+    pod_json = json.dumps(
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "pool-abc", "namespace": "sandboxes"},
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{"name": "executor", "ready": True, "restartCount": 0, "image": "x", "imageID": "y"}],
+            },
+        }
+    ).encode()
+
+    class FakeRESTResponse:
+        def __init__(self, data: bytes):
+            self.status = 200
+            self.reason = "OK"
+            self.data = data
+            self.headers = {"content-type": "application/json"}
+
+        def read(self):
+            return self.data
+
+        def getheaders(self):
+            return self.headers
+
+        def getheader(self, name, default=None):
+            return self.headers.get(name.lower(), default)
+
+    class FakeWS:
+        def __init__(self, out: str):
+            self._out = out
+            self._open = True
+            self.closed = False
+
+        def is_open(self):
+            return self._open
+
+        def update(self, timeout=0):
+            self._open = False
+
+        def peek_stdout(self):
+            return self._out
+
+        def read_stdout(self):
+            v, self._out = self._out, ""
+            return v
+
+        def peek_stderr(self):
+            return ""
+
+        def read_stderr(self):
+            return ""
+
+        @property
+        def returncode(self):
+            return 0
+
+        def close(self):
+            self.closed = True
+
+    cfg = client.Configuration()
+    cfg.host = "https://k8s.test"
+    shared_api = client.ApiClient(configuration=cfg)
+    shared_core = client.CoreV1Api(api_client=shared_api)
+    orig_call_api = shared_api.call_api
+
+    rest_calls: list[str] = []
+    ws_urls: list[str] = []
+
+    def fake_rest_request(method, url, headers=None, query_params=None, post_params=None, body=None, _request_timeout=None):
+        rest_calls.append(url)
+        return FakeRESTResponse(pod_json)
+
+    monkeypatch.setattr(shared_api.rest_client, "request", fake_rest_request)
+
+    # Deterministic overlap: t1 enters stream(), then t2 enters stream() and t3 calls alive(),
+    # then t1 exits stream() BEFORE t2 exits stream(). On a shared ApiClient this both routes
+    # t3's read_namespaced_pod through websocket_call AND leaves shared_api.call_api stuck forever.
+    t1_in_ws = threading.Event()
+    t2_in_ws = threading.Event()
+    t1_done = threading.Event()
+    t3_done = threading.Event()
+
+    def scripted_ws_client(configuration, url, headers, capture_all, binary=False):
+        ws_urls.append(url)
+        if "exec" not in url:
+            raise AssertionError(f"non-exec REST call hijacked by websocket_call: {url}")
+        if "marker_t1" in url:
+            t1_in_ws.set()
+            assert t2_in_ws.wait(timeout=5), "t2 did not enter websocket_call"
+            assert t3_done.wait(timeout=5), "t3 did not complete alive check"
+            return FakeWS("from-t1")
+        if "marker_t2" in url:
+            t2_in_ws.set()
+            assert t1_done.wait(timeout=5), "t1 did not finish before t2 exited"
+            return FakeWS("from-t2")
+        return FakeWS("ok")
+
+    monkeypatch.setattr(ws_client, "WSClient", scripted_ws_client)
+
+    kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(FakeCustom(), shared_core))
+    handle = {"claim": "sbx-1", "sandbox": "pool-abc", "pod": "pool-abc", "namespace": "sandboxes"}
+
+    errors: list[Exception] = []
+    results: dict[str, object] = {}
+
+    def run_t1():
+        try:
+            results["t1"] = kb._run_sync(handle, "echo marker_t1", timeout=5, stdin=None)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            t1_done.set()
+
+    def run_t2():
+        try:
+            assert t1_in_ws.wait(timeout=5)
+            results["t2"] = kb._run_sync(handle, "echo marker_t2", timeout=5, stdin=None)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def run_t3():
+        try:
+            assert t1_in_ws.wait(timeout=5)
+            assert t2_in_ws.wait(timeout=5)
+            results["alive_during"] = kb._alive_sync(handle)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            t3_done.set()
+
+    threads = [threading.Thread(target=fn) for fn in (run_t1, run_t2, run_t3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+        assert not t.is_alive(), "thread deadlocked"
+
+    assert not errors, f"concurrent calls failed: {errors!r}"
+    assert results["t1"].exit_code == 0 and results["t1"].stdout == "from-t1"
+    assert results["t2"].exit_code == 0 and results["t2"].stdout == "from-t2"
+    assert results["alive_during"] is True
+    # Shared ApiClient.call_api must still be intact and usable for REST after concurrent execs.
+    assert shared_api.call_api == orig_call_api
+    assert kb._alive_sync(handle) is True
+
+    # Stress check: 16 concurrent execs + 16 concurrent alive() checks, tracking ApiClient.close().
+    closed_clients: list[int] = []
+    orig_close = client.ApiClient.close
+
+    def tracked_close(self):
+        closed_clients.append(id(self))
+        return orig_close(self)
+
+    monkeypatch.setattr(client.ApiClient, "close", tracked_close)
+    monkeypatch.setattr(
+        ws_client,
+        "WSClient",
+        lambda configuration, url, headers, capture_all, binary=False: (
+            (_ for _ in ()).throw(AssertionError(f"REST hijacked: {url}")) if "exec" not in url else FakeWS("stress")
+        ),
+    )
+
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        futs = [pool.submit(kb._run_sync, handle, f"echo {i}", 5, None) for i in range(16)]
+        futs += [pool.submit(kb._alive_sync, handle) for _ in range(16)]
+        for f in futs:
+            res = f.result(timeout=10)
+            if isinstance(res, bool):
+                assert res is True
+            else:
+                assert res.exit_code == 0 and res.stdout == "stress"
+
+    assert shared_api.call_api == orig_call_api
+    assert len(closed_clients) == 16
+
