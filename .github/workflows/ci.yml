@@ -34,6 +34,7 @@ jobs:
           uv run pytest
         env:
           CONCLAVE_TEST_PG: postgresql://postgres@localhost:5432
+          UV_PYTHON: "3.13" # the version the images run
 
   chart:
     runs-on: ubuntu-latest
