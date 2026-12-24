@@ -631,6 +631,10 @@ async def test_extend_hq_office_mcp_tools_lifecycle_and_ifc(core, stack, world, 
         },
     )
     assert not xl_mut.is_error, text(xl_mut)
+    saved = [core.get(f"{s}/v1/artifacts/{payload(r)['artifact_id']}").json() for r in (xl_create, xl_mut)]
+    assert [a["version"] for a in saved] == [1, 2] and saved[0]["series_id"] == saved[1]["series_id"], (
+        "saving the same file name again in a run must add a version, not a second file"
+    )
     xl_insp = await tool(core, stack, t, "office_inspect", {"path": "models/nw.xlsx", "sheet_name": "Financial Model"})
     assert not xl_insp.is_error
     total_row = next(r for r in payload(xl_insp)["sheets"][0]["rows"] if r["row"] == 9)

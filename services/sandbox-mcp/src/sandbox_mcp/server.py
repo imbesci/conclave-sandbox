@@ -1159,6 +1159,7 @@ def create(
                     name=fname,
                     size_bytes=len(data),
                     render_mode=render_mode,
+                    revise_same_name=True,
                 )
                 await store.event(
                     held.sandbox_id,
@@ -1697,6 +1698,7 @@ def create(
                         content_sha256=content_sha256,
                         render_mode=fmt,
                         title=title or fname,
+                        revise_same_name=True,
                     )
                     artifact_ids.append(artifact_id)
                 await store.event(
@@ -1899,6 +1901,7 @@ def create(
                         content_sha256=content_sha256,
                         render_mode=fmt,
                         parent_artifact_id=artifact_id or None,
+                        revise_same_name=True,
                     )
                     artifact_ids.append(new_artifact_id)
                 await store.event(
@@ -2104,6 +2107,7 @@ def create(
                     content_sha256=content_sha256,
                     render_mode=fmt,
                     title=title or fname,
+                    revise_same_name=True,
                 )
                 await store.event(
                     held.sandbox_id,
