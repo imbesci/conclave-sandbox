@@ -9,7 +9,6 @@
 alter table sandbox alter column root_task_id drop not null;
 alter table sandbox alter column space_id drop not null;
 alter table sandbox alter column epoch drop not null;
-alter table sandbox add column if not exists workspace_mark text not null default '';
 alter table sandbox drop constraint if exists sandbox_status_check;
 alter table sandbox add constraint sandbox_status_check
   check (status in ('starting', 'ready', 'active', 'stopping', 'released', 'failed'));
@@ -165,12 +164,14 @@ create table sandbox_lease (
 create index sandbox_lease_session on sandbox_lease (session_id, expires_at);
 create unique index sandbox_lease_one_run on sandbox_lease (session_id) where kind = 'run';
 
--- The key to a sandbox's Python. In a table of its own so that nothing that lists sandboxes can show it.
+-- The secrets of a sandbox's Python (control key and workspace marker). In a table of their own so nothing
+-- that lists sandboxes can show them.
 create table sandbox_worker (
-  sandbox_id text primary key references sandbox,
-  generation int not null,
-  control_key text not null,
-  started_at timestamptz not null default now()
+  sandbox_id     text primary key references sandbox,
+  generation     int not null,
+  control_key    text not null,
+  workspace_mark text not null default '',
+  started_at     timestamptz not null default now()
 );
 
 -- Content-addressed file copies belonging to one session, under its own isolated prefix.

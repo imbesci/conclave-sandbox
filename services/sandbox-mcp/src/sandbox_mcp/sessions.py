@@ -224,8 +224,8 @@ class SessionManager:
             is_alive = await self.backend.alive(handle)
         if not is_alive:
             return False, "dead"
-        expected_mark = str(sb.get("workspace_mark") or "")
         w = await self.store.worker(sb["sandbox_id"])
+        expected_mark = str((w or {}).get("workspace_mark") or sb.get("workspace_mark") or "")
         if w:
             try:
                 pong = await self.worker.ping(handle, str(w["control_key"]), int(w["generation"]), wait=5)
@@ -372,14 +372,13 @@ class SessionManager:
         session_id = sess["session_id"]
         sandbox_id = box["sandbox_id"]
         handle: dict | None = box.get("handle") or None
-        ws_mark = str(box.get("workspace_mark") or "")
         w: dict | None = None
         try:
             if box["status"] == "starting":
                 handle = await self.backend.create(sandbox_id, box["template"])
                 ws_mark = secrets.token_hex(16)
                 await self.backend.write_workspace_mark(handle, ws_mark)
-                ok = await self.store.created(sandbox_id, handle, workspace_mark=ws_mark)
+                ok = await self.store.created(sandbox_id, handle)
                 if not ok:
                     await self._destroy_box(sandbox_id, handle)
                     return
@@ -390,11 +389,13 @@ class SessionManager:
                 if not healthy:
                     raise _WarmSandboxDead(f"warm sandbox unavailable ({why})")
                 assert handle is not None
+                w = await self.store.worker(sandbox_id)
+                ws_mark = str((w or {}).get("workspace_mark") or "")
                 if not ws_mark:
                     ws_mark = secrets.token_hex(16)
                     await self.backend.write_workspace_mark(handle, ws_mark)
-                    await self.store.set_workspace_mark(sandbox_id, ws_mark)
-                w = await self.store.worker(sandbox_id)
+                    if w:
+                        await self.store.set_workspace_mark(sandbox_id, ws_mark)
                 if not w:
                     w = await self._start_worker(sandbox_id, handle, gen=1, ws_mark=ws_mark)
 
@@ -499,19 +500,18 @@ class SessionManager:
 
     async def _start_worker(self, sandbox_id: str, handle: dict, gen: int, *, ws_mark: str = "") -> dict:
         key = secrets.token_hex(32)
-        await self.store.set_worker(sandbox_id, gen, key)
+        await self.store.set_worker(sandbox_id, gen, key, workspace_mark=ws_mark)
         await self.worker.start(
             handle, key, gen, max_quiet=self.limits.supervisor_quiet_seconds, ws_mark=ws_mark
         )
-        return {"sandbox_id": sandbox_id, "generation": gen, "control_key": key}
+        return {"sandbox_id": sandbox_id, "generation": gen, "control_key": key, "workspace_mark": ws_mark}
 
     async def _restart_worker(self, session_id: str, sandbox_id: str, handle: dict, *, ws_mark: str = "") -> dict:
         prev = await self.store.worker(sandbox_id)
         gen = (int(prev["generation"]) if prev else 0) + 1
         await self.backend.stop_processes(handle)
         if not ws_mark:
-            sb = await self.store.sandbox(sandbox_id)
-            ws_mark = str((sb or {}).get("workspace_mark") or "")
+            ws_mark = str((prev or {}).get("workspace_mark") or "")
         w = await self._start_worker(sandbox_id, handle, gen, ws_mark=ws_mark)
         await self.store.forget_python(session_id)
         return w
@@ -597,8 +597,14 @@ class SessionManager:
             info = await self.store.save_info(session_id)
             if not info or info.state not in HOLDS_SANDBOX or info.sandbox_id != sandbox_id:
                 return SaveReport(
-                    state=info.save_state if info else "none",
+                    state="failed",
+                    error="sandbox was lost or closed before files could be saved",
+                    warning=(
+                        "Warning: the sandbox was lost or closed before this step's changes could be saved; "
+                        "previously saved files remain intact and will be restored on the next step."
+                    ),
                     elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    save_seq=info.save_seq if info else 0,
                 )
             space_id = info.space_id
             epoch = info.epoch
@@ -1130,8 +1136,10 @@ class SessionManager:
         """Run one cell in the session's long-lived Python worker, saving periodically and at step end."""
         notices: list[str] = [held.notice] if held.notice else []
         w = await self.store.worker(held.sandbox_id)
-        expected_mark = str(held.sandbox.get("workspace_mark") or "")
+        expected_mark = str((w or {}).get("workspace_mark") or "")
         if not w:
+            expected_mark = secrets.token_hex(16)
+            await self.backend.write_workspace_mark(held.handle, expected_mark)
             w = await self._start_worker(held.sandbox_id, held.handle, gen=1, ws_mark=expected_mark)
         try:
             got, save_report = await self.run_with_periodic_save(
@@ -1667,7 +1675,7 @@ class SessionManager:
                         ws_mark = secrets.token_hex(16)
                         await self.backend.write_workspace_mark(handle, ws_mark)
                         await self._start_worker(sbid, handle, gen=1, ws_mark=ws_mark)
-                        if await self.store.created(sbid, handle, ready=True, workspace_mark=ws_mark):
+                        if await self.store.created(sbid, handle, ready=True):
                             summary["warmed"].append(sbid)
                         else:
                             await self._destroy_box(sbid, handle)

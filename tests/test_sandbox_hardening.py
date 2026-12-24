@@ -1479,9 +1479,13 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
             conn.execute(f"drop database if exists {db_name} with (force)")
 
 
-async def test_background_job_survives_multiple_upkeep_rounds_past_quiet_limit(core, stack, world):
+@pytest.mark.parametrize("container_semantics", [False, True])
+async def test_background_job_survives_multiple_upkeep_rounds_past_quiet_limit(
+    core, stack, world, container_semantics: bool
+):
     """A real background job running across several upkeep rounds (> 2.5x supervisor_quiet_seconds) on a real
-    server subprocess stays alive, saves completed stages incrementally, and commits exact final bytes."""
+    server subprocess stays alive on both local and container (`cleanup_work=True`) backends, saves completed
+    stages incrementally, and commits exact final bytes."""
     from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
 
     tag = uuid.uuid4().hex[:8]
@@ -1502,6 +1506,7 @@ async def test_background_job_survives_multiple_upkeep_rounds_past_quiet_limit(c
             snap_dir=snap_dir,
             quiet_seconds=1.2,
             upkeep_seconds=0.35,
+            container_semantics=container_semantics,
         )
         sb = f"http://127.0.0.1:{port}"
         s, b = stack["session"].url, stack["broker"].url
@@ -1755,43 +1760,52 @@ async def test_container_cleanup_work_restores_manifest_in_new_sandbox_without_p
             conn.execute(f"drop database if exists {db_name} with (force)")
 
 
+@pytest.mark.parametrize("container_semantics", [False, True])
 async def test_workspace_marker_protects_against_external_wipe_while_allowing_intentional_delete_all(
-    core, stack, world, isolated_env
+    core, stack, world, container_semantics: bool
 ):
-    """Prove 1c deterministically via workspace_mark:
-    1. External wipe of /work (even while supervisor is alive) NEVER overwrites saved files; restores byte-for-byte.
-    2. On macOS seatbelt, session code cannot read, overwrite, or delete .conclave/workspace_mark.
-    3. Intentional deletion of ALL user files (rm -rf * / os.remove) keeps workspace_mark intact and commits an empty manifest.
-    4. Remote Backend.write_workspace_mark / check_workspace_mark / scan_work work over real KubernetesBackend._run_sync."""
-    import subprocess as sp
+    """Prove 1c deterministically via workspace_mark on BOTH local and container (`cleanup_work=True`) backends:
+    1. workspace_mark lives on sandbox_worker (never in SELECT * FROM sandbox) and is refused by all file MCP tools.
+    2. On macOS seatbelt, session code cannot read, overwrite, unlink, or chmod .conclave/workspace_mark.
+    3. External wipe, forged value, or symlink replacement NEVER overwrites saved files; restores byte-for-byte.
+    4. Intentional deletion of SOME files (remaining verified byte-for-byte after kill+restore) and THEN ALL files
+       keeps workspace_mark intact and commits an empty manifest cleanly.
+    5. Cross-session isolation: another session has its own marker and never sees this session's files."""
+    from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
+    from conclave_mcp_kit.server import http_app as kit_http_app
 
+    tag = uuid.uuid4().hex[:8]
+    db_name = f"conclave_sbx_mark_{tag}"
+    admin_url = _fresh_db(db_name)
+    apply_store_migrations(admin_url, "sandbox_mcp")
+    host = BASE.split("@", 1)[-1]
+    state_url = f"postgresql://conclave_sandbox_mcp@{host}/{db_name}"
+    root = register_sandbox_root(tempfile.mkdtemp(prefix="sbx-mark-root-"))
+    snap_dir = register_temp_dir(tempfile.mkdtemp(prefix="sbx-mark-snap-"))
+    backend = _ContainerSemanticsBackend(root) if container_semantics else LocalBackend(root)
+    snaps = SnapshotStore(f"file://{snap_dir}")
+    snaps.base = f"file://{snap_dir}/sandbox-snapshots"
     limits = Limits().with_(pool_size=0)
-    served, sessions, backend, _snaps, _url = isolated_env(limits=limits)
-    s, b, sb = stack["session"].url, stack["broker"].url, served.url
-
-    room = _new_room(core, s, name="Workspace Marker Room")
-    t1 = _new_task(core, s, room)
-
-    f1 = b"revenue,ebitda\n100,40\n"
-    f2 = bytes(range(256)) * 32
-    r1 = _payload(
-        await _call(
-            core,
-            b,
-            sb,
-            t1,
-            "python",
-            {"code": f"open('model.csv', 'wb').write({f1!r}); open('blob.bin', 'wb').write({f2!r}); 'ok'"},
-        )
+    srv = create(
+        core=CoreClient("sandbox"),
+        backend=backend,
+        store=SandboxStore(state_url),
+        artifacts=ArtifactStore(),
+        snapshots=snaps,
+        limits=limits,
     )
-    session_id = r1["session_id"]
-    box1 = r1["sandbox_id"]
-    work1 = Path(backend.root) / box1 / "work"
-    assert (work1 / ".conclave" / "workspace_mark").is_file()
+    served = Served(kit_http_app(srv), f"sandbox-mark-{tag}")
+    try:
+        sessions = srv._sessions
+        s, b, sb = stack["session"].url, stack["broker"].url, served.url
 
-    # 1. On macOS seatbelt, session code cannot read, modify, or unlink .conclave/workspace_mark.
-    if backend.confinement == "seatbelt":
-        r_tamper = _payload(
+        room = _new_room(core, s, name=f"Workspace Marker Room {tag}")
+        t1 = _new_task(core, s, room)
+
+        f1 = b"revenue,ebitda\n100,40\n"
+        f2 = bytes(range(256)) * 32 + os.urandom(64)
+        f3 = b"keep-partial-delete\n"
+        r1 = _payload(
             await _call(
                 core,
                 b,
@@ -1800,80 +1814,163 @@ async def test_workspace_marker_protects_against_external_wipe_while_allowing_in
                 "python",
                 {
                     "code": (
-                        "import json, os\n"
-                        "res = {}\n"
-                        "for name, fn in [\n"
-                        "    ('read', lambda: open('.conclave/workspace_mark').read()),\n"
-                        "    ('write', lambda: open('.conclave/workspace_mark', 'w').write('forged')),\n"
-                        "    ('unlink', lambda: os.unlink('.conclave/workspace_mark')),\n"
-                        "]:\n"
-                        "    try:\n"
-                        "        fn(); res[name] = 'allowed'\n"
-                        "    except PermissionError:\n"
-                        "        res[name] = 'denied'\n"
-                        "json.dumps(res)"
+                        f"open('model.csv', 'wb').write({f1!r}); "
+                        f"open('blob.bin', 'wb').write({f2!r}); "
+                        f"open('keep.txt', 'wb').write({f3!r}); 'ok'"
                     )
                 },
             )
         )
-        assert json.loads(r_tamper["result"]) == {"read": "denied", "write": "denied", "unlink": "denied"}
+        session_id = r1["session_id"]
+        box1 = r1["sandbox_id"]
+        work1 = Path(backend.root) / box1 / "work"
+        assert (work1 / ".conclave" / "workspace_mark").is_file()
 
-    # 2. Simulate an external wipe of /work while the supervisor is STILL alive (like a lost/remounted emptyDir).
-    for entry in list(work1.iterdir()):
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry)
-        else:
-            entry.unlink()
-    assert list(work1.iterdir()) == []
+        # 1a. workspace_mark is NOT a column on `sandbox` (Observatory `SELECT * FROM sandbox` cannot leak it).
+        sb_row = await sessions.store.sandbox(box1)
+        assert sb_row is not None and "workspace_mark" not in sb_row
+        w_row = await sessions.store.worker(box1)
+        assert w_row is not None and len(w_row["workspace_mark"]) == 32
 
-    # Direct save_workspace (e.g. if called mid-step or at idle stop) MUST refuse to overwrite manifest!
-    sess_before = await sessions.store.session(session_id)
-    assert sess_before is not None
-    report = await sessions.save_workspace(sess_before, handle=backend.handle_for(box1), interim=False)
-    assert report.state == "failed" and "workspace was lost" in report.error.lower()
-    sess_preserved = await sessions.store.session(session_id)
-    assert sess_preserved is not None
-    assert set((sess_preserved["snapshot_manifest"] or {}).keys()) == {"model.csv", "blob.bin"}
+        # 1b. User-facing MCP tools refuse `.conclave` / `.conclave/workspace_mark` on ALL backends!
+        for tool_name, args in (
+            ("read_file", {"path": ".conclave/workspace_mark"}),
+            ("write_file", {"path": ".conclave/workspace_mark", "content": "forged"}),
+            ("list_files", {"path": ".conclave"}),
+            ("export", {"path": ".conclave/workspace_mark"}),
+        ):
+            refused_res = await _call(core, b, sb, t1, tool_name, args)
+            assert refused_res.is_error, f"{tool_name} allowed access to .conclave!"
+            assert ".conclave" in _text(refused_res).lower() or "reserved" in _text(refused_res).lower()
 
-    # Next tool call gets a brand-new sandbox and restores BOTH files byte-for-byte with an honest notice!
-    r2 = _payload(await _call(core, b, sb, t1, "read_file", {"path": "model.csv"}))
-    box2 = r2["sandbox_id"]
-    assert box2 != box1
-    assert r2["content"].encode() == f1
-    assert "restored" in r2.get("notice", "").lower()
-    assert (Path(backend.root) / box2 / "work" / "blob.bin").read_bytes() == f2
+        # 2. On macOS seatbelt, session code cannot read, modify, unlink, or chmod .conclave/workspace_mark.
+        if backend.confinement == "seatbelt":
+            r_tamper = _payload(
+                await _call(
+                    core,
+                    b,
+                    sb,
+                    t1,
+                    "python",
+                    {
+                        "code": (
+                            "import json, os\n"
+                            "res = {}\n"
+                            "for name, fn in [\n"
+                            "    ('read', lambda: open('.conclave/workspace_mark').read()),\n"
+                            "    ('write', lambda: open('.conclave/workspace_mark', 'w').write('forged')),\n"
+                            "    ('unlink', lambda: os.unlink('.conclave/workspace_mark')),\n"
+                            "    ('chmod_dir', lambda: os.chmod('.conclave', 0o000)),\n"
+                            "]:\n"
+                            "    try:\n"
+                            "        fn(); res[name] = 'allowed'\n"
+                            "    except PermissionError:\n"
+                            "        res[name] = 'denied'\n"
+                            "json.dumps(res)"
+                        )
+                    },
+                )
+            )
+            assert json.loads(r_tamper["result"]) == {
+                "read": "denied",
+                "write": "denied",
+                "unlink": "denied",
+                "chmod_dir": "denied",
+            }
 
-    # Also test external wipe detected directly at _acquire_lease (without prior save_workspace)!
-    work2 = Path(backend.root) / box2 / "work"
-    for entry in list(work2.iterdir()):
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry)
-        else:
-            entry.unlink()
-    r3 = _payload(await _call(core, b, sb, t1, "python", {"code": "open('model.csv').read()"}))
-    box3 = r3["sandbox_id"]
-    assert box3 != box2
-    assert r3["result"].encode() == f1
-    assert "restored" in r3.get("notice", "").lower()
-    assert (Path(backend.root) / box3 / "work" / "blob.bin").read_bytes() == f2
+        # 3a. External wipe of /work while supervisor is alive -> save_workspace refuses to overwrite manifest!
+        for entry in list(work1.iterdir()):
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        assert list(work1.iterdir()) == []
 
-    # 3. Intentional deletion of ALL user files (rm -rf *) keeps workspace_mark intact -> commits empty manifest!
-    r_del = _payload(await _call(core, b, sb, t1, "exec", {"command": "rm -rf *"}))
-    assert r_del["exit_code"] == 0 and r_del["sandbox_id"] == box3
-    sess_empty = await sessions.store.session(session_id)
-    assert sess_empty is not None
-    assert sess_empty["save_state"] == "saved"
-    assert sess_empty["snapshot_files"] == 0
-    assert (sess_empty["snapshot_manifest"] or {}) == {}
+        sess_before = await sessions.store.session(session_id)
+        assert sess_before is not None
+        report = await sessions.save_workspace(sess_before, handle=backend.handle_for(box1), interim=False)
+        assert report.state == "failed" and "workspace was lost" in report.error.lower()
+        sess_preserved = await sessions.store.session(session_id)
+        assert sess_preserved is not None
+        assert set((sess_preserved["snapshot_manifest"] or {}).keys()) == {"model.csv", "blob.bin", "keep.txt"}
 
-    # Kill box3 and restore -> workspace stays intentionally empty (deleted files do NOT resurrect)!
-    await backend.destroy(backend.handle_for(box3))
-    r_after_del = _payload(await _call(core, b, sb, t1, "list_files", {}))
-    assert r_after_del["sandbox_id"] != box3
-    assert [f for f in r_after_del["files"] if f["type"] == "file"] == []
+        # Next tool call gets a brand-new sandbox and restores ALL files byte-for-byte with an honest notice!
+        r2 = _payload(await _call(core, b, sb, t1, "read_file", {"path": "model.csv"}))
+        box2 = r2["sandbox_id"]
+        assert box2 != box1
+        assert r2["content"].encode() == f1
+        assert "restored" in r2.get("notice", "").lower()
+        assert (Path(backend.root) / box2 / "work" / "blob.bin").read_bytes() == f2
+        assert (Path(backend.root) / box2 / "work" / "keep.txt").read_bytes() == f3
 
-    # 4. Verify remote Backend.write_workspace_mark / check_workspace_mark / scan_work over REAL KubernetesBackend._run_sync
-    # with an open-stdin fake WebSocket stream (ensuring zero hangs and identical workspace_lost semantics on K8s).
+        # 3b. Forged marker value OR symlink replacement (simulating host/container tamper) NEVER overwrites saved files!
+        work2 = Path(backend.root) / box2 / "work"
+        mark2 = work2 / ".conclave" / "workspace_mark"
+        os.chmod(mark2, 0o600)
+        mark2.write_text("0" * 32 + "\n")
+        (work2 / "model.csv").unlink()
+        (work2 / "blob.bin").unlink()
+        (work2 / "keep.txt").unlink()
+        r3 = _payload(await _call(core, b, sb, t1, "python", {"code": "open('model.csv').read()"}))
+        box3 = r3["sandbox_id"]
+        assert box3 != box2
+        assert r3["result"].encode() == f1
+        assert "restored" in r3.get("notice", "").lower()
+        assert (Path(backend.root) / box3 / "work" / "blob.bin").read_bytes() == f2
+        assert (Path(backend.root) / box3 / "work" / "keep.txt").read_bytes() == f3
+
+        # 3c. Cross-session isolation: another room/session has its own distinct marker and zero access to room 1 files.
+        room_other = _new_room(core, s, name=f"Other Marker Room {tag}")
+        t_other = _new_task(core, s, room_other)
+        r_other = _payload(await _call(core, b, sb, t_other, "list_files", {}))
+        assert r_other["session_id"] != session_id and r_other["sandbox_id"] != box3
+        assert [f for f in r_other["files"] if f["type"] == "file"] == []
+        w_box3 = await sessions.store.worker(box3)
+        w_other = await sessions.store.worker(r_other["sandbox_id"])
+        assert w_box3 and w_other and w_box3["workspace_mark"] != w_other["workspace_mark"]
+
+        # 4a. Intentional deletion of SOME files (`rm -f model.csv`) commits partial deletion; remaining files restore byte-for-byte!
+        r_part = _payload(await _call(core, b, sb, t1, "exec", {"command": "rm -f model.csv"}))
+        assert r_part["exit_code"] == 0 and r_part["sandbox_id"] == box3
+        sess_part = await sessions.store.session(session_id)
+        assert sess_part is not None and sess_part["save_state"] == "saved"
+        assert set((sess_part["snapshot_manifest"] or {}).keys()) == {"blob.bin", "keep.txt"}
+
+        await backend.destroy(backend.handle_for(box3))
+        r_after_part = _payload(await _call(core, b, sb, t1, "list_files", {}))
+        box4 = r_after_part["sandbox_id"]
+        assert box4 != box3
+        assert sorted(f["path"] for f in r_after_part["files"] if f["type"] == "file") == ["blob.bin", "keep.txt"]
+        assert (Path(backend.root) / box4 / "work" / "blob.bin").read_bytes() == f2
+        assert (Path(backend.root) / box4 / "work" / "keep.txt").read_bytes() == f3
+
+        # 4b. Intentional deletion of ALL remaining user files (`rm -rf *`) keeps workspace_mark intact -> commits empty manifest!
+        r_del = _payload(await _call(core, b, sb, t1, "exec", {"command": "rm -rf *"}))
+        assert r_del["exit_code"] == 0 and r_del["sandbox_id"] == box4
+        sess_empty = await sessions.store.session(session_id)
+        assert sess_empty is not None
+        assert sess_empty["save_state"] == "saved"
+        assert sess_empty["snapshot_files"] == 0
+        assert (sess_empty["snapshot_manifest"] or {}) == {}
+
+        # Kill box4 and restore -> workspace stays intentionally empty (deleted files do NOT resurrect)!
+        await backend.destroy(backend.handle_for(box4))
+        r_after_del = _payload(await _call(core, b, sb, t1, "list_files", {}))
+        assert r_after_del["sandbox_id"] != box4
+        assert [f for f in r_after_del["files"] if f["type"] == "file"] == []
+    finally:
+        served.stop()
+        cleanup_sandbox_root(root)
+        cleanup_temp_dir(snap_dir)
+        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
+            conn.execute(f"drop database if exists {db_name} with (force)")
+
+
+async def test_kubernetes_run_sync_workspace_marker_and_ended_tombstone():
+    """Verify remote Backend.write_workspace_mark / check_workspace_mark / scan_work over REAL KubernetesBackend._run_sync
+    with an open-stdin fake WebSocket stream (zero hangs, detects wiped marker & ctl/ended, allows delete-all)."""
+    import subprocess as sp
+
     k8s_tmp = Path(register_temp_dir(tempfile.mkdtemp(prefix="sbx-k8s-mark-")))
     work_k = k8s_tmp / "work"
     ctl_k = k8s_tmp / "ctl"
@@ -1937,14 +2034,17 @@ async def test_workspace_marker_protects_against_external_wipe_while_allowing_in
     orig_stream = k8s_stream.stream
 
     def _fake_stream(func, pod, ns, *, command, **kw):
-        # Replace Kubernetes `timeout -s KILL <t> sh -c "cd /work && ..."` with local cwd execution.
         assert command[0] == "timeout" and command[4] == "sh" and command[5] == "-c"
         inner = command[6].removeprefix("cd /work && ")
         return _OpenStdinK8sWS(["sh", "-c", inner], work_k)
 
     k8s_stream.stream = _fake_stream
     try:
-        kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(SimpleNamespace(), SimpleNamespace(connect_get_namespaced_pod_exec=None)))
+        kb = KubernetesBackend(
+            namespace="sandboxes",
+            pools={"python": "conclave-python"},
+            api=(SimpleNamespace(), SimpleNamespace(connect_get_namespaced_pod_exec=None)),
+        )
         kb.python = lambda: sys.executable
         kb.control_dir = lambda h: str(ctl_k)
         kh = {"pod": "pod-mark-1", "namespace": "sandboxes", "claim": "sbx-mark-1"}
@@ -1967,6 +2067,14 @@ async def test_workspace_marker_protects_against_external_wipe_while_allowing_in
         assert await kb.check_workspace_mark(kh, mark) is False
         sc3 = await kb.scan_work(kh, {"a.txt": sc1["changed"][0]}, expected_mark=mark)
         assert sc3["workspace_lost"] is True
+
+        # Symlink replacement of workspace_mark -> workspace_lost is True!
+        (work_k / "decoy.txt").write_text(mark + "\n")
+        os.symlink(str(work_k / "decoy.txt"), str(work_k / ".conclave" / "workspace_mark"))
+        assert await kb.check_workspace_mark(kh, mark) is False
+        sc_sym = await kb.scan_work(kh, {}, expected_mark=mark)
+        assert sc_sym["workspace_lost"] is True
+        (work_k / ".conclave" / "workspace_mark").unlink()
 
         # Restore mark, write ctl/ended tombstone -> workspace_lost is True and check_workspace_mark is False!
         await kb.write_workspace_mark(kh, mark)

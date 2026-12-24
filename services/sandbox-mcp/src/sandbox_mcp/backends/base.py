@@ -59,6 +59,14 @@ def safe_path(path: str) -> str:
     return norm
 
 
+def safe_user_path(path: str) -> str:
+    """A user-accessible path inside /work: refuses ``.conclave`` and its reserved internal files."""
+    norm = safe_path(path)
+    if norm == ".conclave" or norm.startswith(".conclave/"):
+        raise SandboxPathError("paths inside .conclave are reserved")
+    return norm
+
+
 class Backend(ABC):
     name: str
     #: More than this and the session's Python is stopped, before the machine's own limit takes everything down.

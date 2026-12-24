@@ -48,7 +48,7 @@ SEATBELT = """
 (deny file-write*)
 (allow file-write* (subpath (param "WORK")) (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (subpath "/dev/fd"))
 (deny file-write* (literal (param "WS_MARK")))
-(deny file-write-unlink (literal (param "CONCLAVE_DIR")))
+(deny file-write-unlink file-write-mode (literal (param "CONCLAVE_DIR")))
 (deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath "/private/tmp") (subpath "/private/var/tmp") (subpath "/private/var/folders") (subpath "/Library/Keychains"))
 (deny file-read* file-read-data file-read-metadata (subpath (param "ROOT")))
 (allow file-read* file-read-data file-read-metadata (subpath (param "WORK")))

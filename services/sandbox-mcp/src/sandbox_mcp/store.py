@@ -351,13 +351,19 @@ class SandboxStore:
     async def worker(self, sandbox_id: str) -> dict | None:
         return await self.one("select * from sandbox_worker where sandbox_id = %s", sandbox_id)
 
-    async def set_worker(self, sandbox_id: str, generation: int, key: str) -> None:
+    async def set_worker(self, sandbox_id: str, generation: int, key: str, *, workspace_mark: str = "") -> None:
         await self.one(
-            """insert into sandbox_worker (sandbox_id, generation, control_key) values (%s, %s, %s)
+            """insert into sandbox_worker (sandbox_id, generation, control_key, workspace_mark) values (%s, %s, %s, %s)
                on conflict (sandbox_id) do update
-               set generation = excluded.generation, control_key = excluded.control_key, started_at = now()""",
-            sandbox_id, generation, key,
+               set generation = excluded.generation, control_key = excluded.control_key,
+                   workspace_mark = case when excluded.workspace_mark <> '' then excluded.workspace_mark
+                                         else sandbox_worker.workspace_mark end,
+                   started_at = now()""",
+            sandbox_id, generation, key, workspace_mark,
         )  # fmt: skip
+
+    async def set_workspace_mark(self, sandbox_id: str, workspace_mark: str) -> None:
+        await self.one("update sandbox_worker set workspace_mark = %s where sandbox_id = %s", workspace_mark, sandbox_id)
 
     async def add_cell(self, session_id: str, cell_ref: str, task_id: str, code: str, variables: list[str]) -> None:
         async with self.tx() as conn:
@@ -464,18 +470,14 @@ class SandboxStore:
             )
             return "start", box
 
-    async def created(self, sandbox_id: str, handle: dict, *, ready: bool = False, workspace_mark: str = "") -> bool:
+    async def created(self, sandbox_id: str, handle: dict, *, ready: bool = False) -> bool:
         """The container exists. False if it was given up in the meantime, in which case it must be destroyed."""
         return bool(
             await self.one(
-                """update sandbox set handle = %s, status = %s, workspace_mark = %s
-                   where sandbox_id = %s and status = 'starting' returning 1 as ok""",
-                json.dumps(handle), "ready" if ready else "active", workspace_mark, sandbox_id,
+                "update sandbox set handle = %s, status = %s where sandbox_id = %s and status = 'starting' returning 1 as ok",
+                json.dumps(handle), "ready" if ready else "active", sandbox_id,
             )
         )  # fmt: skip
-
-    async def set_workspace_mark(self, sandbox_id: str, workspace_mark: str) -> None:
-        await self.one("update sandbox set workspace_mark = %s where sandbox_id = %s", workspace_mark, sandbox_id)
 
     async def started(self, session_id: str, holder: str) -> bool:
         return bool(
@@ -595,9 +597,9 @@ class SandboxStore:
             """select s.session_id, s.space_id, s.epoch, s.state, s.sandbox_id, s.background, s.has_jobs,
                       s.save_seq, s.save_state, s.save_error, s.unsaved_files, s.snapshot_uri, s.snapshot_sha,
                       s.snapshot_bytes, s.snapshot_files, s.snapshot_manifest,
-                      coalesce(b.workspace_mark, '') as workspace_mark
+                      coalesce(w.workspace_mark, '') as workspace_mark
                from sandbox_session s
-               left join sandbox b on b.sandbox_id = s.sandbox_id
+               left join sandbox_worker w on w.sandbox_id = s.sandbox_id
                where s.session_id = %s""",
             session_id,
         )
@@ -848,7 +850,10 @@ class SandboxStore:
     async def running_unleased(self) -> list[dict]:
         """Running sessions with no active lease, for upkeep liveness & background-job checks."""
         return await self.all(
-            """select s.*, b.handle, b.workspace_mark from sandbox_session s join sandbox b using (sandbox_id)
+            """select s.*, b.handle, coalesce(w.workspace_mark, '') as workspace_mark
+               from sandbox_session s
+               join sandbox b using (sandbox_id)
+               left join sandbox_worker w on w.sandbox_id = s.sandbox_id
                where s.state in ('ready', 'idle')
                  and not exists (select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now())
                order by s.last_used_at limit 200"""
@@ -1093,7 +1098,7 @@ class SandboxStore:
     async def all_live_workers(self) -> list[LiveWorker]:
         """Every live sandbox (warm pool, idle, busy/leased, background jobs, restoring, saving) with a supervisor."""
         rows = await self.all(
-            """select b.sandbox_id, b.status, b.handle, coalesce(b.workspace_mark, '') as workspace_mark,
+            """select b.sandbox_id, b.status, b.handle, coalesce(w.workspace_mark, '') as workspace_mark,
                       w.generation, w.control_key,
                       s.session_id, s.snapshot_uri, s.snapshot_sha, coalesce(s.snapshot_files, 0) as snapshot_files
                from sandbox b
