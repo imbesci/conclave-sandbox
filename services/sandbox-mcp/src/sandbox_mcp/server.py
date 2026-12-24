@@ -46,6 +46,7 @@ from conclave_mcp_kit import (
 )
 from conclave_mcp_kit.guard import Call
 from conclave_mcp_kit.server import http_app as kit_http_app
+from conclave_mcp_kit.stores import connect_sync
 from mcp.types import CallToolResult, TextContent
 
 from .backends import Backend, SandboxPathError, backend_from_env, safe_user_path
@@ -688,6 +689,7 @@ def create(
         "start fresh with reset, and hand results back with export. Everything that comes out carries the labels of "
         "everything that ever entered the session.",
         jwks=jwks,
+        ready=lambda: connect_sync(store.url).close(),
     )
     server._sessions = sessions
 
@@ -2235,4 +2237,4 @@ def http_app(server, *, upkeep: bool = True):
 
 def main() -> None:
     disable_process_dumpable()
-    uvicorn.run(http_app(create()), host="0.0.0.0", port=int(os.environ.get("PORT", "8301")))
+    uvicorn.run(http_app(create()), host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "8301")))

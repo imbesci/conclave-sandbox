@@ -29,7 +29,7 @@ spec:
           env:
             {{- include "conclave-sandbox.env" . | nindent 12 }}
             - { name: OTEL_SERVICE_NAME, value: conclave-sandbox-mcp }
-          readinessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 5 }
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5, timeoutSeconds: 5 }
           livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
           resources: {{- toYaml .Values.mcp.resources | nindent 12 }}
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
@@ -95,6 +95,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["sh", "-c", 'conclave-store-migrate sandbox_mcp --create-db --url "$ADMIN_URL/{{ .Values.stateDb.name }}"']
           env:
+            - { name: PGSSLMODE, value: require }
             - name: ADMIN_URL
               valueFrom: { secretKeyRef: { name: {{ .Values.stateDb.adminSecret }}, key: url } }
           securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }

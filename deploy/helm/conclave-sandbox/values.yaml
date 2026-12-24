@@ -69,9 +69,10 @@ egress:
   # Hosts the executor may reach through the proxy, as host:port. Empty means no outbound traffic at all.
   allowed: []
   # e.g. ["conclave-000000000000.d.codeartifact.us-east-1.amazonaws.com:443"] for an internal PyPI mirror
-  envoyImage: envoyproxy/envoy:v1.34-latest
+  envoyImage: envoyproxy/envoy:v1.34-latest@sha256:cfc0678bc03cca19cbb031688acb31d510bff501ff97e163026a375fe0515d69
   # The proxy's Service gets a fixed ClusterIP (inside the cluster's service CIDR) so executors reach it by address.
-  # Executors then get no DNS at all, which closes DNS as a way to smuggle data out.
+  # Executors then need no DNS. That alone doesn't stop code from asking the VPC's own resolver directly; the DNS
+  # firewall in conclave-platform (terraform/dns.tf) does. Hosts in `allowed` must also be in its dns_allowed_domains.
   clusterIP: 172.20.255.128
   # Subnets the Fargate executor pods run in, allowed to reach the proxy.
   fargateSubnetCidrs: ["10.0.128.0/19", "10.0.160.0/19"]

@@ -14,7 +14,7 @@ FROM python:3.13-slim
 RUN useradd --uid 10001 --create-home conclave
 COPY --from=build --chown=conclave /src/conclave-sandbox/.venv /app/.venv
 WORKDIR /app
-ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
+ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 HOST=0.0.0.0
 USER 10001
 EXPOSE 8080
 CMD ["sandbox-mcp"]
