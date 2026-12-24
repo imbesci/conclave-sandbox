@@ -1817,6 +1817,91 @@ def _rewrite_sheet_refs_in_formula(formula: str, rename_map: dict[str, str]) -> 
     return "".join(out)
 
 
+def _parse_col_1based(spec: Any) -> int:
+    """Parse an Excel column specification (1-based int or column letter like 'B', 'AA') into a 1-based index."""
+    if isinstance(spec, bool) or spec is None:
+        raise ValueError("column must be a 1-based integer or Excel column letter")
+    if isinstance(spec, int):
+        if 1 <= spec <= 16384:
+            return spec
+        raise ValueError(f"column index out of range: {spec}")
+    raw = str(spec).strip().upper()
+    if raw.isdigit():
+        val = int(raw)
+        if 1 <= val <= 16384:
+            return val
+        raise ValueError(f"column index out of range: {spec}")
+    if not re.fullmatch(r"[A-Z]{1,3}", raw):
+        raise ValueError(f"invalid Excel column reference: {spec!r}")
+    idx = 0
+    for ch in raw:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    if not (1 <= idx <= 16384):
+        raise ValueError(f"column index out of range: {spec}")
+    return idx
+
+
+_FORMULA_CELL_REF_RE = re.compile(r"(\$?[A-Za-z]{1,3})(\$?)(\d+)")
+_QUALIFIED_REF_RE = re.compile(r"!\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?")
+
+
+def _shift_formula_row_refs(formula: str, old_row: int, new_row: int) -> str:
+    """Shift unanchored same-sheet row references matching `old_row` to `new_row`, preserving quotes and cross-sheet refs."""
+    if old_row == new_row or not formula:
+        return formula
+    out: list[str] = []
+    n = len(formula)
+    i = 0
+    while i < n:
+        ch = formula[i]
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if formula[j] == '"':
+                    if j + 1 < n and formula[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(formula[i:j])
+            i = j
+            continue
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if formula[j] == "'":
+                    if j + 1 < n and formula[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(formula[i:j])
+            i = j
+            continue
+        if ch == "!":
+            qm = _QUALIFIED_REF_RE.match(formula, i)
+            if qm:
+                out.append(qm.group(0))
+                i = qm.end()
+                continue
+        m = _FORMULA_CELL_REF_RE.match(formula, i)
+        if m:
+            prev_ch = formula[i - 1] if i > 0 else ""
+            next_ch = formula[m.end()] if m.end() < n else ""
+            # Never rewrite inside identifiers/sheet-qualified refs (e.g. Sheet2!B5:C5, AB5_foo) or function names (LOG10().
+            if prev_ch not in ("!", "_", ".") and not prev_ch.isalnum() and next_ch not in ("_", "(", "!", ".") and not next_ch.isalnum():
+                col_part, row_abs, row_str = m.group(1), m.group(2), m.group(3)
+                if not row_abs and int(row_str) == old_row:
+                    out.append(f"{col_part}{new_row}")
+                    i = m.end()
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _normalize_duke_style(style: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     if "font" in style and isinstance(style["font"], dict):
@@ -1825,14 +1910,18 @@ def _normalize_duke_style(style: dict[str, Any]) -> dict[str, Any]:
             c = font["color"]
             font["color"] = {"hex": c if c.startswith("#") else f"#{c}"}
         out["font"] = font
-    if "fill" in style and isinstance(style["fill"], dict):
-        fill = dict(style["fill"])
-        if isinstance(fill.get("color"), str):
-            c = fill["color"]
-            fill["color"] = {"hex": c if c.startswith("#") else f"#{c}"}
-        if "fill_type" not in fill and "color" in fill:
-            fill["fill_type"] = "solid"
-        out["fill"] = fill
+    if "fill" in style:
+        raw_fill = style["fill"]
+        if raw_fill is None or (isinstance(raw_fill, str) and raw_fill.strip().lower() in ("none", "clear", "")):
+            out["fill"] = {"fill_type": "none"}
+        elif isinstance(raw_fill, dict):
+            fill = dict(raw_fill)
+            if isinstance(fill.get("color"), str):
+                c = fill["color"]
+                fill["color"] = {"hex": c if c.startswith("#") else f"#{c}"}
+            if "fill_type" not in fill and "color" in fill:
+                fill["fill_type"] = "solid"
+            out["fill"] = fill
     if "border" in style and isinstance(style["border"], dict):
         border = {}
         for side, spec in style["border"].items():
@@ -2295,7 +2384,7 @@ def mutate_xlsx(
 
     for idx, op_spec in enumerate(operations):
         op = str(op_spec.get("op") or "").strip().lower()
-        if op == "set_cell":
+        if op in ("set_cell", "update_cell"):
             ws = _resolve_logical_sheet(op_spec.get("sheet"))
             cell = str(op_spec["cell"]).strip().upper()
             allow_f = bool(op_spec.get("allow_formula", True))
@@ -2309,7 +2398,7 @@ def mutate_xlsx(
             )
             if op_spec.get("style"):
                 ws.set_cell_style(cell, _normalize_duke_style(op_spec["style"]))
-            applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "cell": cell, "formula": wrote_f})
+            applied.append({"index": idx, "op": "set_cell", "sheet": internal_to_final.get(ws.name, ws.name), "cell": cell, "formula": wrote_f})
         elif op == "set_cells":
             ws = _resolve_logical_sheet(op_spec.get("sheet"))
             cells = op_spec.get("cells") or {}
@@ -2360,6 +2449,114 @@ def mutate_xlsx(
                     "rows_added": len(rows),
                     "start_row": next_row,
                     "neutralized": len(neutralized_formulas) - before_n,
+                }
+            )
+        elif op == "clear_fill":
+            ws = _resolve_logical_sheet(op_spec.get("sheet"))
+            if op_spec.get("range"):
+                rng = str(op_spec["range"]).strip().upper()
+                ws.set_range_style(rng, {"fill": {"fill_type": "none"}})
+                applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "range": rng})
+            elif op_spec.get("cell"):
+                cell = str(op_spec["cell"]).strip().upper()
+                ws.set_cell_style(cell, {"fill": {"fill_type": "none"}})
+                applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "cell": cell})
+            else:
+                ur = ws.used_range
+                if ur is not None:
+                    rng = f"{col_letter(ur[1] + 1)}{ur[0] + 1}:{col_letter(ur[3] + 1)}{ur[2] + 1}"
+                    ws.set_range_style(rng, {"fill": {"fill_type": "none"}})
+                else:
+                    rng = ""
+                applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "range": rng})
+        elif op == "sort_rows":
+            ws = _resolve_logical_sheet(op_spec.get("sheet"))
+            start_row = int(op_spec["start_row"])
+            end_row = int(op_spec["end_row"])
+            if start_row < 1 or end_row < start_row:
+                raise ValueError(f"invalid sort_rows row range: {start_row}..{end_row}")
+            if end_row - start_row + 1 > 20_000:
+                raise ValueError("sort_rows range exceeds 20,000 rows")
+            col_raw = op_spec.get("sort_by_column", op_spec.get("column", op_spec.get("col")))
+            sort_col_1 = _parse_col_1based(col_raw)
+            order_raw = str(op_spec.get("order") or "asc").strip().lower()
+            if order_raw in ("asc", "ascending"):
+                descending = False
+            elif order_raw in ("desc", "descending"):
+                descending = True
+            else:
+                raise ValueError(f"invalid sort_rows order: {order_raw!r} (use 'asc' or 'desc')")
+            ur = ws.used_range
+            if ur is None:
+                applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "rows_sorted": 0})
+                continue
+            start_col_1 = _parse_col_1based(op_spec["start_col"]) if op_spec.get("start_col") is not None else 1
+            end_col_1 = (
+                _parse_col_1based(op_spec["end_col"])
+                if op_spec.get("end_col") is not None
+                else max(ur[3] + 1, sort_col_1)
+            )
+            if end_col_1 < start_col_1 or not (start_col_1 <= sort_col_1 <= end_col_1):
+                raise ValueError("sort_by_column must lie within [start_col, end_col]")
+            for mr in ws.merged_regions:
+                if mr.end_row >= start_row - 1 and mr.start_row <= end_row - 1:
+                    raise ValueError(f"cannot sort rows overlapping merged region {mr.range}")
+            if any(ws.get_formula_at(r - 1, sort_col_1 - 1) is not None for r in range(start_row, end_row + 1)):
+                wb.calculate()
+            captured_rows: list[tuple[int, Any, list[tuple[int, str | None, Any, Any]]]] = []
+            for r in range(start_row, end_row + 1):
+                cells_in_row: list[tuple[int, str | None, Any, Any]] = []
+                sort_val: Any = None
+                for c1 in range(start_col_1, end_col_1 + 1):
+                    f_str = ws.get_formula_at(r - 1, c1 - 1)
+                    raw_v = ws.get_cell_at(r - 1, c1 - 1).to_python()
+                    st_obj = ws.get_cell_style_at(r - 1, c1 - 1)
+                    if c1 == sort_col_1:
+                        sort_val = ws.get_calculated_value_at(r - 1, c1 - 1).to_python() if f_str is not None else raw_v
+                    cells_in_row.append((c1, f_str, raw_v, st_obj))
+                captured_rows.append((r, sort_val, cells_in_row))
+
+            def _is_empty_sort(v: Any) -> bool:
+                return v is None or (isinstance(v, str) and v.strip() == "")
+
+            def _sort_key(item: tuple[int, Any, list[Any]]) -> tuple[int, float, str]:
+                v = item[1]
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    return (0, float(v), "")
+                return (1, 0.0, str(v).casefold())
+
+            non_empty = [row for row in captured_rows if not _is_empty_sort(row[1])]
+            empty = [row for row in captured_rows if _is_empty_sort(row[1])]
+            non_empty.sort(key=_sort_key, reverse=descending)
+            sorted_rows = non_empty + empty
+
+            for target_r, (old_r, _sv, cells_in_row) in zip(range(start_row, end_row + 1), sorted_rows, strict=True):
+                for c1, f_str, raw_v, st_obj in cells_in_row:
+                    ref = f"{col_letter(c1)}{target_r}"
+                    if f_str is not None:
+                        shifted = _shift_formula_row_refs(f_str, old_r, target_r)
+                        _set_guarded_cell(
+                            ws,
+                            ref,
+                            shifted,
+                            allow_formula=True,
+                            allowed_names=existing_safe_names,
+                            neutralized=neutralized_formulas,
+                        )
+                    else:
+                        ws.set_cell(ref, raw_v)
+                    if st_obj is not None:
+                        ws.set_cell_style_at(target_r - 1, c1 - 1, st_obj)
+            applied.append(
+                {
+                    "index": idx,
+                    "op": op,
+                    "sheet": internal_to_final.get(ws.name, ws.name),
+                    "start_row": start_row,
+                    "end_row": end_row,
+                    "sort_by_column": col_letter(sort_col_1),
+                    "order": "desc" if descending else "asc",
+                    "rows_sorted": len(sorted_rows),
                 }
             )
         elif op == "set_cell_style":
@@ -2457,7 +2654,12 @@ def mutate_xlsx(
             existing_safe_names.add(nr_name)
             applied.append({"index": idx, "op": op, "name": nr_name})
         else:
-            raise ValueError(f"unsupported Excel mutation op: {op}")
+            raise ValueError(
+                f"unsupported Excel mutation op: {op}. Supported ops: "
+                "set_cell, set_cells, append_rows, sort_rows, clear_fill, "
+                "set_cell_style, set_range_style, set_column_width, set_row_height, "
+                "merge_cells, unmerge_cells, freeze_panes, add_sheet, remove_sheet, rename_sheet, define_name"
+            )
 
     # Strict allow-list audit over EVERY formula cell AND EVERY defined name (C1, H3, N1).
     violations = _audit_workbook_formulas(wb)
@@ -3550,7 +3752,12 @@ def mutate_docx(
             )
             applied.append({"index": idx, "op": op, "body_index": b_idx, "comment_id": cid})
         else:
-            raise ValueError(f"unsupported Word mutation op: {op}")
+            raise ValueError(
+                f"unsupported Word mutation op: {op}. Supported ops: "
+                "replace_text, insert_paragraph, update_paragraph, delete_block, "
+                "append_section, append_table, update_table_cell, "
+                "add_tracked_insertion, add_tracked_deletion, add_comment"
+            )
 
     parts["word/document.xml"] = _to_xml_bytes(doc_root)
     raw_bytes = _write_zip_parts(parts)
@@ -4564,7 +4771,11 @@ def mutate_pptx(
             applied.append({"index": idx, "op": op, "order": new_order})
 
         else:
-            raise ValueError(f"unsupported PowerPoint mutation op: {op}")
+            raise ValueError(
+                f"unsupported PowerPoint mutation op: {op}. Supported ops: "
+                "update_shape_text, update_table_cell, set_speaker_notes, "
+                "add_slide, delete_slide, reorder_slides"
+            )
 
     raw_bytes = _write_zip_parts(parts)
     final_bytes = canonicalize_ooxml_zip(

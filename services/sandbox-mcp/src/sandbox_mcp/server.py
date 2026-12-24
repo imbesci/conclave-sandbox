@@ -1496,7 +1496,17 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             "Edit, update, or mutate an existing Word (.docx), Excel (.xlsx/.xlsm/.xlsb/.xls), or PowerPoint "
             "(.pptx) file in /work or by artifact_id using Extend-HQ processors (extend-pages, duke-sheets, "
             "extend-slides). Preserves formatting, recalculates Excel formulas, enforces formula & DLP guards, "
-            "updates Conclave provenance, verifies round-trip integrity, and optionally exports as a new artifact."
+            "updates Conclave provenance, verifies round-trip integrity, and optionally exports as a new artifact.\n"
+            "Excel operations (each item in `operations` has `op` and optional `sheet`):\n"
+            "- set_cell: {op, sheet?, cell, value, style?}\n"
+            "- set_cells: {op, sheet?, cells: {'A1': val, ...}}\n"
+            "- append_rows: {op, sheet?, rows: [[...], ...], start_col?}\n"
+            "- sort_rows: {op, sheet?, start_row, end_row, sort_by_column: 'B'|2, order?: 'asc'|'desc', start_col?, end_col?}\n"
+            "- clear_fill: {op, sheet?, range?: 'A1:P15', cell?: 'A1'} (defaults to full used range)\n"
+            "- set_cell_style / set_range_style: {op, sheet?, cell|range, style: {font?, fill?, border?, alignment?, number_format?}} (fill: null or {fill_type:'none'} clears fill)\n"
+            "- set_column_width / set_row_height / merge_cells / unmerge_cells / freeze_panes / add_sheet / remove_sheet / rename_sheet / define_name\n"
+            "Word operations: replace_text, insert_paragraph, update_paragraph, delete_block, append_section, append_table, update_table_cell, add_tracked_insertion, add_tracked_deletion, add_comment.\n"
+            "PowerPoint operations: update_shape_text, update_table_cell, set_speaker_notes, add_slide, delete_slide, reorder_slides."
         ),
     )
     async def office_mutate(

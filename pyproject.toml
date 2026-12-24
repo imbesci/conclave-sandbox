@@ -25,7 +25,18 @@ conclave-policy = { path = "../conclave-core/packages/conclave-policy", editable
 conclave-service = { path = "../conclave-core/packages/conclave-service", editable = true }
 
 [dependency-groups]
-dev = ["pytest>=8.3", "pytest-asyncio>=0.24", "ruff>=0.8", "httpx>=0.28"]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+    "httpx>=0.28",
+    # Local sandbox executor libraries (mirrors images/executor/requirements.txt so local sandbox.python matches EKS)
+    "openpyxl>=3.1",
+    "pandas>=2.3",
+    "numpy>=2.3",
+    "matplotlib>=3.10",
+    "tabulate>=0.9",
+]
 core = ["session-svc", "policy-svc", "broker-svc", "conclave-db", "conclave-policy", "conclave-service"]
 
 [tool.pytest.ini_options]

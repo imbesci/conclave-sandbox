@@ -1096,3 +1096,69 @@ async def test_port_audit_outer_dlp_scan_multipart_gzip_and_office_epoch_bounds(
     ]:
         res = await tool(core, stack, t_ben, tool_name, tool_args)
         assert res.is_error, f"{tool_name} must refuse pre-join private-room artifact {art_ep1}!"
+
+
+def test_excel_sort_rows_and_clear_fill_preserve_formulas_and_styles():
+    """mutate_xlsx supports sort_rows (shifting same-row formulas & preserving styles + cross-sheet refs) and clear_fill."""
+    import duke_sheets
+    from sandbox_mcp.office import _duke_save_bytes, _shift_formula_row_refs, mutate_xlsx
+
+    # Verify cross-sheet range refs stay untouched while same-sheet relative row refs shift cleanly.
+    assert _shift_formula_row_refs("=H5*J5/100+$H$15+SUM(B5:D5)+'Sector Summary'!B5:C5", 5, 8) == (
+        "=H8*J8/100+$H$15+SUM(B8:D8)+'Sector Summary'!B5:C5"
+    )
+    assert _shift_formula_row_refs('=IF(A5="B5",Sheet2!B5:C5,E5)', 5, 2) == '=IF(A2="B5",Sheet2!B5:C5,E2)'
+
+    wb0 = duke_sheets.Workbook()
+    ws0 = wb0.get_sheet(0)
+    ws0.set_cell("A4", "Issuer")
+    ws0.set_cell("B4", "Ticker")
+    ws0.set_cell("C4", "Notional")
+    ws0.set_cell("D4", "Price")
+    ws0.set_cell("E4", "Market Value")
+    rows = [
+        ("Northwind Logistics", "NWL", 100.0, 96.5),
+        ("Harbor Utilities", "HBU", 95.0, 101.2),
+        ("Apex BioLabs", "APXB", 48.0, 98.4),
+    ]
+    for idx, (issuer, ticker, notional, price) in enumerate(rows, start=5):
+        ws0.set_cell(f"A{idx}", issuer)
+        ws0.set_cell(f"B{idx}", ticker)
+        ws0.set_cell(f"C{idx}", notional)
+        ws0.set_cell(f"D{idx}", price)
+        ws0.set_formula(f"E{idx}", f"=C{idx}*D{idx}/100")
+    ws0.set_cell("A8", "Total")
+    ws0.set_formula("C8", "=SUM(C5:C7)")
+    ws0.set_formula("E8", "=SUM(E5:E7)")
+    raw = _duke_save_bytes(wb0)
+
+    # Apply background colors then sort alphabetically by Ticker (col B) and clear fills.
+    styled, _ = mutate_xlsx(
+        raw,
+        [
+            {"op": "set_range_style", "range": "A4:E8", "style": {"fill": {"color": "#E8EEF9"}, "font": {"bold": True}}},
+            {"op": "sort_rows", "start_row": 5, "end_row": 7, "sort_by_column": "B", "order": "asc"},
+            {"op": "clear_fill", "range": "A4:E8"},
+        ],
+        update_provenance_sheet=False,
+    )
+    wb = duke_sheets.Workbook.from_bytes(styled)
+    wb.calculate()
+    ws = wb.get_sheet(0)
+    assert [ws.get_cell(f"B{r}").to_python() for r in (5, 6, 7)] == ["APXB", "HBU", "NWL"]
+    assert ws.get_formula_at(4, 4) == "=C5*D5/100"
+    assert ws.get_formula_at(5, 4) == "=C6*D6/100"
+    assert ws.get_formula_at(6, 4) == "=C7*D7/100"
+    assert round(ws.get_calculated_value_at(4, 4).to_python(), 3) == round(48.0 * 98.4 / 100.0, 3)
+    assert round(ws.get_calculated_value_at(6, 4).to_python(), 3) == round(100.0 * 96.5 / 100.0, 3)
+    assert round(ws.get_calculated_value_at(7, 4).to_python(), 3) == round(
+        (48.0 * 98.4 + 95.0 * 101.2 + 100.0 * 96.5) / 100.0, 3
+    )
+    # Fill cleared while font bold preserved!
+    st5 = ws.get_cell_style("A5")
+    assert st5.fill.fill_type == "none"
+    assert st5.font.bold is True
+
+    # Unsupported op lists valid ops clearly so agents never guess blindly.
+    with pytest.raises(ValueError, match="Supported ops:.*sort_rows.*clear_fill"):
+        mutate_xlsx(raw, [{"op": "bogus_op"}])
