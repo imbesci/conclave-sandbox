@@ -1292,3 +1292,47 @@ def test_h1_n9_executor_sandbox_isolation_anti_hijack_timeout_and_determinism():
                 await backend.destroy(handle)
 
     asyncio.run(_run_all())
+
+
+def test_escape_spreadsheet_text_handles_leading_whitespace_control_chars_and_negative_numbers():
+    from sandbox_mcp.office import escape_spreadsheet_text
+
+    # Formula triggers at start or after leading spaces, plus leading tabs/newlines, get prefixed with `'`.
+    assert escape_spreadsheet_text("=1+1") == "'=1+1"
+    assert escape_spreadsheet_text(" =1+1") == "' =1+1"
+    assert escape_spreadsheet_text("  +SUM(A1:A2)") == "'  +SUM(A1:A2)"
+    assert escape_spreadsheet_text(" -1+1") == "' -1+1"
+    assert escape_spreadsheet_text("  @SUM(1,2)") == "'  @SUM(1,2)"
+    assert escape_spreadsheet_text("-1+1") == "'-1+1"
+    assert escape_spreadsheet_text("\tplain") == "'\tplain"
+    assert escape_spreadsheet_text("\t-42") == "'\t-42"
+    assert escape_spreadsheet_text("\nplain") == "'\nplain"
+    assert escape_spreadsheet_text("\rplain") == "'\rplain"
+    assert escape_spreadsheet_text("\x00 =1+1") == "' =1+1"
+
+    # Plain real numbers (including negative ones) stay untouched.
+    assert escape_spreadsheet_text("-42") == "-42"
+    assert escape_spreadsheet_text("-3.14") == "-3.14"
+    assert escape_spreadsheet_text("-0.5") == "-0.5"
+    assert escape_spreadsheet_text("42") == "42"
+    assert escape_spreadsheet_text("hello") == "hello"
+    assert escape_spreadsheet_text("") == ""
+
+    # End-to-end workbook creation + CSV export preserves negative numbers while neutralizing leading-space formulas.
+    wb_bytes, _ = create_xlsx(
+        title="Formula Guard",
+        tables=[
+            {
+                "name": "Check",
+                "columns": ["Label", "Value", "Note"],
+                "rows": [["Loss", -42, " =1+1"], ["Delta", "-3.14", "\t=CMD()"]],
+            }
+        ],
+        provenance=_prov(),
+    )
+    csv_out = export_office_content(wb_bytes, filename="guard.xlsx", table_format="csv")["content"]
+    assert "'-42" not in csv_out and "-42" in csv_out
+    assert "'-3.14" not in csv_out and "-3.14" in csv_out
+    assert "' =1+1" in csv_out
+    assert "'\t=CMD()" in csv_out
+
