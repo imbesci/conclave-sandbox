@@ -81,6 +81,15 @@ async def test_load_compute_export_carries_labels(core, stack, world, task):
     assert world["credit"] in ledger, "core's read log knows the task saw credit data"
 
 
+async def test_python_can_import_files_saved_in_the_work_folder(core, stack, world, task):
+    t = task()
+    saved = await tool(core, stack, t, "write_file", {"path": "helpers.py", "content": "def double(x):\n    return 2 * x\n"})
+    assert not saved.is_error, text(saved)
+    ran = await tool(core, stack, t, "python", {"code": "from helpers import double\nprint(double(21))"})
+    assert payload(ran)["exit_code"] == 0, payload(ran)["stderr"]
+    assert payload(ran)["stdout"].strip() == "42"
+
+
 async def test_artifacts_must_belong_to_the_space_and_epoch_scope(core, stack, world, task):
     t = task()
     ep = epoch_of(core, stack, "room")

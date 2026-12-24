@@ -845,7 +845,8 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         cell_ref = f"cell-{cell_ts}"
         await backend.put_file(sb["handle"], cell, code.encode())
         t0 = time.monotonic()
-        r = await backend.run(sb["handle"], f"python3 {cell}", max(1, min(timeout, MAX_TIMEOUT)))
+        # Cells live in a subfolder, so put the work folder on the path: code can then import files saved there.
+        r = await backend.run(sb["handle"], f'PYTHONPATH="$PWD" python3 {cell}', max(1, min(timeout, MAX_TIMEOUT)))
         clipped = r.clipped()
         await store.event(
             sb["sandbox_id"],
