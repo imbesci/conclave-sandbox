@@ -13,7 +13,19 @@ executor:
   resources: { requests: { cpu: "1", memory: 2Gi }, limits: { cpu: "1", memory: 2Gi } }
   workSize: 10Gi
   maxHours: 8
-  idleMinutes: 60
+  idleMinutes: 15
+
+sessions:
+  backgroundIdleMinutes: 2
+  jobMinutes: 120
+  maxTotal: 20
+  maxPerPerson: 3
+  poolSize: 1
+  poolMinutes: 60
+  retentionDays: 7
+  snapshotMaxBytes: 50000000
+  upkeepSeconds: 20
+  pythonMemoryMb: 1500
 
 warmPools:
   - template: python
@@ -46,6 +58,9 @@ core:
 
 artifacts:
   base: s3://conclave-artifacts-000000000000/artifacts
+
+snapshots:
+  base: s3://conclave-artifacts-000000000000/sandbox-snapshots
 
 egress:
   # Hosts the executor may reach through the proxy, as host:port. Empty means no outbound traffic at all.
