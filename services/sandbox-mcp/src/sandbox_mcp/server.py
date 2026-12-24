@@ -840,7 +840,7 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         except PermissionError as exc:
             return refused(exc)
         labels = await taint(call, sb)
-        cell_ts = int(time.time() * 1000)
+        cell_ts = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
         cell = f".conclave/cells/{cell_ts}.py"
         cell_ref = f"cell-{cell_ts}"
         await backend.put_file(sb["handle"], cell, code.encode())
@@ -1088,11 +1088,14 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
                 pass
         return "2026-01-01T00:00:00Z"
 
+    _mem_source_snapshots: dict[tuple[str, str], list[str]] = {}
+
     async def _provenance_for(
         call: Call,
         *,
         created_iso: str,
         include_sources: bool = True,
+        snapshot_key: str | None = None,
     ) -> tuple[DeliverableProvenance, list[str]]:
         cited: list[str] = []
         if include_sources and hasattr(core, "task_sources"):
@@ -1110,6 +1113,15 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
                 )
             except Exception:  # noqa: BLE001
                 cited = []
+        if include_sources and snapshot_key:
+            call_digest = hashlib.sha256(snapshot_key.encode("utf-8")).hexdigest()
+            if hasattr(store, "snapshot_sources"):
+                try:
+                    cited = await store.snapshot_sources(call.claims.root_task, call_digest, cited)
+                except Exception:  # noqa: BLE001 - fallback for in-memory or pre-migration stores
+                    cited = _mem_source_snapshots.setdefault((call.claims.root_task, call_digest), cited)
+            else:
+                cited = _mem_source_snapshots.setdefault((call.claims.root_task, call_digest), cited)
         return (
             DeliverableProvenance(
                 space_id=call.claims.space,
@@ -1413,9 +1425,10 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             )
 
         created_iso = await _task_created_iso(call)
-        # M5 + N6: Keep volatile sibling sources out of document bytes so (1) retries after sibling reads
-        # stay byte-identical AND (2) the exported bytes are 100% cryptographically identical to the approved SHA-256!
-        prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=False)
+        # Snapshot cited sources deterministically per (root_task, call_key) so embedded document provenance
+        # carries real primary sources while remaining byte-identical to the approved SHA-256 across retries!
+        snap_key = f"office_create:{dest}:{hashlib.sha256(raw_blob).hexdigest()}:{fmt}:{theme}:{include_provenance_slide}"
+        prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
         labels = await taint(call, sb)
         try:
             worker_res = await run_office_in_executor(
@@ -1543,7 +1556,7 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             "- set_cell_style / set_range_style: {op, sheet?, cell|range, style: {font?, fill?, border?, alignment?, number_format?}} (fill: null or {fill_type:'none'} clears fill)\n"
             "- set_column_width / set_row_height / merge_cells / unmerge_cells / freeze_panes / add_sheet / remove_sheet / rename_sheet / define_name\n"
             "Word operations: replace_text, insert_paragraph, update_paragraph, delete_block, append_section, append_table, update_table_cell, add_tracked_insertion, add_tracked_deletion, add_comment.\n"
-            "PowerPoint operations: update_shape_text, update_table_cell, set_speaker_notes, add_slide, delete_slide, reorder_slides."
+            "PowerPoint operations: replace_text, update_shape_text, update_table_cell, set_speaker_notes, add_slide, delete_slide, reorder_slides."
         ),
     )
     async def office_mutate(
@@ -1557,8 +1570,9 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
     ) -> CallToolResult:
         try:
             call, sb = await start("office_mutate")
-            src_bytes, src_name, src_labels, _art = await _load_office_input(
-                call, sb, path, artifact_id, taint_now=True
+            # Do NOT permanently taint the sandbox before validation, DLP, and approval checks pass!
+            src_bytes, src_name, pre_labels, src_art = await _load_office_input(
+                call, sb, path, artifact_id, taint_now=False
             )
             dest = safe_path(output_path or (path if path else f"mutated/{posixpath.basename(src_name)}"))
         except (PermissionError, SandboxPathError) as exc:
@@ -1566,9 +1580,11 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         except (FileNotFoundError, ValueError) as exc:
             return text_result(str(exc), is_error=True)
 
-        labels = await taint(call, sb, src_labels)
+        ctx_labels = await core.label_set(call.claims.task_id)
+        src_art_labels = list(src_art["label_ids"]) if src_art else []
+        prospective_labels = sorted(set(pre_labels) | set(ctx_labels) | set(src_art_labels))
         if not operations:
-            return await labeled_error(call, labels, "operations list must not be empty")
+            return await labeled_error(call, prospective_labels, "operations list must not be empty")
 
         rt_cfg = await core.runtime_config(max_age=2.0)
         extra_rx = str(rt_cfg.get("export_deny_regex") or "")
@@ -1577,11 +1593,12 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         )
         raw_blocked = await asyncio.to_thread(_scan_export_normalized, raw_ops_blob, extra_regex=extra_rx)
         if raw_blocked:
-            return await labeled_error(call, labels, raw_blocked)
+            return await labeled_error(call, prospective_labels, raw_blocked)
 
         created_iso = await _task_created_iso(call)
-        # M5 + N6: Deterministic document bytes bound 1:1 to approved SHA-256; authoritative sources recorded in audit trail!
-        prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=False)
+        src_sha = hashlib.sha256(src_bytes).hexdigest()[:24]
+        snap_key = f"office_mutate:{src_name}:{src_sha}:{dest}:{hashlib.sha256(raw_ops_blob).hexdigest()}"
+        prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
         mutate_params: dict[str, Any] = {
             "filename": src_name,
             "operations": operations,
@@ -1610,11 +1627,11 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
                 expected_provenance=prov,
             )
         except (ValueError, OfficeWorkerError) as exc:
-            return await labeled_error(call, labels, f"office mutate failed: {exc}")
+            return await labeled_error(call, prospective_labels, f"office mutate failed: {exc}")
 
         blocked = await asyncio.to_thread(_scan_zip_xml, out_bytes, extra_regex=extra_rx)
         if blocked:
-            return await labeled_error(call, labels, blocked)
+            return await labeled_error(call, prospective_labels, blocked)
 
         if not dest.lower().endswith(f".{fmt}"):
             dest = f"{posixpath.splitext(dest)[0]}.{fmt}"
@@ -1638,13 +1655,16 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         gate = await core.check_tool_approval(call.claims.task_id, "sandbox.office_mutate", gate_args)
         gstatus = gate.get("status")
         if gstatus == "approval_required" and gate.get("approval_id"):
-            return _approval_required_result(call, labels, gate["approval_id"])
+            return _approval_required_result(call, prospective_labels, gate["approval_id"])
         if gstatus in ("declined", "blocked"):
             return await labeled_error(
-                call, labels, str(gate.get("reason") or "office mutation declined by approval policy")
+                call, prospective_labels, str(gate.get("reason") or "office mutation declined by approval policy")
             )
         if gstatus not in ("ok", "approved"):
-            return await labeled_error(call, labels, "office mutation refused: unexpected approval gate state")
+            return await labeled_error(call, prospective_labels, "office mutation refused: unexpected approval gate state")
+
+        # Approval passed: now permanently record sandbox taint before writing to /work or exporting!
+        labels = await taint(call, sb, src_art_labels or None)
 
         _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
         await backend.put_file(sb["handle"], dest, out_bytes)
@@ -1806,8 +1826,10 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             return out_b
 
         created_iso = await _task_created_iso(call)
-        # M5 + N6: Exact byte-level binding between approved SHA-256 and exported artifact!
-        prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=False)
+        # Deterministically snapshot real cited sources so embedded document provenance carries primary sources
+        # AND remains byte-identical to the approved SHA-256 across retries/wakes!
+        snap_key = f"render_deliverable:{fname}:{fmt}:{template}:{theme}:{include_provenance_slide}:{hashlib.sha256(raw_input_blob).hexdigest()}"
+        prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
         labels = await taint(call, sb)
         try:
             data = await _build_bytes(prov)

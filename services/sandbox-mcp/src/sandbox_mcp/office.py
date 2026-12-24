@@ -4909,7 +4909,7 @@ def mutate_pptx(
         else:
             raise ValueError(
                 f"unsupported PowerPoint mutation op: {op}. Supported ops: "
-                "update_shape_text, update_table_cell, set_speaker_notes, "
+                "replace_text, update_shape_text, update_table_cell, set_speaker_notes, "
                 "add_slide, delete_slide, reorder_slides"
             )
 

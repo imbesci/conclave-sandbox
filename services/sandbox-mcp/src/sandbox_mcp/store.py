@@ -88,3 +88,23 @@ class SandboxStore:
     async def all_active(self) -> list[dict]:
         async with await connect(self.url) as conn:
             return await (await conn.execute("select * from sandbox where status = 'active'")).fetchall()
+
+    async def snapshot_sources(self, root_task_id: str, call_digest: str, sources: list[str]) -> list[str]:
+        """Atomically freeze cited sources on first call so retries produce identical bytes & SHA-256."""
+        async with await connect(self.url) as conn:
+            await conn.execute(
+                """
+                insert into sandbox_source_snapshot (root_task_id, call_digest, sources)
+                values (%s, %s, %s)
+                on conflict (root_task_id, call_digest) do nothing
+                """,
+                (root_task_id, call_digest, list(sources)),
+            )
+            row = await (
+                await conn.execute(
+                    "select sources from sandbox_source_snapshot where root_task_id = %s and call_digest = %s",
+                    (root_task_id, call_digest),
+                )
+            ).fetchone()
+            await conn.commit()
+            return list(row["sources"]) if row else list(sources)

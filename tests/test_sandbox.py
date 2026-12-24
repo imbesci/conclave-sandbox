@@ -1325,3 +1325,170 @@ def test_modern_16x9_pptx_kpis_charts_tables_determinism_and_schema_validation()
     # Empty section raises a clear, actionable ValueError instead of generating blank "Analysis / No items." slides!
     with pytest.raises(ValueError, match="slide section 1.*has no content"):
         create_pptx(title="Broken", sections=[{"unknown_field": 123}], provenance=prov)
+
+
+async def test_deliverables_embed_real_cited_sources_deterministically_and_no_preapproval_taint(
+    core, stack, world, task
+):
+    """Quick wins verification:
+    1. office_create & render_deliverable embed real cited primary sources (NOT 'workspace-derived') while
+       preserving exact byte-determinism across sibling reads & approval retries via sandbox_source_snapshot.
+    2. office_mutate does NOT taint sandbox_workspace in Postgres before approval passes!
+    """
+    import io
+    import os
+    import zipfile
+
+    import psycopg
+    from conclave_mcp_kit import ArtifactStore
+
+    s = stack["session"].url
+    t = task(space="personal_ana", who="ana")
+    # Record a real primary source read on the task tree before generating deliverables.
+    core.post(
+        f"{s}/v1/tasks/{t}/reads",
+        json={
+            "server": "store1",
+            "items": [
+                {
+                    "label_id": world["credit"],
+                    "object_ref": "exp-northwind-q4",
+                    "evidence": {"kind": "record", "title": "Northwind Q4 Exposure"},
+                }
+            ],
+        },
+    ).raise_for_status()
+
+    # 1. Create an Excel deliverable and verify real primary source is embedded (NOT "workspace-derived").
+    xl = await tool(
+        core,
+        stack,
+        t,
+        "office_create",
+        {
+            "format": "xlsx",
+            "path": "out/cited_model.xlsx",
+            "title": "Northwind Cited Model",
+            "sheets": [{"name": "Summary", "columns": ["Metric", "Value"], "rows": [["Exposure", 15]]}],
+        },
+    )
+    assert not xl.is_error, text(xl)
+    xl_out = payload(xl)
+    assert any("exp-northwind-q4" in str(src) for src in xl_out["sources"])
+    xl_art = core.get(f"{s}/v1/artifacts/{xl_out['artifact_id']}").json()
+    xl_bytes = await ArtifactStore().get(xl_art["uri"])
+    with zipfile.ZipFile(io.BytesIO(xl_bytes)) as zf:
+        custom_xml = zf.read("docProps/custom.xml").decode("utf-8")
+        assert "exp-northwind-q4" in custom_xml
+        assert "workspace-derived" not in custom_xml
+
+    # 2. Verify render_deliverable (PDF) also embeds real cited sources instead of "workspace-derived".
+    pdf = await tool(
+        core,
+        stack,
+        t,
+        "render_deliverable",
+        {
+            "format": "pdf",
+            "filename": "cited_brief.pdf",
+            "title": "Northwind Cited Brief",
+            "sections": [{"heading": "Summary", "bullets": ["Net exposure stands at $15.0M."]}],
+        },
+    )
+    assert not pdf.is_error, text(pdf)
+    pdf_out = payload(pdf)
+    assert any("exp-northwind-q4" in str(src) for src in pdf_out["sources"])
+
+    # 3. Verify office_mutate does NOT taint sandbox_workspace before an approval passes!
+    ep = epoch_of(core, stack, "personal_ana")
+    falcon_xl = await artifact(
+        core, stack, "personal_ana", ep, [world["falcon"]], "falcon_base.xlsx", xl_bytes
+    )
+    # Add a compliance approval policy on sandbox.export for personal_ana.
+    core.post(
+        f"{s}/v1/principals",
+        json={
+            "principal_id": "sbx_comp",
+            "display_name": "SBX Compliance",
+            "barrier": "public",
+            "is_compliance": True,
+            "groups": ["credit"],
+        },
+    ).raise_for_status()
+    core.post(
+        f"{s}/v1/roles", json={"principal_id": "sbx_comp", "role": "compliance_admin", "scope_id": "*"}
+    ).raise_for_status()
+    pol = core.post(
+        f"{s}/v1/approval-policies",
+        json={
+            "actor": "sbx_comp",
+            "name": "SBX Mutate Gate",
+            "owner_tier": "compliance",
+            "space_id": "personal_ana",
+            "tool_pattern": "sandbox.export",
+            "stages": [{"role": "compliance"}],
+            "enabled": True,
+        },
+    ).json()
+    try:
+        t_mut = task(space="personal_ana", who="ana")
+        # Initialize sandbox with clean file only.
+        await tool(core, stack, t_mut, "write_file", {"path": "notes.txt", "content": "clean"})
+        pending = await tool(
+            core,
+            stack,
+            t_mut,
+            "office_mutate",
+            {
+                "artifact_id": falcon_xl,
+                "output_path": "out/falcon_v2.xlsx",
+                "operations": [{"op": "set_cell", "sheet": "Summary", "cell": "B2", "value": 20}],
+            },
+        )
+        assert not pending.is_error, text(pending)
+        p_out = json.loads(pending.content[0].text)
+        assert p_out["status"] == "approval_required"
+        aid = p_out["approval_id"]
+        apr_row = core.get(f"{s}/v1/approvals/{aid}", params={"viewer": "sbx_comp"}).json()
+        approved_sha = apr_row["summary"]["args"]["content_sha256"]
+
+        # Critical invariant: sandbox MUST NOT be tainted with world["falcon"] before approval!
+        with psycopg.connect(os.environ["SANDBOX_DB_URL"]) as conn:
+            row = conn.execute(
+                "select label_ids from sandbox where root_task_id = %s", (t_mut,)
+            ).fetchone()
+            assert row is not None
+            assert world["falcon"] not in (row[0] or []), "pre-approval office_mutate must not taint sandbox!"
+
+        # Now add a sibling read BEFORE approving and retrying -> approved SHA still matches deterministically!
+        core.post(
+            f"{s}/v1/tasks/{t_mut}/reads",
+            json={"server": "store1", "items": [{"label_id": world["credit"], "object_ref": "late-sibling-ref"}]},
+        ).raise_for_status()
+        core.post(
+            f"{s}/v1/approvals/{aid}/decide", json={"principal_id": "sbx_comp", "allow": True}
+        ).raise_for_status()
+        done = await tool(
+            core,
+            stack,
+            t_mut,
+            "office_mutate",
+            {
+                "artifact_id": falcon_xl,
+                "output_path": "out/falcon_v2.xlsx",
+                "operations": [{"op": "set_cell", "sheet": "Summary", "cell": "B2", "value": 20}],
+            },
+        )
+        assert not done.is_error, text(done)
+        d_out = payload(done)
+        assert d_out["content_sha256"] == approved_sha
+        assert d_out.get("artifact_id")
+        # After approval passes, sandbox IS tainted with falcon_xl's label!
+        with psycopg.connect(os.environ["SANDBOX_DB_URL"]) as conn:
+            row2 = conn.execute(
+                "select label_ids from sandbox where root_task_id = %s", (t_mut,)
+            ).fetchone()
+            assert world["falcon"] in (row2[0] or [])
+    finally:
+        core.delete(f"{s}/v1/approval-policies/{pol['policy_id']}", params={"actor": "sbx_comp"})
+

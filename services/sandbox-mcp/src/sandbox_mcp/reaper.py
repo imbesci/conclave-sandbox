@@ -24,17 +24,21 @@ async def reap(idle_minutes: int) -> dict:
     store, backend, core = SandboxStore(), backend_from_env(), CoreClient("sandbox-reaper")
     idle = {r["sandbox_id"]: r for r in await store.idle(idle_minutes)}
     revoked = {}
+    ended = {}
     errors: list[str] = []
     for r in await store.all_active():
         try:
             epoch = await core.epoch(r["space_id"], r["epoch"], max_age=0)
-            if epoch.ended and epoch.end_reason == "revocation":
-                revoked[r["sandbox_id"]] = r
+            if epoch.ended:
+                if epoch.end_reason == "revocation":
+                    revoked[r["sandbox_id"]] = r
+                else:
+                    ended[r["sandbox_id"]] = r
         except Exception as exc:  # noqa: BLE001 - continue checking remaining sandboxes
             log.warning("reaper epoch check failed for %s: %s", r["sandbox_id"], exc)
             errors.append(f"epoch:{r['sandbox_id']}:{exc}")
     reaped: list[str] = []
-    for sid, r in {**idle, **revoked}.items():
+    for sid, r in {**idle, **revoked, **ended}.items():
         try:
             if r["handle"]:
                 await backend.destroy(r["handle"])
@@ -43,7 +47,13 @@ async def reap(idle_minutes: int) -> dict:
         except Exception as exc:  # noqa: BLE001 - continue reaping remaining sandboxes
             log.warning("reaper destroy/release failed for %s: %s", sid, exc)
             errors.append(f"release:{sid}:{exc}")
-    return {"idle": sorted(idle), "revoked": sorted(revoked), "reaped": sorted(reaped), "errors": errors}
+    return {
+        "idle": sorted(idle),
+        "revoked": sorted(revoked),
+        "ended": sorted(ended),
+        "reaped": sorted(reaped),
+        "errors": errors,
+    }
 
 
 def main() -> None:
