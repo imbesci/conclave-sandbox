@@ -885,8 +885,11 @@ class Supervisor:
                     for name in (SOCKET, "pid"):
                         with contextlib.suppress(OSError):
                             os.unlink(os.path.join(control, name))
+                # Ending every process in sight is only right where the backend says all of them are the sandbox's.
+                # Anywhere else on Linux it would end everything this user runs.
+                alone = bool(self.cfg.get("own_pids")) and sys.platform.startswith("linux")
                 for _ in range(3):
-                    strays = _container_other_pids() if sys.platform.startswith("linux") else _sandbox_pids(work, root)
+                    strays = _container_other_pids() if alone else _sandbox_pids(work, root)
                     if not strays:
                         break
                     for pid in strays:

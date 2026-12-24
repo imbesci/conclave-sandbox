@@ -58,7 +58,7 @@ class DockerBackend(Backend):
         return {"container": f"conclave-sbx-{sandbox_id}"}
 
     def runner_config(self, handle: dict) -> dict:
-        return {**super().runner_config(handle), "cleanup_work": True}
+        return {**super().runner_config(handle), "cleanup_work": True, "own_pids": True}
 
     async def list_sandboxes(self) -> list[tuple[str, dict]]:
         r = await self._docker(

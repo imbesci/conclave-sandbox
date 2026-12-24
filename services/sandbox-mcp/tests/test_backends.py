@@ -271,13 +271,16 @@ async def test_kubernetes_eviction_detection_and_incremental_save_restore(tmp_pa
         await kb.destroy(h)
 
 
-async def test_docker_and_kubernetes_list_sandboxes_and_cleanup_work_config():
+async def test_docker_and_kubernetes_list_sandboxes_and_cleanup_work_config(tmp_path):
     from sandbox_mcp.backends.base import ExecResult
     from sandbox_mcp.backends.docker import DockerBackend
 
     # Docker lists labeled containers and configures cleanup_work=True on supervisor quiet expiry.
     db = DockerBackend()
     assert db.runner_config({"container": "conclave-sbx-sbx_1"}).get("cleanup_work") is True
+    # Only a real container may end every process it can see; on a shared machine that would be the user's own.
+    assert db.runner_config({"container": "conclave-sbx-sbx_1"}).get("own_pids") is True
+    assert "own_pids" not in LocalBackend(str(tmp_path)).runner_config({"work": str(tmp_path / "sbx_1" / "work")})
 
     async def fake_docker(*args, **kw):
         return ExecResult(0, "sbx_a\tconclave-sbx-sbx_a\nsbx_b\tconclave-sbx-sbx_b\n", "")
@@ -300,6 +303,7 @@ async def test_docker_and_kubernetes_list_sandboxes_and_cleanup_work_config():
 
     kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(ListCustom(), FakeCore()))
     assert kb.runner_config({"claim": "sbx-sbx_k9", "namespace": "sandboxes"}).get("cleanup_work") is True
+    assert kb.runner_config({"claim": "sbx-sbx_k9", "namespace": "sandboxes"}).get("own_pids") is True
     assert await kb.list_sandboxes() == [("sbx_k9", {"claim": "sbx-sbx_k9", "namespace": "sandboxes"})]
 
 
