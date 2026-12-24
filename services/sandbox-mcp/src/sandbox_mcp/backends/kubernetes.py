@@ -119,7 +119,7 @@ class KubernetesBackend(Backend):
         return {"claim": f"sbx-{sandbox_id}", "namespace": self.namespace}
 
     def runner_config(self, handle: dict) -> dict:
-        return {**super().runner_config(handle), "cleanup_work": True}
+        return {**super().runner_config(handle), "cleanup_work": True, "own_pids": True}
 
     async def list_sandboxes(self) -> list[tuple[str, dict]]:
         return await asyncio.to_thread(self._list_sandboxes_sync)
