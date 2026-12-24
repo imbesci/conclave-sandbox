@@ -31,10 +31,11 @@ from conclave_mcp_kit import CoreClient
 from conclave_mcp_kit.guard import Call
 
 from .backends import Backend
+from .backends.base import SMALL_FILE_BYTES
 from .config import Limits
 from .snapshots import SnapshotMissing, SnapshotStore, digest, new_blob_nonce
 from .store import HOLDS_SANDBOX, LiveWorker, SandboxStore
-from .worker import Worker, WorkerBusy, WorkerEnded, WorkerGone
+from .worker import Worker, WorkerBusy, WorkerEnded, WorkerGone, WorkerUnreachable
 
 log = logging.getLogger("conclave.sandbox.sessions")
 SERVER = "sandbox"
@@ -114,6 +115,7 @@ class SessionManager:
         self.holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         # Optional test hook invoked right after blob/manifest upload and right before Postgres commit_save.
         self._before_commit_hook: Callable[[str, int, str], Awaitable[None]] | None = None
+        self._health_retry_delay: float = 0.2
 
     # Scope & session resolution
 
@@ -214,42 +216,97 @@ class SessionManager:
             except Exception as exc:  # noqa: BLE001
                 log.debug("lease heartbeat ping for %s failed transiently: %s", sandbox_id, exc)
 
-    async def _sandbox_healthy(self, sb: dict) -> tuple[bool, str]:
-        """Verify the sandbox is alive, its supervisor has not self-ended, and its workspace marker is intact."""
+    async def _probe_bool(self, fn: Callable[[], Awaitable[bool]], *, retries: int = 2) -> bool | None:
+        """Ask a yes/no backend health question, retrying transient errors; return None when still unknown."""
+        attempts = max(1, retries + 1)
+        for attempt in range(attempts):
+            try:
+                return bool(await fn())
+            except Exception as exc:  # noqa: BLE001
+                log.debug("sandbox health probe attempt %d/%d failed: %s", attempt + 1, attempts, exc)
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(self._health_retry_delay * (2**attempt))
+        return None
+
+    async def _probe_alive_and_mark(self, handle: dict, expected_mark: str, *, retries: int = 2) -> tuple[str, str]:
+        """Tri-state liveness + workspace mark probe: ('healthy' | 'dead' | 'unknown', reason)."""
+        alive = await self._probe_bool(lambda: self.backend.alive(handle), retries=retries)
+        if alive is False:
+            return "dead", "dead"
+        if alive is None:
+            return "unknown", "alive_err"
+        mark_ok = await self._probe_bool(lambda: self.backend.check_workspace_mark(handle, expected_mark), retries=retries)
+        if mark_ok is False:
+            return "dead", "lost"
+        if mark_ok is None:
+            return "unknown", "mark_err"
+        return "healthy", "ok"
+
+    async def _handle_unknown_health(self, sandbox_id: str | None) -> bool:
+        """Record indeterminate health; return True only once the sandbox stayed unreachable past grace."""
+        if not sandbox_id:
+            return True
+        return await self.store.mark_unreachable(sandbox_id, self.limits.health_unknown_seconds)
+
+    async def _sandbox_healthy(self, sb: dict) -> tuple[str, str]:
+        """Tri-state sandbox health check: ``('healthy' | 'dead' | 'unknown', reason)``.
+
+        Only a definite negative answer (missing/exited pod or container, supervisor ``ended``, or wrong
+        workspace marker) returns ``'dead'``. Transient API/network errors and timeouts return ``'unknown'``
+        so callers keep the session alive and retry rather than destroying live Python variables.
+        """
         handle = sb.get("handle") or {}
         if not handle:
-            return False, "no_handle"
-        is_alive = False
-        with contextlib.suppress(Exception):
-            is_alive = await self.backend.alive(handle)
-        if not is_alive:
-            return False, "dead"
-        w = await self.store.worker(sb["sandbox_id"])
+            return "dead", "no_handle"
+        sbid = sb.get("sandbox_id")
+        is_alive = await self._probe_bool(lambda: self.backend.alive(handle))
+        if is_alive is False:
+            return "dead", "dead"
+        if is_alive is None:
+            return "unknown", "alive_err"
+        w = await self.store.worker(sbid) if sbid else None
         expected_mark = str((w or {}).get("workspace_mark") or sb.get("workspace_mark") or "")
         if w:
-            try:
-                pong = await self.worker.ping(handle, str(w["control_key"]), int(w["generation"]), wait=5)
-            except WorkerEnded:
-                return False, "ended"
-            except WorkerGone:
-                # External kill of supervisor (not self-ended): keep sandbox ONLY if ended tombstone is absent
-                # and the workspace marker is intact, so run_python can restart the worker in place.
-                ok = False
-                with contextlib.suppress(Exception):
-                    ok = await self.backend.check_workspace_mark(handle, expected_mark)
-                return (True, "worker_gone") if ok else (False, "lost")
-            except Exception:  # noqa: BLE001
-                ok = False
-                with contextlib.suppress(Exception):
-                    ok = await self.backend.check_workspace_mark(handle, expected_mark)
-                return (True, "ping_err") if ok else (False, "lost")
-            if expected_mark and not pong.get("mark_ok", True):
-                return False, "workspace_lost"
-            return True, "ok"
-        ok = False
-        with contextlib.suppress(Exception):
-            ok = await self.backend.check_workspace_mark(handle, expected_mark)
-        return (True, "ok") if ok else (False, "lost")
+            pong: dict | None = None
+            ping_state = "ok"
+            for attempt in range(2):
+                try:
+                    pong = await self.worker.ping(handle, str(w["control_key"]), int(w["generation"]), wait=5)
+                    ping_state = "ok"
+                    break
+                except WorkerEnded:
+                    return "dead", "ended"
+                except WorkerGone:
+                    ping_state = "worker_gone"
+                    break
+                except (WorkerUnreachable, Exception) as exc:  # noqa: BLE001
+                    log.debug("sandbox ping attempt %d/2 failed transiently for %s: %s", attempt + 1, sbid, exc)
+                    ping_state = "ping_err"
+                    if attempt == 0:
+                        await asyncio.sleep(self._health_retry_delay)
+            if ping_state == "ok" and pong is not None:
+                if expected_mark and not pong.get("mark_ok", True):
+                    return "dead", "workspace_lost"
+                if sbid:
+                    await self.store.clear_unreachable(sbid)
+                return "healthy", "ok"
+            # Supervisor died externally or ping timed out: verify workspace mark before deciding.
+            mark_ok = await self._probe_bool(lambda: self.backend.check_workspace_mark(handle, expected_mark))
+            if mark_ok is True:
+                if sbid:
+                    await self.store.clear_unreachable(sbid)
+                return "healthy", ping_state
+            if mark_ok is False:
+                return "dead", "lost"
+            return "unknown", f"{ping_state}_and_mark_err"
+        mark_ok = await self._probe_bool(lambda: self.backend.check_workspace_mark(handle, expected_mark))
+        if mark_ok is True:
+            if sbid:
+                await self.store.clear_unreachable(sbid)
+            return "healthy", "ok"
+        if mark_ok is False:
+            return "dead", "lost"
+        return "unknown", "mark_err"
 
     @staticmethod
     def _lost_sandbox_notice(sess: dict) -> str:
@@ -277,11 +334,21 @@ class SessionManager:
             if status == "ok" and lease is not None:
                 fresh = await self.store.session(sess["session_id"])
                 sb = await self.store.sandbox(fresh["sandbox_id"]) if fresh else None
+                health = "dead"
                 if fresh and sb and sb.get("handle"):
-                    healthy, _ = await self._sandbox_healthy(sb)
-                    if healthy:
+                    health, _ = await self._sandbox_healthy(sb)
+                    if health == "healthy":
                         return fresh, sb, lease
                 await self.store.give_back(lease)
+                if (
+                    health == "unknown"
+                    and sb
+                    and sb.get("sandbox_id")
+                    and not await self._handle_unknown_health(sb["sandbox_id"])
+                ):
+                    raise SessionBusy(
+                        "This Python session is temporarily unreachable; please try again in a moment."
+                    )
                 if fresh:
                     await self.store.lose_sandbox(
                         fresh["session_id"],
@@ -385,8 +452,8 @@ class SessionManager:
                 w = await self._start_worker(sandbox_id, handle, gen=1, ws_mark=ws_mark)
             else:
                 # Claimed from warm pool: verify sandbox and supervisor are healthy (not self-ended or wiped).
-                healthy, why = await self._sandbox_healthy(box)
-                if not healthy:
+                health, why = await self._sandbox_healthy(box)
+                if health != "healthy":
                     raise _WarmSandboxDead(f"warm sandbox unavailable ({why})")
                 assert handle is not None
                 w = await self.store.worker(sandbox_id)
@@ -400,6 +467,8 @@ class SessionManager:
                     w = await self._start_worker(sandbox_id, handle, gen=1, ws_mark=ws_mark)
 
             if sess.get("snapshot_uri") and sess.get("snapshot_sha"):
+                on_progress = self._make_switch_progress(session_id)
+
                 # Keep the supervisor heartbeated during large/slow restores, independent of upkeep_loop.
                 async def _ping_restore() -> None:
                     tick = min(20.0, max(0.2, float(self.limits.supervisor_quiet_seconds) / 4.0))
@@ -412,7 +481,7 @@ class SessionManager:
                 pinger = asyncio.create_task(_ping_restore())
                 try:
                     if str(sess["snapshot_uri"]).endswith(".json"):
-                        restored, missing = await self._restore_manifest(sess, handle)
+                        restored, missing = await self._restore_manifest(sess, handle, on_progress=on_progress)
                         if missing:
                             if not restored:
                                 await self.store.clear_broken_snapshot(session_id)
@@ -429,7 +498,7 @@ class SessionManager:
                                 )
                     else:
                         archive = await self.snapshots.load(sess["snapshot_uri"], sess["snapshot_sha"])
-                        await self.backend.unpack(handle, archive)
+                        await self.backend.unpack(handle, archive, on_progress=on_progress)
                 except SnapshotMissing:
                     await self.store.clear_broken_snapshot(session_id)
                     await self.store.set_notice(
@@ -449,11 +518,34 @@ class SessionManager:
                 await self._destroy_box(sandbox_id, handle or self.backend.handle_for(sandbox_id))
             raise
 
-    async def _restore_manifest(self, sess: dict, handle: dict) -> tuple[list[str], list[str]]:
+    def _make_switch_progress(self, session_id: str) -> Callable[[], Awaitable[None]]:
+        """Return a throttled callback that extends ``switch_until`` while transfer bytes keep moving."""
+        min_gap = min(5.0, max(0.1, float(self.limits.switch_seconds) / 4.0))
+        last_extended = 0.0
+
+        async def _bump() -> None:
+            nonlocal last_extended
+            now = time.monotonic()
+            if now - last_extended < min_gap:
+                return
+            last_extended = now
+            with contextlib.suppress(Exception):
+                await self.store.extend_switch(session_id, self.holder, self.limits.switch_seconds)
+
+        return _bump
+
+    async def _restore_manifest(
+        self,
+        sess: dict,
+        handle: dict,
+        *,
+        on_progress: Callable[[], Awaitable[None]] | None = None,
+    ) -> tuple[list[str], list[str]]:
         """Load and verify the committed manifest JSON and restore every verified blob into ``/work``.
 
-        Returns ``(restored_paths, missing_paths)``. Raises ``SnapshotMissing`` if the manifest itself is missing,
-        corrupted, or fails scope verification.
+        Small files (``<= SMALL_FILE_BYTES``) are restored in size-limited tar batches; large files stream
+        individually. Returns ``(restored_paths, missing_paths)``. Raises ``SnapshotMissing`` if the manifest
+        itself is missing, corrupted, or fails scope verification.
         """
         raw = await self.snapshots.load(sess["snapshot_uri"], sess["snapshot_sha"])
         try:
@@ -474,7 +566,8 @@ class SessionManager:
         space_id = sess["space_id"]
         epoch = int(sess["epoch"])
         session_id = sess["session_id"]
-        restored: list[str] = []
+        small_items: list[dict] = []
+        large_items: list[dict] = []
         missing: list[str] = []
         for rel_path, meta in sorted(files.items()):
             if not isinstance(meta, dict) or not meta.get("sha256"):
@@ -483,19 +576,43 @@ class SessionManager:
             sha = str(meta["sha256"])
             nonce = str(meta.get("nonce") or "") or None
             blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha, nonce=nonce)
+            size = int(meta["bytes"]) if "bytes" in meta and meta["bytes"] is not None else -1
+            spec = {
+                "path": str(rel_path),
+                "uri": blob_uri,
+                "sha256": sha,
+                "bytes": size,
+                "mtime_ns": int(meta.get("mtime_ns") or 0),
+                "mode": int(meta.get("mode") or 0o644),
+            }
+            if 0 <= size <= SMALL_FILE_BYTES:
+                small_items.append(spec)
+            else:
+                large_items.append(spec)
+
+        restored: list[str] = []
+        if small_items:
+            batch_ok, batch_missing = await self.backend.restore_work_files_batch(
+                handle, small_items, snapshots=self.snapshots, on_progress=on_progress
+            )
+            restored.extend(batch_ok)
+            missing.extend(batch_missing)
+
+        for spec in large_items:
             try:
                 await self.backend.restore_work_file(
                     handle,
-                    rel_path,
-                    uri=blob_uri,
-                    sha256=sha,
-                    mtime_ns=int(meta.get("mtime_ns") or 0),
-                    mode=int(meta.get("mode") or 0o644),
+                    spec["path"],
+                    uri=spec["uri"],
+                    sha256=spec["sha256"],
+                    mtime_ns=spec["mtime_ns"],
+                    mode=spec["mode"],
                     snapshots=self.snapshots,
+                    on_progress=on_progress,
                 )
-                restored.append(str(rel_path))
+                restored.append(spec["path"])
             except SnapshotMissing:
-                missing.append(str(rel_path))
+                missing.append(spec["path"])
         return restored, missing
 
     async def _start_worker(self, sandbox_id: str, handle: dict, gen: int, *, ws_mark: str = "") -> dict:
@@ -569,6 +686,7 @@ class SessionManager:
         handle: dict | None = None,
         interim: bool = False,
         own_paths: set[str] | None = None,
+        on_progress: Callable[[], Awaitable[None]] | None = None,
     ) -> SaveReport:
         """Incrementally save changed files in ``/work`` under the session's prefix and switch the manifest atomically.
 
@@ -628,11 +746,8 @@ class SessionManager:
                 )
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)[:300]
-                if await self.backend.alive(box_handle) and await self.backend.check_workspace_mark(
-                    box_handle, info.workspace_mark
-                ):
-                    await self.store.record_save_failure(session_id, sandbox_id, err, list(info.unsaved_files))
-                else:
+                probe_state, _ = await self._probe_alive_and_mark(box_handle, info.workspace_mark)
+                if probe_state == "dead":
                     notice = self._lost_sandbox_notice(
                         {
                             "snapshot_uri": info.snapshot_uri,
@@ -643,6 +758,10 @@ class SessionManager:
                     await self.store.lose_sandbox(session_id, notice, sandbox_id=sandbox_id)
                     with contextlib.suppress(Exception):
                         await self._destroy_box(sandbox_id, box_handle)
+                else:
+                    if probe_state == "unknown":
+                        await self._handle_unknown_health(sandbox_id)
+                    await self.store.record_save_failure(session_id, sandbox_id, err, list(info.unsaved_files))
                 return SaveReport(
                     state="failed",
                     error=err,
@@ -799,11 +918,50 @@ class SessionManager:
 
             uploaded_blobs = 0
             storage_errors: dict[str, str] = {}
+            small_specs: list[dict] = []
+            large_specs: list[tuple[str, list[dict], dict, str]] = []
+            sha_uris: dict[str, str] = {}
             for sha, entries in by_sha.items():
                 rep = entries[0]
                 nonce = new_blob_nonce()
                 blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha, nonce=nonce)
                 await self.store.register_blob(session_id, sha, blob_uri, int(rep["bytes"]))
+                sha_uris[sha] = blob_uri
+                if int(rep["bytes"]) <= SMALL_FILE_BYTES:
+                    small_specs.append({**rep, "sha256": sha, "uri": blob_uri})
+                else:
+                    large_specs.append((sha, entries, rep, blob_uri))
+
+            if small_specs:
+                batch_outcomes = await self.backend.upload_work_files_batch(
+                    box_handle,
+                    small_specs,
+                    max_bytes=self.limits.snapshot_max_file_bytes,
+                    snapshots=self.snapshots,
+                    space=space_id,
+                    on_progress=on_progress,
+                    retry=self._retry,
+                )
+                for spec in small_specs:
+                    sha = spec["sha256"]
+                    entries = by_sha[sha]
+                    blob_uri = sha_uris[sha]
+                    outcome, detail = batch_outcomes.get(sha, ("unstable", "missing from batch"))
+                    if outcome == "ok":
+                        await self.store.mark_blob_uploaded(session_id, blob_uri)
+                        already[sha] = blob_uri
+                        uploaded_blobs += 1
+                    elif outcome == "unstable":
+                        for e in entries:
+                            unstable_set.add(e["path"])
+                            if e["path"] in known:
+                                new_files[e["path"]] = known[e["path"]]
+                    else:
+                        err_s = detail or "storage error"
+                        for e in entries:
+                            storage_errors[e["path"]] = err_s
+
+            for sha, entries, rep, blob_uri in large_specs:
                 try:
                     ok = await self._retry(
                         lambda r=rep, u=blob_uri, s=sha, sp=space_id: self.backend.upload_work_file(
@@ -816,6 +974,7 @@ class SessionManager:
                             snapshots=self.snapshots,
                             uri=u,
                             space=sp,
+                            on_progress=on_progress,
                         )
                     )
                 except Exception as exc:  # noqa: BLE001
@@ -1162,12 +1321,14 @@ class SessionManager:
                 "Sandbox was lost during execution; retry to restore saved files in a clean sandbox"
             ) from None
         except WorkerGone:
-            still_valid = False
-            with contextlib.suppress(Exception):
-                still_valid = await self.backend.alive(held.handle) and await self.backend.check_workspace_mark(
-                    held.handle, expected_mark
-                )
-            if not still_valid:
+            probe_state, _ = await self._probe_alive_and_mark(held.handle, expected_mark)
+            if probe_state == "unknown":
+                if not await self._handle_unknown_health(held.sandbox_id):
+                    raise SessionBusy(
+                        "This Python session is temporarily unreachable; please try again in a moment."
+                    ) from None
+                probe_state = "dead"
+            if probe_state != "healthy":
                 fresh = await self.store.session(held.session_id) or held.session
                 await self.store.lose_sandbox(
                     held.session_id,
@@ -1282,9 +1443,27 @@ class SessionManager:
         handle = sb["handle"] if sb and sb.get("handle") else None
         try:
             if handle and sb:
-                healthy, _ = await self._sandbox_healthy(sb)
-                if healthy:
-                    report = await self.save_workspace(sess, handle=handle, interim=False)
+                health, _ = await self._sandbox_healthy(sb)
+                if health == "unknown":
+                    gave_up = await self._handle_unknown_health(sandbox_id)
+                    if not gave_up and not force_age:
+                        cur = await self.store.session(session_id)
+                        if cur and cur["state"] == "saving":
+                            await self.store.save_failed(
+                                session_id,
+                                self.holder,
+                                error="sandbox temporarily unreachable",
+                                state=str(cur.get("save_state") or "failed"),
+                            )
+                        return False
+                    health = "dead"
+                if health == "healthy":
+                    report = await self.save_workspace(
+                        sess,
+                        handle=handle,
+                        interim=False,
+                        on_progress=self._make_switch_progress(session_id),
+                    )
                     if report.state in ("failed", "partial") and not force_age:
                         cur = await self.store.session(session_id)
                         if cur and cur["state"] == "saving":
@@ -1408,17 +1587,32 @@ class SessionManager:
             return summary
         sem = asyncio.Semaphore(16)
 
+        async def _retire_unknown(lw: LiveWorker, reason: str) -> None:
+            gave_up = await self._handle_unknown_health(lw.sandbox_id)
+            if gave_up:
+                await self._retire_dead_worker(lw)
+                if lw.session_id:
+                    summary["lost"].append(lw.session_id)
+                else:
+                    summary["destroyed"].append(lw.sandbox_id)
+            else:
+                summary["errors"].append(f"hb:{lw.sandbox_id}:{reason}")
+
         async def _one(lw: LiveWorker) -> None:
             if not self.backend.owns(lw.handle):
                 return
             async with sem:
                 try:
-                    if not await self.backend.alive(lw.handle):
+                    alive = await self._probe_bool(lambda: self.backend.alive(lw.handle))
+                    if alive is False:
                         await self._retire_dead_worker(lw)
                         if lw.session_id:
                             summary["lost"].append(lw.session_id)
                         else:
                             summary["destroyed"].append(lw.sandbox_id)
+                        return
+                    if alive is None:
+                        await _retire_unknown(lw, "alive_unknown")
                         return
                     pong = await self.worker.ping(lw.handle, lw.control_key, lw.generation, wait=5)
                     if lw.workspace_mark and not pong.get("mark_ok", True):
@@ -1428,6 +1622,7 @@ class SessionManager:
                         else:
                             summary["destroyed"].append(lw.sandbox_id)
                         return
+                    await self.store.clear_unreachable(lw.sandbox_id)
                     summary["pinged"] += 1
                 except WorkerEnded:
                     await self._retire_dead_worker(lw)
@@ -1440,14 +1635,18 @@ class SessionManager:
                         await self._retire_dead_worker(lw)
                         summary["destroyed"].append(lw.sandbox_id)
                     else:
-                        mark_ok = False
-                        with contextlib.suppress(Exception):
-                            mark_ok = await self.backend.check_workspace_mark(lw.handle, lw.workspace_mark)
-                        if not mark_ok:
+                        mark_ok = await self._probe_bool(
+                            lambda: self.backend.check_workspace_mark(lw.handle, lw.workspace_mark)
+                        )
+                        if mark_ok is False:
                             await self._retire_dead_worker(lw)
                             summary["lost"].append(lw.session_id)
-                except Exception as exc:  # noqa: BLE001
-                    summary["errors"].append(f"hb:{lw.sandbox_id}:{exc}")
+                        elif mark_ok is None:
+                            await _retire_unknown(lw, "mark_unknown")
+                        else:
+                            await self.store.clear_unreachable(lw.sandbox_id)
+                except (WorkerUnreachable, Exception) as exc:  # noqa: BLE001
+                    await _retire_unknown(lw, str(exc))
 
         await asyncio.gather(*(_one(lw) for lw in workers))
         return summary
@@ -1505,8 +1704,10 @@ class SessionManager:
                         if sess["state"] == "saving" and sess.get("sandbox_id"):
                             sb = await self.store.sandbox(sess["sandbox_id"])
                             if sb and sb.get("handle"):
-                                healthy, _ = await self._sandbox_healthy(sb)
-                                if healthy:
+                                health, _ = await self._sandbox_healthy(sb)
+                                if health == "healthy" or (
+                                    health == "unknown" and not await self._handle_unknown_health(sb["sandbox_id"])
+                                ):
                                     await self.store.save_failed(
                                         sess["session_id"],
                                         str(sess.get("switch_by") or ""),
@@ -1561,14 +1762,19 @@ class SessionManager:
                     sid = sess["session_id"]
                     handle = sess.get("handle") or {}
                     try:
-                        healthy, _ = await self._sandbox_healthy(
+                        health, _ = await self._sandbox_healthy(
                             {
                                 "sandbox_id": sess.get("sandbox_id"),
                                 "handle": handle,
                                 "workspace_mark": sess.get("workspace_mark") or "",
                             }
                         )
-                        if not healthy:
+                        if health == "unknown":
+                            if not await self._handle_unknown_health(sess.get("sandbox_id")):
+                                summary["errors"].append(f"liveness:{sid}:unknown")
+                                continue
+                            health = "dead"
+                        if health != "healthy":
                             if await self.store.lose_sandbox(
                                 sid, self._lost_sandbox_notice(sess), sandbox_id=sess.get("sandbox_id")
                             ):

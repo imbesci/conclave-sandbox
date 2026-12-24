@@ -725,6 +725,7 @@ class LocalBackend(Backend):
         snapshots: SnapshotStore,
         uri: str,
         space: str,
+        on_progress=None,
     ) -> bool:
         try:
             fd, parent_fd, leaf = self._open_rel_file_safe(handle["work"], rel_path)
@@ -747,7 +748,7 @@ class LocalBackend(Backend):
                 return False
             st2 = os.fstat(fd)
             stl = os.lstat(leaf, dir_fd=parent_fd)
-            return (
+            ok = (
                 got_sha == expected_sha
                 and total == expected_size
                 and st2.st_size == expected_size
@@ -755,9 +756,51 @@ class LocalBackend(Backend):
                 and st2.st_ino == st1.st_ino
                 and stl.st_ino == st1.st_ino
             )
+            if ok and on_progress is not None:
+                await on_progress()
+            return ok
         finally:
             os.close(fd)
             os.close(parent_fd)
+
+    async def upload_work_files_batch(
+        self,
+        handle: dict,
+        entries: list[dict],
+        *,
+        max_bytes: int,
+        snapshots: SnapshotStore,
+        space: str,
+        on_progress=None,
+        retry=None,
+    ) -> dict[str, tuple[str, str]]:
+        """In-process upload for local workspaces (no exec/tar overhead), still invoking ``on_progress`` per file."""
+        results: dict[str, tuple[str, str]] = {}
+        for entry in entries:
+            sha = str(entry["sha256"])
+            uri = str(entry["uri"])
+
+            async def _one(e=entry, s=sha, u=uri) -> bool:
+                return await self.upload_work_file(
+                    handle,
+                    str(e["path"]),
+                    expected_sha=s,
+                    expected_size=int(e["bytes"]),
+                    expected_mtime_ns=int(e["mtime_ns"]),
+                    max_bytes=max_bytes,
+                    snapshots=snapshots,
+                    uri=u,
+                    space=space,
+                    on_progress=on_progress,
+                )
+
+            try:
+                ok = await (retry(_one) if retry is not None else _one())
+            except Exception as exc:  # noqa: BLE001
+                results[sha] = ("error", str(exc)[:200] or type(exc).__name__)
+                continue
+            results[sha] = ("ok", "") if ok else ("unstable", "file changed while saving")
+        return results
 
     async def restore_work_file(
         self,
@@ -769,6 +812,7 @@ class LocalBackend(Backend):
         mtime_ns: int,
         mode: int,
         snapshots: SnapshotStore,
+        on_progress=None,
     ) -> None:
         rel = safe_path(rel_path)
         parts = [p for p in rel.split("/") if p and p != "."]
@@ -810,6 +854,39 @@ class LocalBackend(Backend):
             if fd is not None:
                 os.close(fd)
             os.close(cur)
+        if on_progress is not None:
+            await on_progress()
+
+    async def restore_work_files_batch(
+        self,
+        handle: dict,
+        items: list[dict],
+        *,
+        snapshots: SnapshotStore,
+        on_progress=None,
+    ) -> tuple[list[str], list[str]]:
+        """In-process restore for local workspaces, invoking ``on_progress`` as each file finishes."""
+        from ..snapshots import SnapshotMissing
+
+        restored: list[str] = []
+        missing: list[str] = []
+        for item in items:
+            rel = str(item["path"])
+            try:
+                await self.restore_work_file(
+                    handle,
+                    rel,
+                    uri=str(item["uri"]),
+                    sha256=str(item["sha256"]),
+                    mtime_ns=int(item.get("mtime_ns") or 0),
+                    mode=int(item.get("mode") or 0o644),
+                    snapshots=snapshots,
+                    on_progress=on_progress,
+                )
+                restored.append(rel)
+            except SnapshotMissing:
+                missing.append(rel)
+        return restored, missing
 
     @staticmethod
     def _unlock_tree_safe(root_dir: Path) -> None:

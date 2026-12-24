@@ -78,7 +78,17 @@ class _FdReader(io.RawIOBase):
 class SnapshotStore(ArtifactStore):
     def __init__(self, base: str | None = None) -> None:
         super().__init__(base)
-        self.base = os.environ.get("CONCLAVE_SNAPSHOT_BASE", "").rstrip("/") or f"{self.base}/{PREFIX}"
+        env_base = os.environ.get("CONCLAVE_SNAPSHOT_BASE", "").rstrip("/")
+        if env_base:
+            self.base = env_base
+            return
+        # On S3 with the standard s3://<bucket>/artifacts base, place snapshots at sibling
+        # s3://<bucket>/sandbox-snapshots so an optional artifacts/ expiration rule can never touch them.
+        parsed = urlparse(self.base)
+        if parsed.scheme == "s3" and parsed.path.rstrip("/") == "/artifacts":
+            self.base = f"s3://{parsed.netloc}/{PREFIX}"
+        else:
+            self.base = f"{self.base}/{PREFIX}"
 
     def place(self, space: str, epoch: int, session_id: str) -> str:
         """Legacy tarball address (retained for backwards compatibility)."""

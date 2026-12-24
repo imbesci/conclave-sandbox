@@ -9,6 +9,7 @@
 alter table sandbox alter column root_task_id drop not null;
 alter table sandbox alter column space_id drop not null;
 alter table sandbox alter column epoch drop not null;
+alter table sandbox add column unreachable_since timestamptz;
 alter table sandbox drop constraint if exists sandbox_status_check;
 alter table sandbox add constraint sandbox_status_check
   check (status in ('starting', 'ready', 'active', 'stopping', 'released', 'failed'));

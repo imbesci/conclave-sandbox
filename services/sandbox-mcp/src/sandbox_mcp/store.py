@@ -208,6 +208,25 @@ class SandboxStore:
     async def sandbox(self, sandbox_id: str | None) -> dict | None:
         return await self.one("select * from sandbox where sandbox_id = %s", sandbox_id) if sandbox_id else None
 
+    async def mark_unreachable(self, sandbox_id: str, grace_seconds: float) -> bool:
+        """Record the first moment a sandbox became unreachable; return True once it has stayed unknown past grace."""
+        row = await self.one(
+            """update sandbox
+               set unreachable_since = coalesce(unreachable_since, now())
+               where sandbox_id = %s
+               returning (unreachable_since < now() - make_interval(secs => %s)) as gave_up""",
+            sandbox_id,
+            max(0.0, float(grace_seconds)),
+        )
+        return bool(row and row["gave_up"])
+
+    async def clear_unreachable(self, sandbox_id: str) -> None:
+        """Clear the unreachable timer once a sandbox answers a health check cleanly."""
+        await self.one(
+            "update sandbox set unreachable_since = null where sandbox_id = %s and unreachable_since is not null",
+            sandbox_id,
+        )
+
     # Leases: who is using a session right now
 
     async def take(self, session_id: str, kind: str, task_id: str, tool: str, seconds: float) -> tuple[str, dict | None]:
@@ -488,6 +507,20 @@ class SandboxStore:
                 session_id, holder,
             )
         )  # fmt: skip
+
+    async def extend_switch(self, session_id: str, holder: str, seconds: float) -> bool:
+        """Advance ``switch_until`` while a starting/saving transfer is actively moving bytes."""
+        return bool(
+            await self.one(
+                """update sandbox_session
+                   set switch_until = now() + make_interval(secs => %s)
+                   where session_id = %s and state in ('starting', 'saving') and switch_by = %s
+                   returning 1 as ok""",
+                seconds,
+                session_id,
+                holder,
+            )
+        )
 
     async def pick_idle(self, person: str, only_own: bool, holder: str, limits: Limits) -> dict | None:
         """The idle session that can best do without its sandbox, now switching to "saving".

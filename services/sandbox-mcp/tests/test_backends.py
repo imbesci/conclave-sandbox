@@ -301,3 +301,509 @@ async def test_docker_and_kubernetes_list_sandboxes_and_cleanup_work_config():
     kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(ListCustom(), FakeCore()))
     assert kb.runner_config({"claim": "sbx-sbx_k9", "namespace": "sandboxes"}).get("cleanup_work") is True
     assert await kb.list_sandboxes() == [("sbx_k9", {"claim": "sbx-sbx_k9", "namespace": "sandboxes"})]
+
+
+def test_kubernetes_concurrent_exec_and_rest_do_not_clobber_api_client(monkeypatch):
+    """A27: kubernetes.stream.stream() monkey-patches api_client.call_api; concurrent execs and REST calls
+    from multiple threads must each use an isolated ApiClient so the shared client is never hijacked or stuck."""
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from kubernetes import client
+    from kubernetes.stream import ws_client
+
+    pod_json = json.dumps(
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "pool-abc", "namespace": "sandboxes"},
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{"name": "executor", "ready": True, "restartCount": 0, "image": "x", "imageID": "y"}],
+            },
+        }
+    ).encode()
+
+    class FakeRESTResponse:
+        def __init__(self, data: bytes):
+            self.status = 200
+            self.reason = "OK"
+            self.data = data
+            self.headers = {"content-type": "application/json"}
+
+        def read(self):
+            return self.data
+
+        def getheaders(self):
+            return self.headers
+
+        def getheader(self, name, default=None):
+            return self.headers.get(name.lower(), default)
+
+    class FakeWS:
+        def __init__(self, out: str):
+            self._out = out
+            self._open = True
+            self.closed = False
+
+        def is_open(self):
+            return self._open
+
+        def update(self, timeout=0):
+            self._open = False
+
+        def peek_stdout(self):
+            return self._out
+
+        def read_stdout(self):
+            v, self._out = self._out, ""
+            return v
+
+        def peek_stderr(self):
+            return ""
+
+        def read_stderr(self):
+            return ""
+
+        @property
+        def returncode(self):
+            return 0
+
+        def close(self):
+            self.closed = True
+
+    cfg = client.Configuration()
+    cfg.host = "https://k8s.test"
+    shared_api = client.ApiClient(configuration=cfg)
+    shared_core = client.CoreV1Api(api_client=shared_api)
+    orig_call_api = shared_api.call_api
+
+    rest_calls: list[str] = []
+    ws_urls: list[str] = []
+
+    def fake_rest_request(method, url, headers=None, query_params=None, post_params=None, body=None, _request_timeout=None):
+        rest_calls.append(url)
+        return FakeRESTResponse(pod_json)
+
+    monkeypatch.setattr(shared_api.rest_client, "request", fake_rest_request)
+
+    # Deterministic overlap: t1 enters stream(), then t2 enters stream() and t3 calls alive(),
+    # then t1 exits stream() BEFORE t2 exits stream(). On a shared ApiClient this both routes
+    # t3's read_namespaced_pod through websocket_call AND leaves shared_api.call_api stuck forever.
+    t1_in_ws = threading.Event()
+    t2_in_ws = threading.Event()
+    t1_done = threading.Event()
+    t3_done = threading.Event()
+
+    def scripted_ws_client(configuration, url, headers, capture_all, binary=False):
+        ws_urls.append(url)
+        if "exec" not in url:
+            raise AssertionError(f"non-exec REST call hijacked by websocket_call: {url}")
+        if "marker_t1" in url:
+            t1_in_ws.set()
+            assert t2_in_ws.wait(timeout=5), "t2 did not enter websocket_call"
+            assert t3_done.wait(timeout=5), "t3 did not complete alive check"
+            return FakeWS("from-t1")
+        if "marker_t2" in url:
+            t2_in_ws.set()
+            assert t1_done.wait(timeout=5), "t1 did not finish before t2 exited"
+            return FakeWS("from-t2")
+        return FakeWS("ok")
+
+    monkeypatch.setattr(ws_client, "WSClient", scripted_ws_client)
+
+    kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(FakeCustom(), shared_core))
+    handle = {"claim": "sbx-1", "sandbox": "pool-abc", "pod": "pool-abc", "namespace": "sandboxes"}
+
+    errors: list[Exception] = []
+    results: dict[str, object] = {}
+
+    def run_t1():
+        try:
+            results["t1"] = kb._run_sync(handle, "echo marker_t1", timeout=5, stdin=None)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            t1_done.set()
+
+    def run_t2():
+        try:
+            assert t1_in_ws.wait(timeout=5)
+            results["t2"] = kb._run_sync(handle, "echo marker_t2", timeout=5, stdin=None)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def run_t3():
+        try:
+            assert t1_in_ws.wait(timeout=5)
+            assert t2_in_ws.wait(timeout=5)
+            results["alive_during"] = kb._alive_sync(handle)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            t3_done.set()
+
+    threads = [threading.Thread(target=fn) for fn in (run_t1, run_t2, run_t3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+        assert not t.is_alive(), "thread deadlocked"
+
+    assert not errors, f"concurrent calls failed: {errors!r}"
+    assert results["t1"].exit_code == 0 and results["t1"].stdout == "from-t1"
+    assert results["t2"].exit_code == 0 and results["t2"].stdout == "from-t2"
+    assert results["alive_during"] is True
+    # Shared ApiClient.call_api must still be intact and usable for REST after concurrent execs.
+    assert shared_api.call_api == orig_call_api
+    assert kb._alive_sync(handle) is True
+
+    # Stress check: 16 concurrent execs + 16 concurrent alive() checks, tracking ApiClient.close().
+    closed_clients: list[int] = []
+    orig_close = client.ApiClient.close
+
+    def tracked_close(self):
+        closed_clients.append(id(self))
+        return orig_close(self)
+
+    monkeypatch.setattr(client.ApiClient, "close", tracked_close)
+    monkeypatch.setattr(
+        ws_client,
+        "WSClient",
+        lambda configuration, url, headers, capture_all, binary=False: (
+            (_ for _ in ()).throw(AssertionError(f"REST hijacked: {url}")) if "exec" not in url else FakeWS("stress")
+        ),
+    )
+
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        futs = [pool.submit(kb._run_sync, handle, f"echo {i}", 5, None) for i in range(16)]
+        futs += [pool.submit(kb._alive_sync, handle) for _ in range(16)]
+        for f in futs:
+            res = f.result(timeout=10)
+            if isinstance(res, bool):
+                assert res is True
+            else:
+                assert res.exit_code == 0 and res.stdout == "stress"
+
+    assert shared_api.call_api == orig_call_api
+    assert len(closed_clients) == 16
+
+
+async def test_a26_docker_alive_and_check_mark_distinguish_definite_from_unknown():
+    """A26: only definite answers (not found, exited, wrong marker) return False; timeouts and API errors must raise."""
+    from sandbox_mcp.backends.base import ExecResult
+    from sandbox_mcp.backends.docker import DockerBackend
+
+    db = DockerBackend()
+    h = {"container": "conclave-sbx-sbx_1"}
+
+    async def ret(res: ExecResult):
+        async def _fake(*args, **kw):
+            return res
+
+        return _fake
+
+    db._docker = await ret(ExecResult(0, "true\n", ""))
+    assert await db.alive(h) is True
+
+    db._docker = await ret(ExecResult(0, "false\n", ""))
+    assert await db.alive(h) is False
+
+    db._docker = await ret(ExecResult(1, "", "Error: No such object: conclave-sbx-sbx_1\n"))
+    assert await db.alive(h) is False
+
+    db._docker = await ret(ExecResult(-9, "", "", timed_out=True))
+    with pytest.raises((TimeoutError, RuntimeError)):
+        await db.alive(h)
+
+    db._docker = await ret(ExecResult(1, "", "Cannot connect to the Docker daemon\n"))
+    with pytest.raises(RuntimeError):
+        await db.alive(h)
+
+    # Remote Backend.check_workspace_mark: definite ok/bad/ended vs indeterminate timeout/error.
+    kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(FakeCustom(), FakeCore()))
+    kh = {"claim": "sbx-1", "sandbox": "pool-abc", "pod": "pool-abc", "namespace": "sandboxes"}
+
+    async def run_returning(res: ExecResult):
+        async def _fake(handle, script, timeout, stdin=None, *, trusted=False, cpu_seconds=None):
+            return res
+
+        return _fake
+
+    kb.run = await run_returning(ExecResult(0, "ok\n", ""))
+    assert await kb.check_workspace_mark(kh, "abc") is True
+
+    kb.run = await run_returning(ExecResult(0, "bad\n", ""))
+    assert await kb.check_workspace_mark(kh, "abc") is False
+
+    kb.run = await run_returning(ExecResult(0, "ended\n", ""))
+    assert await kb.check_workspace_mark(kh, "abc") is False
+
+    kb.run = await run_returning(ExecResult(-9, "", "", timed_out=True))
+    with pytest.raises((TimeoutError, RuntimeError)):
+        await kb.check_workspace_mark(kh, "abc")
+
+    kb.run = await run_returning(ExecResult(1, "", "apiserver unavailable"))
+    with pytest.raises(RuntimeError):
+        await kb.check_workspace_mark(kh, "abc")
+
+
+async def test_a29_batched_transfer_chunked_k8s_put_and_security(tmp_path, monkeypatch):
+    """A29: small files transfer in batched tar execs both ways with SHA-256 and path/link checks;
+    large files keep streaming; Kubernetes write_stdin and put_file chunk large transfers."""
+    import base64
+    import hashlib
+    import io
+    import os
+    import tarfile
+
+    from kubernetes import client
+    from kubernetes.stream import ws_client
+    from sandbox_mcp.backends import base as base_mod
+    from sandbox_mcp.backends.base import ExecResult
+    from sandbox_mcp.snapshots import SnapshotStore
+
+    # 1. KubernetesBackend._run_sync chunks large write_stdin frames instead of sending one giant WS message.
+    ws_writes: list[str] = []
+
+    class RecordingWS:
+        def __init__(self):
+            self._open = True
+
+        def write_stdin(self, data):
+            ws_writes.append(data)
+
+        def is_open(self):
+            return self._open
+
+        def update(self, timeout=0):
+            if timeout > 0 and ws_writes:
+                self._open = False
+
+        def peek_stdout(self):
+            return ""
+
+        def read_stdout(self):
+            return ""
+
+        def peek_stderr(self):
+            return ""
+
+        def read_stderr(self):
+            return ""
+
+        @property
+        def returncode(self):
+            return 0
+
+        def close(self):
+            self._open = False
+
+    cfg = client.Configuration()
+    cfg.host = "https://k8s.test"
+    core = client.CoreV1Api(api_client=client.ApiClient(configuration=cfg))
+    monkeypatch.setattr(ws_client, "WSClient", lambda *a, **kw: RecordingWS())
+    kb_ws = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(FakeCustom(), core))
+    big_stdin = "A" * 200_000
+    res = kb_ws._run_sync({"pod": "p1", "namespace": "sandboxes"}, "cat >/dev/null", 10, big_stdin)
+    assert res.exit_code == 0
+    assert len(ws_writes) >= 4, f"expected chunked write_stdin, got {len(ws_writes)} write(s)"
+    assert all(len(w) <= 65_536 for w in ws_writes)
+    assert "".join(ws_writes) == big_stdin
+
+    # 2. Batched small-file save & restore on a remote Backend (KubernetesBackend bridged to LocalBackend)
+    #    transfers 350 small files in a tiny number of execs (not 350-700 execs) + chunked put_file for large files.
+    local = LocalBackend(str(tmp_path / "boxes"))
+    h1 = await local.create("a29-src", "python")
+    h2 = await local.create("a29-dst", "python")
+    snaps = SnapshotStore(f"file://{tmp_path / 'snaps'}")
+    snaps.base = f"file://{tmp_path / 'snaps'}/sandbox-snapshots"
+
+    kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(FakeCustom(), FakeCore()))
+    kb.python = local.python
+    kh = {"claim": "sbx-a29", "sandbox": "pool-a29", "pod": "pool-a29", "namespace": "sandboxes"}
+    exec_count = 0
+
+    def bind_target(target_h):
+        async def _run(handle, script, timeout, stdin=None, *, trusted=False, cpu_seconds=None):
+            nonlocal exec_count
+            exec_count += 1
+            return await local.run(target_h, script, timeout, stdin=stdin, trusted=trusted, cpu_seconds=cpu_seconds)
+
+        kb.run = _run
+
+    try:
+        # Chunked put_file for payload > PART_BYTES (use smaller PART_BYTES for fast test).
+        monkeypatch.setattr(base_mod, "PART_BYTES", 32_000)
+        bind_target(h1)
+        exec_count = 0
+        big_data = os.urandom(90_000)
+        await kb.put_file(kh, "sub/big.bin", big_data)
+        assert exec_count >= 3, f"expected chunked put_file execs, got {exec_count}"
+        assert (tmp_path / "boxes" / "a29-src" / "work" / "sub" / "big.bin").read_bytes() == big_data
+        # No leftover staging files under .conclave
+        conclave_entries = list((tmp_path / "boxes" / "a29-src" / "work" / ".conclave").iterdir())
+        assert not any(p.name.startswith(".put-") for p in conclave_entries)
+
+        # Create 350 small files directly in src workspace.
+        monkeypatch.setattr(base_mod, "PART_BYTES", 4_000_000)
+        src_work = tmp_path / "boxes" / "a29-src" / "work"
+        expected_small: dict[str, bytes] = {}
+        for i in range(350):
+            rel = f"batch/{i // 50}/f_{i:03d}.txt"
+            p = src_work / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            body = f"payload-{i}-" + ("x" * (i % 97))
+            raw = body.encode()
+            p.write_bytes(raw)
+            expected_small[rel] = raw
+
+        scan = await kb.scan_work(kh, {}, interim=False)
+        small_entries = [c for c in scan["changed"] if c["path"] in expected_small]
+        assert len(small_entries) == 350
+
+        batch_specs = [
+            {
+                **c,
+                "uri": snaps.blob_place("spc_1", 1, "ses_a29", c["sha256"]),
+            }
+            for c in small_entries
+        ]
+        progress_save = 0
+
+        async def bump_save():
+            nonlocal progress_save
+            progress_save += 1
+
+        exec_count = 0
+        save_res = await kb.upload_work_files_batch(
+            kh,
+            batch_specs,
+            max_bytes=10_000_000,
+            snapshots=snaps,
+            space="spc_1",
+            on_progress=bump_save,
+        )
+        assert exec_count <= 3, f"saving 350 small files took {exec_count} execs (expected batched <= 3)"
+        assert progress_save >= 1
+        assert len(save_res) == 350 and all(status == "ok" for status, _ in save_res.values())
+
+        # Restore all 350 small files into clean sandbox h2 in a single batch exec.
+        bind_target(h2)
+        restore_specs = [
+            {
+                "path": c["path"],
+                "uri": snaps.blob_place("spc_1", 1, "ses_a29", c["sha256"]),
+                "sha256": c["sha256"],
+                "bytes": c["bytes"],
+                "mtime_ns": c["mtime_ns"],
+                "mode": c["mode"],
+            }
+            for c in small_entries
+        ]
+        progress_restore = 0
+
+        async def bump_restore():
+            nonlocal progress_restore
+            progress_restore += 1
+
+        exec_count = 0
+        restored, missing = await kb.restore_work_files_batch(
+            kh, restore_specs, snapshots=snaps, on_progress=bump_restore
+        )
+        assert exec_count <= 3, f"restoring 350 small files took {exec_count} execs (expected batched <= 3)"
+        assert progress_restore >= 1
+        assert len(restored) == 350 and missing == []
+
+        dst_work = tmp_path / "boxes" / "a29-dst" / "work"
+        for rel, raw in expected_small.items():
+            assert (dst_work / rel).read_bytes() == raw
+
+        # mtime preserved across batched restore -> rescan sees 0 changes.
+        known = {c["path"]: c for c in small_entries}
+        rescan = await kb.scan_work(kh, known, interim=False)
+        assert rescan["changed"] == [] and rescan["deleted"] == []
+
+        # 3. Security checks on batched save arrival: wrong SHA-256 and link/escape tar members are rejected.
+        def _tar_b64(members: list[tuple[tarfile.TarInfo, bytes | None]]) -> str:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                for info, content in members:
+                    tf.addfile(info, io.BytesIO(content) if content is not None else None)
+            return base64.b64encode(buf.getvalue()).decode()
+
+        good_bytes = b"good-content"
+        good_sha = hashlib.sha256(good_bytes).hexdigest()
+        bad_info = tarfile.TarInfo("a.txt")
+        bad_info.size = len(b"tampered-txt")
+        link_info = tarfile.TarInfo("link.txt")
+        link_info.type = tarfile.SYMTYPE
+        link_info.linkname = "/etc/passwd"
+        esc_info = tarfile.TarInfo("../escape.txt")
+        esc_info.size = 4
+        fake_tar = _tar_b64([(bad_info, b"tampered-txt"), (link_info, None), (esc_info, b"evil")])
+
+        async def malicious_run(handle, script, timeout, stdin=None, *, trusted=False, cpu_seconds=None):
+            return ExecResult(0, fake_tar, "")
+
+        kb.run = malicious_run
+        sec_uri = snaps.blob_place("spc_1", 1, "ses_a29", good_sha)
+        sec_res = await kb.upload_work_files_batch(
+            kh,
+            [{"path": "a.txt", "sha256": good_sha, "bytes": len(good_bytes), "mtime_ns": 1, "mode": 0o644, "uri": sec_uri}],
+            max_bytes=10_000_000,
+            snapshots=snaps,
+            space="spc_1",
+        )
+        assert sec_res[good_sha][0] != "ok"
+
+        # 4. Security check on batched restore: refuses path traversal and symlink target in workspace.
+        bind_target(h2)
+        with pytest.raises(SandboxPathError):
+            await kb.restore_work_files_batch(
+                kh,
+                [{"path": "../escape.txt", "uri": sec_uri, "sha256": good_sha, "bytes": 12, "mtime_ns": 1, "mode": 0o644}],
+                snapshots=snaps,
+            )
+        os.symlink("/etc/hosts", dst_work / "sym_target.txt")
+        valid_uri = snaps.blob_place("spc_1", 1, "ses_a29", small_entries[0]["sha256"])
+        with pytest.raises(SandboxPathError):
+            await kb.restore_work_files_batch(
+                kh,
+                [
+                    {
+                        "path": "sym_target.txt",
+                        "uri": valid_uri,
+                        "sha256": small_entries[0]["sha256"],
+                        "bytes": small_entries[0]["bytes"],
+                        "mtime_ns": small_entries[0]["mtime_ns"],
+                        "mode": 0o644,
+                    }
+                ],
+                snapshots=snaps,
+            )
+    finally:
+        await local.destroy(h1)
+        await local.destroy(h2)
+
+
+def test_a80_snapshot_store_s3_default_avoids_artifacts_prefix(monkeypatch):
+    """A80: default S3 SnapshotStore base sits under top-level sandbox-snapshots/, never nested under artifacts/."""
+    from sandbox_mcp.snapshots import SnapshotStore
+
+    monkeypatch.delenv("CONCLAVE_SNAPSHOT_BASE", raising=False)
+    s = SnapshotStore("s3://my-bucket/artifacts")
+    assert s.base == "s3://my-bucket/sandbox-snapshots"
+    s_trailing = SnapshotStore("s3://my-bucket/artifacts/")
+    assert s_trailing.base == "s3://my-bucket/sandbox-snapshots"
+    # Local file:// stores keep <base>/sandbox-snapshots, and explicit CONCLAVE_SNAPSHOT_BASE still wins.
+    s_local = SnapshotStore("file:///tmp/art")
+    assert s_local.base == "file:///tmp/art/sandbox-snapshots"
+    monkeypatch.setenv("CONCLAVE_SNAPSHOT_BASE", "s3://custom-bucket/custom-snaps/")
+    s_env = SnapshotStore("s3://my-bucket/artifacts")
+    assert s_env.base == "s3://custom-bucket/custom-snaps"
+
+
+
+
