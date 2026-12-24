@@ -549,3 +549,243 @@ async def test_a26_docker_alive_and_check_mark_distinguish_definite_from_unknown
         await kb.check_workspace_mark(kh, "abc")
 
 
+async def test_a29_batched_transfer_chunked_k8s_put_and_security(tmp_path, monkeypatch):
+    """A29: small files transfer in batched tar execs both ways with SHA-256 and path/link checks;
+    large files keep streaming; Kubernetes write_stdin and put_file chunk large transfers."""
+    import base64
+    import hashlib
+    import io
+    import os
+    import tarfile
+
+    from kubernetes import client
+    from kubernetes.stream import ws_client
+    from sandbox_mcp.backends import base as base_mod
+    from sandbox_mcp.backends.base import ExecResult
+    from sandbox_mcp.snapshots import SnapshotStore
+
+    # 1. KubernetesBackend._run_sync chunks large write_stdin frames instead of sending one giant WS message.
+    ws_writes: list[str] = []
+
+    class RecordingWS:
+        def __init__(self):
+            self._open = True
+
+        def write_stdin(self, data):
+            ws_writes.append(data)
+
+        def is_open(self):
+            return self._open
+
+        def update(self, timeout=0):
+            if timeout > 0 and ws_writes:
+                self._open = False
+
+        def peek_stdout(self):
+            return ""
+
+        def read_stdout(self):
+            return ""
+
+        def peek_stderr(self):
+            return ""
+
+        def read_stderr(self):
+            return ""
+
+        @property
+        def returncode(self):
+            return 0
+
+        def close(self):
+            self._open = False
+
+    cfg = client.Configuration()
+    cfg.host = "https://k8s.test"
+    core = client.CoreV1Api(api_client=client.ApiClient(configuration=cfg))
+    monkeypatch.setattr(ws_client, "WSClient", lambda *a, **kw: RecordingWS())
+    kb_ws = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(FakeCustom(), core))
+    big_stdin = "A" * 200_000
+    res = kb_ws._run_sync({"pod": "p1", "namespace": "sandboxes"}, "cat >/dev/null", 10, big_stdin)
+    assert res.exit_code == 0
+    assert len(ws_writes) >= 4, f"expected chunked write_stdin, got {len(ws_writes)} write(s)"
+    assert all(len(w) <= 65_536 for w in ws_writes)
+    assert "".join(ws_writes) == big_stdin
+
+    # 2. Batched small-file save & restore on a remote Backend (KubernetesBackend bridged to LocalBackend)
+    #    transfers 350 small files in a tiny number of execs (not 350-700 execs) + chunked put_file for large files.
+    local = LocalBackend(str(tmp_path / "boxes"))
+    h1 = await local.create("a29-src", "python")
+    h2 = await local.create("a29-dst", "python")
+    snaps = SnapshotStore(f"file://{tmp_path / 'snaps'}")
+    snaps.base = f"file://{tmp_path / 'snaps'}/sandbox-snapshots"
+
+    kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(FakeCustom(), FakeCore()))
+    kb.python = local.python
+    kh = {"claim": "sbx-a29", "sandbox": "pool-a29", "pod": "pool-a29", "namespace": "sandboxes"}
+    exec_count = 0
+
+    def bind_target(target_h):
+        async def _run(handle, script, timeout, stdin=None, *, trusted=False, cpu_seconds=None):
+            nonlocal exec_count
+            exec_count += 1
+            return await local.run(target_h, script, timeout, stdin=stdin, trusted=trusted, cpu_seconds=cpu_seconds)
+
+        kb.run = _run
+
+    try:
+        # Chunked put_file for payload > PART_BYTES (use smaller PART_BYTES for fast test).
+        monkeypatch.setattr(base_mod, "PART_BYTES", 32_000)
+        bind_target(h1)
+        exec_count = 0
+        big_data = os.urandom(90_000)
+        await kb.put_file(kh, "sub/big.bin", big_data)
+        assert exec_count >= 3, f"expected chunked put_file execs, got {exec_count}"
+        assert (tmp_path / "boxes" / "a29-src" / "work" / "sub" / "big.bin").read_bytes() == big_data
+        # No leftover staging files under .conclave
+        conclave_entries = list((tmp_path / "boxes" / "a29-src" / "work" / ".conclave").iterdir())
+        assert not any(p.name.startswith(".put-") for p in conclave_entries)
+
+        # Create 350 small files directly in src workspace.
+        monkeypatch.setattr(base_mod, "PART_BYTES", 4_000_000)
+        src_work = tmp_path / "boxes" / "a29-src" / "work"
+        expected_small: dict[str, bytes] = {}
+        for i in range(350):
+            rel = f"batch/{i // 50}/f_{i:03d}.txt"
+            p = src_work / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            body = f"payload-{i}-" + ("x" * (i % 97))
+            raw = body.encode()
+            p.write_bytes(raw)
+            expected_small[rel] = raw
+
+        scan = await kb.scan_work(kh, {}, interim=False)
+        small_entries = [c for c in scan["changed"] if c["path"] in expected_small]
+        assert len(small_entries) == 350
+
+        batch_specs = [
+            {
+                **c,
+                "uri": snaps.blob_place("spc_1", 1, "ses_a29", c["sha256"]),
+            }
+            for c in small_entries
+        ]
+        progress_save = 0
+
+        async def bump_save():
+            nonlocal progress_save
+            progress_save += 1
+
+        exec_count = 0
+        save_res = await kb.upload_work_files_batch(
+            kh,
+            batch_specs,
+            max_bytes=10_000_000,
+            snapshots=snaps,
+            space="spc_1",
+            on_progress=bump_save,
+        )
+        assert exec_count <= 3, f"saving 350 small files took {exec_count} execs (expected batched <= 3)"
+        assert progress_save >= 1
+        assert len(save_res) == 350 and all(status == "ok" for status, _ in save_res.values())
+
+        # Restore all 350 small files into clean sandbox h2 in a single batch exec.
+        bind_target(h2)
+        restore_specs = [
+            {
+                "path": c["path"],
+                "uri": snaps.blob_place("spc_1", 1, "ses_a29", c["sha256"]),
+                "sha256": c["sha256"],
+                "bytes": c["bytes"],
+                "mtime_ns": c["mtime_ns"],
+                "mode": c["mode"],
+            }
+            for c in small_entries
+        ]
+        progress_restore = 0
+
+        async def bump_restore():
+            nonlocal progress_restore
+            progress_restore += 1
+
+        exec_count = 0
+        restored, missing = await kb.restore_work_files_batch(
+            kh, restore_specs, snapshots=snaps, on_progress=bump_restore
+        )
+        assert exec_count <= 3, f"restoring 350 small files took {exec_count} execs (expected batched <= 3)"
+        assert progress_restore >= 1
+        assert len(restored) == 350 and missing == []
+
+        dst_work = tmp_path / "boxes" / "a29-dst" / "work"
+        for rel, raw in expected_small.items():
+            assert (dst_work / rel).read_bytes() == raw
+
+        # mtime preserved across batched restore -> rescan sees 0 changes.
+        known = {c["path"]: c for c in small_entries}
+        rescan = await kb.scan_work(kh, known, interim=False)
+        assert rescan["changed"] == [] and rescan["deleted"] == []
+
+        # 3. Security checks on batched save arrival: wrong SHA-256 and link/escape tar members are rejected.
+        def _tar_b64(members: list[tuple[tarfile.TarInfo, bytes | None]]) -> str:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                for info, content in members:
+                    tf.addfile(info, io.BytesIO(content) if content is not None else None)
+            return base64.b64encode(buf.getvalue()).decode()
+
+        good_bytes = b"good-content"
+        good_sha = hashlib.sha256(good_bytes).hexdigest()
+        bad_info = tarfile.TarInfo("a.txt")
+        bad_info.size = len(b"tampered-txt")
+        link_info = tarfile.TarInfo("link.txt")
+        link_info.type = tarfile.SYMTYPE
+        link_info.linkname = "/etc/passwd"
+        esc_info = tarfile.TarInfo("../escape.txt")
+        esc_info.size = 4
+        fake_tar = _tar_b64([(bad_info, b"tampered-txt"), (link_info, None), (esc_info, b"evil")])
+
+        async def malicious_run(handle, script, timeout, stdin=None, *, trusted=False, cpu_seconds=None):
+            return ExecResult(0, fake_tar, "")
+
+        kb.run = malicious_run
+        sec_uri = snaps.blob_place("spc_1", 1, "ses_a29", good_sha)
+        sec_res = await kb.upload_work_files_batch(
+            kh,
+            [{"path": "a.txt", "sha256": good_sha, "bytes": len(good_bytes), "mtime_ns": 1, "mode": 0o644, "uri": sec_uri}],
+            max_bytes=10_000_000,
+            snapshots=snaps,
+            space="spc_1",
+        )
+        assert sec_res[good_sha][0] != "ok"
+
+        # 4. Security check on batched restore: refuses path traversal and symlink target in workspace.
+        bind_target(h2)
+        with pytest.raises(SandboxPathError):
+            await kb.restore_work_files_batch(
+                kh,
+                [{"path": "../escape.txt", "uri": sec_uri, "sha256": good_sha, "bytes": 12, "mtime_ns": 1, "mode": 0o644}],
+                snapshots=snaps,
+            )
+        os.symlink("/etc/hosts", dst_work / "sym_target.txt")
+        valid_uri = snaps.blob_place("spc_1", 1, "ses_a29", small_entries[0]["sha256"])
+        with pytest.raises(SandboxPathError):
+            await kb.restore_work_files_batch(
+                kh,
+                [
+                    {
+                        "path": "sym_target.txt",
+                        "uri": valid_uri,
+                        "sha256": small_entries[0]["sha256"],
+                        "bytes": small_entries[0]["bytes"],
+                        "mtime_ns": small_entries[0]["mtime_ns"],
+                        "mode": 0o644,
+                    }
+                ],
+                snapshots=snaps,
+            )
+    finally:
+        await local.destroy(h1)
+        await local.destroy(h2)
+
+
+

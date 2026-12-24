@@ -508,6 +508,20 @@ class SandboxStore:
             )
         )  # fmt: skip
 
+    async def extend_switch(self, session_id: str, holder: str, seconds: float) -> bool:
+        """Advance ``switch_until`` while a starting/saving transfer is actively moving bytes."""
+        return bool(
+            await self.one(
+                """update sandbox_session
+                   set switch_until = now() + make_interval(secs => %s)
+                   where session_id = %s and state in ('starting', 'saving') and switch_by = %s
+                   returning 1 as ok""",
+                seconds,
+                session_id,
+                holder,
+            )
+        )
+
     async def pick_idle(self, person: str, only_own: bool, holder: str, limits: Limits) -> dict | None:
         """The idle session that can best do without its sandbox, now switching to "saving".
 

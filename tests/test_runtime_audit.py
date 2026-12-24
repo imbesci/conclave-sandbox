@@ -191,3 +191,59 @@ async def test_a26_transient_health_errors_keep_sandbox_until_grace_expires(core
     fail_mode["alive"] = "dead"
     up_dead = await mgr.upkeep_once()
     assert sid in up_dead["lost"]
+
+
+async def test_a29_switch_deadline_extends_while_transferring(core, stack, world, isolated_sandbox):
+    """A29: a slow restore whose bytes keep arriving moves switch_until forward so upkeep never kills it as stuck."""
+    served, mgr, backend, snaps, _url = isolated_sandbox(
+        limits=Limits().with_(pool_size=0, switch_seconds=1.2),
+    )
+    s, b, sb_url = stack["session"].url, stack["broker"].url, served.url
+    room = _new_room(core, s, name="A29 Switch Room")
+    task = _new_task(core, s, room)
+
+    # Create 6 distinct files so restore runs across multiple files.
+    code = "\n".join(f"open('f{i}.txt', 'w').write('data-{i}-' + 'z'*200)" for i in range(6)) + "\n'done'"
+    r1 = await _call(core, b, sb_url, task, "python", {"code": code})
+    assert not r1.is_error, _text(r1)
+    p1 = _payload(r1)
+    sid, old_sbx = p1["session_id"], p1["sandbox_id"]
+
+    # Force sandbox loss so the next call restores all 6 files into a clean sandbox.
+    await mgr.store.lose_sandbox(sid, "lost for test", sandbox_id=old_sbx)
+    await backend.destroy(backend.handle_for(old_sbx))
+
+    # Slow down each restored file to 0.35s (~2.1s total > switch_seconds=1.2s).
+    orig_load_to_fd = snaps.load_to_fd
+    orig_load = snaps.load
+
+    async def slow_load_to_fd(uri, sha, dest_fd):
+        await asyncio.sleep(0.35)
+        return await orig_load_to_fd(uri, sha, dest_fd)
+
+    async def slow_load(uri, sha):
+        if "/blobs/" in uri:
+            await asyncio.sleep(0.35)
+        return await orig_load(uri, sha)
+
+    snaps.load_to_fd = slow_load_to_fd
+    snaps.load = slow_load
+
+    # Start the restoring call concurrently with periodic upkeep_once checks that inspect stuck_switches().
+    restore_task = asyncio.create_task(
+        _call(core, b, sb_url, task, "python", {"code": "len([open(f'f{i}.txt').read() for i in range(6)])"})
+    )
+    stuck_seen: list[str] = []
+    while not restore_task.done():
+        await asyncio.sleep(0.45)
+        if not restore_task.done():
+            stuck = await mgr.store.stuck_switches()
+            if stuck:
+                stuck_seen.extend(row["session_id"] for row in stuck)
+            await mgr.upkeep_once()
+
+    r2 = await restore_task
+    assert not r2.is_error, _text(r2)
+    assert _payload(r2)["result"] == "6"
+    assert sid not in stuck_seen, f"restore was falsely considered stuck while bytes were arriving: {stuck_seen}"
+

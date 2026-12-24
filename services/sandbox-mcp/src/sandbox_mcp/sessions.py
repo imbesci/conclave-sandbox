@@ -31,6 +31,7 @@ from conclave_mcp_kit import CoreClient
 from conclave_mcp_kit.guard import Call
 
 from .backends import Backend
+from .backends.base import SMALL_FILE_BYTES
 from .config import Limits
 from .snapshots import SnapshotMissing, SnapshotStore, digest, new_blob_nonce
 from .store import HOLDS_SANDBOX, LiveWorker, SandboxStore
@@ -466,6 +467,8 @@ class SessionManager:
                     w = await self._start_worker(sandbox_id, handle, gen=1, ws_mark=ws_mark)
 
             if sess.get("snapshot_uri") and sess.get("snapshot_sha"):
+                on_progress = self._make_switch_progress(session_id)
+
                 # Keep the supervisor heartbeated during large/slow restores, independent of upkeep_loop.
                 async def _ping_restore() -> None:
                     tick = min(20.0, max(0.2, float(self.limits.supervisor_quiet_seconds) / 4.0))
@@ -478,7 +481,7 @@ class SessionManager:
                 pinger = asyncio.create_task(_ping_restore())
                 try:
                     if str(sess["snapshot_uri"]).endswith(".json"):
-                        restored, missing = await self._restore_manifest(sess, handle)
+                        restored, missing = await self._restore_manifest(sess, handle, on_progress=on_progress)
                         if missing:
                             if not restored:
                                 await self.store.clear_broken_snapshot(session_id)
@@ -495,7 +498,7 @@ class SessionManager:
                                 )
                     else:
                         archive = await self.snapshots.load(sess["snapshot_uri"], sess["snapshot_sha"])
-                        await self.backend.unpack(handle, archive)
+                        await self.backend.unpack(handle, archive, on_progress=on_progress)
                 except SnapshotMissing:
                     await self.store.clear_broken_snapshot(session_id)
                     await self.store.set_notice(
@@ -515,11 +518,34 @@ class SessionManager:
                 await self._destroy_box(sandbox_id, handle or self.backend.handle_for(sandbox_id))
             raise
 
-    async def _restore_manifest(self, sess: dict, handle: dict) -> tuple[list[str], list[str]]:
+    def _make_switch_progress(self, session_id: str) -> Callable[[], Awaitable[None]]:
+        """Return a throttled callback that extends ``switch_until`` while transfer bytes keep moving."""
+        min_gap = min(5.0, max(0.1, float(self.limits.switch_seconds) / 4.0))
+        last_extended = 0.0
+
+        async def _bump() -> None:
+            nonlocal last_extended
+            now = time.monotonic()
+            if now - last_extended < min_gap:
+                return
+            last_extended = now
+            with contextlib.suppress(Exception):
+                await self.store.extend_switch(session_id, self.holder, self.limits.switch_seconds)
+
+        return _bump
+
+    async def _restore_manifest(
+        self,
+        sess: dict,
+        handle: dict,
+        *,
+        on_progress: Callable[[], Awaitable[None]] | None = None,
+    ) -> tuple[list[str], list[str]]:
         """Load and verify the committed manifest JSON and restore every verified blob into ``/work``.
 
-        Returns ``(restored_paths, missing_paths)``. Raises ``SnapshotMissing`` if the manifest itself is missing,
-        corrupted, or fails scope verification.
+        Small files (``<= SMALL_FILE_BYTES``) are restored in size-limited tar batches; large files stream
+        individually. Returns ``(restored_paths, missing_paths)``. Raises ``SnapshotMissing`` if the manifest
+        itself is missing, corrupted, or fails scope verification.
         """
         raw = await self.snapshots.load(sess["snapshot_uri"], sess["snapshot_sha"])
         try:
@@ -540,7 +566,8 @@ class SessionManager:
         space_id = sess["space_id"]
         epoch = int(sess["epoch"])
         session_id = sess["session_id"]
-        restored: list[str] = []
+        small_items: list[dict] = []
+        large_items: list[dict] = []
         missing: list[str] = []
         for rel_path, meta in sorted(files.items()):
             if not isinstance(meta, dict) or not meta.get("sha256"):
@@ -549,19 +576,43 @@ class SessionManager:
             sha = str(meta["sha256"])
             nonce = str(meta.get("nonce") or "") or None
             blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha, nonce=nonce)
+            size = int(meta["bytes"]) if "bytes" in meta and meta["bytes"] is not None else -1
+            spec = {
+                "path": str(rel_path),
+                "uri": blob_uri,
+                "sha256": sha,
+                "bytes": size,
+                "mtime_ns": int(meta.get("mtime_ns") or 0),
+                "mode": int(meta.get("mode") or 0o644),
+            }
+            if 0 <= size <= SMALL_FILE_BYTES:
+                small_items.append(spec)
+            else:
+                large_items.append(spec)
+
+        restored: list[str] = []
+        if small_items:
+            batch_ok, batch_missing = await self.backend.restore_work_files_batch(
+                handle, small_items, snapshots=self.snapshots, on_progress=on_progress
+            )
+            restored.extend(batch_ok)
+            missing.extend(batch_missing)
+
+        for spec in large_items:
             try:
                 await self.backend.restore_work_file(
                     handle,
-                    rel_path,
-                    uri=blob_uri,
-                    sha256=sha,
-                    mtime_ns=int(meta.get("mtime_ns") or 0),
-                    mode=int(meta.get("mode") or 0o644),
+                    spec["path"],
+                    uri=spec["uri"],
+                    sha256=spec["sha256"],
+                    mtime_ns=spec["mtime_ns"],
+                    mode=spec["mode"],
                     snapshots=self.snapshots,
+                    on_progress=on_progress,
                 )
-                restored.append(str(rel_path))
+                restored.append(spec["path"])
             except SnapshotMissing:
-                missing.append(str(rel_path))
+                missing.append(spec["path"])
         return restored, missing
 
     async def _start_worker(self, sandbox_id: str, handle: dict, gen: int, *, ws_mark: str = "") -> dict:
@@ -635,6 +686,7 @@ class SessionManager:
         handle: dict | None = None,
         interim: bool = False,
         own_paths: set[str] | None = None,
+        on_progress: Callable[[], Awaitable[None]] | None = None,
     ) -> SaveReport:
         """Incrementally save changed files in ``/work`` under the session's prefix and switch the manifest atomically.
 
@@ -866,11 +918,50 @@ class SessionManager:
 
             uploaded_blobs = 0
             storage_errors: dict[str, str] = {}
+            small_specs: list[dict] = []
+            large_specs: list[tuple[str, list[dict], dict, str]] = []
+            sha_uris: dict[str, str] = {}
             for sha, entries in by_sha.items():
                 rep = entries[0]
                 nonce = new_blob_nonce()
                 blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha, nonce=nonce)
                 await self.store.register_blob(session_id, sha, blob_uri, int(rep["bytes"]))
+                sha_uris[sha] = blob_uri
+                if int(rep["bytes"]) <= SMALL_FILE_BYTES:
+                    small_specs.append({**rep, "sha256": sha, "uri": blob_uri})
+                else:
+                    large_specs.append((sha, entries, rep, blob_uri))
+
+            if small_specs:
+                batch_outcomes = await self.backend.upload_work_files_batch(
+                    box_handle,
+                    small_specs,
+                    max_bytes=self.limits.snapshot_max_file_bytes,
+                    snapshots=self.snapshots,
+                    space=space_id,
+                    on_progress=on_progress,
+                    retry=self._retry,
+                )
+                for spec in small_specs:
+                    sha = spec["sha256"]
+                    entries = by_sha[sha]
+                    blob_uri = sha_uris[sha]
+                    outcome, detail = batch_outcomes.get(sha, ("unstable", "missing from batch"))
+                    if outcome == "ok":
+                        await self.store.mark_blob_uploaded(session_id, blob_uri)
+                        already[sha] = blob_uri
+                        uploaded_blobs += 1
+                    elif outcome == "unstable":
+                        for e in entries:
+                            unstable_set.add(e["path"])
+                            if e["path"] in known:
+                                new_files[e["path"]] = known[e["path"]]
+                    else:
+                        err_s = detail or "storage error"
+                        for e in entries:
+                            storage_errors[e["path"]] = err_s
+
+            for sha, entries, rep, blob_uri in large_specs:
                 try:
                     ok = await self._retry(
                         lambda r=rep, u=blob_uri, s=sha, sp=space_id: self.backend.upload_work_file(
@@ -883,6 +974,7 @@ class SessionManager:
                             snapshots=self.snapshots,
                             uri=u,
                             space=sp,
+                            on_progress=on_progress,
                         )
                     )
                 except Exception as exc:  # noqa: BLE001
@@ -1366,7 +1458,12 @@ class SessionManager:
                         return False
                     health = "dead"
                 if health == "healthy":
-                    report = await self.save_workspace(sess, handle=handle, interim=False)
+                    report = await self.save_workspace(
+                        sess,
+                        handle=handle,
+                        interim=False,
+                        on_progress=self._make_switch_progress(session_id),
+                    )
                     if report.state in ("failed", "partial") and not force_age:
                         cur = await self.store.session(session_id)
                         if cur and cur["state"] == "saving":

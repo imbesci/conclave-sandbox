@@ -10,16 +10,19 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import io
 import json
 import os
 import posixpath
 import shlex
+import tarfile
 import tempfile
 import textwrap
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ..snapshots import SnapshotStore
@@ -27,6 +30,8 @@ if TYPE_CHECKING:
 WORKDIR = "/work"
 MAX_OUTPUT = 20_000
 PART_BYTES = 4_000_000
+SMALL_FILE_BYTES = 1_000_000
+BATCH_MAX_FILES = 500
 JOB_CPU_SECONDS = 8 * 3600
 MAX_EXPORT_BYTES = int(os.environ.get("CONCLAVE_SANDBOX_MAX_EXPORT_BYTES", str(10_000_000)))
 
@@ -283,8 +288,7 @@ class Backend(ABC):
 
     # Shared recipes, built on run(). All run isolated (-I) so files in /work can never shadow stdlib.
 
-    async def put_file(self, handle: dict, path: str, data: bytes) -> None:
-        rel = safe_path(path)
+    async def _put_file_single(self, handle: dict, rel: str, data: bytes) -> None:
         encoded = base64.b64encode(data).decode()
         # Refuse symlinks escaping the work folder BEFORE creating any directory, and read exact stdin bytes.
         py = textwrap.dedent("""\
@@ -323,6 +327,72 @@ class Backend(ABC):
             raise SandboxPathError("paths must stay inside the work folder")
         if r.exit_code != 0:
             raise RuntimeError(f"write failed: {r.stderr.strip()[:300]}")
+
+    async def put_file(self, handle: dict, path: str, data: bytes) -> None:
+        rel = safe_path(path)
+        if len(data) <= PART_BYTES:
+            await self._put_file_single(handle, rel, data)
+            return
+        tmp_name = f".conclave/.put-{uuid.uuid4().hex[:12]}"
+        append_py = (
+            "import base64,sys;n=int(sys.argv[2]);c=[];g=0\n"
+            "while g<n:\n"
+            " p=sys.stdin.buffer.read(n-g)\n"
+            " if not p:break\n"
+            " c.append(p);g+=len(p)\n"
+            "open(sys.argv[1],'ab').write(base64.b64decode(b''.join(c)))"
+        )
+        place_py = textwrap.dedent("""\
+            import os, stat, sys
+            src, rel = sys.argv[1], sys.argv[2]
+            parts = [p for p in rel.split('/') if p and p != '.']
+            cur = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                for p in parts[:-1]:
+                    try:
+                        os.mkdir(p, 0o755, dir_fd=cur)
+                    except FileExistsError:
+                        pass
+                    nxt = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                    os.close(cur); cur = nxt
+                leaf = parts[-1]
+                try:
+                    if stat.S_ISLNK(os.lstat(leaf, dir_fd=cur).st_mode):
+                        sys.exit(4)
+                except FileNotFoundError:
+                    pass
+                os.replace(src, leaf, dst_dir_fd=cur)
+            except OSError as exc:
+                sys.stderr.write(str(exc) + '\\n')
+                sys.exit(4 if exc.errno == 40 else 1)
+            finally:
+                os.close(cur)
+        """)
+        try:
+            await self._put_file_single(handle, tmp_name, data[:PART_BYTES])
+            for start in range(PART_BYTES, len(data), PART_BYTES):
+                encoded = base64.b64encode(data[start : start + PART_BYTES]).decode()
+                r = await self.run(
+                    handle,
+                    f"{shlex.quote(self.python())} -I -c {shlex.quote(append_py)} {shlex.quote(tmp_name)} {len(encoded)}",
+                    timeout=120,
+                    stdin=encoded,
+                )
+                if r.exit_code != 0:
+                    raise RuntimeError(f"write chunk failed: {r.stderr.strip()[:300]}")
+            r = await self.run(
+                handle,
+                f"{shlex.quote(self.python())} -I -c {shlex.quote(place_py)} {shlex.quote(tmp_name)} {shlex.quote(rel)}",
+                timeout=60,
+            )
+            if r.exit_code == 4:
+                raise SandboxPathError("paths must stay inside the work folder")
+            if r.exit_code != 0:
+                raise RuntimeError(f"write failed: {r.stderr.strip()[:300]}")
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self.run(handle, f"rm -f {shlex.quote(tmp_name)}", timeout=20)
+            raise
 
     async def get_file(self, handle: dict, path: str, max_bytes: int = MAX_EXPORT_BYTES) -> bytes:
         rel = safe_path(path)
@@ -477,10 +547,14 @@ class Backend(ABC):
             raise RuntimeError("the work folder changed while it was being saved")
         return data, skipped, kept
 
-    async def unpack(self, handle: dict, archive: bytes) -> None:
+    async def unpack(
+        self, handle: dict, archive: bytes, *, on_progress: Callable[[], Awaitable[None]] | None = None
+    ) -> None:
         """Put a saved work folder back into a clean sandbox, in parts, with the same checks as any other archive."""
         name = ".conclave/session.tgz"
         await self.put_file(handle, name, archive[:PART_BYTES])
+        if on_progress is not None:
+            await on_progress()
         for start in range(PART_BYTES, len(archive), PART_BYTES):
             part = base64.b64encode(archive[start : start + PART_BYTES]).decode()
             py = (
@@ -496,6 +570,8 @@ class Backend(ABC):
             )
             if r.exit_code != 0:
                 raise RuntimeError(f"restore failed: {r.stderr.strip()[-300:]}")
+            if on_progress is not None:
+                await on_progress()
         r = await self.extract_tar(handle, name)
         if r.exit_code != 0:
             raise RuntimeError(f"restore failed: {r.stderr.strip()[-300:]}")
@@ -878,6 +954,7 @@ class Backend(ABC):
         snapshots: SnapshotStore,
         uri: str,
         space: str,
+        on_progress: Callable[[], Awaitable[None]] | None = None,
     ) -> bool:
         """Read ``rel_path`` out of the sandbox in chunks, verify server-side SHA-256, and stream to ``snapshots``.
 
@@ -893,6 +970,8 @@ class Backend(ABC):
             if hashlib.sha256(chunk).hexdigest() != expected_sha:
                 return False
             await snapshots.save(uri, space, chunk)
+            if on_progress is not None:
+                await on_progress()
             return True
 
         with tempfile.TemporaryFile() as tmp:
@@ -907,11 +986,179 @@ class Backend(ABC):
                 tmp.write(part)
                 h.update(part)
                 offset += len(part)
+                if on_progress is not None:
+                    await on_progress()
             if offset != expected_size or h.hexdigest() != expected_sha:
                 return False
             tmp.flush()
             await snapshots.save_fd(uri, space, tmp.fileno(), expected_sha=expected_sha, max_bytes=max_bytes)
+            if on_progress is not None:
+                await on_progress()
             return True
+
+    async def upload_work_files_batch(
+        self,
+        handle: dict,
+        entries: list[dict],
+        *,
+        max_bytes: int,
+        snapshots: SnapshotStore,
+        space: str,
+        on_progress: Callable[[], Awaitable[None]] | None = None,
+        retry: Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]] | None = None,
+    ) -> dict[str, tuple[str, str]]:
+        """Pack small files out of the sandbox in size-limited gzipped tar batches over the exec channel.
+
+        Each arrived file's path, type (regular file only, no links), byte count, and SHA-256 are verified on the
+        server before saving to ``snapshots``. Returns ``{sha256: ("ok"|"unstable"|"error", detail)}``.
+        """
+        if not entries:
+            return {}
+        results: dict[str, tuple[str, str]] = {}
+        valid: list[dict] = []
+        for entry in entries:
+            sha = str(entry["sha256"])
+            sz = int(entry["bytes"])
+            if sz > max_bytes:
+                results[sha] = ("unstable", "exceeds file size limit")
+                continue
+            rel = safe_user_path(str(entry["path"]))
+            valid.append({**entry, "path": rel, "bytes": sz, "mtime_ns": int(entry["mtime_ns"]), "sha256": sha})
+
+        batches: list[list[dict]] = []
+        cur_batch: list[dict] = []
+        cur_bytes = 0
+        for item in valid:
+            sz = int(item["bytes"])
+            if cur_batch and (cur_bytes + sz > PART_BYTES or len(cur_batch) >= BATCH_MAX_FILES):
+                batches.append(cur_batch)
+                cur_batch = []
+                cur_bytes = 0
+            cur_batch.append(item)
+            cur_bytes += sz
+        if cur_batch:
+            batches.append(cur_batch)
+
+        pack_py = textwrap.dedent("""\
+            import base64, io, json, os, stat, sys, tarfile
+            n = int(sys.argv[1]); chunks = []; got = 0
+            while got < n:
+                p = sys.stdin.buffer.read(n - got)
+                if not p: break
+                chunks.append(p); got += len(p)
+            items = json.loads(b''.join(chunks).decode('utf-8'))
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode='w:gz', compresslevel=1) as tf:
+                for it in items:
+                    rel = it['path']; exp_sz = int(it['bytes']); exp_mt = int(it['mtime_ns'])
+                    parts = [p for p in rel.split('/') if p and p != '.']
+                    if not parts or parts[0] == '.conclave':
+                        continue
+                    cur = -1; fd = -1
+                    try:
+                        cur = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                        for p in parts[:-1]:
+                            nxt = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                            os.close(cur); cur = nxt
+                        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur)
+                        st1 = os.fstat(fd)
+                        if not stat.S_ISREG(st1.st_mode) or st1.st_size != exp_sz or st1.st_mtime_ns != exp_mt:
+                            continue
+                        data = bytearray()
+                        while len(data) <= exp_sz:
+                            part = os.read(fd, max(65536, exp_sz - len(data) + 1))
+                            if not part: break
+                            data.extend(part)
+                        if len(data) != exp_sz:
+                            continue
+                        st2 = os.fstat(fd); stl = os.lstat(parts[-1], dir_fd=cur)
+                        if st2.st_size != exp_sz or st2.st_mtime_ns != exp_mt or stl.st_ino != st1.st_ino:
+                            continue
+                        ti = tarfile.TarInfo(name=rel)
+                        ti.type = tarfile.REGTYPE
+                        ti.size = exp_sz
+                        tf.addfile(ti, io.BytesIO(bytes(data)))
+                    except OSError:
+                        continue
+                    finally:
+                        if fd >= 0: os.close(fd)
+                        if cur >= 0: os.close(cur)
+            sys.stdout.write(base64.b64encode(buf.getvalue()).decode())
+        """)
+
+        for batch in batches:
+            req_payload = json.dumps(
+                [{"path": e["path"], "bytes": e["bytes"], "mtime_ns": e["mtime_ns"]} for e in batch],
+                separators=(",", ":"),
+            )
+            req_len = len(req_payload.encode("utf-8"))
+            r = await self.run(
+                handle,
+                f"{shlex.quote(self.python())} -I -c {shlex.quote(pack_py)} {req_len}",
+                timeout=180,
+                stdin=req_payload,
+                trusted=True,
+            )
+            if r.exit_code != 0:
+                err_msg = f"batch read failed: {r.stderr.strip()[-300:]}"
+                for item in batch:
+                    results[item["sha256"]] = ("error", err_msg)
+                continue
+
+            by_path = {item["path"]: item for item in batch}
+            verified: dict[str, bytes] = {}
+            max_total = sum(int(item["bytes"]) for item in batch) + len(batch) * 1024 + 65_536
+            seen_total = 0
+            try:
+                raw_tar = base64.b64decode(r.stdout)
+                with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
+                    for member in tf:
+                        if member.issym() or member.islnk() or member.isdev() or member.isfifo() or not member.isfile():
+                            continue
+                        try:
+                            norm = safe_user_path(member.name)
+                        except SandboxPathError:
+                            continue
+                        spec = by_path.get(norm)
+                        if spec is None or norm in verified:
+                            continue
+                        exp_sz = int(spec["bytes"])
+                        if member.size != exp_sz or seen_total + exp_sz > max_total:
+                            continue
+                        f = tf.extractfile(member)
+                        if f is None:
+                            continue
+                        data = f.read(exp_sz + 1)
+                        seen_total += len(data)
+                        if len(data) != exp_sz or seen_total > max_total:
+                            continue
+                        if hashlib.sha256(data).hexdigest() != spec["sha256"]:
+                            continue
+                        verified[norm] = data
+            except (ValueError, tarfile.TarError, OSError) as exc:
+                err_msg = f"batch unpack failed: {str(exc)[:200]}"
+                for item in batch:
+                    results[item["sha256"]] = ("error", err_msg)
+                continue
+
+            for item in batch:
+                sha = item["sha256"]
+                data = verified.get(item["path"])
+                if data is None:
+                    results[sha] = ("unstable", "file changed or failed integrity check")
+                    continue
+                uri = str(item["uri"])
+                try:
+                    if retry is not None:
+                        await retry(lambda u=uri, b=data, sp=space: snapshots.save(u, sp, b))
+                    else:
+                        await snapshots.save(uri, space, data)
+                    results[sha] = ("ok", "")
+                except Exception as exc:  # noqa: BLE001
+                    results[sha] = ("error", str(exc)[:200] or type(exc).__name__)
+            if on_progress is not None:
+                await on_progress()
+        return results
 
     async def restore_work_file(
         self,
@@ -923,6 +1170,7 @@ class Backend(ABC):
         mtime_ns: int,
         mode: int,
         snapshots: SnapshotStore,
+        on_progress: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Restore one verified blob into ``/work/<rel_path>``, preserving ``mtime_ns`` and safe mode."""
         rel = safe_path(rel_path)
@@ -935,6 +1183,8 @@ class Backend(ABC):
             tmp.seek(0)
             first = tmp.read(PART_BYTES)
             await self.put_file(handle, tmp_name, first)
+            if on_progress is not None:
+                await on_progress()
             written = len(first)
             while written < total:
                 chunk = tmp.read(PART_BYTES)
@@ -960,6 +1210,8 @@ class Backend(ABC):
                         await self.run(handle, f"rm -f {shlex.quote(tmp_name)}", timeout=20)
                     raise RuntimeError(f"restore chunk failed: {r.stderr.strip()[-300:]}")
                 written += len(chunk)
+                if on_progress is not None:
+                    await on_progress()
 
         place_py = textwrap.dedent("""\
             import os, sys
@@ -996,6 +1248,166 @@ class Backend(ABC):
             raise SandboxPathError("paths must stay inside the work folder")
         if r.exit_code != 0:
             raise RuntimeError(f"restore failed: {r.stderr.strip()[-300:]}")
+        if on_progress is not None:
+            await on_progress()
+
+    async def restore_work_files_batch(
+        self,
+        handle: dict,
+        items: list[dict],
+        *,
+        snapshots: SnapshotStore,
+        on_progress: Callable[[], Awaitable[None]] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Restore small verified blobs into ``/work`` in size-limited gzipped tar batches over the exec channel.
+
+        Verifies SHA-256 on storage read AND inside the sandbox on arrival, refuses symlinks/hardlinks and paths
+        outside ``/work`` (or under ``.conclave``), and preserves nanosecond mtimes and safe modes.
+        """
+        from ..snapshots import SnapshotMissing
+
+        if not items:
+            return [], []
+        normalized: list[dict] = []
+        for item in items:
+            rel = safe_user_path(str(item["path"]))
+            normalized.append({**item, "path": rel})
+
+        batches: list[list[dict]] = []
+        cur_batch: list[dict] = []
+        cur_bytes = 0
+        for item in normalized:
+            sz = max(0, int(item.get("bytes") or 0))
+            if cur_batch and (cur_bytes + sz > PART_BYTES or len(cur_batch) >= BATCH_MAX_FILES):
+                batches.append(cur_batch)
+                cur_batch = []
+                cur_bytes = 0
+            cur_batch.append(item)
+            cur_bytes += sz
+        if cur_batch:
+            batches.append(cur_batch)
+
+        unpack_py = textwrap.dedent("""\
+            import base64, errno, hashlib, io, json, os, posixpath, stat, sys, tarfile, uuid
+            n = int(sys.argv[1]); chunks = []; got = 0
+            while got < n:
+                p = sys.stdin.buffer.read(n - got)
+                if not p: break
+                chunks.append(p); got += len(p)
+            doc = json.loads(b''.join(chunks).decode('utf-8'))
+            meta = doc['meta']
+            raw = base64.b64decode(doc['tar'])
+            placed = set()
+            with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as tf:
+                for m in tf:
+                    if m.issym() or m.islnk() or m.isdev() or m.isfifo() or not m.isfile():
+                        sys.stderr.write('unsafe tar member\\n'); sys.exit(4)
+                    if not m.name or m.name.startswith('/') or '\\x00' in m.name:
+                        sys.stderr.write('unsafe tar path\\n'); sys.exit(4)
+                    rel = posixpath.normpath(m.name)
+                    if rel == '..' or rel.startswith('../') or rel == '.conclave' or rel.startswith('.conclave/'):
+                        sys.stderr.write('unsafe tar path\\n'); sys.exit(4)
+                    spec = meta.get(rel)
+                    if spec is None:
+                        sys.stderr.write('unexpected tar member\\n'); sys.exit(4)
+                    exp_sha, mt, mode = str(spec[0]), int(spec[1]), int(spec[2])
+                    f = tf.extractfile(m)
+                    if f is None:
+                        sys.stderr.write('unreadable member\\n'); sys.exit(1)
+                    data = f.read()
+                    if hashlib.sha256(data).hexdigest() != exp_sha:
+                        sys.stderr.write('sha256 mismatch\\n'); sys.exit(5)
+                    parts = [p for p in rel.split('/') if p and p != '.']
+                    cur = -1; fd = -1
+                    tmp = f'.restore-{uuid.uuid4().hex[:10]}'
+                    try:
+                        cur = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                        for p in parts[:-1]:
+                            try:
+                                os.mkdir(p, 0o755, dir_fd=cur)
+                            except FileExistsError:
+                                pass
+                            nxt = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                            os.close(cur); cur = nxt
+                        leaf = parts[-1]
+                        try:
+                            if stat.S_ISLNK(os.lstat(leaf, dir_fd=cur).st_mode):
+                                sys.stderr.write('refusing symlink target\\n'); sys.exit(4)
+                        except FileNotFoundError:
+                            pass
+                        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=cur)
+                        mv = memoryview(data); written = 0
+                        while written < len(data):
+                            written += os.write(fd, mv[written:])
+                        os.fchmod(fd, mode)
+                        if mt > 0:
+                            os.utime(fd, ns=(mt, mt))
+                        os.close(fd); fd = -1
+                        os.replace(tmp, leaf, src_dir_fd=cur, dst_dir_fd=cur)
+                        placed.add(rel)
+                    except OSError as exc:
+                        if fd >= 0:
+                            os.close(fd); fd = -1
+                        try:
+                            os.unlink(tmp, dir_fd=cur)
+                        except OSError:
+                            pass
+                        sys.stderr.write(str(exc) + '\\n')
+                        sys.exit(4 if exc.errno in (errno.ELOOP, errno.ENOTDIR) else 1)
+                    finally:
+                        if fd >= 0: os.close(fd)
+                        if cur >= 0: os.close(cur)
+            if len(placed) != len(meta):
+                sys.stderr.write('incomplete restore\\n'); sys.exit(1)
+        """)
+
+        restored: list[str] = []
+        missing: list[str] = []
+        for batch in batches:
+            buf = io.BytesIO()
+            meta: dict[str, list] = {}
+            loaded_paths: list[str] = []
+            with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
+                for item in batch:
+                    rel = item["path"]
+                    sha = str(item["sha256"])
+                    try:
+                        data = await snapshots.load(str(item["uri"]), sha)
+                    except SnapshotMissing:
+                        missing.append(rel)
+                        continue
+                    safe_mode = (int(item.get("mode") or 0o644) & 0o700) | 0o600
+                    ti = tarfile.TarInfo(name=rel)
+                    ti.type = tarfile.REGTYPE
+                    ti.size = len(data)
+                    ti.mode = safe_mode
+                    tf.addfile(ti, io.BytesIO(data))
+                    meta[rel] = [sha, int(item.get("mtime_ns") or 0), safe_mode]
+                    loaded_paths.append(rel)
+            if not loaded_paths:
+                if on_progress is not None:
+                    await on_progress()
+                continue
+            payload = json.dumps(
+                {"meta": meta, "tar": base64.b64encode(buf.getvalue()).decode()},
+                separators=(",", ":"),
+            )
+            payload_len = len(payload.encode("utf-8"))
+            r = await self.run(
+                handle,
+                f"{shlex.quote(self.python())} -I -c {shlex.quote(unpack_py)} {payload_len}",
+                timeout=180,
+                stdin=payload,
+                trusted=True,
+            )
+            if r.exit_code == 4:
+                raise SandboxPathError("paths must stay inside the work folder")
+            if r.exit_code != 0:
+                raise RuntimeError(f"batch restore failed: {r.stderr.strip()[-300:]}")
+            restored.extend(loaded_paths)
+            if on_progress is not None:
+                await on_progress()
+        return restored, missing
 
     # Background commands. Each holds a lock on its own file for as long as it lives; the kernel lets go of it however
     # the command ends, so nobody has to trust a process number or be allowed to signal it.
