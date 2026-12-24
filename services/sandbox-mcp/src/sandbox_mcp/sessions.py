@@ -1145,21 +1145,39 @@ class SessionManager:
             return
         await self._finalize_closed(row)
 
-    async def _finalize_closed(self, row: dict) -> None:
+    async def _finalize_closed(self, row: dict) -> bool:
+        """Destroy any attached sandbox and delete every stored object, dropping each DB record ONLY after
+        its storage deletion succeeds. Leaves the session in ``closing`` on any delete error so upkeep retries."""
         session_id = row["session_id"]
         sandbox_id = row.get("sandbox_id")
         if sandbox_id:
             sb = await self.store.sandbox(sandbox_id)
             handle = (sb["handle"] if sb and sb.get("handle") else None) or self.backend.handle_for(sandbox_id)
-            await self._destroy_box(sandbox_id, handle)
+            with contextlib.suppress(Exception):
+                await self._destroy_box(sandbox_id, handle)
         uris = await self.store.session_objects(session_id)
         for extra in (row.get("snapshot_uri"), row.get("snapshot_pending")):
             if extra and extra not in uris:
                 uris.append(extra)
+        failed: list[tuple[str, Exception]] = []
         for uri in uris:
-            with contextlib.suppress(Exception):
+            try:
                 await self.snapshots.delete(uri)
-        await self.store.closed(session_id)
+            except Exception as exc:  # noqa: BLE001
+                failed.append((uri, exc))
+                with contextlib.suppress(Exception):
+                    await self.snapshots.retire(uri)
+            else:
+                await self.store.delete_session_object(session_id, uri)
+        if failed:
+            log.warning(
+                "closing session %s (%s): %d object(s) failed to delete and remain queued for retry",
+                session_id,
+                row.get("close_reason") or "",
+                len(failed),
+            )
+            return False
+        return await self.store.closed(session_id)
 
     async def _destroy_box(self, sandbox_id: str, handle: dict) -> bool:
         """Destroy an unowned sandbox. Returns False if an active session owns it; never marks released on failure."""
@@ -1195,9 +1213,14 @@ class SessionManager:
                 # 1. Recover stuck starting/saving transitions after a replica crash.
                 for sess in await self.store.stuck_switches():
                     try:
-                        if sess.get("snapshot_pending"):
-                            with contextlib.suppress(Exception):
-                                await self.snapshots.delete(sess["snapshot_pending"])
+                        pending_uri = sess.get("snapshot_pending")
+                        if pending_uri:
+                            try:
+                                await self.snapshots.delete(pending_uri)
+                            except Exception:  # noqa: BLE001
+                                with contextlib.suppress(Exception):
+                                    await self.snapshots.retire(pending_uri)
+                                await self.store.register_manifest(sess["session_id"], pending_uri, 0)
                         if sess["state"] == "saving" and sess.get("sandbox_id"):
                             sb = await self.store.sandbox(sess["sandbox_id"])
                             if sb and sb.get("handle") and await self.backend.alive(sb["handle"]):

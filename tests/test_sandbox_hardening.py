@@ -1100,3 +1100,91 @@ async def test_background_job_open_write_is_not_committed_by_concurrent_tool(cor
     assert info_after.snapshot_manifest["report.csv"]["sha256"] == v1_sha
     assert "notes.txt" in info_after.snapshot_manifest
 
+
+# ---------------------------------------------------------------------------
+# Recheck Finding 9: Stored object records are kept until deleted, retried after restart, and 'revoked' comes first
+# ---------------------------------------------------------------------------
+async def test_close_session_keeps_failed_delete_records_retries_after_restart_and_prioritizes_revoked(
+    core, stack, world, isolated_env, monkeypatch
+):
+    """On transient storage delete failure, _finalize_closed keeps failed URI records intact, calls retire(),
+    leaves the session 'closing', retries cleanly after a server restart, and drains 'revoked' sessions first."""
+    from sandbox_mcp.sessions import SessionManager
+
+    limits = Limits().with_(pool_size=0)
+    served, sessions, backend, snaps, state_url = isolated_env(limits=limits)
+    s, b, sb = stack["session"].url, stack["broker"].url, served.url
+
+    # Create two sessions: first one closed as 'reset', second (later) one closed as 'revoked'.
+    room_reset = _new_room(core, s, name="Reset Delete Fail Room")
+    room_revoked = _new_room(core, s, name="Revoke Delete Fail Room")
+    t_reset = _new_task(core, s, room_reset)
+    t_revoked = _new_task(core, s, room_revoked)
+
+    r_reset = _payload(await _call(core, b, sb, t_reset, "write_file", {"path": "ordinary.txt", "content": "ORDINARY\n"}))
+    r_revoked = _payload(
+        await _call(core, b, sb, t_revoked, "write_file", {"path": "confidential.txt", "content": "TOP_SECRET_DATA\n"})
+    )
+    sid_reset, sid_revoked = r_reset["session_id"], r_revoked["session_id"]
+
+    tracked_reset = await sessions.store.session_objects(sid_reset)
+    tracked_revoked = await sessions.store.session_objects(sid_revoked)
+    assert len(tracked_reset) >= 2 and len(tracked_revoked) >= 2
+
+    orig_delete = snaps.delete
+    retired: list[str] = []
+
+    async def _fail_delete(uri: str) -> None:
+        raise RuntimeError("transient S3 503 during DeleteObject")
+
+    async def _record_retire(uri: str) -> None:
+        retired.append(uri)
+
+    monkeypatch.setattr(snaps, "delete", _fail_delete)
+    monkeypatch.setattr(snaps, "retire", _record_retire)
+
+    # Close 'reset' first, then 'revoked' later — both hit transient delete failure.
+    await sessions.close_session(sid_reset, "reset")
+    await sessions.close_session(sid_revoked, "revoked")
+
+    for sid, expected_uris in ((sid_reset, tracked_reset), (sid_revoked, tracked_revoked)):
+        row = await sessions.store.session(sid)
+        remaining = await sessions.store.session_objects(sid)
+        assert row is not None and row["state"] == "closing"
+        assert set(remaining) == set(expected_uris)
+        assert set(expected_uris) <= set(retired)
+        for u in expected_uris:
+            assert Path(urlparse(u).path).is_file(), "object still exists on disk until storage recovers"
+
+    # Simulate a server restart with a brand-new SessionManager + fresh SnapshotStore instance!
+    fresh_snaps = SnapshotStore(snaps.base)
+    fresh_snaps.base = snaps.base
+    delete_order: list[str] = []
+
+    async def _tracked_delete(uri: str) -> None:
+        delete_order.append(uri)
+        await orig_delete(uri)
+
+    fresh_snaps.delete = _tracked_delete  # type: ignore[method-assign]
+    restarted_mgr = SessionManager(CoreClient("sandbox"), backend, SandboxStore(state_url), fresh_snaps, limits=limits)
+
+    # Revoked session must be ordered BEFORE the older reset session in half_closed() and deleted first!
+    pending = await restarted_mgr.store.half_closed()
+    assert [r["session_id"] for r in pending[:2]] == [sid_revoked, sid_reset]
+
+    await restarted_mgr.upkeep_once()
+
+    # Every revoked object was deleted BEFORE any reset object.
+    revoked_indices = [delete_order.index(u) for u in tracked_revoked]
+    reset_indices = [delete_order.index(u) for u in tracked_reset]
+    assert max(revoked_indices) < min(reset_indices), "revoked session objects must be deleted before non-revoked ones"
+
+    # Both sessions are now cleanly 'closed' with zero remaining DB records and zero files on disk.
+    for sid, expected_uris in ((sid_revoked, tracked_revoked), (sid_reset, tracked_reset)):
+        row = await restarted_mgr.store.session(sid)
+        assert row is not None and row["state"] == "closed"
+        assert await restarted_mgr.store.session_objects(sid) == []
+        for u in expected_uris:
+            assert not Path(urlparse(u).path).exists()
+
+

@@ -728,9 +728,10 @@ class SandboxStore:
         )
 
     async def session_objects(self, session_id: str) -> list[str]:
-        """Every blob and manifest URI registered for this session (for complete deletion on close)."""
-        blobs = await self.all("select uri from sandbox_blob where session_id = %s", session_id)
-        manifests = await self.all("select uri from sandbox_manifest where session_id = %s", session_id)
+        """Every blob, manifest, and legacy snapshot URI still tracked for this session."""
+        blobs = await self.all("select uri from sandbox_blob where session_id = %s order by created_at", session_id)
+        manifests = await self.all("select uri from sandbox_manifest where session_id = %s order by created_at", session_id)
+        sess = await self.one("select snapshot_uri, snapshot_pending from sandbox_session where session_id = %s", session_id)
         seen: list[str] = []
         known: set[str] = set()
         for row in [*manifests, *blobs]:
@@ -738,7 +739,32 @@ class SandboxStore:
             if u and u not in known:
                 known.add(u)
                 seen.append(u)
+        if sess:
+            for col in ("snapshot_uri", "snapshot_pending"):
+                u = sess.get(col)
+                if u and u not in known:
+                    known.add(u)
+                    seen.append(u)
         return seen
+
+    async def delete_session_object(self, session_id: str, uri: str) -> None:
+        """Drop DB tracking for one storage object ONLY after the object itself has been deleted."""
+        async with self.tx() as conn:
+            await conn.execute(
+                "delete from sandbox_blob where session_id = %s and uri = %s",
+                (session_id, uri),
+            )
+            await conn.execute(
+                "delete from sandbox_manifest where session_id = %s and uri = %s",
+                (session_id, uri),
+            )
+            await conn.execute(
+                """update sandbox_session set
+                     snapshot_uri = case when snapshot_uri = %s then null else snapshot_uri end,
+                     snapshot_pending = case when snapshot_pending = %s then null else snapshot_pending end
+                   where session_id = %s and state = 'closing'""",
+                (uri, uri, session_id),
+            )
 
     async def claim_gc_blobs(self, grace_seconds: float, limit: int = 200) -> list[GcBlob]:
         """Unreferenced or uncommitted blobs past ``grace_seconds``: marked ``uploaded=false`` first so no save reuses them."""
@@ -857,17 +883,24 @@ class SandboxStore:
             )
             return row
 
-    async def closed(self, session_id: str) -> None:
+    async def closed(self, session_id: str) -> bool:
+        """Mark a closing session ``closed`` ONLY once every tracked storage object record is gone."""
         async with self.tx() as conn:
-            await conn.execute("delete from sandbox_blob where session_id = %s", (session_id,))
-            await conn.execute("delete from sandbox_manifest where session_id = %s", (session_id,))
-            await conn.execute(
-                """update sandbox_session set state = 'closed', closed_at = now(), snapshot_uri = null, snapshot_pending = null,
-                     snapshot_sha = null, snapshot_left_out = '{}', snapshot_manifest = '{}'::jsonb,
-                     save_state = 'none', save_error = '', unsaved_files = '{}'
-                   where session_id = %s and state = 'closing'""",
-                (session_id,),
-            )
+            row = await (
+                await conn.execute(
+                    """update sandbox_session s set
+                         state = 'closed', closed_at = now(), snapshot_uri = null, snapshot_pending = null,
+                         snapshot_sha = null, snapshot_left_out = '{}', snapshot_manifest = '{}'::jsonb,
+                         save_state = 'none', save_error = '', unsaved_files = '{}'
+                       where s.session_id = %s and s.state = 'closing'
+                         and s.snapshot_uri is null and s.snapshot_pending is null
+                         and not exists (select 1 from sandbox_blob b where b.session_id = s.session_id)
+                         and not exists (select 1 from sandbox_manifest m where m.session_id = s.session_id)
+                       returning 1 as ok""",
+                    (session_id,),
+                )
+            ).fetchone()
+            return bool(row)
 
     # Sandboxes
 
@@ -978,7 +1011,21 @@ class SandboxStore:
         )
 
     async def half_closed(self) -> list[dict]:
-        return await self.all("select * from sandbox_session where state = 'closing' order by session_id limit 200")
+        """Sessions still awaiting storage deletion, prioritizing revoked/access-changed data first."""
+        return await self.all(
+            """select * from sandbox_session where state = 'closing'
+               order by
+                 case close_reason
+                   when 'revoked' then 0
+                   when 'access_changed' then 1
+                   when 'ended' then 2
+                   when 'reset' then 3
+                   else 4
+                 end,
+                 last_used_at asc,
+                 session_id asc
+               limit 200"""
+        )
 
     async def to_destroy(self, limits: Limits) -> list[dict]:
         """Sandboxes nobody may use again, that nobody owns, or that waited in the pool for too long."""
