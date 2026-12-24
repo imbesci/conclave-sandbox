@@ -75,7 +75,8 @@ MAX_INSPECT_REVISIONS = 100
 
 _FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 _XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_FORMULA_INJECT_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_INJECT_PREFIXES = ("=", "+", "-", "@")
+_PLAIN_NUMBER_RE = re.compile(r"^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
 _INVALID_SHEET_CHARS_RE = re.compile(r"[:\\/?*\[\]]")
 
 # Safe XXE-disabled lxml parser (zero network, no entity expansion, no huge_tree).
@@ -171,7 +172,11 @@ def is_number(v: Any) -> bool:
 
 def escape_spreadsheet_text(text: str) -> str:
     cleaned = _XML_CTRL_RE.sub("", text)
-    if cleaned and cleaned[0] in _FORMULA_INJECT_PREFIXES:
+    if not cleaned:
+        return ""
+    if _PLAIN_NUMBER_RE.fullmatch(cleaned):
+        return cleaned
+    if cleaned.startswith(("\t", "\r", "\n")) or cleaned.lstrip(" \t\r\n").startswith(_FORMULA_INJECT_PREFIXES):
         return "'" + cleaned
     return cleaned
 
@@ -1562,7 +1567,7 @@ def _set_guarded_cell(
         if allow_formula and is_safe_excel_formula(val, allowed_names=allowed_names):
             ws.set_formula(cell_ref, _normalize_xlfn_formula(val))
             return True
-        if val.startswith("=") and neutralized is not None:
+        if val.lstrip(" \t\r\n").startswith("=") and neutralized is not None:
             neutralized.append({"sheet": ws.name, "cell": cell_ref, "reason": "disallowed_or_disabled_formula"})
         ws.set_cell(cell_ref, escape_spreadsheet_text(val))
         return False

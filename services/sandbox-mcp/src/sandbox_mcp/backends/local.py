@@ -46,9 +46,10 @@ SEATBELT = """
 (deny network*)
 (deny file-write*)
 (allow file-write* (subpath (param "WORK")) (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (subpath "/dev/fd"))
-(deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath "/private/tmp") (subpath "/private/var/folders") (subpath "/Library/Keychains"))
+(deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath "/private/tmp") (subpath "/private/var/tmp") (subpath "/private/var/folders") (subpath "/Library/Keychains"))
 (deny file-read* file-read-data file-read-metadata (subpath (param "ROOT")))
 (allow file-read* file-read-data file-read-metadata (subpath (param "WORK")))
+(deny file-read-xattr (literal (param "RUNNER_MARK")))
 (allow file-read-data (subpath (param "VENV")) (subpath (param "BASE")) (vnode-type SYMLINK))
 (deny signal)
 (allow signal (target same-sandbox))
@@ -150,13 +151,14 @@ class LocalBackend(Backend):
         finally:
             shutil.rmtree(probe, ignore_errors=True)
 
-    def _prefix(self, kind: str, work: str, *, root: str | None = None) -> list[str]:
+    def _prefix(self, kind: str, work: str, *, root: str | None = None, runner_mark: str = "/nonexistent") -> list[str]:
         root = os.path.realpath(root or self.root)
         work = os.path.realpath(work)
         if kind == "seatbelt":
             params = {
                 "WORK": work,
                 "ROOT": root,
+                "RUNNER_MARK": runner_mark,
                 "VENV": os.path.realpath(sys.prefix),
                 "BASE": os.path.realpath(sys.base_prefix),
             }
@@ -195,13 +197,19 @@ class LocalBackend(Backend):
         limits: dict[str, int] = {"RLIMIT_FSIZE": FILE_BYTES}
         if sys.platform != "darwin":
             limits["RLIMIT_AS"] = 2 * _address_space()  # reserved, not used; the supervisor watches what is used
-        return {
+        runner_mark = os.path.realpath(handle["work"])
+        cfg: dict = {
             "memory_mb": self.memory_mb,
             "python": sys.executable,
             "env": self._env(handle["work"]),
-            "runner_prefix": self._prefix(self.confinement, handle["work"]),
+            "runner_prefix": self._prefix(self.confinement, handle["work"], runner_mark=runner_mark),
             "rlimits": limits,
+            "cleanup_dir": os.path.realpath(str(Path(handle["work"]).parent)),
+            "sandbox_root": os.path.realpath(self.root),
         }
+        if self.confinement == "seatbelt":
+            cfg["runner_mark"] = runner_mark
+        return cfg
 
     # The sandbox
 
@@ -271,6 +279,10 @@ class LocalBackend(Backend):
         except asyncio.CancelledError:
             kill()
             raise
+        finally:
+            # A foreground command (cpu_seconds is None) must not leave stray background processes running after it ends.
+            if not trusted and cpu_seconds is None:
+                kill()
         return ExecResult(proc.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace"))
 
     async def stop_processes(self, handle: dict) -> None:
@@ -323,6 +335,15 @@ class LocalBackend(Backend):
         if work.parent.parent != self.root or not work.parent.name:
             return False
         return work.is_dir()
+
+    async def list_sandboxes(self) -> list[tuple[str, dict]]:
+        if not self.root.is_dir():
+            return []
+        return [
+            (entry.name, self.handle_for(entry.name))
+            for entry in self.root.iterdir()
+            if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith(".")
+        ]
 
     # Fast, symlink-safe in-process workspace scan, streaming upload, and restore.
 
@@ -417,6 +438,8 @@ class LocalBackend(Backend):
         max_file_bytes: int,
         interim: bool,
         settle_seconds: float,
+        check_open_write: bool,
+        own_paths: set[str],
     ) -> dict:
         now_ns = time.time_ns()
         settle_ns = int(max(0.0, settle_seconds) * 1_000_000_000)
@@ -486,16 +509,16 @@ class LocalBackend(Backend):
 
         open_inos: set[int] = set()
         open_dev_inos: set[tuple[int, int]] = set()
-        if interim and candidates:
+        if check_open_write and candidates:
             open_inos, open_dev_inos = self._open_for_write(work)
 
         changed: list[dict] = []
         unstable: list[str] = []
         for rel, size, mtime_ns, mode, dev, ino in candidates:
-            if interim and (ino in open_inos or (dev, ino) in open_dev_inos):
+            if check_open_write and (ino in open_inos or (dev, ino) in open_dev_inos):
                 unstable.append(rel)
                 continue
-            if interim and (now_ns - mtime_ns) < settle_ns:
+            if (interim or (check_open_write and rel not in own_paths)) and (now_ns - mtime_ns) < settle_ns:
                 unstable.append(rel)
                 continue
             if size > max_file_bytes:
@@ -521,9 +544,20 @@ class LocalBackend(Backend):
         max_file_bytes: int = 150_000_000,
         interim: bool = False,
         settle_seconds: float = 0.35,
+        check_open_write: bool | None = None,
+        own_paths: set[str] | None = None,
     ) -> dict:
+        check_open = interim if check_open_write is None else bool(check_open_write)
         return await asyncio.to_thread(
-            self._scan_work_sync, handle["work"], known or {}, max_files, max_file_bytes, interim, settle_seconds
+            self._scan_work_sync,
+            handle["work"],
+            known or {},
+            max_files,
+            max_file_bytes,
+            interim,
+            settle_seconds,
+            check_open,
+            set(own_paths or ()),
         )
 
     def _hash_work_file_sync(
@@ -679,12 +713,51 @@ class LocalBackend(Backend):
                 os.close(fd)
             os.close(cur)
 
+    @staticmethod
+    def _unlock_tree_safe(root_dir: Path) -> None:
+        """Make non-symlink directories inside ``root_dir`` owner-writable so ``rmtree`` can wipe chmod-0500/0000 trees."""
+        with contextlib.suppress(OSError):
+            os.chmod(root_dir, 0o700)
+
+        def walk(dfd: int) -> None:
+            try:
+                with os.scandir(dfd) as it:
+                    names = [e.name for e in it]
+            except OSError:
+                return
+            for name in names:
+                try:
+                    st = os.lstat(name, dir_fd=dfd)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    with contextlib.suppress(OSError):
+                        os.chmod(name, 0o700, dir_fd=dfd)
+                    try:
+                        sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                    except OSError:
+                        continue
+                    try:
+                        walk(sub)
+                    finally:
+                        os.close(sub)
+
+        try:
+            root_fd = os.open(root_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            return
+        try:
+            walk(root_fd)
+        finally:
+            os.close(root_fd)
+
     async def destroy(self, handle: dict) -> None:
         work = Path(handle["work"])
         if work.parent.parent != self.root or not work.parent.name:
             raise ValueError("not one of ours")
         if work.parent.exists():
             await self.stop_processes(handle)
+            await asyncio.to_thread(self._unlock_tree_safe, work.parent)
         await asyncio.to_thread(shutil.rmtree, work.parent, True)
         if work.parent.exists():
             raise RuntimeError("the sandbox's folder could not be deleted")

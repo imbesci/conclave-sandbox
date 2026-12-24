@@ -23,7 +23,15 @@ from sandbox_mcp.server import create
 from sandbox_mcp.snapshots import SnapshotStore
 from sandbox_mcp.store import SandboxStore
 
-from tests.conftest import BASE, Served, _fresh_db
+from tests.conftest import (
+    BASE,
+    Served,
+    _fresh_db,
+    cleanup_sandbox_root,
+    cleanup_temp_dir,
+    register_sandbox_root,
+    register_temp_dir,
+)
 
 
 async def _call(core: httpx.Client, broker_url: str, sandbox_url: str, task_id: str, name: str, args: dict | None = None):
@@ -94,7 +102,7 @@ async def _force_kill_sandbox(backend: LocalBackend, sandbox_id: str) -> None:
 @pytest.fixture
 def isolated_env(stack, world):
     """Create isolated Postgres sandbox DB + SnapshotStore, supporting 1 or 2 replicas."""
-    cleanups: list[tuple[list[Served], str, list[str]]] = []
+    cleanups: list[tuple[list[Served], str, list[str], list[str]]] = []
 
     def make(*, limits: Limits | None = None, replicas: int = 1, shared_root: bool = False):
         from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
@@ -107,18 +115,19 @@ def isolated_env(stack, world):
         host = BASE.split("@", 1)[-1]
         state_url = f"postgresql://conclave_sandbox_mcp@{host}/{db_name}"
 
-        snap_dir = tempfile.mkdtemp(prefix="sbx-imm-snap-")
-        dirs = [snap_dir]
-        common_root = tempfile.mkdtemp(prefix="sbx-imm-root-") if shared_root else None
+        snap_dir = register_temp_dir(tempfile.mkdtemp(prefix="sbx-imm-snap-"))
+        temp_dirs = [snap_dir]
+        roots: list[str] = []
+        common_root = register_sandbox_root(tempfile.mkdtemp(prefix="sbx-imm-root-")) if shared_root else None
         if common_root:
-            dirs.append(common_root)
+            roots.append(common_root)
 
         servers = []
         served_list: list[Served] = []
         for idx in range(replicas):
-            root = common_root or tempfile.mkdtemp(prefix=f"sbx-imm-r{idx}-")
+            root = common_root or register_sandbox_root(tempfile.mkdtemp(prefix=f"sbx-imm-r{idx}-"))
             if not shared_root:
-                dirs.append(root)
+                roots.append(root)
             b = LocalBackend(root)
             snaps = SnapshotStore(f"file://{snap_dir}")
             snaps.base = f"file://{snap_dir}/sandbox-snapshots"
@@ -133,17 +142,21 @@ def isolated_env(stack, world):
             served = Served(kit_http_app(srv), f"sandbox-imm-{tag}-{idx}")
             served_list.append(served)
             servers.append((served, srv._sessions, b, snaps, state_url))
-        cleanups.append((served_list, db_name, dirs))
+        cleanups.append((served_list, db_name, roots, temp_dirs))
         return servers[0] if replicas == 1 else servers
 
-    yield make
-    for served_list, db_name, dirs in cleanups:
-        for s in served_list:
-            s.stop()
-        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
-            conn.execute(f"drop database if exists {db_name} with (force)")
-        for d in dirs:
-            shutil.rmtree(d, ignore_errors=True)
+    try:
+        yield make
+    finally:
+        for served_list, db_name, roots, temp_dirs in cleanups:
+            for s in served_list:
+                s.stop()
+            for r in roots:
+                cleanup_sandbox_root(r)
+            for d in temp_dirs:
+                cleanup_temp_dir(d)
+            with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
+                conn.execute(f"drop database if exists {db_name} with (force)")
 
 
 async def test_kill_right_after_every_mutating_tool_restores_exact_files(core, stack, world, isolated_env):
@@ -833,8 +846,8 @@ async def test_kubernetes_pod_eviction_end_to_end_restores_in_new_pod(core, stac
     host = BASE.split("@", 1)[-1]
     state_url = f"postgresql://conclave_sandbox_mcp@{host}/{db_name}"
 
-    root = tempfile.mkdtemp(prefix="sbx-k8s-root-")
-    snap_dir = tempfile.mkdtemp(prefix="sbx-k8s-snap-")
+    root = register_sandbox_root(tempfile.mkdtemp(prefix="sbx-k8s-root-"))
+    snap_dir = register_temp_dir(tempfile.mkdtemp(prefix="sbx-k8s-snap-"))
     local = LocalBackend(root)
     pod_dirs: dict[str, dict] = {}
     evicted_pods: set[str] = set()
@@ -941,8 +954,8 @@ async def test_kubernetes_pod_eviction_end_to_end_restores_in_new_pod(core, stac
         assert json.loads(r2["result"]) == {"csv": "k,v\n1,42\n", "has_state": False}
     finally:
         served.stop()
+        cleanup_sandbox_root(root)
+        cleanup_temp_dir(snap_dir)
         with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
             conn.execute(f"drop database if exists {db_name} with (force)")
-        shutil.rmtree(root, ignore_errors=True)
-        shutil.rmtree(snap_dir, ignore_errors=True)
 

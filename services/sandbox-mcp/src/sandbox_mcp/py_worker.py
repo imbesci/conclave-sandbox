@@ -22,8 +22,10 @@ import hmac
 import json
 import os
 import selectors
+import shutil
 import signal
 import socket
+import stat
 import struct
 import sys
 import time
@@ -105,29 +107,167 @@ def _hide_memory() -> None:
 
 
 def _children(pid: int) -> list[int]:
-    """Every process below ``pid``, on Linux. Elsewhere the process group is all we can see from here."""
-    if not sys.platform.startswith("linux"):
-        return []
-    parents: dict[int, list[int]] = {}
-    for name in os.listdir("/proc"):
-        if name.isdigit():
-            try:
-                with open(f"/proc/{name}/stat", "rb") as f:
-                    parents.setdefault(int(f.read().rpartition(b")")[2].split()[1]), []).append(int(name))
-            except (OSError, ValueError, IndexError):
+    """Every descendant process below ``pid``, on both Linux and macOS."""
+    if sys.platform.startswith("linux"):
+        parents: dict[int, list[int]] = {}
+        for name in os.listdir("/proc"):
+            if name.isdigit():
+                try:
+                    with open(f"/proc/{name}/stat", "rb") as f:
+                        parents.setdefault(int(f.read().rpartition(b")")[2].split()[1]), []).append(int(name))
+                except (OSError, ValueError, IndexError):
+                    continue
+        out, todo = [], [pid]
+        seen = {pid}
+        while todo:
+            for p in parents.get(todo.pop(), []):
+                if p not in seen:
+                    seen.add(p)
+                    out.append(p)
+                    todo.append(p)
+        return out
+    if sys.platform == "darwin":
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.proc_listchildpids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        libc.proc_listchildpids.restype = ctypes.c_int
+        out, todo, seen = [], [pid], {pid}
+        while todo:
+            cur = todo.pop()
+            n = libc.proc_listchildpids(cur, None, 0)
+            if n <= 0:
                 continue
-    out, todo = [], [pid]
-    while todo:
-        below = parents.get(todo.pop(), [])
-        out += below
-        todo += below
-    return out
+            buf = (ctypes.c_int * (n + 16))()
+            got = libc.proc_listchildpids(cur, buf, ctypes.sizeof(buf))
+            for p in buf[:got]:
+                if p > 0 and p not in seen:
+                    seen.add(p)
+                    out.append(p)
+                    todo.append(p)
+        return out
+    return []
 
 
-def _memory_mb(pid: int) -> float:
+def _runner_seatbelt_pids(mark: str, root: str) -> list[int]:
+    """On macOS, find every process confined to THIS runner's seatbelt (even double-forked orphans)."""
+    if sys.platform != "darwin" or not mark or not root:
+        return []
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.sandbox_check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    no_report = 0x40000000
+    path_filter = 1
+    root_b, mark_b = root.encode(), mark.encode()
+    count = libc.proc_listallpids(None, 0)
+    if count <= 0:
+        return []
+    pids = (ctypes.c_int * (count + 200))()
+    count = libc.proc_listallpids(pids, ctypes.sizeof(pids))
+    return [
+        p
+        for p in pids[:count]
+        if p > 1
+        and libc.sandbox_check(p, b"file-read-data", path_filter | no_report, root_b) == 1
+        and libc.sandbox_check(p, b"file-read-data", path_filter | no_report, mark_b) == 0
+        and libc.sandbox_check(p, b"file-read-xattr", path_filter | no_report, mark_b) == 1
+    ]
+
+
+def _sandbox_pids(work: str, root: str) -> list[int]:
+    """Every process confined to ``work`` under ``root`` (including detached background jobs)."""
+    me = os.getpid()
+    if sys.platform == "darwin" and work and root:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.sandbox_check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        no_report, path_filter = 0x40000000, 1
+        root_b, work_b = root.encode(), work.encode()
+        count = libc.proc_listallpids(None, 0)
+        if count <= 0:
+            return []
+        pids = (ctypes.c_int * (count + 200))()
+        count = libc.proc_listallpids(pids, ctypes.sizeof(pids))
+        return [
+            p
+            for p in pids[:count]
+            if p > 1
+            and p != me
+            and libc.sandbox_check(p, b"file-read-data", path_filter | no_report, root_b) == 1
+            and libc.sandbox_check(p, b"file-read-data", path_filter | no_report, work_b) == 0
+        ]
+    if sys.platform.startswith("linux") and work and os.path.isdir("/proc"):
+        mark = b"HOME=" + work.encode() + b"\0"
+        out: list[int] = []
+        for name in os.listdir("/proc"):
+            if name.isdigit() and int(name) != me:
+                with contextlib.suppress(OSError), open(f"/proc/{name}/environ", "rb") as f:
+                    if mark in f.read() + b"\0":
+                        out.append(int(name))
+        return out
+    return []
+
+
+def _unlock_tree_safe(root: str) -> None:
+    """Restore owner rwx on directories under ``root`` without following symlinks."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def _walk(dir_fd: int) -> None:
+        with contextlib.suppress(OSError):
+            os.fchmod(dir_fd, 0o700)
+        try:
+            names = os.listdir(dir_fd)
+        except OSError:
+            return
+        for name in names:
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                with contextlib.suppress(OSError):
+                    os.chmod(name, 0o700, dir_fd=dir_fd)
+                try:
+                    sub_fd = os.open(name, flags, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                try:
+                    _walk(sub_fd)
+                finally:
+                    os.close(sub_fd)
+
+    try:
+        top_fd = os.open(root, flags)
+    except OSError:
+        return
+    try:
+        _walk(top_fd)
+    finally:
+        os.close(top_fd)
+
+
+def _clear_dir_contents(path: str) -> None:
+    """Remove every entry inside ``path`` (keeping ``path`` itself) without following symlinks."""
+    _unlock_tree_safe(path)
+    try:
+        entries = list(os.scandir(path))
+    except OSError:
+        return
+    for entry in entries:
+        with contextlib.suppress(OSError):
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=True)
+            else:
+                os.unlink(entry.path)
+
+
+def _memory_mb(pid: int, extra_pids: list[int] = ()) -> float:
+    all_pids = list(dict.fromkeys([pid, *_children(pid), *extra_pids]))
     if sys.platform.startswith("linux"):
         pages = 0
-        for p in [pid, *_children(pid)]:
+        for p in all_pids:
             try:
                 with open(f"/proc/{p}/statm") as f:
                     fields = f.read().split()
@@ -138,12 +278,16 @@ def _memory_mb(pid: int) -> float:
     if sys.platform == "darwin":
         import ctypes
 
+        libc = ctypes.CDLL(None)
+        total = 0
         buf = (ctypes.c_uint64 * 64)()
-        try:
-            if ctypes.CDLL(None).proc_pid_rusage(pid, 0, ctypes.byref(buf)) == 0:
-                return buf[9] / 1e6  # ri_phys_footprint
-        except (OSError, AttributeError):
-            pass
+        for p in all_pids:
+            try:
+                if libc.proc_pid_rusage(p, 0, ctypes.byref(buf)) == 0:
+                    total += buf[9]  # ri_phys_footprint
+            except (OSError, AttributeError):
+                continue
+        return total / 1e6
     return 0.0
 
 
@@ -192,6 +336,7 @@ class Supervisor:
         self.seen: set[str] = set()
         self.sel = selectors.DefaultSelector()
         self.runner = 0
+        self.runner_stopped = False
         self.chan: socket.socket | None = None
         self.cells = 0
         self.lost = ""  # why the last runner went, until the next reply says so
@@ -235,7 +380,7 @@ class Supervisor:
             finally:
                 os._exit(127)
         theirs.close()
-        self.runner, self.chan, self.cells = pid, ours, 0
+        self.runner, self.runner_stopped, self.chan, self.cells = pid, False, ours, 0
         with contextlib.suppress(OSError):
             ours.sendall(code + json.dumps(self.cfg.get("prewarm", [])).encode() + b"\n")
 
@@ -270,15 +415,58 @@ class Supervisor:
             gone = "not running"
         return gone
 
+    def _descendants(self) -> list[int]:
+        """Every process spawned by the runner (excluding the runner and supervisor themselves)."""
+        me = os.getpid()
+        found: list[int] = []
+        if self.runner:
+            found.extend(_children(self.runner))
+        found.extend(_children(me))
+        mark = str(self.cfg.get("runner_mark") or "")
+        root = str(self.cfg.get("sandbox_root") or "")
+        if mark and root:
+            found.extend(_runner_seatbelt_pids(mark, root))
+        return list(dict.fromkeys(p for p in found if p > 1 and p != me and p != self.runner))
+
+    def _kill_stray_children(self) -> None:
+        """Kill every undeclared child process spawned by a cell so nothing keeps running after the cell finishes."""
+        for _ in range(3):
+            kids = self._descendants()
+            if not kids:
+                return
+            for pid in kids:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+            until = time.monotonic() + 0.25
+            while time.monotonic() < until:
+                while True:
+                    try:
+                        pid, _ = os.waitpid(-1, os.WNOHANG)
+                        if pid == 0:
+                            break
+                    except ChildProcessError:
+                        break
+                alive = []
+                for pid in kids:
+                    try:
+                        os.kill(pid, 0)
+                        alive.append(pid)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        alive.append(pid)
+                if not alive:
+                    break
+                time.sleep(0.01)
+
     def _clear_runner(self) -> None:
-        with contextlib.suppress(OSError):
-            os.killpg(self.runner, signal.SIGKILL)
-        for pid in _children(os.getpid()):  # what had left the group came to us when the runner died
+        if self.runner:
             with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGKILL)
+                os.killpg(self.runner, signal.SIGKILL)
+        self._kill_stray_children()
         if self.chan:
             self.chan.close()
-        self.runner, self.chan = 0, None
+        self.runner, self.runner_stopped, self.chan = 0, False, None
 
     def kill_runner(self) -> None:
         if not self.runner:
@@ -289,8 +477,13 @@ class Supervisor:
         self._clear_runner()
 
     def signal_runner(self, sig: int) -> None:
-        with contextlib.suppress(OSError):
-            os.killpg(self.runner, sig)
+        if self.runner:
+            with contextlib.suppress(OSError):
+                os.killpg(self.runner, sig)
+            with contextlib.suppress(OSError):
+                os.kill(self.runner, sig)
+        if sig == signal.SIGKILL:
+            self._kill_stray_children()
 
     # One cell
 
@@ -301,18 +494,26 @@ class Supervisor:
         if why:
             lost = lost or (why if self.cells else "")
             self.start_runner()
+        elif self.runner_stopped:
+            with contextlib.suppress(OSError):
+                os.kill(self.runner, signal.SIGCONT)
+            self.runner_stopped = False
         pipes = [os.pipe(), os.pipe()]
         streams = []
         for r, _w in pipes:
             os.set_blocking(r, False)
             streams.append(_Stream(r, self.limit))
-        token = os.urandom(8).hex()
-        head = json.dumps({"cell": req["cell"], "code": req["code"], "token": token}).encode()
+        begin_nonce = os.urandom(8).hex()
+        begin_marker = f"begin:{begin_nonce}".encode()
+        head = json.dumps({"cell": req["cell"], "code": req["code"], "begin": begin_nonce}).encode()
+        pending_done: dict | None = None
+        quiesce_nonce: str | None = None
         outcome: dict | None = None
-        stop = ""  # why we are stopping it: time | asked | memory
+        stop = ""  # why we are stopping it: time | asked | memory | tampered
         killed_at = asked_at = 0.0
         limit = float(req["timeout"])
-        deadline = started + 120  # to start Python and load its libraries; the cell's own limit starts with the cell
+        # Cold runner gets 120s to prewarm libraries; a warm runner must acknowledge begin promptly.
+        deadline = started + (min(max(limit, 5.0), 15.0) if self.cells else 120.0)
         begun = 0.0
         buf = b""
         with selectors.DefaultSelector() as sel:
@@ -348,11 +549,33 @@ class Supervisor:
                         buf += part
                         while b"\n" in buf and outcome is None:
                             line, buf = buf.split(b"\n", 1)
-                            if not begun and line == b"begin":
+                            if not begun and line == begin_marker:
                                 begun = now
                                 deadline = now + limit
                                 continue
-                            outcome = self._outcome(line, token)
+                            msg = self._parse_runner_msg(line)
+                            if not msg:
+                                continue
+                            ev = msg.get("event")
+                            if ev == "done" and quiesce_nonce is None:
+                                pending_done = self._outcome(msg)
+                                if pending_done is not None:
+                                    quiesce_nonce = os.urandom(8).hex()
+                                    with contextlib.suppress(OSError):
+                                        self.chan.sendall(f"Q:{quiesce_nonce}\n".encode())
+                            elif ev == "quiesced" and quiesce_nonce and msg.get("nonce") == quiesce_nonce and pending_done is not None:
+                                # Kill any undeclared children first so only the runner itself could still hold
+                                # stdout/stderr pipes open; open pipes now prove protocol forgery.
+                                self._kill_stray_children()
+                                for s in streams:
+                                    s.read()
+                                if streams[0].open or streams[1].open:
+                                    stop, killed_at = "tampered", now
+                                    self.signal_runner(signal.SIGKILL)
+                                    pending_done = None
+                                    quiesce_nonce = None
+                                    break
+                                outcome = pending_done
                         if len(buf) > 1_000_000:
                             buf = b""
                     elif key.data == "new":
@@ -378,22 +601,33 @@ class Supervisor:
                 now = time.monotonic()
                 if not stop and now > deadline:
                     stop, asked_at = "time", now
+                    pending_done = None
+                    quiesce_nonce = None
                     self.signal_runner(signal.SIGINT)
                 if stop and not killed_at and now > asked_at + float(self.cfg.get("grace", 5)):
                     killed_at = now
                     self.signal_runner(signal.SIGKILL)
                 if now > next_memory:
                     next_memory = now + 0.5
-                    if not killed_at and _memory_mb(self.runner) > float(self.cfg.get("memory_mb", 1e9)):
+                    if not killed_at and _memory_mb(self.runner, self._descendants()) > float(self.cfg.get("memory_mb", 1e9)):
                         stop, killed_at = "memory", now
+                        pending_done = None
+                        quiesce_nonce = None
                         self.signal_runner(signal.SIGKILL)
-        # Everything the cell wrote before it finished is already in the pipes.
+
+        # Immediately freeze the runner (stopping any lingering threads or post-quiesce code) and kill all
+        # undeclared child processes BEFORE draining final output and returning to the server.
+        if "died" not in outcome and self.runner:
+            with contextlib.suppress(OSError):
+                os.kill(self.runner, signal.SIGSTOP)
+                self.runner_stopped = True
+            self._kill_stray_children()
+
         for s in streams:
             s.read()
         out, err = streams[0].text(), streams[1].text()
         for s in streams:
             s.forget()
-        # Processes the cell left running may go on writing. Nobody reads it, but they mustn't stall or show up later.
         self.old = [s for s in [*self.old, *streams] if self._keep(s)]
         self.cells += 1
         reply = {
@@ -419,14 +653,16 @@ class Supervisor:
         return False
 
     @staticmethod
-    def _outcome(line: bytes, token: str) -> dict | None:
-        """The runner's report. It comes from the process that runs session code, so only simple, bounded values pass."""
+    def _parse_runner_msg(line: bytes) -> dict | None:
         try:
             got = json.loads(line)
         except ValueError:
             return None
-        if not isinstance(got, dict) or got.get("token") != token:
-            return None
+        return got if isinstance(got, dict) else None
+
+    @staticmethod
+    def _outcome(got: dict) -> dict | None:
+        """The runner's report. It comes from the process that runs session code, so only simple, bounded values pass."""
         code = got.get("exit_code")
         names = got.get("names")
         return {
@@ -511,14 +747,40 @@ class Supervisor:
             f.write(str(os.getpid()))
         self.inode = os.stat(SOCKET).st_ino
 
-    def quit(self) -> None:
+    def quit(self, *, cleanup: bool = False) -> None:
         self.kill_runner()
+        if cleanup:
+            if self.lsock is not None:
+                with contextlib.suppress(OSError):
+                    self.lsock.close()
+                self.lsock = None
+            work = str(self.cfg.get("work") or "")
+            root = str(self.cfg.get("sandbox_root") or "")
+            cleanup_dir = str(self.cfg.get("cleanup_dir") or "")
+            if cleanup_dir:
+                for _ in range(3):
+                    strays = _sandbox_pids(work, root)
+                    if not strays:
+                        break
+                    for pid in strays:
+                        with contextlib.suppress(OSError):
+                            os.kill(pid, signal.SIGKILL)
+                    time.sleep(0.05)
+                with contextlib.suppress(OSError):
+                    os.chdir("/")
+                _unlock_tree_safe(cleanup_dir)
+                shutil.rmtree(cleanup_dir, ignore_errors=True)
+            elif self.cfg.get("cleanup_work") and work:
+                _clear_dir_contents(work)
         os._exit(0)
 
     def forever(self) -> None:
         self.sel.register(self.lsock, selectors.EVENT_READ)
+        self.last_used = time.monotonic()
+        quiet = max(0.5, float(self.cfg.get("max_quiet", 180.0)))
+        poll_s = min(5.0, max(0.2, quiet / 4.0))
         while True:
-            if self.sel.select(5):
+            if self.sel.select(poll_s):
                 self.accept()
                 continue
             for s in list(self.old):
@@ -529,13 +791,15 @@ class Supervisor:
                 if why and self.cells:
                     self.start_runner()
                     self.lost = why
-            # The sandbox was thrown away, another worker took over, or everyone forgot about us.
+            # The sandbox was thrown away, another worker took over, or the server is gone for good.
             try:
                 same = os.stat(SOCKET).st_ino == self.inode
             except OSError:
                 same = False
-            if not same or time.monotonic() - self.last_used > float(self.cfg.get("max_quiet", 7200)):
+            if not same:
                 self.quit()
+            if time.monotonic() - self.last_used > quiet:
+                self.quit(cleanup=True)
 
 
 def supervisor_main(cfg: dict) -> None:
@@ -580,8 +844,10 @@ def runner_main(fd: int) -> None:
     import traceback
     import types
 
-    chan = socket.socket(fileno=fd)
+    _sock = socket.socket(fileno=fd)
     os.set_inheritable(fd, False)
+    null_fd = os.open(os.devnull, os.O_RDWR)
+    os.set_inheritable(null_fd, False)
     work = os.getcwd()
     in_cell = asked = False
     sys.dont_write_bytecode = True
@@ -604,7 +870,7 @@ def runner_main(fd: int) -> None:
     def exactly(n: int) -> bytes:
         data = b""
         while len(data) < n:
-            part = chan.recv(n - len(data))
+            part = _sock.recv(n - len(data))
             if not part:
                 os._exit(0)
             data += part
@@ -719,13 +985,15 @@ def runner_main(fd: int) -> None:
     out, err, nothing = stream(1), stream(2), open(os.devnull)  # noqa: SIM115
     while True:
         try:
-            head, fds, _flags, _addr = socket.recv_fds(chan, 4, 2)
+            head, fds, _flags, _addr = socket.recv_fds(_sock, 4, 2)
         except InterruptedError:
             continue
         if not head:
             os._exit(0)
         size = struct.unpack("!I", head + exactly(4 - len(head)) if len(head) < 4 else head)[0]
-        job = json.loads(exactly(size))
+        job_spec = json.loads(exactly(size))
+        cell_path, cell_code, begin_nonce = str(job_spec["cell"]), str(job_spec["code"]), str(job_spec.get("begin") or "")
+        del job_spec
         asked = False
         for target, got in zip((1, 2), fds, strict=False):
             os.dup2(got, target)
@@ -739,23 +1007,30 @@ def runner_main(fd: int) -> None:
             os.chdir(work)
         # The runner writes the cell's file, never the supervisor: a link planted here can only fool this sandbox.
         with contextlib.suppress(OSError):
-            os.makedirs(os.path.dirname(os.path.join(work, job["cell"])), exist_ok=True)
-            with open(os.path.join(work, job["cell"]), "w", encoding="utf-8") as f:
-                f.write(job["code"])
+            os.makedirs(os.path.dirname(os.path.join(work, cell_path)), exist_ok=True)
+            with open(os.path.join(work, cell_path), "w", encoding="utf-8") as f:
+                f.write(cell_code)
         with contextlib.suppress(Exception):
             forget_changed_modules()
         try:
-            chan.sendall(b"begin\n")
-            code, result = run(job["code"], job["cell"])
+            _sock.sendall(f"begin:{begin_nonce}\n".encode())
+            code, result = run(cell_code, cell_path)
         except KeyboardInterrupt:  # it arrived while the cell was already finishing
             code, result = 130, ""
         for s in (out, err):
             with contextlib.suppress(Exception):
                 s.flush()
+        # Close our write ends of the cell's stdout/stderr pipes BEFORE signaling completion.
+        for target in (1, 2):
+            with contextlib.suppress(OSError):
+                os.dup2(null_fd, target)
         with contextlib.suppress(Exception):
             forget_changed_modules()
-        done = {"token": job["token"], "exit_code": code, "result": result, "names": describe()}
+        done = {"event": "done", "exit_code": code, "result": result, "names": describe()}
         try:
-            chan.sendall(json.dumps(done, default=str).encode("utf-8", "replace") + b"\n")
+            _sock.sendall(json.dumps(done, default=str).encode("utf-8", "replace") + b"\n")
+            q_line = line().decode("utf-8", "replace").strip()
+            q_nonce = q_line[2:] if q_line.startswith("Q:") else ""
+            _sock.sendall(json.dumps({"event": "quiesced", "nonce": q_nonce}).encode("utf-8") + b"\n")
         except OSError:
             os._exit(0)

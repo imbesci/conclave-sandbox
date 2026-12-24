@@ -51,6 +51,9 @@ class Limits:
     yield_other_minutes: float = _env("YIELD_OTHER_MINUTES", 5)
     #: Seconds between rounds of clean-up.
     upkeep_seconds: float = _env("UPKEEP_SECONDS", 20)
+    #: Seconds a supervisor waits without server contact (cell or upkeep ping) before ending itself and wiping local state.
+    #: Longer than a normal server restart, shorter than idle_minutes so an abandoned server cannot hold user memory.
+    supervisor_quiet_seconds: float = _env("SUPERVISOR_QUIET_SECONDS", 180)
 
     def with_(self, **changes: float) -> Limits:
         return Limits(**{f.name: changes.get(f.name, getattr(self, f.name)) for f in fields(self)})

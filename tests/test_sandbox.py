@@ -1458,15 +1458,21 @@ async def test_deliverables_embed_real_cited_sources_deterministically_and_no_pr
         apr_row = core.get(f"{s}/v1/approvals/{aid}", params={"viewer": "sbx_comp"}).json()
         approved_sha = apr_row["summary"]["args"]["content_sha256"]
 
-        # Critical invariant: sandbox & session MUST NOT be tainted with world["falcon"] before approval!
+        # Critical invariant: because falcon_xl bytes entered the live executor sandbox to render the approval
+        # preview, both session and sandbox MUST ALREADY be tainted with world["falcon"], while /work must NOT
+        # receive out/falcon_v2.xlsx until approval passes!
         with psycopg.connect(os.environ["SANDBOX_DB_URL"]) as conn:
             row = conn.execute(
                 "select s.label_ids, b.label_ids from sandbox_session s join sandbox b using (sandbox_id) "
                 "where s.space_id = 'personal_ana' and s.state not in ('closing', 'closed', 'failed')"
             ).fetchone()
             assert row is not None
-            assert world["falcon"] not in (row[0] or []), "pre-approval office_mutate must not taint session!"
-            assert world["falcon"] not in (row[1] or []), "pre-approval office_mutate must not taint sandbox!"
+            assert world["falcon"] in (row[0] or []), "session must be tainted before falcon bytes enter sandbox!"
+            assert world["falcon"] in (row[1] or []), "sandbox must be tainted before falcon bytes enter sandbox!"
+        listed_pre = payload(await tool(core, stack, t_mut, "list_files", {}))
+        assert all(f["path"] != "out/falcon_v2.xlsx" for f in listed_pre["files"]), (
+            "pre-approval office_mutate must not write output into /work!"
+        )
 
         # Now add a sibling read BEFORE approving and retrying -> approved SHA still matches deterministically!
         core.post(

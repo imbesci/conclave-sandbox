@@ -24,6 +24,12 @@ from conclave_mcp_kit import ArtifactStore
 PREFIX = "sandbox-snapshots"
 STREAM_CHUNK = 4 * 1024 * 1024
 _SHA_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_NONCE_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
+def new_blob_nonce() -> str:
+    """Unique per-upload suffix so GC of an older blob copy never collides with a concurrent re-upload."""
+    return uuid.uuid4().hex[:12]
 
 
 class SnapshotMissing(Exception):
@@ -78,10 +84,62 @@ class SnapshotStore(ArtifactStore):
         """Legacy tarball address (retained for backwards compatibility)."""
         return f"{self.base}/{space}/e{epoch}/{session_id}/{uuid.uuid4().hex}.tgz"
 
-    def blob_place(self, space: str, epoch: int, session_id: str, sha256_hex: str) -> str:
+    def blob_place(
+        self, space: str, epoch: int, session_id: str, sha256_hex: str, *, nonce: str | None = None
+    ) -> str:
         """Content-addressed blob address scoped strictly to one space, epoch, and session."""
         h = _normalize_hex(sha256_hex)
+        if nonce:
+            if not _NONCE_RE.match(nonce):
+                raise ValueError("invalid blob nonce")
+            return f"{self.base}/{space}/e{epoch}/{session_id}/blobs/{h}-{nonce}"
         return f"{self.base}/{space}/e{epoch}/{session_id}/blobs/{h}"
+
+    @staticmethod
+    def blob_nonce_from_uri(uri: str) -> str:
+        name = urlparse(uri).path.rsplit("/", 1)[-1]
+        if "-" in name:
+            _, _, suffix = name.partition("-")
+            if _NONCE_RE.match(suffix):
+                return suffix
+        return ""
+
+    async def exists(self, uri: str) -> bool:
+        """Verify an object is still present in durable storage before skipping re-upload."""
+        self._ours(uri)
+        parsed = urlparse(uri)
+        if parsed.scheme == "file":
+            return await asyncio.to_thread(Path(parsed.path).is_file)
+        if parsed.scheme == "s3":
+            import boto3
+
+            def _head() -> bool:
+                try:
+                    boto3.client("s3").head_object(Bucket=parsed.netloc, Key=parsed.path.lstrip("/"))
+                    return True
+                except Exception as exc:
+                    code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+                    if code in ("404", "NoSuchKey", "NotFound") or type(exc).__name__ in ("NoSuchKey", "NoSuchBucket"):
+                        return False
+                    raise
+
+            return await asyncio.to_thread(_head)
+        raise ValueError(f"unsupported snapshot store {self.base}")
+
+    async def retire(self, uri: str) -> None:
+        """Best-effort S3 safety-net tag when DeleteObject fails on a retired object."""
+        self._ours(uri)
+        parsed = urlparse(uri)
+        if parsed.scheme != "s3":
+            return
+        import boto3
+
+        await asyncio.to_thread(
+            boto3.client("s3").put_object_tagging,
+            Bucket=parsed.netloc,
+            Key=parsed.path.lstrip("/"),
+            Tagging={"TagSet": [{"Key": "conclave-retention", "Value": "retired"}]},
+        )
 
     def manifest_place(self, space: str, epoch: int, session_id: str, seq: int) -> str:
         """Immutable manifest address, known before write so failed/abandoned writes can always be cleaned up."""

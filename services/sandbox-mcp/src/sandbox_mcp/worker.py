@@ -17,7 +17,12 @@ GRACE = 5
 PREWARM = [m for m in os.environ.get("CONCLAVE_SANDBOX_PREWARM", "numpy,pandas").split(",") if m]
 
 _BOOT = (
-    "import json,sys;c=json.loads(sys.stdin.buffer.read(int(sys.argv[1])));"
+    "import json,sys;n=int(sys.argv[1]);chunks=[];g=0\n"
+    "while g<n:\n"
+    " p=sys.stdin.buffer.read(n-g)\n"
+    " if not p:break\n"
+    " chunks.append(p);g+=len(p)\n"
+    "c=json.loads(b''.join(chunks));"
     "g={'__name__':'conclave_supervisor'};exec(compile(c['code'],'<conclave>','exec'),g);g['supervisor_main'](c)"
 )
 
@@ -39,7 +44,7 @@ class Worker:
     def __init__(self, backend: Backend) -> None:
         self.backend = backend
 
-    async def start(self, handle: dict, key: str, gen: int) -> None:
+    async def start(self, handle: dict, key: str, gen: int, *, max_quiet: float | None = None) -> None:
         """Start the supervisor in a sandbox where none is running. The key goes in over standard input only."""
         b = self.backend
         cfg = {
@@ -52,6 +57,8 @@ class Worker:
             "prewarm": PREWARM,
             "grace": GRACE,
         }
+        if max_quiet is not None:
+            cfg["max_quiet"] = float(max_quiet)
         told = json.dumps(cfg)
         script = f"exec {shlex.quote(b.python())} -I -c {shlex.quote(_BOOT)} {len(told.encode())} {shlex.quote(b.control_dir(handle))}"
         r = await b.run(handle, script, timeout=60, stdin=told, trusted=True)
