@@ -10,6 +10,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -31,7 +32,8 @@ jobs:
         run: |
           uv sync --locked --all-packages
           uv run ruff check .
-          uv run pytest
+          # A test stuck for 2 minutes prints where, and the run stops with its log readable.
+          timeout -k 10 15m uv run pytest -v -o faulthandler_timeout=120
         env:
           CONCLAVE_TEST_PG: postgresql://postgres@localhost:5432
           UV_PYTHON: "3.13" # the version the images run
