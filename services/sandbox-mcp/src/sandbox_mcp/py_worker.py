@@ -34,13 +34,14 @@ SOCKET = "s"
 MAX_REQUEST = 4_000_000
 MAX_NONCES = 200_000
 EXIT_NO_WORKER = 7
+EXIT_ENDED = 9
 # All the runner inherits. Nothing else from the pod or the machine reaches session code.
 KEEP_ENV = (
     "PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "MPLBACKEND", "MPLCONFIGDIR", "PYTHONDONTWRITEBYTECODE",
     "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
 )  # fmt: skip
 
-# Connects, hands over one line and prints one line back. Exit code 7 means nothing is listening.
+# Connects, hands over one line and prints one line back. Exit code 7 means nothing is listening; 9 means ended.
 CLIENT = f"""
 import os, sys
 n = int(sys.argv[2]); data = b''
@@ -51,6 +52,8 @@ while len(data) < n:
 import _socket
 try:
     os.chdir(sys.argv[1])
+    if os.path.exists('ended'):
+        sys.exit({EXIT_ENDED})
     s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM); s.connect('{SOCKET}')
 except OSError:
     sys.exit({EXIT_NO_WORKER})
@@ -210,6 +213,54 @@ def _sandbox_pids(work: str, root: str) -> list[int]:
     return []
 
 
+def _container_other_pids() -> list[int]:
+    """On Linux containers, every non-zombie user process except PID 1, Docker's keepalive sleep, and ourselves."""
+    if not (sys.platform.startswith("linux") and os.path.isdir("/proc")):
+        return []
+    me = os.getpid()
+    keep = {1, me}
+    try:
+        with open("/proc/1/comm", "rb") as f:
+            init_comm = f.read().strip()
+    except OSError:
+        init_comm = b""
+
+    def read_stat(pid: int) -> tuple[bytes, int]:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            rest = f.read().rpartition(b")")[2].split()
+        return rest[0], int(rest[1])
+
+    if init_comm != b"sleep":
+        for name in sorted(os.listdir("/proc")):
+            if not name.isdigit() or name == "1":
+                continue
+            pid = int(name)
+            try:
+                _, ppid = read_stat(pid)
+                if ppid == 1:
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        if f.read() == b"sleep\x00infinity\x00":
+                            keep.add(pid)
+                            break
+            except (OSError, ValueError, IndexError):
+                continue
+
+    out: list[int] = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid in keep:
+            continue
+        try:
+            state, _ = read_stat(pid)
+        except (OSError, ValueError, IndexError):
+            continue
+        if state != b"Z":
+            out.append(pid)
+    return out
+
+
 def _unlock_tree_safe(root: str) -> None:
     """Restore owner rwx on directories under ``root`` without following symlinks."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -332,6 +383,7 @@ class Supervisor:
     def __init__(self, cfg: dict) -> None:
         self.cfg, self.key = cfg, bytes.fromhex(cfg["key"])
         self.gen = int(cfg["gen"])
+        self.ws_mark = str(cfg.get("ws_mark") or "")
         self.limit = int(cfg.get("max_output", 20_000))
         self.seen: set[str] = set()
         self.sel = selectors.DefaultSelector()
@@ -671,6 +723,32 @@ class Supervisor:
             "names": [str(n)[:120] for n in names[:40]] if isinstance(names, list) else [],
         }
 
+    def _mark_intact(self) -> bool:
+        """True iff this sandbox's workspace marker file still matches the secret token written at creation."""
+        if not self.ws_mark:
+            return True
+        work = str(self.cfg.get("work") or "")
+        if not work:
+            return False
+        work_fd = conclave_fd = mark_fd = -1
+        try:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            work_fd = os.open(work, flags)
+            conclave_fd = os.open(".conclave", flags, dir_fd=work_fd)
+            mark_fd = os.open("workspace_mark", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=conclave_fd)
+            st = os.fstat(mark_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
+                return False
+            actual = os.read(mark_fd, 256).decode("utf-8", "replace").strip()
+            return hmac.compare_digest(actual, self.ws_mark)
+        except OSError:
+            return False
+        finally:
+            for fd in (mark_fd, conclave_fd, work_fd):
+                if fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+
     # The control socket
 
     def accept(self, running: str = "") -> str:
@@ -685,7 +763,17 @@ class Supervisor:
                 return ""
             op = req.get("op")
             if op == "ping":
-                self._reply(conn, req, {"ok": True, "busy": running, "cells": self.cells, "alive": bool(self.runner)})
+                self._reply(
+                    conn,
+                    req,
+                    {
+                        "ok": True,
+                        "busy": running,
+                        "cells": self.cells,
+                        "alive": bool(self.runner),
+                        "mark_ok": self._mark_intact(),
+                    },
+                )
             elif op == "interrupt":
                 hit = bool(running) and req.get("cell") in (running, "*")
                 self._reply(conn, req, {"ok": True, "busy": running, "hit": hit})
@@ -756,6 +844,7 @@ class Supervisor:
                 self.lsock = None
             work = str(self.cfg.get("work") or "")
             root = str(self.cfg.get("sandbox_root") or "")
+            control = str(self.cfg.get("control") or "")
             cleanup_dir = str(self.cfg.get("cleanup_dir") or "")
             if cleanup_dir:
                 for _ in range(3):
@@ -771,6 +860,30 @@ class Supervisor:
                 _unlock_tree_safe(cleanup_dir)
                 shutil.rmtree(cleanup_dir, ignore_errors=True)
             elif self.cfg.get("cleanup_work") and work:
+                # Write the ended tombstone BEFORE wiping /work so no server ever reuses this sandbox.
+                if control:
+                    with contextlib.suppress(OSError):
+                        os.makedirs(control, mode=0o700, exist_ok=True)
+                        fd = os.open(
+                            os.path.join(control, "ended"),
+                            os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW,
+                            0o600,
+                        )
+                        try:
+                            os.write(fd, b"quiet\n")
+                        finally:
+                            os.close(fd)
+                    for name in (SOCKET, "pid"):
+                        with contextlib.suppress(OSError):
+                            os.unlink(os.path.join(control, name))
+                for _ in range(3):
+                    strays = _container_other_pids() if sys.platform.startswith("linux") else _sandbox_pids(work, root)
+                    if not strays:
+                        break
+                    for pid in strays:
+                        with contextlib.suppress(OSError):
+                            os.kill(pid, signal.SIGKILL)
+                    time.sleep(0.05)
                 _clear_dir_contents(work)
         os._exit(0)
 
@@ -782,7 +895,6 @@ class Supervisor:
         while True:
             if self.sel.select(poll_s):
                 self.accept()
-                continue
             for s in list(self.old):
                 if not self._keep(s):
                     self.old.remove(s)

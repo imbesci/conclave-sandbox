@@ -59,6 +59,14 @@ def safe_path(path: str) -> str:
     return norm
 
 
+def safe_user_path(path: str) -> str:
+    """A user-accessible path inside /work: refuses ``.conclave`` and its reserved internal files."""
+    norm = safe_path(path)
+    if norm == ".conclave" or norm.startswith(".conclave/"):
+        raise SandboxPathError("paths inside .conclave are reserved")
+    return norm
+
+
 class Backend(ABC):
     name: str
     #: More than this and the session's Python is stopped, before the machine's own limit takes everything down.
@@ -92,6 +100,99 @@ class Backend(ABC):
     async def alive(self, handle: dict) -> bool:
         """Whether this sandbox (directory, container, or pod) is still alive and ready."""
         return True
+
+    def owns(self, handle: dict) -> bool:
+        """Whether this backend instance can reach and manage ``handle`` (always True for shared backends)."""
+        return True
+
+    async def write_workspace_mark(self, handle: dict, mark: str) -> None:
+        """Write the per-sandbox workspace identity marker into ``/work/.conclave/workspace_mark`` (read-only)."""
+        py = textwrap.dedent("""\
+            import os, stat, sys
+            mark = sys.argv[1]
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            root = os.open('.', flags)
+            cdir = -1
+            fd = -1
+            try:
+                try:
+                    os.mkdir('.conclave', 0o755, dir_fd=root)
+                except FileExistsError:
+                    pass
+                cdir = os.open('.conclave', flags, dir_fd=root)
+                try:
+                    st = os.lstat('workspace_mark', dir_fd=cdir)
+                    if stat.S_ISLNK(st.st_mode):
+                        os.unlink('workspace_mark', dir_fd=cdir)
+                    else:
+                        os.chmod('workspace_mark', 0o600, dir_fd=cdir)
+                except FileNotFoundError:
+                    pass
+                tmp = '.workspace_mark.tmp'
+                try:
+                    os.unlink(tmp, dir_fd=cdir)
+                except FileNotFoundError:
+                    pass
+                fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=cdir)
+                os.write(fd, (mark + '\\n').encode('ascii'))
+                os.fchmod(fd, 0o444)
+                os.close(fd)
+                fd = -1
+                os.replace(tmp, 'workspace_mark', src_dir_fd=cdir, dst_dir_fd=cdir)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+                if cdir >= 0:
+                    os.close(cdir)
+                os.close(root)
+        """)
+        r = await self.run(
+            handle, f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {shlex.quote(mark)}", timeout=30, trusted=True
+        )
+        if r.exit_code != 0:
+            raise RuntimeError(f"failed to write workspace marker: {r.stderr.strip()[:300]}")
+
+    async def check_workspace_mark(self, handle: dict, expected_mark: str) -> bool:
+        """True iff the supervisor did not self-terminate (``ended`` absent) AND the workspace marker matches."""
+        ctl = self.control_dir(handle)
+        py = textwrap.dedent("""\
+            import hmac, os, stat, sys
+            ctl, expected = sys.argv[1], sys.argv[2]
+            if ctl and os.path.exists(os.path.join(ctl, 'ended')):
+                print('ended')
+                sys.exit(0)
+            if not expected:
+                print('ok')
+                sys.exit(0)
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            root = cdir = fd = -1
+            try:
+                root = os.open('.', flags)
+                cdir = os.open('.conclave', flags, dir_fd=root)
+                fd = os.open('workspace_mark', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cdir)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
+                    print('bad')
+                    sys.exit(0)
+                actual = os.read(fd, 256).decode('utf-8', 'replace').strip()
+                print('ok' if hmac.compare_digest(actual, expected) else 'bad')
+            except OSError:
+                print('bad')
+            finally:
+                for f in (fd, cdir, root):
+                    if f >= 0:
+                        try:
+                            os.close(f)
+                        except OSError:
+                            pass
+        """)
+        r = await self.run(
+            handle,
+            f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {shlex.quote(ctl)} {shlex.quote(expected_mark or '')}",
+            timeout=15,
+            trusted=True,
+        )
+        return r.exit_code == 0 and r.stdout.strip() == "ok"
 
     # Where the session's Python lives. See py_worker.
 
@@ -303,7 +404,13 @@ class Backend(ABC):
                     if m.issym() or m.islnk() or m.isdev():
                         raise ValueError('unsafe tar member')
                     norm = os.path.normpath(m.name)
-                    if os.path.isabs(m.name) or norm == '..' or norm.startswith('..' + os.sep):
+                    if (
+                        os.path.isabs(m.name)
+                        or norm == '..'
+                        or norm.startswith('..' + os.sep)
+                        or norm == '.conclave'
+                        or norm.startswith('.conclave' + os.sep)
+                    ):
                         raise ValueError('unsafe tar path')
                     dest = os.path.realpath(os.path.join(root, norm))
                     if not (dest == root or dest.startswith(root + os.sep)):
@@ -410,10 +517,11 @@ class Backend(ABC):
         settle_seconds: float = 0.35,
         check_open_write: bool | None = None,
         own_paths: set[str] | None = None,
+        expected_mark: str = "",
     ) -> dict:
         """Compare ``/work`` against ``known`` without following symlinks or opening non-regular files.
 
-        Returns ``{"unchanged", "changed", "deleted", "unstable", "over_limit"}``.
+        Returns ``{"unchanged", "changed", "deleted", "unstable", "over_limit", "workspace_lost"}``.
         """
         check_open = interim if check_open_write is None else bool(check_open_write)
         known_compact = {
@@ -430,11 +538,13 @@ class Backend(ABC):
                 "check_open": bool(check_open),
                 "own_paths": sorted(own_paths or ()),
                 "settle_ns": int(max(0.0, settle_seconds) * 1_000_000_000),
+                "expected_mark": str(expected_mark or ""),
+                "control_dir": self.control_dir(handle),
             }
         )
         payload_len = len(payload.encode("utf-8"))
         py = textwrap.dedent("""\
-            import hashlib, json, os, stat, sys, time
+            import hashlib, hmac, json, os, stat, sys, time
             n = int(sys.argv[1]); chunks = []; got = 0
             while got < n:
                 part = sys.stdin.buffer.read(n - got)
@@ -448,7 +558,42 @@ class Backend(ABC):
             check_open = cfg['check_open']
             own_paths = set(cfg.get('own_paths') or ())
             settle_ns = cfg['settle_ns']
+            expected_mark = str(cfg.get('expected_mark') or '')
+            control_dir = str(cfg.get('control_dir') or '')
             now_ns = time.time_ns()
+
+            def mark_valid():
+                if control_dir and os.path.exists(os.path.join(control_dir, 'ended')):
+                    return False
+                if not expected_mark:
+                    return True
+                r_fd = c_fd = f_fd = -1
+                try:
+                    fl = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                    r_fd = os.open('.', fl)
+                    c_fd = os.open('.conclave', fl, dir_fd=r_fd)
+                    f_fd = os.open('workspace_mark', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=c_fd)
+                    st = os.fstat(f_fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
+                        return False
+                    val = os.read(f_fd, 256).decode('utf-8', 'replace').strip()
+                    return hmac.compare_digest(val, expected_mark)
+                except OSError:
+                    return False
+                finally:
+                    for x in (f_fd, c_fd, r_fd):
+                        if x >= 0:
+                            try:
+                                os.close(x)
+                            except OSError:
+                                pass
+
+            if not mark_valid():
+                print(json.dumps({
+                    'unchanged': [], 'changed': [], 'deleted': [],
+                    'unstable': [], 'over_limit': [], 'workspace_lost': True,
+                }))
+                sys.exit(0)
 
             open_write = set()
             if check_open and os.path.isdir('/proc'):
@@ -599,14 +744,20 @@ class Backend(ABC):
                     os.close(fd)
                     os.close(parent_fd)
 
+            if not mark_valid():
+                print(json.dumps({
+                    'unchanged': [], 'changed': [], 'deleted': [],
+                    'unstable': [], 'over_limit': [], 'workspace_lost': True,
+                }))
+                sys.exit(0)
             deleted = sorted(p for p in known if p not in seen_paths)
             print(json.dumps({
                 'unchanged': unchanged, 'changed': changed, 'deleted': deleted,
-                'unstable': unstable, 'over_limit': over_limit,
+                'unstable': unstable, 'over_limit': over_limit, 'workspace_lost': False,
             }))
         """)
         r = await self.run(
-            handle, f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {payload_len}", timeout=120, stdin=payload
+            handle, f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {payload_len}", timeout=120, stdin=payload, trusted=True
         )
         if r.exit_code != 0:
             raise RuntimeError(f"workspace scan failed: {r.stderr.strip()[-300:]}")
@@ -617,6 +768,7 @@ class Backend(ABC):
             "deleted": list(raw.get("deleted", [])),
             "unstable": list(raw.get("unstable", [])),
             "over_limit": [(str(p), str(reason)) for p, reason in raw.get("over_limit", [])],
+            "workspace_lost": bool(raw.get("workspace_lost", False)),
         }
 
     async def hash_work_file(

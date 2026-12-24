@@ -33,8 +33,8 @@ from conclave_mcp_kit.guard import Call
 from .backends import Backend
 from .config import Limits
 from .snapshots import SnapshotMissing, SnapshotStore, digest, new_blob_nonce
-from .store import HOLDS_SANDBOX, SandboxStore
-from .worker import Worker, WorkerBusy, WorkerGone
+from .store import HOLDS_SANDBOX, LiveWorker, SandboxStore
+from .worker import Worker, WorkerBusy, WorkerEnded, WorkerGone
 
 log = logging.getLogger("conclave.sandbox.sessions")
 SERVER = "sandbox"
@@ -43,6 +43,10 @@ T = TypeVar("T")
 
 class SessionBusy(Exception):
     """The session is busy or sandbox capacity is full; caller should show this plain message."""
+
+
+class _WarmSandboxDead(Exception):
+    """A warm-pool sandbox died or ended before being claimed; retry with a clean sandbox."""
 
 
 @dataclass
@@ -168,7 +172,7 @@ class SessionManager:
             sess, sb, lease = await self._acquire_lease(call, scope, sess, kind, tool, template)
             notice = await self._take_notice(sess, call.claims.root_task)
             held = SessionLease(session=sess, sandbox=sb, scope=scope, lease=lease, notice=notice)
-            renewer = asyncio.create_task(self._renew_loop(lease["lease_id"]))
+            renewer = asyncio.create_task(self._renew_loop(lease["lease_id"], sb["sandbox_id"], sb["handle"]))
             try:
                 yield held
             finally:
@@ -178,16 +182,74 @@ class SessionManager:
                 with contextlib.suppress(Exception):
                     await self.store.give_back(lease)
 
-    async def _renew_loop(self, lease_id: str) -> None:
-        interval = max(1.0, self.limits.lease_seconds / 3.0)
+    async def _renew_loop(self, lease_id: str, sandbox_id: str, handle: dict) -> None:
+        lease_tick = max(1.0, self.limits.lease_seconds / 3.0)
+        hb_tick = min(20.0, max(0.2, float(self.limits.supervisor_quiet_seconds) / 4.0))
+        interval = min(lease_tick, hb_tick)
+        last_renew = time.monotonic()
+        w: dict | None = None
+        with contextlib.suppress(Exception):
+            w = await self.store.worker(sandbox_id)
         while True:
             await asyncio.sleep(interval)
-            try:
-                ok = await self.store.renew(lease_id, self.limits.lease_seconds)
-                if not ok:
+            now = time.monotonic()
+            if now - last_renew >= lease_tick * 0.9 or lease_tick <= hb_tick:
+                try:
+                    ok = await self.store.renew(lease_id, self.limits.lease_seconds)
+                    if not ok:
+                        return
+                    last_renew = now
+                except Exception:  # noqa: BLE001
                     return
-            except Exception:  # noqa: BLE001
+            try:
+                if w is None:
+                    w = await self.store.worker(sandbox_id)
+                if w:
+                    await self.worker.ping(handle, str(w["control_key"]), int(w["generation"]), wait=5)
+            except WorkerEnded:
                 return
+            except WorkerGone:
+                # Worker may have restarted with a new generation/key; re-read on next tick.
+                w = None
+            except Exception as exc:  # noqa: BLE001
+                log.debug("lease heartbeat ping for %s failed transiently: %s", sandbox_id, exc)
+
+    async def _sandbox_healthy(self, sb: dict) -> tuple[bool, str]:
+        """Verify the sandbox is alive, its supervisor has not self-ended, and its workspace marker is intact."""
+        handle = sb.get("handle") or {}
+        if not handle:
+            return False, "no_handle"
+        is_alive = False
+        with contextlib.suppress(Exception):
+            is_alive = await self.backend.alive(handle)
+        if not is_alive:
+            return False, "dead"
+        w = await self.store.worker(sb["sandbox_id"])
+        expected_mark = str((w or {}).get("workspace_mark") or sb.get("workspace_mark") or "")
+        if w:
+            try:
+                pong = await self.worker.ping(handle, str(w["control_key"]), int(w["generation"]), wait=5)
+            except WorkerEnded:
+                return False, "ended"
+            except WorkerGone:
+                # External kill of supervisor (not self-ended): keep sandbox ONLY if ended tombstone is absent
+                # and the workspace marker is intact, so run_python can restart the worker in place.
+                ok = False
+                with contextlib.suppress(Exception):
+                    ok = await self.backend.check_workspace_mark(handle, expected_mark)
+                return (True, "worker_gone") if ok else (False, "lost")
+            except Exception:  # noqa: BLE001
+                ok = False
+                with contextlib.suppress(Exception):
+                    ok = await self.backend.check_workspace_mark(handle, expected_mark)
+                return (True, "ping_err") if ok else (False, "lost")
+            if expected_mark and not pong.get("mark_ok", True):
+                return False, "workspace_lost"
+            return True, "ok"
+        ok = False
+        with contextlib.suppress(Exception):
+            ok = await self.backend.check_workspace_mark(handle, expected_mark)
+        return (True, "ok") if ok else (False, "lost")
 
     @staticmethod
     def _lost_sandbox_notice(sess: dict) -> str:
@@ -216,10 +278,8 @@ class SessionManager:
                 fresh = await self.store.session(sess["session_id"])
                 sb = await self.store.sandbox(fresh["sandbox_id"]) if fresh else None
                 if fresh and sb and sb.get("handle"):
-                    is_alive = False
-                    with contextlib.suppress(Exception):
-                        is_alive = await self.backend.alive(sb["handle"])
-                    if is_alive:
+                    healthy, _ = await self._sandbox_healthy(sb)
+                    if healthy:
                         return fresh, sb, lease
                 await self.store.give_back(lease)
                 if fresh:
@@ -286,7 +346,10 @@ class SessionManager:
                     await asyncio.sleep(0.4)
                     continue
                 # act == "start": we hold the switch_by lock and own `info` (the sandbox row).
-                await self._bring_up(sess, info)
+                try:
+                    await self._bring_up(sess, info)
+                except _WarmSandboxDead:
+                    sess = await self.store.session(sess["session_id"]) or sess
                 continue
 
             await asyncio.sleep(0.1)
@@ -305,26 +368,48 @@ class SessionManager:
         return f"All Python sandboxes are currently in use (position #{place} in queue). Please try again shortly."
 
     async def _bring_up(self, sess: dict, box: dict) -> None:
-        """Create (if not from warm pool), start Python worker (if needed), restore saved files, mark ready."""
+        """Create (if not from warm pool), write workspace marker, start Python worker, restore saved files, mark ready."""
         session_id = sess["session_id"]
         sandbox_id = box["sandbox_id"]
         handle: dict | None = box.get("handle") or None
+        w: dict | None = None
         try:
             if box["status"] == "starting":
                 handle = await self.backend.create(sandbox_id, box["template"])
+                ws_mark = secrets.token_hex(16)
+                await self.backend.write_workspace_mark(handle, ws_mark)
                 ok = await self.store.created(sandbox_id, handle)
                 if not ok:
                     await self._destroy_box(sandbox_id, handle)
                     return
-                await self._start_worker(sandbox_id, handle, gen=1)
+                w = await self._start_worker(sandbox_id, handle, gen=1, ws_mark=ws_mark)
             else:
-                # Claimed from warm pool: ensure sandbox is alive and worker is registered.
-                if not handle or not await self.backend.alive(handle):
-                    raise RuntimeError("warm sandbox unavailable")
-                if not await self.store.worker(sandbox_id):
-                    await self._start_worker(sandbox_id, handle, gen=1)
+                # Claimed from warm pool: verify sandbox and supervisor are healthy (not self-ended or wiped).
+                healthy, why = await self._sandbox_healthy(box)
+                if not healthy:
+                    raise _WarmSandboxDead(f"warm sandbox unavailable ({why})")
+                assert handle is not None
+                w = await self.store.worker(sandbox_id)
+                ws_mark = str((w or {}).get("workspace_mark") or "")
+                if not ws_mark:
+                    ws_mark = secrets.token_hex(16)
+                    await self.backend.write_workspace_mark(handle, ws_mark)
+                    if w:
+                        await self.store.set_workspace_mark(sandbox_id, ws_mark)
+                if not w:
+                    w = await self._start_worker(sandbox_id, handle, gen=1, ws_mark=ws_mark)
 
             if sess.get("snapshot_uri") and sess.get("snapshot_sha"):
+                # Keep the supervisor heartbeated during large/slow restores, independent of upkeep_loop.
+                async def _ping_restore() -> None:
+                    tick = min(20.0, max(0.2, float(self.limits.supervisor_quiet_seconds) / 4.0))
+                    while True:
+                        await asyncio.sleep(tick)
+                        if w and handle:
+                            with contextlib.suppress(Exception):
+                                await self.worker.ping(handle, str(w["control_key"]), int(w["generation"]), wait=5)
+
+                pinger = asyncio.create_task(_ping_restore())
                 try:
                     if str(sess["snapshot_uri"]).endswith(".json"):
                         restored, missing = await self._restore_manifest(sess, handle)
@@ -351,6 +436,10 @@ class SessionManager:
                         session_id,
                         "Saved files from the previous sandbox were no longer available; started with a clean workspace.",
                     )
+                finally:
+                    pinger.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await pinger
 
             if not await self.store.started(session_id, self.holder):
                 await self._destroy_box(sandbox_id, handle)
@@ -409,17 +498,21 @@ class SessionManager:
                 missing.append(str(rel_path))
         return restored, missing
 
-    async def _start_worker(self, sandbox_id: str, handle: dict, gen: int) -> dict:
+    async def _start_worker(self, sandbox_id: str, handle: dict, gen: int, *, ws_mark: str = "") -> dict:
         key = secrets.token_hex(32)
-        await self.store.set_worker(sandbox_id, gen, key)
-        await self.worker.start(handle, key, gen, max_quiet=self.limits.supervisor_quiet_seconds)
-        return {"sandbox_id": sandbox_id, "generation": gen, "control_key": key}
+        await self.store.set_worker(sandbox_id, gen, key, workspace_mark=ws_mark)
+        await self.worker.start(
+            handle, key, gen, max_quiet=self.limits.supervisor_quiet_seconds, ws_mark=ws_mark
+        )
+        return {"sandbox_id": sandbox_id, "generation": gen, "control_key": key, "workspace_mark": ws_mark}
 
-    async def _restart_worker(self, session_id: str, sandbox_id: str, handle: dict) -> dict:
+    async def _restart_worker(self, session_id: str, sandbox_id: str, handle: dict, *, ws_mark: str = "") -> dict:
         prev = await self.store.worker(sandbox_id)
         gen = (int(prev["generation"]) if prev else 0) + 1
         await self.backend.stop_processes(handle)
-        w = await self._start_worker(sandbox_id, handle, gen)
+        if not ws_mark:
+            ws_mark = str((prev or {}).get("workspace_mark") or "")
+        w = await self._start_worker(sandbox_id, handle, gen, ws_mark=ws_mark)
         await self.store.forget_python(session_id)
         return w
 
@@ -502,19 +595,24 @@ class SessionManager:
 
         for _ in range(4):
             info = await self.store.save_info(session_id)
-            if not info or info["state"] not in HOLDS_SANDBOX or info.get("sandbox_id") != sandbox_id:
+            if not info or info.state not in HOLDS_SANDBOX or info.sandbox_id != sandbox_id:
                 return SaveReport(
-                    state=str((info or {}).get("save_state") or "none"),
+                    state="failed",
+                    error="sandbox was lost or closed before files could be saved",
+                    warning=(
+                        "Warning: the sandbox was lost or closed before this step's changes could be saved; "
+                        "previously saved files remain intact and will be restored on the next step."
+                    ),
                     elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    save_seq=info.save_seq if info else 0,
                 )
-            space_id = info["space_id"]
-            epoch = int(info["epoch"])
-            expected_seq = int(info.get("save_seq") or 0)
-            prev_state = str(info.get("save_state") or "none")
-            raw_known = info.get("snapshot_manifest") or {}
-            known: dict[str, dict] = json.loads(raw_known) if isinstance(raw_known, str) else dict(raw_known)
+            space_id = info.space_id
+            epoch = info.epoch
+            expected_seq = info.save_seq
+            prev_state = info.save_state
+            known: dict[str, dict] = dict(info.snapshot_manifest)
             other_active = (not interim) and await self.store.other_active_leases(session_id, exclude_lease_id=lease_id)
-            concurrent_writer = interim or other_active or bool(info.get("has_jobs"))
+            concurrent_writer = interim or other_active or info.has_jobs
 
             try:
                 scan = await self.backend.scan_work(
@@ -526,15 +624,56 @@ class SessionManager:
                     settle_seconds=self.limits.save_settle_seconds,
                     check_open_write=concurrent_writer,
                     own_paths=own_paths,
+                    expected_mark=info.workspace_mark,
                 )
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)[:300]
-                if await self.backend.alive(box_handle):
-                    await self.store.record_save_failure(session_id, sandbox_id, err, list(info.get("unsaved_files") or []))
+                if await self.backend.alive(box_handle) and await self.backend.check_workspace_mark(
+                    box_handle, info.workspace_mark
+                ):
+                    await self.store.record_save_failure(session_id, sandbox_id, err, list(info.unsaved_files))
+                else:
+                    notice = self._lost_sandbox_notice(
+                        {
+                            "snapshot_uri": info.snapshot_uri,
+                            "snapshot_sha": info.snapshot_sha,
+                            "snapshot_files": info.snapshot_files,
+                        }
+                    )
+                    await self.store.lose_sandbox(session_id, notice, sandbox_id=sandbox_id)
+                    with contextlib.suppress(Exception):
+                        await self._destroy_box(sandbox_id, box_handle)
                 return SaveReport(
                     state="failed",
                     error=err,
                     warning=self._format_save_warning("failed", [], err),
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    save_seq=expected_seq,
+                )
+
+            if scan.get("workspace_lost"):
+                log.warning(
+                    "workspace marker missing or supervisor ended for session %s sandbox %s; preserving saved manifest",
+                    session_id,
+                    sandbox_id,
+                )
+                notice = self._lost_sandbox_notice(
+                    {
+                        "snapshot_uri": info.snapshot_uri,
+                        "snapshot_sha": info.snapshot_sha,
+                        "snapshot_files": info.snapshot_files,
+                    }
+                )
+                await self.store.lose_sandbox(session_id, notice, sandbox_id=sandbox_id)
+                with contextlib.suppress(Exception):
+                    await self._destroy_box(sandbox_id, box_handle)
+                return SaveReport(
+                    state="failed",
+                    error="workspace was lost; saved files preserved for restore",
+                    warning=(
+                        "Warning: the sandbox workspace was lost; previously saved files were preserved "
+                        "and will be restored on the next step."
+                    ),
                     elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
                     save_seq=expected_seq,
                 )
@@ -545,7 +684,7 @@ class SessionManager:
                     state=prev_state,
                     changed=False,
                     saved_files=len(known),
-                    saved_bytes=int(info.get("snapshot_bytes") or 0),
+                    saved_bytes=info.snapshot_bytes,
                     elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
                     save_seq=expected_seq,
                 )
@@ -576,7 +715,29 @@ class SessionManager:
                         interim=False,
                         settle_seconds=0.0,
                         check_open_write=False,
+                        expected_mark=info.workspace_mark,
                     )
+                    if rescan.get("workspace_lost"):
+                        notice = self._lost_sandbox_notice(
+                            {
+                                "snapshot_uri": info.snapshot_uri,
+                                "snapshot_sha": info.snapshot_sha,
+                                "snapshot_files": info.snapshot_files,
+                            }
+                        )
+                        await self.store.lose_sandbox(session_id, notice, sandbox_id=sandbox_id)
+                        with contextlib.suppress(Exception):
+                            await self._destroy_box(sandbox_id, box_handle)
+                        return SaveReport(
+                            state="failed",
+                            error="workspace was lost; saved files preserved for restore",
+                            warning=(
+                                "Warning: the sandbox workspace was lost; previously saved files were preserved "
+                                "and will be restored on the next step."
+                            ),
+                            elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                            save_seq=expected_seq,
+                        )
                     match = next((c for c in rescan["changed"] if c["path"] == entry["path"]), None)
                     if match:
                         hashed = await self.backend.hash_work_file(
@@ -613,7 +774,7 @@ class SessionManager:
                     state=prev_state,
                     changed=False,
                     saved_files=len(known),
-                    saved_bytes=int(info.get("snapshot_bytes") or 0),
+                    saved_bytes=info.snapshot_bytes,
                     elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
                     save_seq=expected_seq,
                 )
@@ -697,7 +858,7 @@ class SessionManager:
                     changed=True,
                     uploaded_blobs=uploaded_blobs,
                     saved_files=len(known),
-                    saved_bytes=int(info.get("snapshot_bytes") or 0),
+                    saved_bytes=info.snapshot_bytes,
                     unsaved=unsaved,
                     error=err_msg,
                     warning=warning,
@@ -712,7 +873,7 @@ class SessionManager:
                     changed=False,
                     uploaded_blobs=uploaded_blobs,
                     saved_files=len(known),
-                    saved_bytes=int(info.get("snapshot_bytes") or 0),
+                    saved_bytes=info.snapshot_bytes,
                     elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
                     save_seq=expected_seq,
                 )
@@ -753,7 +914,7 @@ class SessionManager:
                     changed=True,
                     uploaded_blobs=uploaded_blobs,
                     saved_files=len(known),
-                    saved_bytes=int(info.get("snapshot_bytes") or 0),
+                    saved_bytes=info.snapshot_bytes,
                     unsaved=unsaved,
                     error=err_msg,
                     warning=self._format_save_warning("failed", unsaved, err_msg),
@@ -975,8 +1136,11 @@ class SessionManager:
         """Run one cell in the session's long-lived Python worker, saving periodically and at step end."""
         notices: list[str] = [held.notice] if held.notice else []
         w = await self.store.worker(held.sandbox_id)
+        expected_mark = str((w or {}).get("workspace_mark") or "")
         if not w:
-            w = await self._start_worker(held.sandbox_id, held.handle, gen=1)
+            expected_mark = secrets.token_hex(16)
+            await self.backend.write_workspace_mark(held.handle, expected_mark)
+            w = await self._start_worker(held.sandbox_id, held.handle, gen=1, ws_mark=expected_mark)
         try:
             got, save_report = await self.run_with_periodic_save(
                 held,
@@ -985,8 +1149,25 @@ class SessionManager:
             )
         except WorkerBusy:
             raise SessionBusy("This Python session is busy running another step. Wait a moment and try again.") from None
+        except WorkerEnded:
+            fresh = await self.store.session(held.session_id) or held.session
+            await self.store.lose_sandbox(
+                held.session_id,
+                self._lost_sandbox_notice(fresh),
+                sandbox_id=held.sandbox_id,
+            )
+            with contextlib.suppress(Exception):
+                await self._destroy_box(held.sandbox_id, held.handle)
+            raise RuntimeError(
+                "Sandbox was lost during execution; retry to restore saved files in a clean sandbox"
+            ) from None
         except WorkerGone:
-            if not await self.backend.alive(held.handle):
+            still_valid = False
+            with contextlib.suppress(Exception):
+                still_valid = await self.backend.alive(held.handle) and await self.backend.check_workspace_mark(
+                    held.handle, expected_mark
+                )
+            if not still_valid:
                 fresh = await self.store.session(held.session_id) or held.session
                 await self.store.lose_sandbox(
                     held.session_id,
@@ -995,10 +1176,12 @@ class SessionManager:
                 )
                 with contextlib.suppress(Exception):
                     await self._destroy_box(held.sandbox_id, held.handle)
-                raise RuntimeError("Sandbox was lost during execution; retry to restore saved files in a clean sandbox") from None
-            # Supervisor died or its socket was tampered with: wipe processes, fresh key/generation, retry once.
+                raise RuntimeError(
+                    "Sandbox was lost during execution; retry to restore saved files in a clean sandbox"
+                ) from None
+            # Supervisor died externally while /work and workspace_mark are intact: fresh key/gen, retry once.
             try:
-                w = await self._restart_worker(held.session_id, held.sandbox_id, held.handle)
+                w = await self._restart_worker(held.session_id, held.sandbox_id, held.handle, ws_mark=expected_mark)
             except (OSError, RuntimeError, WorkerGone) as exc:
                 fresh = await self.store.session(held.session_id) or held.session
                 await self.store.lose_sandbox(
@@ -1098,23 +1281,34 @@ class SessionManager:
         sb = await self.store.sandbox(sandbox_id) if sandbox_id else None
         handle = sb["handle"] if sb and sb.get("handle") else None
         try:
-            if handle:
-                is_alive = False
-                with contextlib.suppress(Exception):
-                    is_alive = await self.backend.alive(handle)
-                if is_alive:
+            if handle and sb:
+                healthy, _ = await self._sandbox_healthy(sb)
+                if healthy:
                     report = await self.save_workspace(sess, handle=handle, interim=False)
                     if report.state in ("failed", "partial") and not force_age:
-                        await self.store.save_failed(
-                            session_id,
-                            self.holder,
-                            error=report.error,
-                            unsaved=report.unsaved,
-                            state=report.state,
-                        )
+                        cur = await self.store.session(session_id)
+                        if cur and cur["state"] == "saving":
+                            await self.store.save_failed(
+                                session_id,
+                                self.holder,
+                                error=report.error,
+                                unsaved=report.unsaved,
+                                state=report.state,
+                            )
                         return False
                     with contextlib.suppress(Exception):
                         await self.backend.stop_processes(handle)
+                else:
+                    fresh_lost = await self.store.session(session_id) or sess
+                    await self.store.lose_sandbox(
+                        session_id,
+                        self._lost_sandbox_notice(fresh_lost),
+                        sandbox_id=sandbox_id,
+                    )
+                    if sandbox_id:
+                        with contextlib.suppress(Exception):
+                            await self._destroy_box(sandbox_id, handle or self.backend.handle_for(sandbox_id))
+                    return True
             fresh = await self.store.session(session_id) or sess
             kept = int(fresh.get("snapshot_files") or 0)
             unsaved = list(fresh.get("unsaved_files") or [])
@@ -1146,21 +1340,39 @@ class SessionManager:
             return
         await self._finalize_closed(row)
 
-    async def _finalize_closed(self, row: dict) -> None:
+    async def _finalize_closed(self, row: dict) -> bool:
+        """Destroy any attached sandbox and delete every stored object, dropping each DB record ONLY after
+        its storage deletion succeeds. Leaves the session in ``closing`` on any delete error so upkeep retries."""
         session_id = row["session_id"]
         sandbox_id = row.get("sandbox_id")
         if sandbox_id:
             sb = await self.store.sandbox(sandbox_id)
             handle = (sb["handle"] if sb and sb.get("handle") else None) or self.backend.handle_for(sandbox_id)
-            await self._destroy_box(sandbox_id, handle)
+            with contextlib.suppress(Exception):
+                await self._destroy_box(sandbox_id, handle)
         uris = await self.store.session_objects(session_id)
         for extra in (row.get("snapshot_uri"), row.get("snapshot_pending")):
             if extra and extra not in uris:
                 uris.append(extra)
+        failed: list[tuple[str, Exception]] = []
         for uri in uris:
-            with contextlib.suppress(Exception):
+            try:
                 await self.snapshots.delete(uri)
-        await self.store.closed(session_id)
+            except Exception as exc:  # noqa: BLE001
+                failed.append((uri, exc))
+                with contextlib.suppress(Exception):
+                    await self.snapshots.retire(uri)
+            else:
+                await self.store.delete_session_object(session_id, uri)
+        if failed:
+            log.warning(
+                "closing session %s (%s): %d object(s) failed to delete and remain queued for retry",
+                session_id,
+                row.get("close_reason") or "",
+                len(failed),
+            )
+            return False
+        return await self.store.closed(session_id)
 
     async def _destroy_box(self, sandbox_id: str, handle: dict) -> bool:
         """Destroy an unowned sandbox. Returns False if an active session owns it; never marks released on failure."""
@@ -1170,7 +1382,87 @@ class SessionManager:
         await self.store.released(sandbox_id)
         return True
 
-    # Periodic upkeep, garbage collection, & warm pool
+    # Periodic upkeep, heartbeat, garbage collection, & warm pool
+
+    async def _retire_dead_worker(self, lw: LiveWorker) -> None:
+        if lw.session_id:
+            notice = self._lost_sandbox_notice(
+                {
+                    "snapshot_uri": lw.snapshot_uri,
+                    "snapshot_sha": lw.snapshot_sha,
+                    "snapshot_files": lw.snapshot_files,
+                }
+            )
+            await self.store.lose_sandbox(lw.session_id, notice, sandbox_id=lw.sandbox_id)
+        with contextlib.suppress(Exception):
+            await self._destroy_box(lw.sandbox_id, lw.handle)
+
+    async def heartbeat_once(self) -> dict:
+        """Ping EVERY live sandbox supervisor (idle, busy/leased, background jobs, restoring, saving, warm pool).
+
+        Runs without ``_UPKEEP_LOCK`` so a slow or briefly stuck upkeep round can never starve heartbeats.
+        """
+        summary: dict = {"pinged": 0, "lost": [], "destroyed": [], "errors": []}
+        workers = await self.store.all_live_workers()
+        if not workers:
+            return summary
+        sem = asyncio.Semaphore(16)
+
+        async def _one(lw: LiveWorker) -> None:
+            if not self.backend.owns(lw.handle):
+                return
+            async with sem:
+                try:
+                    if not await self.backend.alive(lw.handle):
+                        await self._retire_dead_worker(lw)
+                        if lw.session_id:
+                            summary["lost"].append(lw.session_id)
+                        else:
+                            summary["destroyed"].append(lw.sandbox_id)
+                        return
+                    pong = await self.worker.ping(lw.handle, lw.control_key, lw.generation, wait=5)
+                    if lw.workspace_mark and not pong.get("mark_ok", True):
+                        await self._retire_dead_worker(lw)
+                        if lw.session_id:
+                            summary["lost"].append(lw.session_id)
+                        else:
+                            summary["destroyed"].append(lw.sandbox_id)
+                        return
+                    summary["pinged"] += 1
+                except WorkerEnded:
+                    await self._retire_dead_worker(lw)
+                    if lw.session_id:
+                        summary["lost"].append(lw.session_id)
+                    else:
+                        summary["destroyed"].append(lw.sandbox_id)
+                except WorkerGone:
+                    if not lw.session_id:
+                        await self._retire_dead_worker(lw)
+                        summary["destroyed"].append(lw.sandbox_id)
+                    else:
+                        mark_ok = False
+                        with contextlib.suppress(Exception):
+                            mark_ok = await self.backend.check_workspace_mark(lw.handle, lw.workspace_mark)
+                        if not mark_ok:
+                            await self._retire_dead_worker(lw)
+                            summary["lost"].append(lw.session_id)
+                except Exception as exc:  # noqa: BLE001
+                    summary["errors"].append(f"hb:{lw.sandbox_id}:{exc}")
+
+        await asyncio.gather(*(_one(lw) for lw in workers))
+        return summary
+
+    async def heartbeat_loop(self) -> None:
+        """Dedicated background heartbeat loop independent of upkeep_loop and _UPKEEP_LOCK."""
+        while True:
+            interval = min(20.0, max(0.2, float(self.limits.supervisor_quiet_seconds) / 4.0))
+            try:
+                await self.heartbeat_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("heartbeat round failed: %s", exc)
+            await asyncio.sleep(interval)
 
     async def upkeep_once(self) -> dict:
         """One clean-up, blob/manifest GC, liveness check, and warm-pool pass (one replica at a time)."""
@@ -1193,22 +1485,35 @@ class SessionManager:
             async with self.store.one_connection():
                 await self.store.drop_dead_leases()
 
+                # 0. Heartbeat every live supervisor (idle, busy, background jobs, restoring, saving, warm pool).
+                hb = await self.heartbeat_once()
+                summary["lost"].extend(hb["lost"])
+                summary["destroyed"].extend(hb["destroyed"])
+                summary["errors"].extend(hb["errors"])
+
                 # 1. Recover stuck starting/saving transitions after a replica crash.
                 for sess in await self.store.stuck_switches():
                     try:
-                        if sess.get("snapshot_pending"):
-                            with contextlib.suppress(Exception):
-                                await self.snapshots.delete(sess["snapshot_pending"])
+                        pending_uri = sess.get("snapshot_pending")
+                        if pending_uri:
+                            try:
+                                await self.snapshots.delete(pending_uri)
+                            except Exception:  # noqa: BLE001
+                                with contextlib.suppress(Exception):
+                                    await self.snapshots.retire(pending_uri)
+                                await self.store.register_manifest(sess["session_id"], pending_uri, 0)
                         if sess["state"] == "saving" and sess.get("sandbox_id"):
                             sb = await self.store.sandbox(sess["sandbox_id"])
-                            if sb and sb.get("handle") and await self.backend.alive(sb["handle"]):
-                                await self.store.save_failed(
-                                    sess["session_id"],
-                                    str(sess.get("switch_by") or ""),
-                                    error="previous save timed out",
-                                    state=str(sess.get("save_state") or "failed"),
-                                )
-                                continue
+                            if sb and sb.get("handle"):
+                                healthy, _ = await self._sandbox_healthy(sb)
+                                if healthy:
+                                    await self.store.save_failed(
+                                        sess["session_id"],
+                                        str(sess.get("switch_by") or ""),
+                                        error="previous save timed out",
+                                        state=str(sess.get("save_state") or "failed"),
+                                    )
+                                    continue
                         await self.store.lose_sandbox(
                             sess["session_id"],
                             self._lost_sandbox_notice(sess),
@@ -1256,7 +1561,14 @@ class SessionManager:
                     sid = sess["session_id"]
                     handle = sess.get("handle") or {}
                     try:
-                        if not handle or not await self.backend.alive(handle):
+                        healthy, _ = await self._sandbox_healthy(
+                            {
+                                "sandbox_id": sess.get("sandbox_id"),
+                                "handle": handle,
+                                "workspace_mark": sess.get("workspace_mark") or "",
+                            }
+                        )
+                        if not healthy:
                             if await self.store.lose_sandbox(
                                 sid, self._lost_sandbox_notice(sess), sandbox_id=sess.get("sandbox_id")
                             ):
@@ -1272,25 +1584,8 @@ class SessionManager:
                             if running != bool(sess.get("has_jobs")):
                                 await self.store.set_jobs(sid, running)
                             await self.save_workspace(sess, handle=handle, interim=running)
-                        # Heartbeat live supervisor so it stays alive while the server is running (without extending idle_minutes).
-                        if handle and sess.get("sandbox_id"):
-                            w = await self.store.worker(sess["sandbox_id"])
-                            if w:
-                                with contextlib.suppress(Exception):
-                                    await self.worker.ping(handle, w["control_key"], int(w["generation"]))
                     except Exception as exc:  # noqa: BLE001
                         summary["errors"].append(f"liveness:{sid}:{exc}")
-
-                # 4b. Heartbeat clean warm-pool supervisors; drop any whose worker died.
-                for ww in await self.store.warm_workers():
-                    try:
-                        await self.worker.ping(ww["handle"], ww["control_key"], int(ww["generation"]))
-                    except WorkerGone:
-                        with contextlib.suppress(Exception):
-                            if await self._destroy_box(ww["sandbox_id"], ww["handle"]):
-                                summary["destroyed"].append(ww["sandbox_id"])
-                    except Exception as exc:  # noqa: BLE001
-                        summary["errors"].append(f"warm_ping:{ww['sandbox_id']}:{exc}")
 
                 # 5. Stop idle or over-age running sessions.
                 for sess in await self.store.unused(self.limits):
@@ -1351,21 +1646,21 @@ class SessionManager:
                 # 9. Garbage-collect unreferenced blobs and superseded/uncommitted manifests past grace window.
                 for blob in await self.store.claim_gc_blobs(self.limits.blob_gc_seconds):
                     try:
-                        await self.snapshots.delete(blob["uri"])
-                        await self.store.delete_blob_record(blob["session_id"], blob["uri"])
-                        summary["gc_blobs"].append(blob["sha256"])
+                        await self.snapshots.delete(blob.uri)
+                        await self.store.delete_blob_record(blob.session_id, blob.uri)
+                        summary["gc_blobs"].append(blob.sha256)
                     except Exception as exc:  # noqa: BLE001
                         with contextlib.suppress(Exception):
-                            await self.snapshots.retire(blob["uri"])
-                        summary["errors"].append(f"gc_blob:{blob['sha256'][:12]}:{exc}")
+                            await self.snapshots.retire(blob.uri)
+                        summary["errors"].append(f"gc_blob:{blob.sha256[:12]}:{exc}")
                 for man in await self.store.gc_manifests(self.limits.blob_gc_seconds):
                     try:
-                        await self.snapshots.delete(man["uri"])
-                        await self.store.delete_manifest_record(man["session_id"], man["uri"])
-                        summary["gc_manifests"].append(man["uri"])
+                        await self.snapshots.delete(man.uri)
+                        await self.store.delete_manifest_record(man.session_id, man.uri)
+                        summary["gc_manifests"].append(man.uri)
                     except Exception as exc:  # noqa: BLE001
                         with contextlib.suppress(Exception):
-                            await self.snapshots.retire(man["uri"])
+                            await self.snapshots.retire(man.uri)
                         summary["errors"].append(f"gc_manifest:{exc}")
 
                 # 10. Refill the clean warm pool.
@@ -1377,7 +1672,9 @@ class SessionManager:
                     handle: dict | None = None
                     try:
                         handle = await self.backend.create(sbid, box["template"])
-                        await self._start_worker(sbid, handle, gen=1)
+                        ws_mark = secrets.token_hex(16)
+                        await self.backend.write_workspace_mark(handle, ws_mark)
+                        await self._start_worker(sbid, handle, gen=1, ws_mark=ws_mark)
                         if await self.store.created(sbid, handle, ready=True):
                             summary["warmed"].append(sbid)
                         else:

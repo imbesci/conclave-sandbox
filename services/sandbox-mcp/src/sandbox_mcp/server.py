@@ -48,7 +48,7 @@ from conclave_mcp_kit.guard import Call
 from conclave_mcp_kit.server import http_app as kit_http_app
 from mcp.types import CallToolResult, TextContent
 
-from .backends import Backend, SandboxPathError, backend_from_env, safe_path
+from .backends import Backend, SandboxPathError, backend_from_env, safe_user_path
 from .config import Limits
 from .deliverables import (
     DeliverableProvenance,
@@ -828,7 +828,7 @@ def create(
                 art = await loadable(call, artifact_id)
                 if not art:
                     return text_result("that artifact isn't available here", is_error=True)
-                dest = safe_path(path or f"data/{art['name']}")
+                dest = safe_user_path(path or f"data/{art['name']}")
                 uri = str(art.get("uri") or "")
                 if (not uri or uri.startswith("inline://")) and art.get("inline_content") is not None:
                     data = str(art["inline_content"]).encode("utf-8")
@@ -1031,7 +1031,7 @@ def create(
         try:
             call = await guard.check("write_file")
             async with sessions.use(call, "write_file") as held:
-                dest = safe_path(path)
+                dest = safe_user_path(path)
                 await sessions.taint(call, held)
                 await backend.put_file(held.handle, dest, content.encode())
                 save_report = await sessions.save_workspace(held, interim=False, own_paths={dest})
@@ -1054,7 +1054,7 @@ def create(
         try:
             call = await guard.check("read_file")
             async with sessions.use(call, "read_file") as held:
-                data = await backend.get_file(held.handle, safe_path(path), max_bytes=200_000)
+                data = await backend.get_file(held.handle, safe_user_path(path), max_bytes=200_000)
                 labels = await sessions.sync_reads(call, held)
                 try:
                     text = data.decode()
@@ -1073,7 +1073,7 @@ def create(
         try:
             call = await guard.check("list_files")
             async with sessions.use(call, "list_files") as held:
-                files = await backend.list_files(held.handle, safe_path(path))
+                files = await backend.list_files(held.handle, safe_user_path(path))
                 labels = await sessions.sync_reads(call, held)
                 return await out(call, held, labels, {"files": files})
         except (PermissionError, SandboxPathError) as exc:
@@ -1088,7 +1088,7 @@ def create(
         try:
             call = await guard.check("export")
             async with sessions.use(call, "export") as held:
-                src = safe_path(path)
+                src = safe_user_path(path)
                 data = await backend.get_file(held.handle, src)
                 rt_cfg = await core.runtime_config(max_age=2.0)
                 extra_rx = str(rt_cfg.get("export_deny_regex") or "")
@@ -1370,7 +1370,7 @@ def create(
             else:
                 labels = list(held.session["label_ids"])
             return data, str(art["name"]), labels, art
-        src = safe_path(path or "")
+        src = safe_user_path(path or "")
         data = await backend.get_file(held.handle, src, max_bytes=MAX_OFFICE_INPUT_BYTES)
         if len(data) > MAX_OFFICE_INPUT_BYTES:
             raise ValueError(f"Office file exceeds maximum input size ({MAX_OFFICE_INPUT_BYTES} bytes)")
@@ -1581,7 +1581,7 @@ def create(
         try:
             call = await guard.check("office_create")
             async with sessions.use(call, "office_create") as held:
-                dest = safe_path(path)
+                dest = safe_user_path(path)
                 fmt = format.lower().strip()
                 if fmt not in ("docx", "xlsx", "pptx"):
                     return text_result("unsupported Office format; choose docx, xlsx, or pptx", is_error=True)
@@ -1782,7 +1782,7 @@ def create(
                 src_bytes, src_name, pre_labels, src_art = await _load_office_input(
                     call, held, path, artifact_id, taint_now=False
                 )
-                dest = safe_path(output_path or (path if path else f"mutated/{posixpath.basename(src_name)}"))
+                dest = safe_user_path(output_path or (path if path else f"mutated/{posixpath.basename(src_name)}"))
                 ctx_labels = await core.label_set(call.claims.task_id)
                 src_art_labels = list(src_art["label_ids"]) if src_art else []
                 prospective_labels = sorted(set(pre_labels) | set(ctx_labels) | set(src_art_labels))
@@ -2088,7 +2088,7 @@ def create(
                     return await labeled_error(call, labels, "deliverable refused: unexpected approval gate state")
 
                 _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
-                dest_rel = safe_path(f"deliverables/{fname}")
+                dest_rel = safe_user_path(f"deliverables/{fname}")
                 await backend.put_file(held.handle, dest_rel, data)
                 save_report = await sessions.save_workspace(held, interim=False, own_paths={dest_rel})
                 uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
@@ -2214,13 +2214,16 @@ def http_app(server, *, upkeep: bool = True):
     @asynccontextmanager
     async def lifespan(starlette_app):
         async with inner(starlette_app) as state:
-            task = asyncio.create_task(mgr.upkeep_loop())
+            hb_task = asyncio.create_task(mgr.heartbeat_loop())
+            upkeep_task = asyncio.create_task(mgr.upkeep_loop())
             try:
                 yield state
             finally:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                for task in (hb_task, upkeep_task):
+                    task.cancel()
+                for task in (hb_task, upkeep_task):
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
 
     app.router.lifespan_context = lifespan
     return app

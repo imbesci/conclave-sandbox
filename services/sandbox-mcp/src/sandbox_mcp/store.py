@@ -9,6 +9,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 import psycopg
 from conclave_mcp_kit.stores import connect
@@ -20,6 +21,72 @@ RUNNING = ("ready", "busy", "idle")
 HOLDS_SANDBOX = ("starting", "ready", "busy", "idle", "saving")
 _CAPACITY_LOCK = 0x5A4D_0001
 _UPKEEP_LOCK = 0x5A4D_0002
+
+
+@dataclass(frozen=True, slots=True)
+class SaveInfo:
+    """Typed snapshot/save metadata fetched for ``save_workspace`` so unfetched columns cannot silently read as None."""
+
+    session_id: str
+    space_id: str
+    epoch: int
+    state: str
+    sandbox_id: str | None
+    background: bool
+    has_jobs: bool
+    save_seq: int
+    save_state: str
+    save_error: str
+    unsaved_files: list[str]
+    snapshot_uri: str | None
+    snapshot_sha: str | None
+    snapshot_bytes: int
+    snapshot_files: int
+    snapshot_manifest: dict[str, dict]
+    workspace_mark: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class LiveWorker:
+    """Every live sandbox with a running supervisor, for server-wide heartbeating."""
+
+    sandbox_id: str
+    status: str
+    handle: dict
+    workspace_mark: str
+    generation: int
+    control_key: str
+    session_id: str | None
+    snapshot_uri: str | None
+    snapshot_sha: str | None
+    snapshot_files: int
+
+
+@dataclass(frozen=True, slots=True)
+class GcBlob:
+    session_id: str
+    sha256: str
+    uri: str
+
+
+@dataclass(frozen=True, slots=True)
+class GcManifest:
+    session_id: str
+    uri: str
+
+
+@dataclass(frozen=True, slots=True)
+class WarmWorker:
+    sandbox_id: str
+    handle: dict
+    generation: int
+    control_key: str
+
+
+@dataclass(frozen=True, slots=True)
+class CellRecord:
+    cell_ref: str
+    code: str
 
 
 def state_url() -> str:
@@ -284,13 +351,19 @@ class SandboxStore:
     async def worker(self, sandbox_id: str) -> dict | None:
         return await self.one("select * from sandbox_worker where sandbox_id = %s", sandbox_id)
 
-    async def set_worker(self, sandbox_id: str, generation: int, key: str) -> None:
+    async def set_worker(self, sandbox_id: str, generation: int, key: str, *, workspace_mark: str = "") -> None:
         await self.one(
-            """insert into sandbox_worker (sandbox_id, generation, control_key) values (%s, %s, %s)
+            """insert into sandbox_worker (sandbox_id, generation, control_key, workspace_mark) values (%s, %s, %s, %s)
                on conflict (sandbox_id) do update
-               set generation = excluded.generation, control_key = excluded.control_key, started_at = now()""",
-            sandbox_id, generation, key,
+               set generation = excluded.generation, control_key = excluded.control_key,
+                   workspace_mark = case when excluded.workspace_mark <> '' then excluded.workspace_mark
+                                         else sandbox_worker.workspace_mark end,
+                   started_at = now()""",
+            sandbox_id, generation, key, workspace_mark,
         )  # fmt: skip
+
+    async def set_workspace_mark(self, sandbox_id: str, workspace_mark: str) -> None:
+        await self.one("update sandbox_worker set workspace_mark = %s where sandbox_id = %s", workspace_mark, sandbox_id)
 
     async def add_cell(self, session_id: str, cell_ref: str, task_id: str, code: str, variables: list[str]) -> None:
         async with self.tx() as conn:
@@ -312,11 +385,11 @@ class SandboxStore:
                 "update sandbox_session set cells = 0, variables = '{}' where session_id = %s", (session_id,)
             )
 
-    async def cells(self, session_id: str, limit: int = 40) -> list[dict]:
+    async def cells(self, session_id: str, limit: int = 40) -> list[CellRecord]:
         rows = await self.all(
             "select cell_ref, code from sandbox_cell where session_id = %s order by at desc limit %s", session_id, limit
         )
-        return rows[::-1]
+        return [CellRecord(cell_ref=str(r["cell_ref"]), code=str(r["code"])) for r in reversed(rows)]
 
     async def set_jobs(self, session_id: str, has_jobs: bool) -> None:
         await self.one("update sandbox_session set has_jobs = %s where session_id = %s", has_jobs, session_id)
@@ -519,12 +592,39 @@ class SandboxStore:
 
     # Incremental content-addressed saves
 
-    async def save_info(self, session_id: str) -> dict | None:
-        return await self.one(
-            """select session_id, space_id, epoch, state, sandbox_id, background, save_seq, save_state, save_error,
-                      unsaved_files, snapshot_uri, snapshot_sha, snapshot_bytes, snapshot_files, snapshot_manifest
-               from sandbox_session where session_id = %s""",
+    async def save_info(self, session_id: str) -> SaveInfo | None:
+        row = await self.one(
+            """select s.session_id, s.space_id, s.epoch, s.state, s.sandbox_id, s.background, s.has_jobs,
+                      s.save_seq, s.save_state, s.save_error, s.unsaved_files, s.snapshot_uri, s.snapshot_sha,
+                      s.snapshot_bytes, s.snapshot_files, s.snapshot_manifest,
+                      coalesce(w.workspace_mark, '') as workspace_mark
+               from sandbox_session s
+               left join sandbox_worker w on w.sandbox_id = s.sandbox_id
+               where s.session_id = %s""",
             session_id,
+        )
+        if not row:
+            return None
+        raw_manifest = row["snapshot_manifest"] or {}
+        manifest = json.loads(raw_manifest) if isinstance(raw_manifest, str) else dict(raw_manifest)
+        return SaveInfo(
+            session_id=str(row["session_id"]),
+            space_id=str(row["space_id"]),
+            epoch=int(row["epoch"]),
+            state=str(row["state"]),
+            sandbox_id=str(row["sandbox_id"]) if row["sandbox_id"] is not None else None,
+            background=bool(row["background"]),
+            has_jobs=bool(row["has_jobs"]),
+            save_seq=int(row["save_seq"] or 0),
+            save_state=str(row["save_state"] or "none"),
+            save_error=str(row["save_error"] or ""),
+            unsaved_files=list(row["unsaved_files"] or []),
+            snapshot_uri=str(row["snapshot_uri"]) if row["snapshot_uri"] is not None else None,
+            snapshot_sha=str(row["snapshot_sha"]) if row["snapshot_sha"] is not None else None,
+            snapshot_bytes=int(row["snapshot_bytes"] or 0),
+            snapshot_files=int(row["snapshot_files"] or 0),
+            snapshot_manifest=manifest,
+            workspace_mark=str(row["workspace_mark"] or ""),
         )
 
     async def other_active_leases(self, session_id: str, exclude_lease_id: str | None = None) -> bool:
@@ -655,9 +755,10 @@ class SandboxStore:
         )
 
     async def session_objects(self, session_id: str) -> list[str]:
-        """Every blob and manifest URI registered for this session (for complete deletion on close)."""
-        blobs = await self.all("select uri from sandbox_blob where session_id = %s", session_id)
-        manifests = await self.all("select uri from sandbox_manifest where session_id = %s", session_id)
+        """Every blob, manifest, and legacy snapshot URI still tracked for this session."""
+        blobs = await self.all("select uri from sandbox_blob where session_id = %s order by created_at", session_id)
+        manifests = await self.all("select uri from sandbox_manifest where session_id = %s order by created_at", session_id)
+        sess = await self.one("select snapshot_uri, snapshot_pending from sandbox_session where session_id = %s", session_id)
         seen: list[str] = []
         known: set[str] = set()
         for row in [*manifests, *blobs]:
@@ -665,9 +766,34 @@ class SandboxStore:
             if u and u not in known:
                 known.add(u)
                 seen.append(u)
+        if sess:
+            for col in ("snapshot_uri", "snapshot_pending"):
+                u = sess.get(col)
+                if u and u not in known:
+                    known.add(u)
+                    seen.append(u)
         return seen
 
-    async def claim_gc_blobs(self, grace_seconds: float, limit: int = 200) -> list[dict]:
+    async def delete_session_object(self, session_id: str, uri: str) -> None:
+        """Drop DB tracking for one storage object ONLY after the object itself has been deleted."""
+        async with self.tx() as conn:
+            await conn.execute(
+                "delete from sandbox_blob where session_id = %s and uri = %s",
+                (session_id, uri),
+            )
+            await conn.execute(
+                "delete from sandbox_manifest where session_id = %s and uri = %s",
+                (session_id, uri),
+            )
+            await conn.execute(
+                """update sandbox_session set
+                     snapshot_uri = case when snapshot_uri = %s then null else snapshot_uri end,
+                     snapshot_pending = case when snapshot_pending = %s then null else snapshot_pending end
+                   where session_id = %s and state = 'closing'""",
+                (uri, uri, session_id),
+            )
+
+    async def claim_gc_blobs(self, grace_seconds: float, limit: int = 200) -> list[GcBlob]:
         """Unreferenced or uncommitted blobs past ``grace_seconds``: marked ``uploaded=false`` first so no save reuses them."""
         async with self.tx() as conn:
             rows = await (
@@ -695,7 +821,7 @@ class SandboxStore:
                     (grace_seconds, grace_seconds, limit),
                 )
             ).fetchall()
-            return list(rows)
+            return [GcBlob(session_id=str(r["session_id"]), sha256=str(r["sha256"]), uri=str(r["uri"])) for r in rows]
 
     async def delete_blob_record(self, session_id: str, uri: str) -> None:
         await self.one(
@@ -703,8 +829,8 @@ class SandboxStore:
             session_id, uri,
         )
 
-    async def gc_manifests(self, grace_seconds: float, limit: int = 200) -> list[dict]:
-        return await self.all(
+    async def gc_manifests(self, grace_seconds: float, limit: int = 200) -> list[GcManifest]:
+        rows = await self.all(
             """select m.session_id, m.uri from sandbox_manifest m
                join sandbox_session s using (session_id)
                where m.uri <> coalesce(s.snapshot_uri, '')
@@ -716,6 +842,7 @@ class SandboxStore:
                order by m.created_at limit %s""",
             grace_seconds, limit,
         )
+        return [GcManifest(session_id=str(r["session_id"]), uri=str(r["uri"])) for r in rows]
 
     async def delete_manifest_record(self, session_id: str, uri: str) -> None:
         await self.one("delete from sandbox_manifest where session_id = %s and uri = %s", session_id, uri)
@@ -723,7 +850,10 @@ class SandboxStore:
     async def running_unleased(self) -> list[dict]:
         """Running sessions with no active lease, for upkeep liveness & background-job checks."""
         return await self.all(
-            """select s.*, b.handle from sandbox_session s join sandbox b using (sandbox_id)
+            """select s.*, b.handle, coalesce(w.workspace_mark, '') as workspace_mark
+               from sandbox_session s
+               join sandbox b using (sandbox_id)
+               left join sandbox_worker w on w.sandbox_id = s.sandbox_id
                where s.state in ('ready', 'idle')
                  and not exists (select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now())
                order by s.last_used_at limit 200"""
@@ -783,17 +913,24 @@ class SandboxStore:
             )
             return row
 
-    async def closed(self, session_id: str) -> None:
+    async def closed(self, session_id: str) -> bool:
+        """Mark a closing session ``closed`` ONLY once every tracked storage object record is gone."""
         async with self.tx() as conn:
-            await conn.execute("delete from sandbox_blob where session_id = %s", (session_id,))
-            await conn.execute("delete from sandbox_manifest where session_id = %s", (session_id,))
-            await conn.execute(
-                """update sandbox_session set state = 'closed', closed_at = now(), snapshot_uri = null, snapshot_pending = null,
-                     snapshot_sha = null, snapshot_left_out = '{}', snapshot_manifest = '{}'::jsonb,
-                     save_state = 'none', save_error = '', unsaved_files = '{}'
-                   where session_id = %s and state = 'closing'""",
-                (session_id,),
-            )
+            row = await (
+                await conn.execute(
+                    """update sandbox_session s set
+                         state = 'closed', closed_at = now(), snapshot_uri = null, snapshot_pending = null,
+                         snapshot_sha = null, snapshot_left_out = '{}', snapshot_manifest = '{}'::jsonb,
+                         save_state = 'none', save_error = '', unsaved_files = '{}'
+                       where s.session_id = %s and s.state = 'closing'
+                         and s.snapshot_uri is null and s.snapshot_pending is null
+                         and not exists (select 1 from sandbox_blob b where b.session_id = s.session_id)
+                         and not exists (select 1 from sandbox_manifest m where m.session_id = s.session_id)
+                       returning 1 as ok""",
+                    (session_id,),
+                )
+            ).fetchone()
+            return bool(row)
 
     # Sandboxes
 
@@ -904,7 +1041,21 @@ class SandboxStore:
         )
 
     async def half_closed(self) -> list[dict]:
-        return await self.all("select * from sandbox_session where state = 'closing' order by session_id limit 200")
+        """Sessions still awaiting storage deletion, prioritizing revoked/access-changed data first."""
+        return await self.all(
+            """select * from sandbox_session where state = 'closing'
+               order by
+                 case close_reason
+                   when 'revoked' then 0
+                   when 'access_changed' then 1
+                   when 'ended' then 2
+                   when 'reset' then 3
+                   else 4
+                 end,
+                 last_used_at asc,
+                 session_id asc
+               limit 200"""
+        )
 
     async def to_destroy(self, limits: Limits) -> list[dict]:
         """Sandboxes nobody may use again, that nobody owns, or that waited in the pool for too long."""
@@ -944,13 +1095,50 @@ class SandboxStore:
         )
         return {str(r["sandbox_id"]) for r in rows}
 
-    async def warm_workers(self) -> list[dict]:
+    async def all_live_workers(self) -> list[LiveWorker]:
+        """Every live sandbox (warm pool, idle, busy/leased, background jobs, restoring, saving) with a supervisor."""
+        rows = await self.all(
+            """select b.sandbox_id, b.status, b.handle, coalesce(w.workspace_mark, '') as workspace_mark,
+                      w.generation, w.control_key,
+                      s.session_id, s.snapshot_uri, s.snapshot_sha, coalesce(s.snapshot_files, 0) as snapshot_files
+               from sandbox b
+               join sandbox_worker w on w.sandbox_id = b.sandbox_id
+               left join sandbox_session s on s.sandbox_id = b.sandbox_id
+               where b.status in ('starting', 'ready', 'active') and b.handle <> '{}'
+               order by b.created_at"""
+        )
+        return [
+            LiveWorker(
+                sandbox_id=str(r["sandbox_id"]),
+                status=str(r["status"]),
+                handle=dict(r["handle"]),
+                workspace_mark=str(r["workspace_mark"] or ""),
+                generation=int(r["generation"]),
+                control_key=str(r["control_key"]),
+                session_id=str(r["session_id"]) if r["session_id"] is not None else None,
+                snapshot_uri=str(r["snapshot_uri"]) if r["snapshot_uri"] is not None else None,
+                snapshot_sha=str(r["snapshot_sha"]) if r["snapshot_sha"] is not None else None,
+                snapshot_files=int(r["snapshot_files"] or 0),
+            )
+            for r in rows
+        ]
+
+    async def warm_workers(self) -> list[WarmWorker]:
         """Ready warm-pool sandboxes with a running supervisor to heartbeat while the server is alive."""
-        return await self.all(
+        rows = await self.all(
             """select b.sandbox_id, b.handle, w.generation, w.control_key
                from sandbox b join sandbox_worker w using (sandbox_id)
                where b.status = 'ready' and b.handle <> '{}'"""
         )
+        return [
+            WarmWorker(
+                sandbox_id=str(r["sandbox_id"]),
+                handle=dict(r["handle"]),
+                generation=int(r["generation"]),
+                control_key=str(r["control_key"]),
+            )
+            for r in rows
+        ]
 
     # Deliverables
 
