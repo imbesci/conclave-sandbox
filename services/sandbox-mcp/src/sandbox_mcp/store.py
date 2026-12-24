@@ -9,6 +9,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 import psycopg
 from conclave_mcp_kit.stores import connect
@@ -20,6 +21,55 @@ RUNNING = ("ready", "busy", "idle")
 HOLDS_SANDBOX = ("starting", "ready", "busy", "idle", "saving")
 _CAPACITY_LOCK = 0x5A4D_0001
 _UPKEEP_LOCK = 0x5A4D_0002
+
+
+@dataclass(frozen=True, slots=True)
+class SaveInfo:
+    """Typed snapshot/save metadata fetched for ``save_workspace`` so unfetched columns cannot silently read as None."""
+
+    session_id: str
+    space_id: str
+    epoch: int
+    state: str
+    sandbox_id: str | None
+    background: bool
+    has_jobs: bool
+    save_seq: int
+    save_state: str
+    save_error: str
+    unsaved_files: list[str]
+    snapshot_uri: str | None
+    snapshot_sha: str | None
+    snapshot_bytes: int
+    snapshot_files: int
+    snapshot_manifest: dict[str, dict]
+
+
+@dataclass(frozen=True, slots=True)
+class GcBlob:
+    session_id: str
+    sha256: str
+    uri: str
+
+
+@dataclass(frozen=True, slots=True)
+class GcManifest:
+    session_id: str
+    uri: str
+
+
+@dataclass(frozen=True, slots=True)
+class WarmWorker:
+    sandbox_id: str
+    handle: dict
+    generation: int
+    control_key: str
+
+
+@dataclass(frozen=True, slots=True)
+class CellRecord:
+    cell_ref: str
+    code: str
 
 
 def state_url() -> str:
@@ -312,11 +362,11 @@ class SandboxStore:
                 "update sandbox_session set cells = 0, variables = '{}' where session_id = %s", (session_id,)
             )
 
-    async def cells(self, session_id: str, limit: int = 40) -> list[dict]:
+    async def cells(self, session_id: str, limit: int = 40) -> list[CellRecord]:
         rows = await self.all(
             "select cell_ref, code from sandbox_cell where session_id = %s order by at desc limit %s", session_id, limit
         )
-        return rows[::-1]
+        return [CellRecord(cell_ref=str(r["cell_ref"]), code=str(r["code"])) for r in reversed(rows)]
 
     async def set_jobs(self, session_id: str, has_jobs: bool) -> None:
         await self.one("update sandbox_session set has_jobs = %s where session_id = %s", has_jobs, session_id)
@@ -519,12 +569,35 @@ class SandboxStore:
 
     # Incremental content-addressed saves
 
-    async def save_info(self, session_id: str) -> dict | None:
-        return await self.one(
-            """select session_id, space_id, epoch, state, sandbox_id, background, save_seq, save_state, save_error,
-                      unsaved_files, snapshot_uri, snapshot_sha, snapshot_bytes, snapshot_files, snapshot_manifest
+    async def save_info(self, session_id: str) -> SaveInfo | None:
+        row = await self.one(
+            """select session_id, space_id, epoch, state, sandbox_id, background, has_jobs, save_seq, save_state,
+                      save_error, unsaved_files, snapshot_uri, snapshot_sha, snapshot_bytes, snapshot_files,
+                      snapshot_manifest
                from sandbox_session where session_id = %s""",
             session_id,
+        )
+        if not row:
+            return None
+        raw_manifest = row["snapshot_manifest"] or {}
+        manifest = json.loads(raw_manifest) if isinstance(raw_manifest, str) else dict(raw_manifest)
+        return SaveInfo(
+            session_id=str(row["session_id"]),
+            space_id=str(row["space_id"]),
+            epoch=int(row["epoch"]),
+            state=str(row["state"]),
+            sandbox_id=str(row["sandbox_id"]) if row["sandbox_id"] is not None else None,
+            background=bool(row["background"]),
+            has_jobs=bool(row["has_jobs"]),
+            save_seq=int(row["save_seq"] or 0),
+            save_state=str(row["save_state"] or "none"),
+            save_error=str(row["save_error"] or ""),
+            unsaved_files=list(row["unsaved_files"] or []),
+            snapshot_uri=str(row["snapshot_uri"]) if row["snapshot_uri"] is not None else None,
+            snapshot_sha=str(row["snapshot_sha"]) if row["snapshot_sha"] is not None else None,
+            snapshot_bytes=int(row["snapshot_bytes"] or 0),
+            snapshot_files=int(row["snapshot_files"] or 0),
+            snapshot_manifest=manifest,
         )
 
     async def other_active_leases(self, session_id: str, exclude_lease_id: str | None = None) -> bool:
@@ -667,7 +740,7 @@ class SandboxStore:
                 seen.append(u)
         return seen
 
-    async def claim_gc_blobs(self, grace_seconds: float, limit: int = 200) -> list[dict]:
+    async def claim_gc_blobs(self, grace_seconds: float, limit: int = 200) -> list[GcBlob]:
         """Unreferenced or uncommitted blobs past ``grace_seconds``: marked ``uploaded=false`` first so no save reuses them."""
         async with self.tx() as conn:
             rows = await (
@@ -695,7 +768,7 @@ class SandboxStore:
                     (grace_seconds, grace_seconds, limit),
                 )
             ).fetchall()
-            return list(rows)
+            return [GcBlob(session_id=str(r["session_id"]), sha256=str(r["sha256"]), uri=str(r["uri"])) for r in rows]
 
     async def delete_blob_record(self, session_id: str, uri: str) -> None:
         await self.one(
@@ -703,8 +776,8 @@ class SandboxStore:
             session_id, uri,
         )
 
-    async def gc_manifests(self, grace_seconds: float, limit: int = 200) -> list[dict]:
-        return await self.all(
+    async def gc_manifests(self, grace_seconds: float, limit: int = 200) -> list[GcManifest]:
+        rows = await self.all(
             """select m.session_id, m.uri from sandbox_manifest m
                join sandbox_session s using (session_id)
                where m.uri <> coalesce(s.snapshot_uri, '')
@@ -716,6 +789,7 @@ class SandboxStore:
                order by m.created_at limit %s""",
             grace_seconds, limit,
         )
+        return [GcManifest(session_id=str(r["session_id"]), uri=str(r["uri"])) for r in rows]
 
     async def delete_manifest_record(self, session_id: str, uri: str) -> None:
         await self.one("delete from sandbox_manifest where session_id = %s and uri = %s", session_id, uri)
@@ -944,13 +1018,22 @@ class SandboxStore:
         )
         return {str(r["sandbox_id"]) for r in rows}
 
-    async def warm_workers(self) -> list[dict]:
+    async def warm_workers(self) -> list[WarmWorker]:
         """Ready warm-pool sandboxes with a running supervisor to heartbeat while the server is alive."""
-        return await self.all(
+        rows = await self.all(
             """select b.sandbox_id, b.handle, w.generation, w.control_key
                from sandbox b join sandbox_worker w using (sandbox_id)
                where b.status = 'ready' and b.handle <> '{}'"""
         )
+        return [
+            WarmWorker(
+                sandbox_id=str(r["sandbox_id"]),
+                handle=dict(r["handle"]),
+                generation=int(r["generation"]),
+                control_key=str(r["control_key"]),
+            )
+            for r in rows
+        ]
 
     # Deliverables
 

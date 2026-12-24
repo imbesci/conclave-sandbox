@@ -502,19 +502,18 @@ class SessionManager:
 
         for _ in range(4):
             info = await self.store.save_info(session_id)
-            if not info or info["state"] not in HOLDS_SANDBOX or info.get("sandbox_id") != sandbox_id:
+            if not info or info.state not in HOLDS_SANDBOX or info.sandbox_id != sandbox_id:
                 return SaveReport(
-                    state=str((info or {}).get("save_state") or "none"),
+                    state=info.save_state if info else "none",
                     elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
                 )
-            space_id = info["space_id"]
-            epoch = int(info["epoch"])
-            expected_seq = int(info.get("save_seq") or 0)
-            prev_state = str(info.get("save_state") or "none")
-            raw_known = info.get("snapshot_manifest") or {}
-            known: dict[str, dict] = json.loads(raw_known) if isinstance(raw_known, str) else dict(raw_known)
+            space_id = info.space_id
+            epoch = info.epoch
+            expected_seq = info.save_seq
+            prev_state = info.save_state
+            known: dict[str, dict] = dict(info.snapshot_manifest)
             other_active = (not interim) and await self.store.other_active_leases(session_id, exclude_lease_id=lease_id)
-            concurrent_writer = interim or other_active or bool(info.get("has_jobs"))
+            concurrent_writer = interim or other_active or info.has_jobs
 
             try:
                 scan = await self.backend.scan_work(
@@ -530,7 +529,7 @@ class SessionManager:
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)[:300]
                 if await self.backend.alive(box_handle):
-                    await self.store.record_save_failure(session_id, sandbox_id, err, list(info.get("unsaved_files") or []))
+                    await self.store.record_save_failure(session_id, sandbox_id, err, list(info.unsaved_files))
                 return SaveReport(
                     state="failed",
                     error=err,
@@ -545,7 +544,7 @@ class SessionManager:
                     state=prev_state,
                     changed=False,
                     saved_files=len(known),
-                    saved_bytes=int(info.get("snapshot_bytes") or 0),
+                    saved_bytes=info.snapshot_bytes,
                     elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
                     save_seq=expected_seq,
                 )
@@ -613,7 +612,7 @@ class SessionManager:
                     state=prev_state,
                     changed=False,
                     saved_files=len(known),
-                    saved_bytes=int(info.get("snapshot_bytes") or 0),
+                    saved_bytes=info.snapshot_bytes,
                     elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
                     save_seq=expected_seq,
                 )
@@ -1284,13 +1283,13 @@ class SessionManager:
                 # 4b. Heartbeat clean warm-pool supervisors; drop any whose worker died.
                 for ww in await self.store.warm_workers():
                     try:
-                        await self.worker.ping(ww["handle"], ww["control_key"], int(ww["generation"]))
+                        await self.worker.ping(ww.handle, ww.control_key, ww.generation)
                     except WorkerGone:
                         with contextlib.suppress(Exception):
-                            if await self._destroy_box(ww["sandbox_id"], ww["handle"]):
-                                summary["destroyed"].append(ww["sandbox_id"])
+                            if await self._destroy_box(ww.sandbox_id, ww.handle):
+                                summary["destroyed"].append(ww.sandbox_id)
                     except Exception as exc:  # noqa: BLE001
-                        summary["errors"].append(f"warm_ping:{ww['sandbox_id']}:{exc}")
+                        summary["errors"].append(f"warm_ping:{ww.sandbox_id}:{exc}")
 
                 # 5. Stop idle or over-age running sessions.
                 for sess in await self.store.unused(self.limits):
@@ -1351,21 +1350,21 @@ class SessionManager:
                 # 9. Garbage-collect unreferenced blobs and superseded/uncommitted manifests past grace window.
                 for blob in await self.store.claim_gc_blobs(self.limits.blob_gc_seconds):
                     try:
-                        await self.snapshots.delete(blob["uri"])
-                        await self.store.delete_blob_record(blob["session_id"], blob["uri"])
-                        summary["gc_blobs"].append(blob["sha256"])
+                        await self.snapshots.delete(blob.uri)
+                        await self.store.delete_blob_record(blob.session_id, blob.uri)
+                        summary["gc_blobs"].append(blob.sha256)
                     except Exception as exc:  # noqa: BLE001
                         with contextlib.suppress(Exception):
-                            await self.snapshots.retire(blob["uri"])
-                        summary["errors"].append(f"gc_blob:{blob['sha256'][:12]}:{exc}")
+                            await self.snapshots.retire(blob.uri)
+                        summary["errors"].append(f"gc_blob:{blob.sha256[:12]}:{exc}")
                 for man in await self.store.gc_manifests(self.limits.blob_gc_seconds):
                     try:
-                        await self.snapshots.delete(man["uri"])
-                        await self.store.delete_manifest_record(man["session_id"], man["uri"])
-                        summary["gc_manifests"].append(man["uri"])
+                        await self.snapshots.delete(man.uri)
+                        await self.store.delete_manifest_record(man.session_id, man.uri)
+                        summary["gc_manifests"].append(man.uri)
                     except Exception as exc:  # noqa: BLE001
                         with contextlib.suppress(Exception):
-                            await self.snapshots.retire(man["uri"])
+                            await self.snapshots.retire(man.uri)
                         summary["errors"].append(f"gc_manifest:{exc}")
 
                 # 10. Refill the clean warm pool.

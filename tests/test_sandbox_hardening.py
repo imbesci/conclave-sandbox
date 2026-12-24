@@ -1045,3 +1045,58 @@ async def test_server_restart_within_quiet_limit_keeps_python_session_and_sweeps
         cleanup_temp_dir(snap_dir)
         with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
             conn.execute(f"drop database if exists {db_name} with (force)")
+
+
+# ---------------------------------------------------------------------------
+# Recheck Finding 6: Typed SaveInfo includes has_jobs so background-job open writes are never committed
+# ---------------------------------------------------------------------------
+async def test_background_job_open_write_is_not_committed_by_concurrent_tool(core, stack, world, isolated_env):
+    """SaveInfo must include has_jobs (typed record) so an unrelated write_file during a background job
+    keeps check_open_write enabled and never overwrites a clean committed file with partial bytes."""
+    from sandbox_mcp.store import SaveInfo
+
+    limits = Limits().with_(save_settle_seconds=0.5, pool_size=0)
+    served, sessions, _backend, _snaps, _url = isolated_env(limits=limits)
+    s, b, sb = stack["session"].url, stack["broker"].url, served.url
+
+    room = _new_room(core, s, name="Bg Open Write Room")
+    t1 = _new_task(core, s, room)
+
+    r0 = await _call(core, b, sb, t1, "write_file", {"path": "report.csv", "content": "CLEAN_COMPLETE_V1\n"})
+    assert not r0.is_error, _text(r0)
+    session_id = _payload(r0)["session_id"]
+
+    info0 = await sessions.store.save_info(session_id)
+    assert isinstance(info0, SaveInfo) and info0.has_jobs is False
+    v1_sha = info0.snapshot_manifest["report.csv"]["sha256"]
+
+    # Background job opens report.csv for writing, writes partial bytes, and holds the FD open past save_settle_seconds.
+    bg_cmd = (
+        f"{sys.executable} -c \""
+        "import time; f = open('report.csv', 'w'); "
+        "f.write('HALF_WRITTEN_CORRUPT'); f.flush(); "
+        "open('ready.flag', 'w').write('1'); "
+        "time.sleep(5); f.write('_END\\n'); f.close()\""
+    )
+    r_bg = await _call(core, b, sb, t1, "exec", {"command": bg_cmd, "background": True})
+    assert not r_bg.is_error, _text(r_bg)
+
+    for _ in range(40):
+        lst = _payload(await _call(core, b, sb, t1, "list_files", {}))["files"]
+        if any(f["path"] == "ready.flag" for f in lst):
+            break
+        await asyncio.sleep(0.1)
+    await asyncio.sleep(0.7)
+
+    info_mid = await sessions.store.save_info(session_id)
+    assert isinstance(info_mid, SaveInfo) and info_mid.has_jobs is True
+
+    # Unrelated write_file runs while background job still holds report.csv open for writing.
+    r_other = await _call(core, b, sb, t1, "write_file", {"path": "notes.txt", "content": "unrelated note\n"})
+    assert not r_other.is_error, _text(r_other)
+
+    info_after = await sessions.store.save_info(session_id)
+    assert info_after is not None
+    assert info_after.snapshot_manifest["report.csv"]["sha256"] == v1_sha
+    assert "notes.txt" in info_after.snapshot_manifest
+
