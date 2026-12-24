@@ -4,8 +4,9 @@ on:
     branches: [main]
   pull_request:
 
-# conclave-core is private and checked out next to this repo, because the shared packages live there.
-# CONCLAVE_REPOS_TOKEN: a fine-grained token (or GitHub App token) with read access to imbesci/conclave-core.
+# conclave-core is checked out next to this repo, because the shared packages live there.
+# The built-in token can read it while it is public. If it becomes private, set CONCLAVE_REPOS_TOKEN to a fine-grained
+# token (or GitHub App token) with read access to imbesci/conclave-core.
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -21,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with: { path: conclave-sandbox }
       - uses: actions/checkout@v4
-        with: { repository: imbesci/conclave-core, path: conclave-core, token: "${{ secrets.CONCLAVE_REPOS_TOKEN }}" }
+        with: { repository: imbesci/conclave-core, path: conclave-core, token: "${{ secrets.CONCLAVE_REPOS_TOKEN || github.token }}" }
       - uses: astral-sh/setup-uv@v5
       - working-directory: conclave-sandbox
         run: |
@@ -49,7 +50,8 @@ jobs:
 
   images:
     needs: [test, chart]
-    if: github.ref == 'refs/heads/main'
+    # Publishes to ECR once the AWS_CI_ROLE_ARN and AWS_REGION repository variables are set; skipped until then.
+    if: github.ref == 'refs/heads/main' && vars.AWS_CI_ROLE_ARN != '' && vars.AWS_REGION != ''
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -58,7 +60,7 @@ jobs:
       - uses: actions/checkout@v4
         with: { path: conclave-sandbox }
       - uses: actions/checkout@v4
-        with: { repository: imbesci/conclave-core, path: conclave-core, token: "${{ secrets.CONCLAVE_REPOS_TOKEN }}" }
+        with: { repository: imbesci/conclave-core, path: conclave-core, token: "${{ secrets.CONCLAVE_REPOS_TOKEN || github.token }}" }
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_CI_ROLE_ARN }}
