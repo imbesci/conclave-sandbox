@@ -2214,13 +2214,16 @@ def http_app(server, *, upkeep: bool = True):
     @asynccontextmanager
     async def lifespan(starlette_app):
         async with inner(starlette_app) as state:
-            task = asyncio.create_task(mgr.upkeep_loop())
+            hb_task = asyncio.create_task(mgr.heartbeat_loop())
+            upkeep_task = asyncio.create_task(mgr.upkeep_loop())
             try:
                 yield state
             finally:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                for task in (hb_task, upkeep_task):
+                    task.cancel()
+                for task in (hb_task, upkeep_task):
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
 
     app.router.lifespan_context = lifespan
     return app

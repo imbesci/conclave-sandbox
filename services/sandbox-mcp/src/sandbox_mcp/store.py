@@ -43,6 +43,23 @@ class SaveInfo:
     snapshot_bytes: int
     snapshot_files: int
     snapshot_manifest: dict[str, dict]
+    workspace_mark: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class LiveWorker:
+    """Every live sandbox with a running supervisor, for server-wide heartbeating."""
+
+    sandbox_id: str
+    status: str
+    handle: dict
+    workspace_mark: str
+    generation: int
+    control_key: str
+    session_id: str | None
+    snapshot_uri: str | None
+    snapshot_sha: str | None
+    snapshot_files: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -447,14 +464,18 @@ class SandboxStore:
             )
             return "start", box
 
-    async def created(self, sandbox_id: str, handle: dict, *, ready: bool = False) -> bool:
+    async def created(self, sandbox_id: str, handle: dict, *, ready: bool = False, workspace_mark: str = "") -> bool:
         """The container exists. False if it was given up in the meantime, in which case it must be destroyed."""
         return bool(
             await self.one(
-                "update sandbox set handle = %s, status = %s where sandbox_id = %s and status = 'starting' returning 1 as ok",
-                json.dumps(handle), "ready" if ready else "active", sandbox_id,
+                """update sandbox set handle = %s, status = %s, workspace_mark = %s
+                   where sandbox_id = %s and status = 'starting' returning 1 as ok""",
+                json.dumps(handle), "ready" if ready else "active", workspace_mark, sandbox_id,
             )
         )  # fmt: skip
+
+    async def set_workspace_mark(self, sandbox_id: str, workspace_mark: str) -> None:
+        await self.one("update sandbox set workspace_mark = %s where sandbox_id = %s", workspace_mark, sandbox_id)
 
     async def started(self, session_id: str, holder: str) -> bool:
         return bool(
@@ -571,10 +592,13 @@ class SandboxStore:
 
     async def save_info(self, session_id: str) -> SaveInfo | None:
         row = await self.one(
-            """select session_id, space_id, epoch, state, sandbox_id, background, has_jobs, save_seq, save_state,
-                      save_error, unsaved_files, snapshot_uri, snapshot_sha, snapshot_bytes, snapshot_files,
-                      snapshot_manifest
-               from sandbox_session where session_id = %s""",
+            """select s.session_id, s.space_id, s.epoch, s.state, s.sandbox_id, s.background, s.has_jobs,
+                      s.save_seq, s.save_state, s.save_error, s.unsaved_files, s.snapshot_uri, s.snapshot_sha,
+                      s.snapshot_bytes, s.snapshot_files, s.snapshot_manifest,
+                      coalesce(b.workspace_mark, '') as workspace_mark
+               from sandbox_session s
+               left join sandbox b on b.sandbox_id = s.sandbox_id
+               where s.session_id = %s""",
             session_id,
         )
         if not row:
@@ -598,6 +622,7 @@ class SandboxStore:
             snapshot_bytes=int(row["snapshot_bytes"] or 0),
             snapshot_files=int(row["snapshot_files"] or 0),
             snapshot_manifest=manifest,
+            workspace_mark=str(row["workspace_mark"] or ""),
         )
 
     async def other_active_leases(self, session_id: str, exclude_lease_id: str | None = None) -> bool:
@@ -823,7 +848,7 @@ class SandboxStore:
     async def running_unleased(self) -> list[dict]:
         """Running sessions with no active lease, for upkeep liveness & background-job checks."""
         return await self.all(
-            """select s.*, b.handle from sandbox_session s join sandbox b using (sandbox_id)
+            """select s.*, b.handle, b.workspace_mark from sandbox_session s join sandbox b using (sandbox_id)
                where s.state in ('ready', 'idle')
                  and not exists (select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now())
                order by s.last_used_at limit 200"""
@@ -1064,6 +1089,34 @@ class SandboxStore:
             "select sandbox_id from sandbox where status in ('starting', 'ready', 'active', 'stopping')"
         )
         return {str(r["sandbox_id"]) for r in rows}
+
+    async def all_live_workers(self) -> list[LiveWorker]:
+        """Every live sandbox (warm pool, idle, busy/leased, background jobs, restoring, saving) with a supervisor."""
+        rows = await self.all(
+            """select b.sandbox_id, b.status, b.handle, coalesce(b.workspace_mark, '') as workspace_mark,
+                      w.generation, w.control_key,
+                      s.session_id, s.snapshot_uri, s.snapshot_sha, coalesce(s.snapshot_files, 0) as snapshot_files
+               from sandbox b
+               join sandbox_worker w on w.sandbox_id = b.sandbox_id
+               left join sandbox_session s on s.sandbox_id = b.sandbox_id
+               where b.status in ('starting', 'ready', 'active') and b.handle <> '{}'
+               order by b.created_at"""
+        )
+        return [
+            LiveWorker(
+                sandbox_id=str(r["sandbox_id"]),
+                status=str(r["status"]),
+                handle=dict(r["handle"]),
+                workspace_mark=str(r["workspace_mark"] or ""),
+                generation=int(r["generation"]),
+                control_key=str(r["control_key"]),
+                session_id=str(r["session_id"]) if r["session_id"] is not None else None,
+                snapshot_uri=str(r["snapshot_uri"]) if r["snapshot_uri"] is not None else None,
+                snapshot_sha=str(r["snapshot_sha"]) if r["snapshot_sha"] is not None else None,
+                snapshot_files=int(r["snapshot_files"] or 0),
+            )
+            for r in rows
+        ]
 
     async def warm_workers(self) -> list[WarmWorker]:
         """Ready warm-pool sandboxes with a running supervisor to heartbeat while the server is alive."""

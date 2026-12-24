@@ -9,6 +9,7 @@ import io
 import json
 import os
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -835,6 +836,8 @@ def _spawn_sandbox_server(
     snap_dir: str,
     quiet_seconds: float,
     upkeep_seconds: float,
+    pool_size: int = 0,
+    container_semantics: bool = False,
 ) -> subprocess.Popen:
     env = {
         **os.environ,
@@ -843,12 +846,29 @@ def _spawn_sandbox_server(
         "CONCLAVE_SANDBOX_BACKEND": "local",
         "CONCLAVE_SANDBOX_ROOT": root,
         "CONCLAVE_SNAPSHOT_BASE": f"file://{snap_dir}/sandbox-snapshots",
-        "CONCLAVE_SANDBOX_POOL_SIZE": "0",
+        "CONCLAVE_SANDBOX_POOL_SIZE": str(pool_size),
         "CONCLAVE_SANDBOX_SUPERVISOR_QUIET_SECONDS": str(quiet_seconds),
         "CONCLAVE_SANDBOX_UPKEEP_SECONDS": str(upkeep_seconds),
     }
+    if container_semantics:
+        boot = (
+            "import os, uvicorn\n"
+            "from sandbox_mcp.backends.local import LocalBackend\n"
+            "from sandbox_mcp.server import create, http_app\n"
+            "class ContainerSimBackend(LocalBackend):\n"
+            "    def runner_config(self, handle):\n"
+            "        cfg = super().runner_config(handle)\n"
+            "        cfg.pop('cleanup_dir', None)\n"
+            "        cfg['cleanup_work'] = True\n"
+            "        return cfg\n"
+            "b = ContainerSimBackend(os.environ['CONCLAVE_SANDBOX_ROOT'])\n"
+            "uvicorn.run(http_app(create(backend=b)), host='127.0.0.1', port=int(os.environ['PORT']))\n"
+        )
+        cmd = [sys.executable, "-c", boot]
+    else:
+        cmd = [sys.executable, "-m", "sandbox_mcp"]
     proc = subprocess.Popen(
-        [sys.executable, "-m", "sandbox_mcp"],
+        cmd,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1186,5 +1206,778 @@ async def test_close_session_keeps_failed_delete_records_retries_after_restart_a
         assert await restarted_mgr.store.session_objects(sid) == []
         for u in expected_uris:
             assert not Path(urlparse(u).path).exists()
+
+
+# ---------------------------------------------------------------------------
+# Recheck Finding 1 (1a, 1b, 1c): Supervisor heartbeats, self-ended sandboxes, and workspace markers
+# ---------------------------------------------------------------------------
+class _ContainerSemanticsBackend(LocalBackend):
+    """Models DockerBackend / KubernetesBackend supervisor cleanup: sets `cleanup_work=True` (no `cleanup_dir`),
+    so when the supervisor self-quits after `supervisor_quiet_seconds`, `/work` is emptied while the container
+    itself remains alive (`alive(handle) == True`)."""
+
+    def runner_config(self, handle: dict) -> dict:
+        cfg = super().runner_config(handle)
+        cfg.pop("cleanup_dir", None)
+        cfg["cleanup_work"] = True
+        return cfg
+
+
+@pytest.mark.parametrize("container_semantics", [False, True])
+async def test_supervisor_quiet_timeout_does_not_kill_active_long_exec(
+    core, stack, world, container_semantics: bool
+):
+    """A legitimate `exec` command running longer than `supervisor_quiet_seconds` must never be killed by the
+    supervisor quiet watchdog, on either local (`cleanup_dir`) or container (`cleanup_work=True`) backends."""
+    from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
+    from conclave_mcp_kit.server import http_app as kit_http_app
+
+    tag = uuid.uuid4().hex[:8]
+    db_name = f"conclave_sbx_lexec_{tag}"
+    admin_url = _fresh_db(db_name)
+    apply_store_migrations(admin_url, "sandbox_mcp")
+    host = BASE.split("@", 1)[-1]
+    state_url = f"postgresql://conclave_sandbox_mcp@{host}/{db_name}"
+    root = register_sandbox_root(tempfile.mkdtemp(prefix="sbx-lexec-root-"))
+    snap_dir = register_temp_dir(tempfile.mkdtemp(prefix="sbx-lexec-snap-"))
+    backend = _ContainerSemanticsBackend(root) if container_semantics else LocalBackend(root)
+    snaps = SnapshotStore(f"file://{snap_dir}")
+    snaps.base = f"file://{snap_dir}/sandbox-snapshots"
+    limits = Limits().with_(supervisor_quiet_seconds=1.2, upkeep_seconds=0.3, pool_size=0)
+    srv = create(
+        core=CoreClient("sandbox"),
+        backend=backend,
+        store=SandboxStore(state_url),
+        artifacts=ArtifactStore(),
+        snapshots=snaps,
+        limits=limits,
+    )
+    served = Served(kit_http_app(srv), f"sandbox-lexec-{tag}")
+    try:
+        s, b, sb = stack["session"].url, stack["broker"].url, served.url
+        room = _new_room(core, s, name=f"Long Exec {tag}")
+        t1 = _new_task(core, s, room)
+        expected_bytes = b"IMPORTANT_DATA_" + os.urandom(256)
+        r_init = await _call(
+            core,
+            b,
+            sb,
+            t1,
+            "python",
+            {"code": f"open('saved.bin', 'wb').write({expected_bytes!r})\n'ok'"},
+        )
+        assert not r_init.is_error, _text(r_init)
+        box_id = _payload(r_init)["sandbox_id"]
+
+        stop_upkeep = asyncio.Event()
+
+        async def _upkeep() -> None:
+            while not stop_upkeep.is_set():
+                await srv._sessions.upkeep_once()
+                await asyncio.sleep(0.25)
+
+        upkeep_task = asyncio.create_task(_upkeep())
+        try:
+            r_exec = await _call(
+                core,
+                b,
+                sb,
+                t1,
+                "exec",
+                {"command": f"sleep 2.4 && {shlex.quote(sys.executable)} -c \"import hashlib; print(hashlib.sha256(open('saved.bin','rb').read()).hexdigest())\"", "timeout": 15},
+            )
+        finally:
+            stop_upkeep.set()
+            await upkeep_task
+
+        assert not r_exec.is_error, _text(r_exec)
+        body = _payload(r_exec)
+        assert body["exit_code"] == 0, f"active exec was killed mid-run: {body}"
+        assert body["sandbox_id"] == box_id
+        assert hashlib.sha256(expected_bytes).hexdigest() in body["stdout"]
+        assert (Path(root) / box_id / "work" / "saved.bin").read_bytes() == expected_bytes
+    finally:
+        served.stop()
+        cleanup_sandbox_root(root)
+        cleanup_temp_dir(snap_dir)
+        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
+            conn.execute(f"drop database if exists {db_name} with (force)")
+
+
+async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_during_office_upload_restore(
+    core, stack, world, monkeypatch
+):
+    """While the server lives, an independent heartbeat loop (and per-call lease/restore pingers) keeps EVERY
+    sandbox alive past supervisor_quiet_seconds even when upkeep_once() is completely stuck: idle sessions,
+    busy long exec, warm pool, Office work, slow uploads, and slow restores."""
+    from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
+    from sandbox_mcp.server import http_app as sandbox_http_app
+
+    tag = uuid.uuid4().hex[:8]
+    db_name = f"conclave_sbx_hb_{tag}"
+    admin_url = _fresh_db(db_name)
+    apply_store_migrations(admin_url, "sandbox_mcp")
+    host = BASE.split("@", 1)[-1]
+    state_url = f"postgresql://conclave_sandbox_mcp@{host}/{db_name}"
+    root = register_sandbox_root(tempfile.mkdtemp(prefix="sbx-hb-root-"))
+    snap_dir = register_temp_dir(tempfile.mkdtemp(prefix="sbx-hb-snap-"))
+    backend = LocalBackend(root)
+    snaps = SnapshotStore(f"file://{snap_dir}")
+    snaps.base = f"file://{snap_dir}/sandbox-snapshots"
+    limits = Limits().with_(supervisor_quiet_seconds=1.2, upkeep_seconds=0.3, pool_size=1)
+    srv = create(
+        core=CoreClient("sandbox"),
+        backend=backend,
+        store=SandboxStore(state_url),
+        artifacts=ArtifactStore(),
+        snapshots=snaps,
+        limits=limits,
+    )
+    # Start FULL sandbox http_app (both heartbeat_loop AND upkeep_loop running).
+    served = Served(sandbox_http_app(srv), f"sandbox-hb-{tag}")
+    try:
+        s, b, sb = stack["session"].url, stack["broker"].url, served.url
+        mgr = srv._sessions
+
+        # Wait for warm pool to populate 1 ready sandbox.
+        deadline = time.monotonic() + 10.0
+        warm_id = ""
+        while time.monotonic() < deadline:
+            warm = await mgr.store.warm_workers()
+            if warm:
+                warm_id = warm[0].sandbox_id
+                break
+            await asyncio.sleep(0.15)
+        assert warm_id, "warm pool did not populate"
+        warm_pid = int((Path(root) / warm_id / "ctl" / "pid").read_text().strip())
+
+        # Create an idle session with in-memory Python state + a file.
+        room_idle = _new_room(core, s, name=f"Idle HB {tag}")
+        t_idle = _new_task(core, s, room_idle)
+        r_idle = _payload(
+            await _call(core, b, sb, t_idle, "python", {"code": "idle_var = 4242\nopen('idle.txt','w').write('keep-idle')\nidle_var"})
+        )
+        idle_box = r_idle["sandbox_id"]
+        idle_sup = int((Path(root) / idle_box / "ctl" / "pid").read_text().strip())
+
+        # Create a second session for long exec, slow Office, slow upload, and slow restore.
+        room_work = _new_room(core, s, name=f"Work HB {tag}")
+        t_work = _new_task(core, s, room_work)
+        r_w0 = _payload(await _call(core, b, sb, t_work, "python", {"code": "work_var = 99\nopen('base.txt','w').write('base-data')\nwork_var"}))
+        work_box = r_w0["sandbox_id"]
+
+        # Wait for warm pool to refill again so a ready warm sandbox sits idle during the stuck upkeep round.
+        deadline = time.monotonic() + 10.0
+        warm_id = ""
+        while time.monotonic() < deadline:
+            warm = await mgr.store.warm_workers()
+            if warm:
+                warm_id = warm[0].sandbox_id
+                break
+            await asyncio.sleep(0.15)
+        assert warm_id
+        warm_pid = int((Path(root) / warm_id / "ctl" / "pid").read_text().strip())
+
+        # Completely STUCK upkeep_once() (blocks holding _UPKEEP_LOCK for > 2.5x supervisor_quiet_seconds!).
+        orig_upkeep = mgr.upkeep_once
+        unblock_upkeep = asyncio.Event()
+
+        async def _stuck_upkeep():
+            async with mgr.store.only_one():
+                await unblock_upkeep.wait()
+            return {"skipped": True}
+
+        monkeypatch.setattr(mgr, "upkeep_once", _stuck_upkeep)
+        try:
+            # 1. Long exec (> 2x quiet_seconds) while upkeep is completely stuck!
+            r_exec = await _call(core, b, sb, t_work, "exec", {"command": "sleep 2.6 && cat base.txt", "timeout": 15})
+            assert not r_exec.is_error, _text(r_exec)
+            p_exec = _payload(r_exec)
+            assert p_exec["exit_code"] == 0 and p_exec["stdout"].strip() == "base-data"
+            assert p_exec["sandbox_id"] == work_box
+
+            # Idle session AND warm-pool sandbox BOTH survived the stuck upkeep round (> 2x quiet_seconds)!
+            assert _pid_alive(idle_sup), "idle supervisor died while upkeep was stuck"
+            assert _pid_alive(warm_pid), "warm-pool supervisor died while upkeep was stuck"
+            r_idle2 = _payload(await _call(core, b, sb, t_idle, "python", {"code": "idle_var + 1"}))
+            assert r_idle2["result"] == "4243" and r_idle2["sandbox_id"] == idle_box
+
+            # 2. Slow Office call (> quiet_seconds): simulate slow executor run during office_create.
+            import sandbox_mcp.server as srv_mod
+
+            orig_office = srv_mod.run_office_in_executor
+
+            async def _slow_office(*args, **kwargs):
+                await asyncio.sleep(1.8)
+                return await orig_office(*args, **kwargs)
+
+            monkeypatch.setattr(srv_mod, "run_office_in_executor", _slow_office)
+            r_off = await _call(
+                core,
+                b,
+                sb,
+                t_work,
+                "office_create",
+                {
+                    "format": "xlsx",
+                    "path": "slow_model.xlsx",
+                    "title": "Slow Model",
+                    "export_artifact": False,
+                    "tables": [{"name": "Data", "columns": ["K", "V"], "rows": [["Rev", 123]]}],
+                },
+            )
+            monkeypatch.setattr(srv_mod, "run_office_in_executor", orig_office)
+            assert not r_off.is_error, _text(r_off)
+            assert _payload(r_off)["sandbox_id"] == work_box
+
+            # 3. Slow upload (load_data taking > quiet_seconds).
+            art_bytes = b"col1,col2\nalpha,100\nbeta,200\n"
+            art_id = await _artifact(core, s, room_work, 1, [world["credit"]], "slow_up.csv", art_bytes)
+            orig_put = backend.put_file
+
+            async def _slow_put(handle, path, data):
+                await asyncio.sleep(1.8)
+                return await orig_put(handle, path, data)
+
+            monkeypatch.setattr(backend, "put_file", _slow_put)
+            r_up = await _call(core, b, sb, t_work, "load_data", {"artifact_id": art_id, "path": "data/slow_up.csv"})
+            monkeypatch.setattr(backend, "put_file", orig_put)
+            assert not r_up.is_error, _text(r_up)
+            assert _payload(r_up)["sandbox_id"] == work_box
+            assert (Path(root) / work_box / "work" / "data" / "slow_up.csv").read_bytes() == art_bytes
+
+            # 4. Slow restore (_bring_up -> _restore_manifest taking > quiet_seconds) keeps new supervisor alive!
+            model_bytes = (Path(root) / work_box / "work" / "slow_model.xlsx").read_bytes()
+            # Force-kill work_box so next call must restore into a brand-new sandbox.
+            await backend.destroy(backend.handle_for(work_box))
+            orig_restore = backend.restore_work_file
+
+            async def _slow_restore(*args, **kwargs):
+                await asyncio.sleep(0.8)
+                return await orig_restore(*args, **kwargs)
+
+            monkeypatch.setattr(backend, "restore_work_file", _slow_restore)
+            r_restored = await _call(core, b, sb, t_work, "read_file", {"path": "data/slow_up.csv"})
+            monkeypatch.setattr(backend, "restore_work_file", orig_restore)
+            assert not r_restored.is_error, _text(r_restored)
+            p_res = _payload(r_restored)
+            new_box = p_res["sandbox_id"]
+            assert new_box != work_box
+            assert p_res["content"].encode() == art_bytes
+            assert (Path(root) / new_box / "work" / "slow_model.xlsx").read_bytes() == model_bytes
+            # Supervisor of restored sandbox is STILL alive right after slow restore!
+            r_py_after = _payload(await _call(core, b, sb, t_work, "python", {"code": "open('base.txt').read()"}))
+            assert r_py_after["result"] == "base-data" and r_py_after["sandbox_id"] == new_box
+        finally:
+            unblock_upkeep.set()
+            monkeypatch.setattr(mgr, "upkeep_once", orig_upkeep)
+    finally:
+        served.stop()
+        cleanup_sandbox_root(root)
+        cleanup_temp_dir(snap_dir)
+        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
+            conn.execute(f"drop database if exists {db_name} with (force)")
+
+
+async def test_background_job_survives_multiple_upkeep_rounds_past_quiet_limit(core, stack, world):
+    """A real background job running across several upkeep rounds (> 2.5x supervisor_quiet_seconds) on a real
+    server subprocess stays alive, saves completed stages incrementally, and commits exact final bytes."""
+    from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
+
+    tag = uuid.uuid4().hex[:8]
+    db_name = f"conclave_sbx_bgq_{tag}"
+    admin_url = _fresh_db(db_name)
+    apply_store_migrations(admin_url, "sandbox_mcp")
+    host = BASE.split("@", 1)[-1]
+    state_url = f"postgresql://conclave_sandbox_mcp@{host}/{db_name}"
+    root = register_sandbox_root(tempfile.mkdtemp(prefix="sbx-bgq-root-"))
+    snap_dir = register_temp_dir(tempfile.mkdtemp(prefix="sbx-bgq-snap-"))
+    port = _free_port()
+    proc: subprocess.Popen | None = None
+    try:
+        proc = _spawn_sandbox_server(
+            port=port,
+            state_url=state_url,
+            root=root,
+            snap_dir=snap_dir,
+            quiet_seconds=1.2,
+            upkeep_seconds=0.35,
+        )
+        sb = f"http://127.0.0.1:{port}"
+        s, b = stack["session"].url, stack["broker"].url
+        room = _new_room(core, s, name=f"BG Quiet Room {tag}")
+        t1 = _new_task(core, s, room)
+
+        init = _payload(await _call(core, b, sb, t1, "python", {"code": "seed = 55\nopen('seed.txt','w').write('seed-ok')\nseed"}))
+        box_id = init["sandbox_id"]
+        sup_pid = int((Path(root) / box_id / "ctl" / "pid").read_text().strip())
+
+        # Start a background job that runs ~3.0s (> 2.5x quiet_seconds=1.2s, ~8 upkeep rounds) and writes files.
+        bg_script = (
+            f"{shlex.quote(sys.executable)} -c \""
+            "import time; "
+            "open('stage1.txt', 'w').write('STAGE_1_COMPLETE\\n'); "
+            "time.sleep(1.5); "
+            "open('stage2.txt', 'w').write('STAGE_2_COMPLETE\\n'); "
+            "time.sleep(1.5); "
+            "open('final.bin', 'wb').write(bytes(range(256)) * 16)\""
+        )
+        r_bg = _payload(await _call(core, b, sb, t1, "exec", {"command": bg_script, "background": True}))
+        job_id = r_bg["job_id"]
+
+        # Wait for job completion without sending any foreground tool calls for > 2.8s so ONLY server loops keep it alive!
+        await asyncio.sleep(3.3)
+        assert _pid_alive(sup_pid), "supervisor died while background job was running across upkeep rounds"
+
+        st = _payload(await _call(core, b, sb, t1, "job_status", {"job_id": job_id}))
+        for _ in range(20):
+            if st["state"] == "done":
+                break
+            await asyncio.sleep(0.2)
+            st = _payload(await _call(core, b, sb, t1, "job_status", {"job_id": job_id}))
+        assert st["state"] == "done" and st["exit_code"] == 0 and st["sandbox_id"] == box_id
+
+        # In-memory Python variable survived AND every staged + final file matches byte-for-byte!
+        check = _payload(await _call(core, b, sb, t1, "python", {"code": "seed + 1"}))
+        assert check["result"] == "56" and check["sandbox_id"] == box_id
+        assert (Path(root) / box_id / "work" / "stage1.txt").read_bytes() == b"STAGE_1_COMPLETE\n"
+        assert (Path(root) / box_id / "work" / "stage2.txt").read_bytes() == b"STAGE_2_COMPLETE\n"
+        assert (Path(root) / box_id / "work" / "final.bin").read_bytes() == bytes(range(256)) * 16
+
+        # Verify durable manifest has all four files.
+        sess_row = await SandboxStore(state_url).session(init["session_id"])
+        assert sess_row is not None
+        assert set((sess_row["snapshot_manifest"] or {}).keys()) == {"seed.txt", "stage1.txt", "stage2.txt", "final.bin"}
+        await _call(core, b, sb, t1, "reset")
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        cleanup_sandbox_root(root)
+        cleanup_temp_dir(snap_dir)
+        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
+            conn.execute(f"drop database if exists {db_name} with (force)")
+
+
+@pytest.mark.parametrize("container_semantics", [False, True])
+async def test_server_stop_past_quiet_limit_never_reuses_ended_sandbox_and_restores_bytes(
+    core, stack, world, container_semantics: bool
+):
+    """Hard-kill server #1, wait longer than supervisor_quiet_seconds so the supervisor self-terminates
+    (deleting the folder locally, or writing ctl/ended + wiping /work with container semantics), then start
+    real server #2: old sandbox is NEVER reused, all files restore byte-for-byte, and notice is honest."""
+    import signal
+
+    from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
+    from sandbox_mcp.py_worker import _children
+
+    tag = uuid.uuid4().hex[:8]
+    db_name = f"conclave_sbx_stopq_{tag}"
+    admin_url = _fresh_db(db_name)
+    apply_store_migrations(admin_url, "sandbox_mcp")
+    host = BASE.split("@", 1)[-1]
+    state_url = f"postgresql://conclave_sandbox_mcp@{host}/{db_name}"
+    root = register_sandbox_root(tempfile.mkdtemp(prefix="sbx-stopq-root-"))
+    snap_dir = register_temp_dir(tempfile.mkdtemp(prefix="sbx-stopq-snap-"))
+    port1 = _free_port()
+    port2 = _free_port()
+    proc1: subprocess.Popen | None = None
+    proc2: subprocess.Popen | None = None
+    try:
+        proc1 = _spawn_sandbox_server(
+            port=port1,
+            state_url=state_url,
+            root=root,
+            snap_dir=snap_dir,
+            quiet_seconds=1.2,
+            upkeep_seconds=0.35,
+            container_semantics=container_semantics,
+        )
+        s, b = stack["session"].url, stack["broker"].url
+        room = _new_room(core, s, name=f"Stop Past Quiet {tag}")
+        t1 = _new_task(core, s, room)
+
+        files_expected = {
+            "important.csv": b"deal,amount\nFalcon,500\nEagle,950\n",
+            "nested/payload.bin": bytes(range(256)) * 64 + os.urandom(512),
+            "notes.txt": b"Quarterly review notes \xe2\x80\x94 verified.\n",
+        }
+        setup_code = (
+            "import os\n"
+            "os.makedirs('nested', exist_ok=True)\n"
+            + "\n".join(f"open({p!r}, 'wb').write({data!r})" for p, data in files_expected.items())
+            + "\nsession_mem = 'will-be-lost'\nsession_mem"
+        )
+        r1 = _payload(await _call(core, b, f"http://127.0.0.1:{port1}", t1, "python", {"code": setup_code}))
+        assert r1["result"] == "will-be-lost"
+        old_box = r1["sandbox_id"]
+        session_id = r1["session_id"]
+        old_dir = Path(root) / old_box
+        sup_pid = int((old_dir / "ctl" / "pid").read_text().strip())
+        kids = _children(sup_pid)
+        assert kids
+        runner_pid = kids[0]
+
+        # Record exact file bytes before kill.
+        for rel, expected in files_expected.items():
+            assert (old_dir / "work" / rel).read_bytes() == expected
+
+        # Hard-kill server #1 and leave it down LONGER than quiet_seconds (1.2s).
+        os.kill(proc1.pid, signal.SIGKILL)
+        proc1.wait(timeout=5)
+        proc1 = None
+
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            if not _pid_alive(sup_pid) and not _pid_alive(runner_pid):
+                if not container_semantics and not old_dir.exists():
+                    break
+                if container_semantics and (old_dir / "ctl" / "ended").exists() and not (old_dir / "work" / "important.csv").exists():
+                    break
+            await asyncio.sleep(0.15)
+        assert not _pid_alive(sup_pid) and not _pid_alive(runner_pid)
+        if container_semantics:
+            assert (old_dir / "ctl" / "ended").exists(), "container self-end must write ctl/ended tombstone"
+            assert list((old_dir / "work").iterdir()) == [], "container self-end must wipe /work"
+        else:
+            assert not old_dir.exists(), "local self-end must remove sandbox directory"
+
+        # Start real OS server #2!
+        proc2 = _spawn_sandbox_server(
+            port=port2,
+            state_url=state_url,
+            root=root,
+            snap_dir=snap_dir,
+            quiet_seconds=1.2,
+            upkeep_seconds=0.35,
+            container_semantics=container_semantics,
+        )
+        t2 = _new_task(core, s, room)
+        r2 = _payload(
+            await _call(
+                core,
+                b,
+                f"http://127.0.0.1:{port2}",
+                t2,
+                "python",
+                {"code": "import json; json.dumps({'has_mem': 'session_mem' in globals(), 'csv': open('important.csv').read()})"},
+            )
+        )
+        new_box = r2["sandbox_id"]
+        assert new_box != old_box, f"self-ended sandbox {old_box} was reused!"
+        assert json.loads(r2["result"]) == {"has_mem": False, "csv": files_expected["important.csv"].decode()}
+        notice = r2.get("notice", "").lower()
+        assert "restored" in notice and "variables were lost" in notice, f"dishonest notice: {r2.get('notice')!r}"
+
+        # Byte-for-byte comparison of EVERY restored file!
+        new_work = Path(root) / new_box / "work"
+        for rel, expected in files_expected.items():
+            assert (new_work / rel).read_bytes() == expected, f"file {rel} mismatch after restore"
+
+        # Durable manifest still contains every saved file.
+        after = await SandboxStore(state_url).session(session_id)
+        assert after is not None
+        assert set((after["snapshot_manifest"] or {}).keys()) == set(files_expected.keys())
+        await _call(core, b, f"http://127.0.0.1:{port2}", t2, "reset")
+    finally:
+        for p in (proc1, proc2):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+        cleanup_sandbox_root(root)
+        cleanup_temp_dir(snap_dir)
+        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
+            conn.execute(f"drop database if exists {db_name} with (force)")
+
+
+async def test_container_cleanup_work_restores_manifest_in_new_sandbox_without_prior_upkeep(core, stack, world):
+    """On Docker/Kubernetes (`cleanup_work=True`), even if the next user call arrives BEFORE any upkeep round runs
+    after supervisor quiet cleanup, the ended sandbox is rejected, replaced, and saved files restore byte-for-byte."""
+    from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
+    from conclave_mcp_kit.server import http_app as kit_http_app
+
+    tag = uuid.uuid4().hex[:8]
+    db_name = f"conclave_sbx_ctrq_{tag}"
+    admin_url = _fresh_db(db_name)
+    apply_store_migrations(admin_url, "sandbox_mcp")
+    host = BASE.split("@", 1)[-1]
+    state_url = f"postgresql://conclave_sandbox_mcp@{host}/{db_name}"
+    root = register_sandbox_root(tempfile.mkdtemp(prefix="sbx-ctrq-root-"))
+    snap_dir = register_temp_dir(tempfile.mkdtemp(prefix="sbx-ctrq-snap-"))
+    backend = _ContainerSemanticsBackend(root)
+    snaps = SnapshotStore(f"file://{snap_dir}")
+    snaps.base = f"file://{snap_dir}/sandbox-snapshots"
+    limits = Limits().with_(supervisor_quiet_seconds=1.0, pool_size=0)
+    srv = create(
+        core=CoreClient("sandbox"),
+        backend=backend,
+        store=SandboxStore(state_url),
+        artifacts=ArtifactStore(),
+        snapshots=snaps,
+        limits=limits,
+    )
+    served = Served(kit_http_app(srv), f"sandbox-ctrq-{tag}")
+    try:
+        s, b, sb = stack["session"].url, stack["broker"].url, served.url
+        room = _new_room(core, s, name=f"Container Direct Call {tag}")
+        t1 = _new_task(core, s, room)
+        expected = b"deal,amount\nFalcon,500\n"
+        r1 = _payload(await _call(core, b, sb, t1, "python", {"code": f"open('important.csv', 'wb').write({expected!r})\n'saved'"}))
+        old_box = r1["sandbox_id"]
+        session_id = r1["session_id"]
+
+        # Wait past supervisor_quiet_seconds (no upkeep ticks at all -> direct user call races in first).
+        await asyncio.sleep(1.8)
+        assert await backend.alive(backend.handle_for(old_box)) is True
+        assert (Path(root) / old_box / "ctl" / "ended").exists()
+
+        t2 = _new_task(core, s, room)
+        r2 = _payload(
+            await _call(
+                core,
+                b,
+                sb,
+                t2,
+                "python",
+                {"code": "import os\nopen('important.csv').read() if os.path.exists('important.csv') else 'MISSING'"},
+            )
+        )
+        assert r2["sandbox_id"] != old_box
+        assert r2["result"].encode() == expected
+        assert "restored" in r2.get("notice", "").lower()
+        after = await srv._sessions.store.session(session_id)
+        assert after is not None and "important.csv" in (after["snapshot_manifest"] or {})
+    finally:
+        served.stop()
+        cleanup_sandbox_root(root)
+        cleanup_temp_dir(snap_dir)
+        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
+            conn.execute(f"drop database if exists {db_name} with (force)")
+
+
+async def test_workspace_marker_protects_against_external_wipe_while_allowing_intentional_delete_all(
+    core, stack, world, isolated_env
+):
+    """Prove 1c deterministically via workspace_mark:
+    1. External wipe of /work (even while supervisor is alive) NEVER overwrites saved files; restores byte-for-byte.
+    2. On macOS seatbelt, session code cannot read, overwrite, or delete .conclave/workspace_mark.
+    3. Intentional deletion of ALL user files (rm -rf * / os.remove) keeps workspace_mark intact and commits an empty manifest.
+    4. Remote Backend.write_workspace_mark / check_workspace_mark / scan_work work over real KubernetesBackend._run_sync."""
+    import subprocess as sp
+
+    limits = Limits().with_(pool_size=0)
+    served, sessions, backend, _snaps, _url = isolated_env(limits=limits)
+    s, b, sb = stack["session"].url, stack["broker"].url, served.url
+
+    room = _new_room(core, s, name="Workspace Marker Room")
+    t1 = _new_task(core, s, room)
+
+    f1 = b"revenue,ebitda\n100,40\n"
+    f2 = bytes(range(256)) * 32
+    r1 = _payload(
+        await _call(
+            core,
+            b,
+            sb,
+            t1,
+            "python",
+            {"code": f"open('model.csv', 'wb').write({f1!r}); open('blob.bin', 'wb').write({f2!r}); 'ok'"},
+        )
+    )
+    session_id = r1["session_id"]
+    box1 = r1["sandbox_id"]
+    work1 = Path(backend.root) / box1 / "work"
+    assert (work1 / ".conclave" / "workspace_mark").is_file()
+
+    # 1. On macOS seatbelt, session code cannot read, modify, or unlink .conclave/workspace_mark.
+    if backend.confinement == "seatbelt":
+        r_tamper = _payload(
+            await _call(
+                core,
+                b,
+                sb,
+                t1,
+                "python",
+                {
+                    "code": (
+                        "import json, os\n"
+                        "res = {}\n"
+                        "for name, fn in [\n"
+                        "    ('read', lambda: open('.conclave/workspace_mark').read()),\n"
+                        "    ('write', lambda: open('.conclave/workspace_mark', 'w').write('forged')),\n"
+                        "    ('unlink', lambda: os.unlink('.conclave/workspace_mark')),\n"
+                        "]:\n"
+                        "    try:\n"
+                        "        fn(); res[name] = 'allowed'\n"
+                        "    except PermissionError:\n"
+                        "        res[name] = 'denied'\n"
+                        "json.dumps(res)"
+                    )
+                },
+            )
+        )
+        assert json.loads(r_tamper["result"]) == {"read": "denied", "write": "denied", "unlink": "denied"}
+
+    # 2. Simulate an external wipe of /work while the supervisor is STILL alive (like a lost/remounted emptyDir).
+    for entry in list(work1.iterdir()):
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    assert list(work1.iterdir()) == []
+
+    # Direct save_workspace (e.g. if called mid-step or at idle stop) MUST refuse to overwrite manifest!
+    sess_before = await sessions.store.session(session_id)
+    assert sess_before is not None
+    report = await sessions.save_workspace(sess_before, handle=backend.handle_for(box1), interim=False)
+    assert report.state == "failed" and "workspace was lost" in report.error.lower()
+    sess_preserved = await sessions.store.session(session_id)
+    assert sess_preserved is not None
+    assert set((sess_preserved["snapshot_manifest"] or {}).keys()) == {"model.csv", "blob.bin"}
+
+    # Next tool call gets a brand-new sandbox and restores BOTH files byte-for-byte with an honest notice!
+    r2 = _payload(await _call(core, b, sb, t1, "read_file", {"path": "model.csv"}))
+    box2 = r2["sandbox_id"]
+    assert box2 != box1
+    assert r2["content"].encode() == f1
+    assert "restored" in r2.get("notice", "").lower()
+    assert (Path(backend.root) / box2 / "work" / "blob.bin").read_bytes() == f2
+
+    # Also test external wipe detected directly at _acquire_lease (without prior save_workspace)!
+    work2 = Path(backend.root) / box2 / "work"
+    for entry in list(work2.iterdir()):
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    r3 = _payload(await _call(core, b, sb, t1, "python", {"code": "open('model.csv').read()"}))
+    box3 = r3["sandbox_id"]
+    assert box3 != box2
+    assert r3["result"].encode() == f1
+    assert "restored" in r3.get("notice", "").lower()
+    assert (Path(backend.root) / box3 / "work" / "blob.bin").read_bytes() == f2
+
+    # 3. Intentional deletion of ALL user files (rm -rf *) keeps workspace_mark intact -> commits empty manifest!
+    r_del = _payload(await _call(core, b, sb, t1, "exec", {"command": "rm -rf *"}))
+    assert r_del["exit_code"] == 0 and r_del["sandbox_id"] == box3
+    sess_empty = await sessions.store.session(session_id)
+    assert sess_empty is not None
+    assert sess_empty["save_state"] == "saved"
+    assert sess_empty["snapshot_files"] == 0
+    assert (sess_empty["snapshot_manifest"] or {}) == {}
+
+    # Kill box3 and restore -> workspace stays intentionally empty (deleted files do NOT resurrect)!
+    await backend.destroy(backend.handle_for(box3))
+    r_after_del = _payload(await _call(core, b, sb, t1, "list_files", {}))
+    assert r_after_del["sandbox_id"] != box3
+    assert [f for f in r_after_del["files"] if f["type"] == "file"] == []
+
+    # 4. Verify remote Backend.write_workspace_mark / check_workspace_mark / scan_work over REAL KubernetesBackend._run_sync
+    # with an open-stdin fake WebSocket stream (ensuring zero hangs and identical workspace_lost semantics on K8s).
+    k8s_tmp = Path(register_temp_dir(tempfile.mkdtemp(prefix="sbx-k8s-mark-")))
+    work_k = k8s_tmp / "work"
+    ctl_k = k8s_tmp / "ctl"
+    work_k.mkdir()
+    ctl_k.mkdir()
+
+    class _OpenStdinK8sWS:
+        def __init__(self, cmd: list[str], cwd: Path):
+            self._proc = sp.Popen(cmd, cwd=str(cwd), stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
+            self._out = b""
+            self._err = b""
+            self._closed = False
+            self.returncode: int | None = None
+
+        def write_stdin(self, data: str) -> None:
+            assert self._proc.stdin is not None
+            self._proc.stdin.write(data.encode("utf-8"))
+            self._proc.stdin.flush()
+            # Intentionally keep stdin OPEN just like kubernetes.stream WSClient!
+
+        def is_open(self) -> bool:
+            return not self._closed and self._proc.poll() is None
+
+        def update(self, timeout: float = 1.0) -> None:
+            try:
+                self._proc.wait(timeout=min(timeout, 0.2))
+            except sp.TimeoutExpired:
+                pass
+            if self._proc.poll() is not None:
+                self.returncode = self._proc.returncode
+                assert self._proc.stdout is not None and self._proc.stderr is not None
+                self._out += self._proc.stdout.read()
+                self._err += self._proc.stderr.read()
+                self._closed = True
+
+        def peek_stdout(self) -> bool:
+            return bool(self._out)
+
+        def read_stdout(self) -> str:
+            d, self._out = self._out, b""
+            return d.decode("utf-8", "replace")
+
+        def peek_stderr(self) -> bool:
+            return bool(self._err)
+
+        def read_stderr(self) -> str:
+            d, self._err = self._err, b""
+            return d.decode("utf-8", "replace")
+
+        def close(self) -> None:
+            self._closed = True
+            if self._proc.stdin:
+                with contextlib.suppress(OSError):
+                    self._proc.stdin.close()
+            if self._proc.poll() is None:
+                self._proc.kill()
+                self._proc.wait(timeout=5)
+
+    import kubernetes.stream as k8s_stream
+
+    orig_stream = k8s_stream.stream
+
+    def _fake_stream(func, pod, ns, *, command, **kw):
+        # Replace Kubernetes `timeout -s KILL <t> sh -c "cd /work && ..."` with local cwd execution.
+        assert command[0] == "timeout" and command[4] == "sh" and command[5] == "-c"
+        inner = command[6].removeprefix("cd /work && ")
+        return _OpenStdinK8sWS(["sh", "-c", inner], work_k)
+
+    k8s_stream.stream = _fake_stream
+    try:
+        kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(SimpleNamespace(), SimpleNamespace(connect_get_namespaced_pod_exec=None)))
+        kb.python = lambda: sys.executable
+        kb.control_dir = lambda h: str(ctl_k)
+        kh = {"pod": "pod-mark-1", "namespace": "sandboxes", "claim": "sbx-mark-1"}
+
+        mark = secrets.token_hex(16)
+        await kb.write_workspace_mark(kh, mark)
+        assert await kb.check_workspace_mark(kh, mark) is True
+        assert await kb.check_workspace_mark(kh, "wrong-mark") is False
+
+        # Intentional empty /work with valid mark -> workspace_lost is False and deleted files are reported!
+        (work_k / "a.txt").write_bytes(b"hello")
+        sc1 = await kb.scan_work(kh, {}, expected_mark=mark)
+        assert sc1["workspace_lost"] is False and [c["path"] for c in sc1["changed"]] == ["a.txt"]
+        (work_k / "a.txt").unlink()
+        sc2 = await kb.scan_work(kh, {"a.txt": sc1["changed"][0]}, expected_mark=mark)
+        assert sc2["workspace_lost"] is False and sc2["deleted"] == ["a.txt"]
+
+        # Wiped workspace_mark -> workspace_lost is True!
+        (work_k / ".conclave" / "workspace_mark").unlink()
+        assert await kb.check_workspace_mark(kh, mark) is False
+        sc3 = await kb.scan_work(kh, {"a.txt": sc1["changed"][0]}, expected_mark=mark)
+        assert sc3["workspace_lost"] is True
+
+        # Restore mark, write ctl/ended tombstone -> workspace_lost is True and check_workspace_mark is False!
+        await kb.write_workspace_mark(kh, mark)
+        assert await kb.check_workspace_mark(kh, mark) is True
+        (ctl_k / "ended").write_text("quiet\n")
+        assert await kb.check_workspace_mark(kh, mark) is False
+        sc4 = await kb.scan_work(kh, {}, expected_mark=mark)
+        assert sc4["workspace_lost"] is True
+    finally:
+        k8s_stream.stream = orig_stream
+        cleanup_temp_dir(str(k8s_tmp))
+
 
 

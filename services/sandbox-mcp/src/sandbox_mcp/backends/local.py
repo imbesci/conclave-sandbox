@@ -15,6 +15,7 @@ import contextlib
 import ctypes
 import functools
 import hashlib
+import hmac
 import logging
 import os
 import resource
@@ -46,9 +47,12 @@ SEATBELT = """
 (deny network*)
 (deny file-write*)
 (allow file-write* (subpath (param "WORK")) (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (subpath "/dev/fd"))
+(deny file-write* (literal (param "WS_MARK")))
+(deny file-write-unlink (literal (param "CONCLAVE_DIR")))
 (deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath "/private/tmp") (subpath "/private/var/tmp") (subpath "/private/var/folders") (subpath "/Library/Keychains"))
 (deny file-read* file-read-data file-read-metadata (subpath (param "ROOT")))
 (allow file-read* file-read-data file-read-metadata (subpath (param "WORK")))
+(deny file-read* file-read-data (literal (param "WS_MARK")))
 (deny file-read-xattr (literal (param "RUNNER_MARK")))
 (allow file-read-data (subpath (param "VENV")) (subpath (param "BASE")) (vnode-type SYMLINK))
 (deny signal)
@@ -155,10 +159,13 @@ class LocalBackend(Backend):
         root = os.path.realpath(root or self.root)
         work = os.path.realpath(work)
         if kind == "seatbelt":
+            conclave_dir = os.path.join(work, ".conclave")
             params = {
                 "WORK": work,
                 "ROOT": root,
                 "RUNNER_MARK": runner_mark,
+                "CONCLAVE_DIR": conclave_dir,
+                "WS_MARK": os.path.join(conclave_dir, "workspace_mark"),
                 "VENV": os.path.realpath(sys.prefix),
                 "BASE": os.path.realpath(sys.base_prefix),
             }
@@ -327,14 +334,81 @@ class LocalBackend(Backend):
                         out.append(int(name))
         return out
 
-    async def alive(self, handle: dict) -> bool:
+    def owns(self, handle: dict) -> bool:
         raw = handle.get("work") if isinstance(handle, dict) else None
         if not raw:
             return False
         work = Path(raw)
-        if work.parent.parent != self.root or not work.parent.name:
+        return work.parent.parent == self.root and bool(work.parent.name)
+
+    async def alive(self, handle: dict) -> bool:
+        if not self.owns(handle):
             return False
-        return work.is_dir()
+        return Path(handle["work"]).is_dir()
+
+    def _ctl_ended(self, handle: dict) -> bool:
+        return Path(self.control_dir(handle), "ended").exists()
+
+    @staticmethod
+    def _write_mark_sync(work: str, mark: str) -> None:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        root = os.open(work, flags)
+        cdir = -1
+        fd = -1
+        try:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(".conclave", 0o755, dir_fd=root)
+            cdir = os.open(".conclave", flags, dir_fd=root)
+            with contextlib.suppress(FileNotFoundError):
+                st = os.lstat("workspace_mark", dir_fd=cdir)
+                if stat.S_ISLNK(st.st_mode):
+                    os.unlink("workspace_mark", dir_fd=cdir)
+                else:
+                    os.chmod("workspace_mark", 0o600, dir_fd=cdir)
+            tmp = f".workspace_mark.{uuid.uuid4().hex[:8]}"
+            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=cdir)
+            os.write(fd, (mark + "\n").encode("ascii"))
+            os.fchmod(fd, 0o444)
+            os.close(fd)
+            fd = -1
+            os.replace(tmp, "workspace_mark", src_dir_fd=cdir, dst_dir_fd=cdir)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if cdir >= 0:
+                os.close(cdir)
+            os.close(root)
+
+    @staticmethod
+    def _check_mark_sync(work: str, expected_mark: str) -> bool:
+        if not expected_mark:
+            return True
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        root = cdir = fd = -1
+        try:
+            root = os.open(work, flags)
+            cdir = os.open(".conclave", flags, dir_fd=root)
+            fd = os.open("workspace_mark", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cdir)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
+                return False
+            actual = os.read(fd, 256).decode("utf-8", "replace").strip()
+            return hmac.compare_digest(actual, expected_mark)
+        except OSError:
+            return False
+        finally:
+            for f in (fd, cdir, root):
+                if f >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(f)
+
+    async def write_workspace_mark(self, handle: dict, mark: str) -> None:
+        await asyncio.to_thread(self._write_mark_sync, handle["work"], mark)
+
+    async def check_workspace_mark(self, handle: dict, expected_mark: str) -> bool:
+        if not await self.alive(handle) or self._ctl_ended(handle):
+            return False
+        return await asyncio.to_thread(self._check_mark_sync, handle["work"], expected_mark)
 
     async def list_sandboxes(self) -> list[tuple[str, dict]]:
         if not self.root.is_dir():
@@ -440,7 +514,18 @@ class LocalBackend(Backend):
         settle_seconds: float,
         check_open_write: bool,
         own_paths: set[str],
+        expected_mark: str = "",
+        ended: bool = False,
     ) -> dict:
+        if ended or (expected_mark and not self._check_mark_sync(work, expected_mark)):
+            return {
+                "unchanged": {},
+                "changed": [],
+                "deleted": [],
+                "unstable": [],
+                "over_limit": [],
+                "workspace_lost": True,
+            }
         now_ns = time.time_ns()
         settle_ns = int(max(0.0, settle_seconds) * 1_000_000_000)
         hard_cap = max(max_files * 4, 20_000)
@@ -526,6 +611,15 @@ class LocalBackend(Backend):
                 continue
             changed.append({"path": rel, "bytes": size, "mtime_ns": mtime_ns, "mode": mode, "sha256": None})
 
+        if expected_mark and not self._check_mark_sync(work, expected_mark):
+            return {
+                "unchanged": {},
+                "changed": [],
+                "deleted": [],
+                "unstable": [],
+                "over_limit": [],
+                "workspace_lost": True,
+            }
         deleted = sorted(p for p in known if p not in seen_paths)
         return {
             "unchanged": unchanged,
@@ -533,6 +627,7 @@ class LocalBackend(Backend):
             "deleted": deleted,
             "unstable": unstable,
             "over_limit": over_limit,
+            "workspace_lost": False,
         }
 
     async def scan_work(
@@ -546,6 +641,7 @@ class LocalBackend(Backend):
         settle_seconds: float = 0.35,
         check_open_write: bool | None = None,
         own_paths: set[str] | None = None,
+        expected_mark: str = "",
     ) -> dict:
         check_open = interim if check_open_write is None else bool(check_open_write)
         return await asyncio.to_thread(
@@ -558,6 +654,8 @@ class LocalBackend(Backend):
             settle_seconds,
             check_open,
             set(own_paths or ()),
+            expected_mark,
+            self._ctl_ended(handle),
         )
 
     def _hash_work_file_sync(

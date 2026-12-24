@@ -31,6 +31,10 @@ class WorkerGone(Exception):
     """Nothing that knows the key answered: the supervisor died, or something else is in its place."""
 
 
+class WorkerEnded(WorkerGone):
+    """The supervisor ended itself (e.g. quiet timeout); this sandbox is finished and must never be reused."""
+
+
 class WorkerBusy(Exception):
     pass
 
@@ -44,7 +48,9 @@ class Worker:
     def __init__(self, backend: Backend) -> None:
         self.backend = backend
 
-    async def start(self, handle: dict, key: str, gen: int, *, max_quiet: float | None = None) -> None:
+    async def start(
+        self, handle: dict, key: str, gen: int, *, max_quiet: float | None = None, ws_mark: str = ""
+    ) -> None:
         """Start the supervisor in a sandbox where none is running. The key goes in over standard input only."""
         b = self.backend
         cfg = {
@@ -59,6 +65,8 @@ class Worker:
         }
         if max_quiet is not None:
             cfg["max_quiet"] = float(max_quiet)
+        if ws_mark:
+            cfg["ws_mark"] = ws_mark
         told = json.dumps(cfg)
         script = f"exec {shlex.quote(b.python())} -I -c {shlex.quote(_BOOT)} {len(told.encode())} {shlex.quote(b.control_dir(handle))}"
         r = await b.run(handle, script, timeout=60, stdin=told, trusted=True)
@@ -72,6 +80,8 @@ class Worker:
         line = py_worker.seal(raw, "request", {"op": op, "gen": gen, "nonce": nonce, **fields}).decode()
         script = f"exec {shlex.quote(b.python())} -I -S -c {shlex.quote(py_worker.CLIENT)} {shlex.quote(b.control_dir(handle))} {len(line)}"
         r = await b.run(handle, script, timeout=wait, stdin=line, trusted=True)
+        if r.exit_code == py_worker.EXIT_ENDED:
+            raise WorkerEnded(op)
         # Whatever came back, only a reply sealed with the key for this very question counts.
         body = py_worker.unseal(raw, "reply", r.stdout.encode()) if r.exit_code == 0 else None
         if not body or body.get("nonce") != nonce or body.get("gen") != gen:
@@ -90,5 +100,5 @@ class Worker:
     async def interrupt(self, handle: dict, key: str, gen: int, cell: str = "*") -> bool:
         return bool((await self.ask(handle, key, gen, "interrupt", cell=cell)).get("hit"))
 
-    async def ping(self, handle: dict, key: str, gen: int) -> dict:
-        return await self.ask(handle, key, gen, "ping")
+    async def ping(self, handle: dict, key: str, gen: int, *, wait: int = 15) -> dict:
+        return await self.ask(handle, key, gen, "ping", wait=wait)
