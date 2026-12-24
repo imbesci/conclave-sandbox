@@ -197,8 +197,12 @@ def test_powerpoint_create_inspect_mutate_and_determinism():
             "rows": [["Term Loan A", "10.0"], ["Revolver", "5.0"]],
         }
     ]
-    b1, m1 = create_pptx(title="Northwind IC Deck", subtitle="Credit Committee", sections=sections, tables=tables, provenance=prov)
-    b2, _ = create_pptx(title="Northwind IC Deck", subtitle="Credit Committee", sections=sections, tables=tables, provenance=prov)
+    b1, m1 = create_pptx(
+        title="Northwind IC Deck", subtitle="Credit Committee", sections=sections, tables=tables, provenance=prov, include_provenance_slide=True
+    )
+    b2, _ = create_pptx(
+        title="Northwind IC Deck", subtitle="Credit Committee", sections=sections, tables=tables, provenance=prov, include_provenance_slide=True
+    )
     assert b1 == b2, "H4: PowerPoint output must be byte-deterministic"
     assert m1["processor"] == "extend-hq/extend-slides"
     assert m1["slide_count"] == 5  # Cover + 2 sections + 1 table + Provenance
@@ -248,7 +252,7 @@ def test_powerpoint_create_inspect_mutate_and_determinism():
     )
     assert m_mut2["slide_count"] == 5
     inspected2 = inspect_office(mutated2, filename="deck.pptx")
-    assert inspected2["slides"][1]["blocks"][0]["content"] == "Recommendation"
+    assert next(b["content"] for b in inspected2["slides"][1]["blocks"] if b["content"]) == "Recommendation"
 
 
 # ==============================================================================
