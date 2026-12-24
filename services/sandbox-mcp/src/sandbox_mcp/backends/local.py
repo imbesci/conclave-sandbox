@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..snapshots import STREAM_CHUNK, SnapshotChanged
-from .base import Backend, ExecResult, SandboxPathError, safe_path
+from .base import UNREADABLE_NAME, Backend, ExecResult, SandboxPathError, readable_name, safe_path
 
 if TYPE_CHECKING:
     from ..snapshots import SnapshotStore
@@ -545,6 +545,10 @@ class LocalBackend(Backend):
                 name = entry.name
                 if (not prefix and name == ".conclave") or name == "__pycache__":
                     continue
+                shown = readable_name(name)
+                if shown is not None:
+                    over_limit.append((f"{prefix}/{shown}" if prefix else shown, UNREADABLE_NAME))
+                    continue
                 try:
                     st = os.lstat(name, dir_fd=dfd)
                 except OSError:
@@ -562,13 +566,13 @@ class LocalBackend(Backend):
                 elif stat.S_ISREG(st.st_mode):
                     seen.append((rel, st.st_size, st.st_mtime_ns, st.st_mode & 0o777, st.st_dev, st.st_ino))
 
+        over_limit: list[tuple[str, str]] = []
         root_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             walk(root_fd, "")
         finally:
             os.close(root_fd)
 
-        over_limit: list[tuple[str, str]] = []
         if len(seen) > max_files:
             seen.sort(key=lambda x: (x[1], x[0]))
             for rel, *_ in seen[max_files:]:

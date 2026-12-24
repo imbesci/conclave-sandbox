@@ -35,6 +35,10 @@ class WorkerEnded(WorkerGone):
     """The supervisor ended itself (e.g. quiet timeout); this sandbox is finished and must never be reused."""
 
 
+class WorkerCut(WorkerGone):
+    """The work was handed over and no answer came back: it may have run, wholly or in part. Never just run it again."""
+
+
 class WorkerUnreachable(Exception):
     """The exec probe timed out or failed transiently before getting a definite answer from the supervisor."""
 
@@ -86,13 +90,15 @@ class Worker:
         r = await b.run(handle, script, timeout=wait, stdin=line, trusted=True)
         if r.exit_code == py_worker.EXIT_ENDED:
             raise WorkerEnded(op)
-        if op in ("ping", "interrupt") and (
-            r.timed_out or r.exit_code not in (0, py_worker.EXIT_NO_WORKER)
+        if op in ("ping", "interrupt", "last") and (
+            r.timed_out or r.exit_code not in (0, py_worker.EXIT_NO_WORKER, py_worker.EXIT_CUT)
         ):
             raise WorkerUnreachable(f"{op} failed transiently (exit={r.exit_code}, timed_out={r.timed_out})")
         # Whatever came back, only a reply sealed with the key for this very question counts.
         body = py_worker.unseal(raw, "reply", r.stdout.encode()) if r.exit_code == 0 else None
         if not body or body.get("nonce") != nonce or body.get("gen") != gen:
+            if op == "run" and r.exit_code != py_worker.EXIT_NO_WORKER:
+                raise WorkerCut(op)
             raise WorkerGone(op)
         return body
 
@@ -104,6 +110,10 @@ class Worker:
                 raise WorkerBusy(got["busy"])
             raise WorkerGone("run")
         return got
+
+    async def last(self, handle: dict, key: str, gen: int, *, wait: int = 15) -> dict:
+        """The cell that is running or ran last, and its reply once it has one."""
+        return await self.ask(handle, key, gen, "last", wait=wait)
 
     async def interrupt(self, handle: dict, key: str, gen: int, cell: str = "*") -> bool:
         return bool((await self.ask(handle, key, gen, "interrupt", cell=cell)).get("hit"))

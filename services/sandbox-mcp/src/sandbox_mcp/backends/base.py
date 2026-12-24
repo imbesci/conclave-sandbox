@@ -54,6 +54,15 @@ class SandboxPathError(ValueError):
     pass
 
 
+UNREADABLE_NAME = "its name isn't readable text; rename it to have it saved"
+
+
+def readable_name(name: str) -> str | None:
+    """How to show a file name that isn't valid text (from an old zip, say), or None when the name is fine as it is."""
+    shown = os.fsencode(name).decode("utf-8", "replace")
+    return None if shown == name else shown
+
+
 def safe_path(path: str) -> str:
     """A path inside /work. Absolute paths and ``..`` are refused before anything reaches the sandbox."""
     if not path or path.startswith("/") or "\x00" in path:
@@ -434,6 +443,9 @@ class Backend(ABC):
                 sys.stderr.write('escapes work folder\\n'); sys.exit(4)
             if not os.path.isdir(rp):
                 sys.stderr.write('not a directory\\n'); sys.exit(2)
+            def shown(p):
+                text = os.fsencode(p).decode('utf-8', 'replace')
+                return ''.join(c if ord(c) > 31 and ord(c) != 127 else '\\ufffd' for c in text)
             out = []
             for dirpath, dirnames, filenames in os.walk(rp, followlinks=False):
                 rel_dir = os.path.relpath(dirpath, rp)
@@ -446,13 +458,17 @@ class Backend(ABC):
                 )
                 for d in dirnames:
                     p = d if rel_dir == '.' else rel_dir + '/' + d
-                    out.append(f'd\\t0\\t{p}')
+                    out.append(f'd\\t0\\t{shown(p)}')
                 for f in sorted(filenames):
                     fp = os.path.join(dirpath, f)
                     if os.path.islink(fp):
                         continue
                     p = f if rel_dir == '.' else rel_dir + '/' + f
-                    out.append(f'f\\t{os.path.getsize(fp)}\\t{p}')
+                    try:
+                        size = os.path.getsize(fp)
+                    except OSError:
+                        continue
+                    out.append(f'f\\t{size}\\t{shown(p)}')
             print('\\n'.join(out[:500]))
         """)
         script = f"{shlex.quote(self.python())} -I -c {shlex.quote(py)} {shlex.quote(rel)}"
@@ -462,7 +478,7 @@ class Backend(ABC):
         if r.exit_code != 0:
             raise FileNotFoundError(r.stderr.strip()[:300] or path)
         out = []
-        for line in r.stdout.splitlines():
+        for line in r.stdout.split("\n"):
             if not line.strip():
                 continue
             kind, size, name = line.split("\t", 2)
@@ -624,6 +640,7 @@ class Backend(ABC):
                 "settle_ns": int(max(0.0, settle_seconds) * 1_000_000_000),
                 "expected_mark": str(expected_mark or ""),
                 "control_dir": self.control_dir(handle),
+                "unreadable": UNREADABLE_NAME,
             }
         )
         payload_len = len(payload.encode("utf-8"))
@@ -723,6 +740,10 @@ class Backend(ABC):
                     name = e.name
                     if (not prefix and name == '.conclave') or name == '__pycache__':
                         continue
+                    shown = os.fsencode(name).decode('utf-8', 'replace')
+                    if shown != name:
+                        over_limit.append([f'{prefix}/{shown}' if prefix else shown, unreadable])
+                        continue
                     try:
                         st = os.lstat(name, dir_fd=dfd)
                     except OSError:
@@ -740,13 +761,14 @@ class Backend(ABC):
                     elif stat.S_ISREG(st.st_mode):
                         seen.append((rel, st.st_size, st.st_mtime_ns, st.st_mode & 0o777, st.st_dev, st.st_ino))
 
+            over_limit = []
+            unreadable = cfg['unreadable']
             root_fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 walk(root_fd, '')
             finally:
                 os.close(root_fd)
 
-            over_limit = []
             if len(seen) > max_files:
                 seen.sort(key=lambda x: (x[1], x[0]))
                 for rel, *_ in seen[max_files:]:

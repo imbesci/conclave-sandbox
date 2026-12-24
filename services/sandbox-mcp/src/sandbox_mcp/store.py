@@ -522,9 +522,11 @@ class SandboxStore:
             )
         )
 
-    async def pick_idle(self, person: str, only_own: bool, holder: str, limits: Limits) -> dict | None:
+    async def pick_idle(self, person: str, full: str, holder: str, limits: Limits) -> dict | None:
         """The idle session that can best do without its sandbox, now switching to "saving".
 
+        ``full`` is the limit that was reached (see ``begin_start``). Only a session that counts towards that limit is
+        put away: ending any other costs somebody their variables and frees no place.
         Sessions with unsaved or failed-save files are kept alive rather than evicted for capacity.
         """
         return await self.one(
@@ -534,11 +536,12 @@ class SandboxStore:
                  where s.state in ('ready', 'idle') and not s.has_jobs
                    and s.save_state not in ('failed', 'partial')
                    and not exists (select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now())
-                   and ((s.started_by = %s and s.last_used_at < now() - make_interval(secs => %s))
-                        or (not %s and s.last_used_at < now() - make_interval(secs => %s)))
+                   and case %s when 'person' then s.started_by = %s and not s.background when 'background' then s.background else true end
+                   and s.last_used_at < now() - make_interval(secs => case when s.started_by = %s then %s else %s end)
                  order by s.last_used_at limit 1 for update skip locked)
                returning *""",
-            holder, limits.switch_seconds, person, limits.yield_own_minutes * 60, only_own, limits.yield_other_minutes * 60,
+            holder, limits.switch_seconds, full, person,
+            person, limits.yield_own_minutes * 60, limits.yield_other_minutes * 60,
         )  # fmt: skip
 
     async def begin_stop(self, session_id: str, holder: str, seconds: float) -> dict | None:
@@ -1044,7 +1047,12 @@ class SandboxStore:
             )
 
     async def open_sessions(self) -> list[dict]:
-        return await self.all("select * from sandbox_session where state = any(%s) order by session_id", list(OPEN))
+        """What core needs to say whether a session's room is still there. Not the file lists, which can be long."""
+        return await self.all(
+            """select session_id, space_id, epoch, thread_root_id, root_task_id, background, reset_marker
+               from sandbox_session where state = any(%s) order by session_id""",
+            list(OPEN),
+        )
 
     async def unused(self, limits: Limits) -> list[dict]:
         """Running sessions that have been idle for too long, or whose sandbox is too old, and that nobody is using."""

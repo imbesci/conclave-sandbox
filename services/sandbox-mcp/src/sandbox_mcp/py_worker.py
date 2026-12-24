@@ -35,13 +35,15 @@ MAX_REQUEST = 4_000_000
 MAX_NONCES = 200_000
 EXIT_NO_WORKER = 7
 EXIT_ENDED = 9
+EXIT_CUT = 10
 # All the runner inherits. Nothing else from the pod or the machine reaches session code.
 KEEP_ENV = (
     "PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "MPLBACKEND", "MPLCONFIGDIR", "PYTHONDONTWRITEBYTECODE",
     "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
 )  # fmt: skip
 
-# Connects, hands over one line and prints one line back. Exit code 7 means nothing is listening; 9 means ended.
+# Connects, hands over one line and prints one line back. Exit code 7 means nothing is listening, so nothing was handed
+# over; 9 means ended; 10 means the line was handed over and no answer came, so the work may have been started.
 CLIENT = f"""
 import os, sys
 n = int(sys.argv[2]); data = b''
@@ -65,8 +67,8 @@ try:
         got = True; view = memoryview(part)
         while view: view = view[os.write(1, view):]
 except OSError:
-    sys.exit({EXIT_NO_WORKER})
-sys.exit(0 if got else {EXIT_NO_WORKER})
+    sys.exit({EXIT_CUT})
+sys.exit(0 if got else {EXIT_CUT})
 """.strip()
 
 
@@ -391,6 +393,8 @@ class Supervisor:
         self.runner_stopped = False
         self.chan: socket.socket | None = None
         self.cells = 0
+        self.last_cell = ""  # the cell running or run last, and its reply, for a server whose connection was cut
+        self.last_reply: dict | None = None
         self.lost = ""  # why the last runner went, until the next reply says so
         self.last_used = time.monotonic()
         self.old: list[_Stream] = []
@@ -541,6 +545,7 @@ class Supervisor:
 
     def run_cell(self, conn: socket.socket, req: dict) -> dict:
         started = time.monotonic()
+        self.last_cell, self.last_reply = req["cell"], None
         lost, self.lost = self.lost, ""
         why = self.runner_gone()
         if why:
@@ -693,8 +698,10 @@ class Supervisor:
         }
         if "died" in outcome:
             self.start_runner()
-            return {**reply, "died": outcome["died"], "exit_code": -9, "cells": 0}
-        return {**reply, **outcome}
+            self.last_reply = {**reply, "died": outcome["died"], "exit_code": -9, "cells": 0}
+        else:
+            self.last_reply = {**reply, **outcome}
+        return self.last_reply
 
     @staticmethod
     def _keep(s: _Stream) -> bool:
@@ -778,6 +785,8 @@ class Supervisor:
                 hit = bool(running) and req.get("cell") in (running, "*")
                 self._reply(conn, req, {"ok": True, "busy": running, "hit": hit})
                 return "interrupt" if hit else ""
+            elif op == "last":
+                self._reply(conn, req, {"ok": True, "busy": running, "last_cell": self.last_cell, "reply": self.last_reply})
             elif op == "stop":
                 self.kill_runner()
                 self._reply(conn, req, {"ok": True})

@@ -247,3 +247,168 @@ async def test_a29_switch_deadline_extends_while_transferring(core, stack, world
     assert _payload(r2)["result"] == "6"
     assert sid not in stuck_seen, f"restore was falsely considered stuck while bytes were arriving: {stuck_seen}"
 
+
+
+async def test_a22_only_a_session_that_frees_the_needed_place_is_put_away(core, stack, world, isolated_sandbox):
+    """A22: a background run waiting for a background place must not cost people their Python variables."""
+    limits = Limits().with_(pool_size=0, yield_own_minutes=0, yield_other_minutes=0)
+    _served, mgr, _backend, _snaps, url = isolated_sandbox(limits=limits)
+
+    def session(who: str, background: bool, minutes_ago: int) -> str:
+        sid = f"ses_{uuid.uuid4().hex[:10]}"
+        with psycopg.connect(url, autocommit=True) as conn:
+            conn.execute(
+                """insert into sandbox_session (session_id, scope_key, space_id, epoch, root_task_id, started_by, background,
+                                                template, state, last_used_at)
+                   values (%s, %s, 'spc', 1, 'tsk', %s, %s, 'python', 'idle', now() - make_interval(mins => %s))""",
+                (sid, sid, who, background, minutes_ago),
+            )
+        return sid
+
+    async def picked(who: str, full: str) -> str | None:
+        row = await mgr.store.pick_idle(who, full, "holder", limits)
+        return row["session_id"] if row else None
+
+    bens = session("ben", False, 60)
+    anas = session("ana", False, 30)
+    assert await picked("ana", "background") is None
+    assert await picked("ana", "person") == anas
+    monitor = session("cal", True, 5)
+    assert await picked("ana", "person") is None
+    assert await picked("ana", "background") == monitor
+    assert await picked("ana", "all") == bens
+
+
+async def test_a23_one_failed_renewal_does_not_end_a_long_step(core, stack, world, isolated_sandbox, monkeypatch):
+    """A23: the database answers one renewal with an error; the step keeps its hold on the session."""
+    served, mgr, _backend, _snaps, _url = isolated_sandbox(limits=Limits().with_(pool_size=0, lease_seconds=3))
+    orig, tries = mgr.store.renew, []
+
+    async def renew(lease_id, seconds):
+        tries.append(1)
+        if len(tries) == 1:
+            raise psycopg.OperationalError("connection reset")
+        return await orig(lease_id, seconds)
+
+    monkeypatch.setattr(mgr.store, "renew", renew)
+    room = _new_room(core, stack["session"].url, name="A23 Room")
+    task = _new_task(core, stack["session"].url, room)
+    r = await _call(core, stack["broker"].url, served.url, task, "python", {"code": "import time; time.sleep(5); 'done'"})
+    assert _payload(r)["result"] == "done"
+    assert len(tries) >= 3
+
+
+async def test_a24_one_file_that_cannot_be_stored_leaves_the_others_saved(core, stack, world, isolated_sandbox, monkeypatch):
+    """A24: the good files are committed, the failing one keeps its last saved copy and is the only one named."""
+    served, _mgr, backend, snaps, _url = isolated_sandbox(limits=Limits().with_(pool_size=0, save_retries=1))
+    s, b = stack["session"].url, stack["broker"].url
+    room = _new_room(core, s, name="A24 Room")
+    task = _new_task(core, s, room)
+    p1 = _payload(await _call(core, b, served.url, task, "write_file", {"path": "bad.txt", "content": "first"}))
+
+    import hashlib
+
+    broken = {hashlib.sha256(b"second").hexdigest()}
+    orig = snaps.save_fd
+
+    async def save_fd(uri, space, fd, **kw):
+        if any(sha in uri for sha in broken):
+            raise OSError("storage refused this one")
+        return await orig(uri, space, fd, **kw)
+
+    monkeypatch.setattr(snaps, "save_fd", save_fd)
+    p2 = _payload(
+        await _call(
+            core, b, served.url, task, "python",
+            {"code": "open('bad.txt','w').write('second'); open('good.txt','w').write('kept')"},
+        )
+    )  # fmt: skip
+    assert p2["save_state"] == "partial" and p2["unsaved_files"] == ["bad.txt"]
+    assert "storage refused" in p2["save_warning"]
+
+    await backend.destroy(backend.handle_for(p1["sandbox_id"]))
+    p3 = _payload(await _call(core, b, served.url, task, "python", {"code": "open('bad.txt').read() + ' ' + open('good.txt').read()"}))
+    assert p3["result"] == "first kept"
+
+
+async def test_a28_a_cut_connection_never_runs_a_step_twice(core, stack, world, isolated_sandbox, monkeypatch):
+    """A28: the step was handed over and the answer got lost: its own answer is fetched, and its files are written once."""
+    served, _mgr, backend, _snaps, _url = isolated_sandbox(limits=Limits().with_(pool_size=0))
+    s, b = stack["session"].url, stack["broker"].url
+    room = _new_room(core, s, name="A28 Room")
+    task = _new_task(core, s, room)
+    _payload(await _call(core, b, served.url, task, "python", {"code": "n = 0"}))
+
+    orig, cut = backend.run, {"on": True, "kill": False}
+
+    async def run(handle, script, timeout, stdin=None, **kw):
+        res = await orig(handle, script, timeout, stdin=stdin, **kw)
+        if cut["on"] and stdin and timeout > 150:  # only a step waits this long
+            cut["on"] = False
+            if cut["kill"]:
+                import os
+                import signal
+                from pathlib import Path
+
+                os.kill(int((Path(backend.root) / p1["sandbox_id"] / "ctl" / "pid").read_text()), signal.SIGKILL)
+            res.stdout, res.exit_code = "", -9
+        return res
+
+    monkeypatch.setattr(backend, "run", run)
+    code = "n += 1\nopen('log.txt','a').write('x')\nprint('ran', n)"
+    p1 = _payload(await _call(core, b, served.url, task, "python", {"code": code}))
+    assert p1["exit_code"] == 0 and p1["stdout"].strip() == "ran 1"
+    p2 = _payload(await _call(core, b, served.url, task, "python", {"code": "open('log.txt').read(), n"}))
+    assert p2["result"] == "('x', 1)"
+
+    # The supervisor went down with the step: nobody knows how far it got, so it isn't repeated and the agent is told.
+    cut.update(on=True, kill=True)
+    p3 = _payload(await _call(core, b, served.url, task, "python", {"code": code}))
+    assert p3["exit_code"] != 0 and "not run again" in p3["stderr"]
+    assert "restarted" in p3["notice"].lower()
+    p4 = _payload(await _call(core, b, served.url, task, "python", {"code": "open('log.txt').read(), 'n' in globals()"}))
+    assert p4["result"] == "('xx', False)"
+
+
+def _write_raw(path: bytes, content: bytes) -> None:
+    with open(path, "wb") as f:
+        f.write(content)
+
+
+async def test_a30_a_name_that_is_not_text_is_named_and_a_broken_save_keeps_the_result(
+    core, stack, world, isolated_sandbox, monkeypatch
+):
+    """A30: such a file is reported, the rest is saved, and no save error replaces what the step printed."""
+    import os
+
+    from sandbox_mcp.backends.base import Backend, readable_name
+
+    assert readable_name("Bericht_\udcfcber.txt") == "Bericht_\ufffdber.txt"
+    assert readable_name("Bericht über.txt") is None
+
+    served, mgr, backend, _snaps, _url = isolated_sandbox(limits=Limits().with_(pool_size=0))
+    s, b = stack["session"].url, stack["broker"].url
+    room = _new_room(core, s, name="A30 Room")
+    task = _new_task(core, s, room)
+    p1 = _payload(await _call(core, b, served.url, task, "write_file", {"path": "fine.txt", "content": "fine"}))
+    handle = backend.handle_for(p1["sandbox_id"])
+    try:
+        await asyncio.to_thread(_write_raw, os.path.join(os.fsencode(handle["work"]), b"odd_\xfc.txt"), b"odd")
+        odd = True
+    except OSError:  # this file system takes only valid names
+        odd = False
+    if odd:
+        for scan in (await backend.scan_work(handle, {}), await Backend.scan_work(backend, handle, {})):
+            assert [c["path"] for c in scan["changed"]] == ["fine.txt"]
+            assert [p for p, _ in scan["over_limit"]] == ["odd_\ufffd.txt"]
+        assert "odd_\ufffd.txt" in [f["path"] for f in await backend.list_files(handle)]
+        p2 = _payload(await _call(core, b, served.url, task, "write_file", {"path": "more.txt", "content": "more"}))
+        assert p2["save_state"] == "partial" and p2["unsaved_files"] == ["odd_\ufffd.txt"]
+
+    async def broken(*_a, **_kw):
+        raise ValueError("something nobody thought of")
+
+    monkeypatch.setattr(mgr.store, "commit_save", broken)
+    p3 = _payload(await _call(core, b, served.url, task, "python", {"code": "open('late.txt','w').write('x'); print('the answer is 42')"}))
+    assert p3["exit_code"] == 0 and "the answer is 42" in p3["stdout"]
+    assert p3["save_state"] == "failed" and "nobody thought of" in p3["save_warning"]

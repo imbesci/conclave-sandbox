@@ -11,6 +11,7 @@ service account may use only in the sandboxes namespace.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import threading
 import time
@@ -21,6 +22,7 @@ from .base import WORKDIR, Backend, ExecResult
 GROUP_EXT = "extensions.agents.x-k8s.io"
 GROUP_CORE = "agents.x-k8s.io"
 VERSION = "v1beta1"
+PING_SECONDS = 20.0  # load balancers drop a quiet connection after a minute or more
 
 
 def claim_manifest(namespace: str, sandbox_id: str, pool: str, lifetime: timedelta) -> dict:
@@ -201,8 +203,14 @@ class KubernetesBackend(Backend):
                             out.append(resp.read_stdout())
                         if resp.peek_stderr():
                             err.append(resp.read_stderr())
+            next_ping = time.monotonic() + PING_SECONDS
             while resp.is_open() and time.monotonic() < deadline:
                 resp.update(timeout=1)
+                if time.monotonic() >= next_ping:
+                    # A step that prints nothing for minutes looks idle to whatever sits in between, which then hangs up.
+                    next_ping = time.monotonic() + PING_SECONDS
+                    with contextlib.suppress(Exception):
+                        resp.sock.ping()
                 if resp.peek_stdout():
                     out.append(resp.read_stdout())
                 if resp.peek_stderr():

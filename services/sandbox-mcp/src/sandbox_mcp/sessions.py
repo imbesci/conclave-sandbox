@@ -35,7 +35,7 @@ from .backends.base import SMALL_FILE_BYTES
 from .config import Limits
 from .snapshots import SnapshotMissing, SnapshotStore, digest, new_blob_nonce
 from .store import HOLDS_SANDBOX, LiveWorker, SandboxStore
-from .worker import Worker, WorkerBusy, WorkerEnded, WorkerGone, WorkerUnreachable
+from .worker import GRACE, Worker, WorkerBusy, WorkerCut, WorkerEnded, WorkerGone, WorkerUnreachable
 
 log = logging.getLogger("conclave.sandbox.sessions")
 SERVER = "sandbox"
@@ -201,8 +201,9 @@ class SessionManager:
                     if not ok:
                         return
                     last_renew = now
-                except Exception:  # noqa: BLE001
-                    return
+                except Exception as exc:  # noqa: BLE001
+                    # One lost answer must not cost a long step its session: ask again on the next round.
+                    log.warning("lease %s was not renewed, trying again: %s", lease_id, exc)
             try:
                 if w is None:
                     w = await self.store.worker(sandbox_id)
@@ -400,10 +401,7 @@ class SessionManager:
                 if act == "wait":
                     last_wait = info
                     victim = await self.store.pick_idle(
-                        scope["requested_by"],
-                        only_own=(info.get("for") == "person"),
-                        holder=self.holder,
-                        limits=self.limits,
+                        scope["requested_by"], str(info.get("for") or "all"), self.holder, self.limits
                     )
                     if victim:
                         await self._finish_stop(victim)
@@ -680,6 +678,31 @@ class SessionManager:
         return ""
 
     async def save_workspace(
+        self,
+        held_or_sess: SessionLease | dict,
+        *,
+        handle: dict | None = None,
+        interim: bool = False,
+        own_paths: set[str] | None = None,
+        on_progress: Callable[[], Awaitable[None]] | None = None,
+    ) -> SaveReport:
+        """Save the changed files, and say what happened. A save that breaks never takes the step's own result with it."""
+        try:
+            return await self._save_workspace(
+                held_or_sess, handle=handle, interim=interim, own_paths=own_paths, on_progress=on_progress
+            )
+        except Exception as exc:
+            in_use = isinstance(held_or_sess, SessionLease)
+            session_id = held_or_sess.session_id if in_use else held_or_sess["session_id"]
+            sandbox_id = held_or_sess.sandbox_id if in_use else str(held_or_sess.get("sandbox_id") or "")
+            log.exception("saving the files of session %s failed", session_id)
+            err = str(exc)[:200] or type(exc).__name__
+            with contextlib.suppress(Exception):
+                info = await self.store.save_info(session_id)
+                await self.store.record_save_failure(session_id, sandbox_id, err, info.unsaved_files if info else [])
+            return SaveReport(state="failed", error=err, warning=self._format_save_warning("failed", [], err))
+
+    async def _save_workspace(
         self,
         held_or_sess: SessionLease | dict,
         *,
@@ -1007,7 +1030,11 @@ class SessionManager:
                         item_meta["nonce"] = b_nonce
                     new_files[p] = item_meta
 
-            if storage_errors:
+            # A file that didn't get through keeps its last saved copy. The others are saved all the same.
+            for p in storage_errors:
+                if p in known:
+                    new_files[p] = known[p]
+            if storage_errors and new_files == known:
                 unsaved = sorted(set(storage_errors.keys()) | set(over_limit_reasons.keys()))
                 err_msg = next(iter(storage_errors.values()))
                 await self.store.record_save_failure(session_id, sandbox_id, err_msg, unsaved)
@@ -1040,8 +1067,8 @@ class SessionManager:
             # Build, write, and atomically commit the immutable manifest.
             next_seq = expected_seq + 1
             report_unstable = set() if concurrent_writer else set(unstable_set)
-            unsaved_final = sorted(set(over_limit_reasons.keys()) | report_unstable)
-            reasons = dict(over_limit_reasons)
+            unsaved_final = sorted(set(over_limit_reasons.keys()) | report_unstable | set(storage_errors))
+            reasons = {**over_limit_reasons, **storage_errors}
             for p in report_unstable:
                 reasons.setdefault(p, "file kept changing while saving")
             save_state = "partial" if unsaved_final else "saved"
@@ -1320,7 +1347,7 @@ class SessionManager:
             raise RuntimeError(
                 "Sandbox was lost during execution; retry to restore saved files in a clean sandbox"
             ) from None
-        except WorkerGone:
+        except WorkerGone as gone:
             probe_state, _ = await self._probe_alive_and_mark(held.handle, expected_mark)
             if probe_state == "unknown":
                 if not await self._handle_unknown_health(held.sandbox_id):
@@ -1340,6 +1367,11 @@ class SessionManager:
                 raise RuntimeError(
                     "Sandbox was lost during execution; retry to restore saved files in a clean sandbox"
                 ) from None
+            # The step was handed over and no answer came: its files may be half written, so it must not run twice.
+            after = await self._after_cut(held.handle, w, cell) if isinstance(gone, WorkerCut) else "not_started"
+            if isinstance(after, dict):
+                got, save_report = after, await self.save_workspace(held, interim=False)
+                return await self._finish_cell(call, held, cell_ref, code, got, save_report, notices)
             # Supervisor died externally while /work and workspace_mark are intact: fresh key/gen, retry once.
             try:
                 w = await self._restart_worker(held.session_id, held.sandbox_id, held.handle, ws_mark=expected_mark)
@@ -1354,6 +1386,16 @@ class SessionManager:
                     await self._destroy_box(held.sandbox_id, held.handle)
                 raise RuntimeError("Sandbox was lost during execution; retry to restore saved files in a clean sandbox") from exc
             notices.append("Python restarted; variables were lost, files are still there.")
+            if after == "started":
+                got = {
+                    "exit_code": 1,
+                    "died": "connection",
+                    "stopped": "connection",
+                    "stderr": "Python stopped in the middle of this step, so there is no output. The step may have run in part and was "
+                    "not run again. Check the files it writes before you repeat it.",
+                }
+                save_report = await self.save_workspace(held, interim=False)
+                return await self._finish_cell(call, held, cell_ref, code, got, save_report, notices)
             try:
                 got, save_report = await self.run_with_periodic_save(
                     held,
@@ -1368,7 +1410,42 @@ class SessionManager:
                     sandbox_id=held.sandbox_id,
                 )
                 raise RuntimeError("Python stopped responding; retry to start a clean sandbox") from exc
+        return await self._finish_cell(call, held, cell_ref, code, got, save_report, notices)
 
+    async def _after_cut(self, handle: dict, w: dict, cell: str) -> dict | str:
+        """What became of a step whose connection was cut: its reply, or "not_started", or "started" when nobody knows."""
+        key, gen = str(w["control_key"]), int(w["generation"])
+        deadline = time.monotonic() + GRACE + 20
+        while time.monotonic() < deadline:
+            try:
+                last = await self.worker.last(handle, key, gen)
+            except WorkerUnreachable:
+                await asyncio.sleep(1)
+                continue
+            except WorkerGone:
+                return "started"  # it went down with the step
+            if "last_cell" not in last:
+                return "started"  # a supervisor from before this could be asked
+            if last["last_cell"] != cell:
+                return "not_started"
+            if last.get("reply"):
+                reply = dict(last["reply"])
+                if reply.get("stopped") == "asked":
+                    reply["stopped"] = "connection"
+                    reply["stderr"] = (
+                        str(reply.get("stderr") or "").rstrip()
+                        + "\nThe connection to Python was lost, which stopped this step part-way. Variables and files are still there. "
+                        "Check what it already did before you repeat it."
+                    ).lstrip()
+                return reply
+            with contextlib.suppress(WorkerGone, WorkerUnreachable):
+                await self.worker.interrupt(handle, key, gen, cell)
+            await asyncio.sleep(0.5)
+        return "started"
+
+    async def _finish_cell(
+        self, call: Call, held: SessionLease, cell_ref: str, code: str, got: dict, save_report: SaveReport, notices: list[str]
+    ) -> dict:
         if got.get("lost_before"):
             await self.store.forget_python(held.session_id)
             notices.append("Python restarted; variables were lost, files are still there.")
