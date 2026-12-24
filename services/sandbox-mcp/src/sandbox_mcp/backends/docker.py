@@ -55,6 +55,13 @@ class DockerBackend(Backend):
     def handle_for(self, sandbox_id: str) -> dict:
         return {"container": f"conclave-sbx-{sandbox_id}"}
 
+    async def alive(self, handle: dict) -> bool:
+        cid = handle.get("container") if isinstance(handle, dict) else None
+        if not cid:
+            return False
+        r = await self._docker("inspect", "-f", "{{.State.Running}}", cid, timeout=15)
+        return r.exit_code == 0 and r.stdout.strip() == "true"
+
     async def run(
         self, handle: dict, script: str, timeout: int, stdin: str | None = None, *,
         trusted: bool = False, cpu_seconds: int | None = None,

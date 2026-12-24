@@ -8,13 +8,21 @@ content never depends on a transport's stdin handling.
 from __future__ import annotations
 
 import base64
+import contextlib
+import hashlib
 import json
 import os
 import posixpath
 import shlex
+import tempfile
 import textwrap
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..snapshots import SnapshotStore
 
 WORKDIR = "/work"
 MAX_OUTPUT = 20_000
@@ -80,6 +88,10 @@ class Backend(ABC):
     @abstractmethod
     def handle_for(self, sandbox_id: str) -> dict:
         """Enough of a handle to destroy a sandbox whose creation never finished."""
+
+    async def alive(self, handle: dict) -> bool:
+        """Whether this sandbox (directory, container, or pod) is still alive and ready."""
+        return True
 
     # Where the session's Python lives. See py_worker.
 
@@ -365,6 +377,427 @@ class Backend(ABC):
         if r.exit_code != 0:
             raise RuntimeError(f"read failed: {r.stderr.strip()[-300:]}")
         return base64.b64decode(r.stdout)
+
+    # Incremental workspace saving & restoring (remote recipes for Docker & Kubernetes; overridden in-process by LocalBackend).
+
+    async def scan_work(
+        self,
+        handle: dict,
+        known: dict[str, dict],
+        *,
+        max_files: int = 5000,
+        max_file_bytes: int = 150_000_000,
+        interim: bool = False,
+        settle_seconds: float = 0.35,
+    ) -> dict:
+        """Compare ``/work`` against ``known`` without following symlinks or opening non-regular files.
+
+        Returns ``{"unchanged", "changed", "deleted", "unstable", "over_limit"}``.
+        """
+        known_compact = {
+            p: [int(m.get("bytes", -1)), int(m.get("mtime_ns", -1))]
+            for p, m in (known or {}).items()
+            if isinstance(m, dict)
+        }
+        payload = json.dumps(
+            {
+                "known": known_compact,
+                "max_files": int(max_files),
+                "max_file_bytes": int(max_file_bytes),
+                "interim": bool(interim),
+                "settle_ns": int(max(0.0, settle_seconds) * 1_000_000_000),
+            }
+        )
+        py = textwrap.dedent("""\
+            import hashlib, json, os, stat, sys, time
+            cfg = json.loads(sys.stdin.read())
+            known = cfg['known']
+            max_files = cfg['max_files']
+            max_file_bytes = cfg['max_file_bytes']
+            interim = cfg['interim']
+            settle_ns = cfg['settle_ns']
+            now_ns = time.time_ns()
+
+            open_write = set()
+            if interim and os.path.isdir('/proc'):
+                me = os.getpid()
+                for name in os.listdir('/proc'):
+                    if not name.isdigit() or int(name) == me:
+                        continue
+                    fd_dir = f'/proc/{name}/fd'
+                    info_dir = f'/proc/{name}/fdinfo'
+                    try:
+                        fds = os.listdir(fd_dir)
+                    except OSError:
+                        continue
+                    for fd in fds:
+                        try:
+                            with open(f'{info_dir}/{fd}', 'r', errors='ignore') as f:
+                                flags = 0
+                                for line in f:
+                                    if line.startswith('flags:'):
+                                        flags = int(line.split()[1], 8)
+                                        break
+                            if (flags & 3) != 0:
+                                st = os.stat(f'{fd_dir}/{fd}')
+                                if stat.S_ISREG(st.st_mode):
+                                    open_write.add((st.st_dev, st.st_ino))
+                        except (OSError, ValueError):
+                            continue
+
+            seen = []
+            hard_cap = max(max_files * 4, 20000)
+
+            def walk(dfd, prefix):
+                if len(seen) >= hard_cap:
+                    return
+                try:
+                    entries = list(os.scandir(dfd))
+                except OSError:
+                    return
+                entries.sort(key=lambda e: e.name)
+                for e in entries:
+                    if len(seen) >= hard_cap:
+                        break
+                    name = e.name
+                    if (not prefix and name == '.conclave') or name == '__pycache__':
+                        continue
+                    try:
+                        st = os.lstat(name, dir_fd=dfd)
+                    except OSError:
+                        continue
+                    rel = f'{prefix}/{name}' if prefix else name
+                    if stat.S_ISDIR(st.st_mode):
+                        try:
+                            sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                        except OSError:
+                            continue
+                        try:
+                            walk(sub, rel)
+                        finally:
+                            os.close(sub)
+                    elif stat.S_ISREG(st.st_mode):
+                        seen.append((rel, st.st_size, st.st_mtime_ns, st.st_mode & 0o777, st.st_dev, st.st_ino))
+
+            root_fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                walk(root_fd, '')
+            finally:
+                os.close(root_fd)
+
+            over_limit = []
+            if len(seen) > max_files:
+                seen.sort(key=lambda x: (x[1], x[0]))
+                for rel, *_ in seen[max_files:]:
+                    over_limit.append([rel, 'exceeds file count limit'])
+                seen = seen[:max_files]
+            seen.sort(key=lambda x: x[0])
+
+            unchanged = []
+            changed = []
+            unstable = []
+            seen_paths = set()
+
+            def open_rel(rel):
+                parts = rel.split('/')
+                cur = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    for part in parts[:-1]:
+                        nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                        os.close(cur)
+                        cur = nxt
+                    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur)
+                    return fd, cur
+                except Exception:
+                    os.close(cur)
+                    raise
+
+            for rel, size, mtime_ns, mode, dev, ino in seen:
+                seen_paths.add(rel)
+                if interim and (dev, ino) in open_write:
+                    unstable.append(rel)
+                    continue
+                prev = known.get(rel)
+                if prev is not None and prev[0] == size and prev[1] == mtime_ns:
+                    unchanged.append(rel)
+                    continue
+                if interim and (now_ns - mtime_ns) < settle_ns:
+                    unstable.append(rel)
+                    continue
+                if size > max_file_bytes:
+                    over_limit.append([rel, f'exceeds {max_file_bytes // 1_000_000} MB file size limit'])
+                    continue
+                try:
+                    fd, parent_fd = open_rel(rel)
+                except OSError:
+                    unstable.append(rel)
+                    continue
+                try:
+                    st1 = os.fstat(fd)
+                    if not stat.S_ISREG(st1.st_mode) or st1.st_size != size or st1.st_mtime_ns != mtime_ns:
+                        unstable.append(rel)
+                        continue
+                    h = hashlib.sha256()
+                    total = 0
+                    while True:
+                        chunk = os.read(fd, 1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_file_bytes:
+                            break
+                        h.update(chunk)
+                    st2 = os.fstat(fd)
+                    st_l = os.lstat(rel.rsplit('/', 1)[-1], dir_fd=parent_fd)
+                    if (
+                        total != size
+                        or st2.st_size != size
+                        or st2.st_mtime_ns != mtime_ns
+                        or st2.st_ino != ino
+                        or st_l.st_ino != ino
+                    ):
+                        unstable.append(rel)
+                        continue
+                    changed.append({
+                        'path': rel, 'bytes': size, 'mtime_ns': mtime_ns, 'mode': mode, 'sha256': h.hexdigest()
+                    })
+                except OSError:
+                    unstable.append(rel)
+                finally:
+                    os.close(fd)
+                    os.close(parent_fd)
+
+            deleted = sorted(p for p in known if p not in seen_paths)
+            print(json.dumps({
+                'unchanged': unchanged, 'changed': changed, 'deleted': deleted,
+                'unstable': unstable, 'over_limit': over_limit,
+            }))
+        """)
+        r = await self.run(handle, f"{self.python()} -I -c {shlex.quote(py)}", timeout=120, stdin=payload)
+        if r.exit_code != 0:
+            raise RuntimeError(f"workspace scan failed: {r.stderr.strip()[-300:]}")
+        raw = json.loads(r.stdout)
+        return {
+            "unchanged": {p: known[p] for p in raw.get("unchanged", []) if p in known},
+            "changed": list(raw.get("changed", [])),
+            "deleted": list(raw.get("deleted", [])),
+            "unstable": list(raw.get("unstable", [])),
+            "over_limit": [(str(p), str(reason)) for p, reason in raw.get("over_limit", [])],
+        }
+
+    async def hash_work_file(
+        self, handle: dict, rel_path: str, *, expected_size: int, expected_mtime_ns: int, max_bytes: int
+    ) -> dict | None:
+        """Compute the authoritative SHA-256 of one regular file in ``/work`` (None if missing or changed)."""
+        rel = safe_path(rel_path)
+        py = textwrap.dedent("""\
+            import hashlib, json, os, stat, sys
+            rel, exp_sz, exp_mt, limit = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+            parts = rel.split('/')
+            cur = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = None
+            try:
+                for p in parts[:-1]:
+                    nxt = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                    os.close(cur); cur = nxt
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur)
+                st1 = os.fstat(fd)
+                if not stat.S_ISREG(st1.st_mode) or st1.st_size != exp_sz or st1.st_mtime_ns != exp_mt or st1.st_size > limit:
+                    sys.exit(5)
+                h = hashlib.sha256(); total = 0
+                while True:
+                    c = os.read(fd, 1024 * 1024)
+                    if not c: break
+                    total += len(c)
+                    if total > limit: sys.exit(5)
+                    h.update(c)
+                st2 = os.fstat(fd); stl = os.lstat(parts[-1], dir_fd=cur)
+                if total != exp_sz or st2.st_size != exp_sz or st2.st_mtime_ns != exp_mt or stl.st_ino != st1.st_ino:
+                    sys.exit(5)
+                print(json.dumps({'sha256': h.hexdigest(), 'bytes': exp_sz, 'mtime_ns': exp_mt, 'mode': st1.st_mode & 0o777}))
+            except OSError:
+                sys.exit(5)
+            finally:
+                if fd is not None: os.close(fd)
+                os.close(cur)
+        """)
+        r = await self.run(
+            handle,
+            f"{self.python()} -I -c {shlex.quote(py)} {shlex.quote(rel)} {int(expected_size)} {int(expected_mtime_ns)} {int(max_bytes)}",
+            timeout=120,
+        )
+        if r.exit_code == 5:
+            return None
+        if r.exit_code != 0:
+            raise RuntimeError(f"hash failed: {r.stderr.strip()[-300:]}")
+        return json.loads(r.stdout)
+
+    async def _read_part_checked(
+        self, handle: dict, rel: str, offset: int, size: int, expected_size: int, expected_mtime_ns: int
+    ) -> bytes | None:
+        py = textwrap.dedent("""\
+            import base64, os, stat, sys
+            rel, off, sz, exp_sz, exp_mt = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+            parts = rel.split('/')
+            cur = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = None
+            try:
+                for p in parts[:-1]:
+                    nxt = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                    os.close(cur); cur = nxt
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur)
+                st1 = os.fstat(fd)
+                if not stat.S_ISREG(st1.st_mode) or st1.st_size != exp_sz or st1.st_mtime_ns != exp_mt:
+                    sys.exit(5)
+                os.lseek(fd, off, 0)
+                chunk = os.read(fd, sz)
+                st2 = os.fstat(fd); stl = os.lstat(parts[-1], dir_fd=cur)
+                if st2.st_size != exp_sz or st2.st_mtime_ns != exp_mt or stl.st_ino != st1.st_ino:
+                    sys.exit(5)
+                sys.stdout.write(base64.b64encode(chunk).decode())
+            except OSError:
+                sys.exit(5)
+            finally:
+                if fd is not None: os.close(fd)
+                os.close(cur)
+        """)
+        r = await self.run(
+            handle,
+            f"{self.python()} -I -c {shlex.quote(py)} {shlex.quote(rel)} {int(offset)} {int(size)} {int(expected_size)} {int(expected_mtime_ns)}",
+            timeout=120,
+        )
+        if r.exit_code == 5:
+            return None
+        if r.exit_code != 0:
+            raise RuntimeError(f"read failed: {r.stderr.strip()[-300:]}")
+        return base64.b64decode(r.stdout)
+
+    async def upload_work_file(
+        self,
+        handle: dict,
+        rel_path: str,
+        *,
+        expected_sha: str,
+        expected_size: int,
+        expected_mtime_ns: int,
+        max_bytes: int,
+        snapshots: SnapshotStore,
+        uri: str,
+        space: str,
+    ) -> bool:
+        """Read ``rel_path`` out of the sandbox in chunks, verify server-side SHA-256, and stream to ``snapshots``.
+
+        Returns ``False`` if the file vanished or changed mid-read; raises on storage failures.
+        """
+        rel = safe_path(rel_path)
+        if expected_size > max_bytes:
+            return False
+        if expected_size <= PART_BYTES:
+            chunk = await self._read_part_checked(handle, rel, 0, max(1, expected_size), expected_size, expected_mtime_ns)
+            if chunk is None or len(chunk) != expected_size:
+                return False
+            if hashlib.sha256(chunk).hexdigest() != expected_sha:
+                return False
+            await snapshots.save(uri, space, chunk)
+            return True
+
+        with tempfile.TemporaryFile() as tmp:
+            h = hashlib.sha256()
+            offset = 0
+            while offset < expected_size:
+                part = await self._read_part_checked(
+                    handle, rel, offset, min(PART_BYTES, expected_size - offset), expected_size, expected_mtime_ns
+                )
+                if part is None or not part:
+                    return False
+                tmp.write(part)
+                h.update(part)
+                offset += len(part)
+            if offset != expected_size or h.hexdigest() != expected_sha:
+                return False
+            tmp.flush()
+            await snapshots.save_fd(uri, space, tmp.fileno(), expected_sha=expected_sha, max_bytes=max_bytes)
+            return True
+
+    async def restore_work_file(
+        self,
+        handle: dict,
+        rel_path: str,
+        *,
+        uri: str,
+        sha256: str,
+        mtime_ns: int,
+        mode: int,
+        snapshots: SnapshotStore,
+    ) -> None:
+        """Restore one verified blob into ``/work/<rel_path>``, preserving ``mtime_ns`` and safe mode."""
+        rel = safe_path(rel_path)
+        if rel == ".conclave" or rel.startswith(".conclave/"):
+            raise SandboxPathError("cannot restore into .conclave")
+        safe_mode = (int(mode) & 0o700) | 0o600
+        tmp_name = f".conclave/restore-{uuid.uuid4().hex[:12]}"
+        with tempfile.TemporaryFile() as tmp:
+            total = await snapshots.load_to_fd(uri, sha256, tmp.fileno())
+            tmp.seek(0)
+            first = tmp.read(PART_BYTES)
+            await self.put_file(handle, tmp_name, first)
+            written = len(first)
+            while written < total:
+                chunk = tmp.read(PART_BYTES)
+                if not chunk:
+                    break
+                encoded = base64.b64encode(chunk).decode()
+                append_py = (
+                    "import base64,sys;open(sys.argv[1],'ab').write("
+                    "base64.b64decode(sys.stdin.buffer.read(int(sys.argv[2]))))"
+                )
+                r = await self.run(
+                    handle,
+                    f"{self.python()} -I -c {shlex.quote(append_py)} {shlex.quote(tmp_name)} {len(encoded)}",
+                    timeout=120,
+                    stdin=encoded,
+                )
+                if r.exit_code != 0:
+                    with contextlib.suppress(Exception):
+                        await self.run(handle, f"rm -f {shlex.quote(tmp_name)}", timeout=20)
+                    raise RuntimeError(f"restore chunk failed: {r.stderr.strip()[-300:]}")
+                written += len(chunk)
+
+        place_py = textwrap.dedent("""\
+            import os, sys
+            src, rel, mt, mode = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+            parts = [p for p in rel.split('/') if p and p != '.']
+            cur = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                for p in parts[:-1]:
+                    try:
+                        os.mkdir(p, 0o755, dir_fd=cur)
+                    except FileExistsError:
+                        pass
+                    nxt = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                    os.close(cur); cur = nxt
+                leaf = parts[-1]
+                try:
+                    if os.path.islink(os.path.join('.', rel)):
+                        sys.exit(4)
+                except OSError:
+                    pass
+                os.chmod(src, mode)
+                if mt > 0:
+                    os.utime(src, ns=(mt, mt))
+                os.replace(src, leaf, dst_dir_fd=cur)
+            finally:
+                os.close(cur)
+        """)
+        r = await self.run(
+            handle,
+            f"{self.python()} -I -c {shlex.quote(place_py)} {shlex.quote(tmp_name)} {shlex.quote(rel)} {int(mtime_ns)} {safe_mode}",
+            timeout=60,
+        )
+        if r.exit_code == 4:
+            raise SandboxPathError("paths must stay inside the work folder")
+        if r.exit_code != 0:
+            raise RuntimeError(f"restore failed: {r.stderr.strip()[-300:]}")
 
     # Background commands. Each holds a lock on its own file for as long as it lives; the kernel lets go of it however
     # the command ends, so nobody has to trust a process number or be allowed to signal it.

@@ -128,3 +128,136 @@ async def test_kubernetes_backend_runs_worker_pack_unpack_and_jobs(tmp_path):
     await local.destroy(local_h2)
     await kb.destroy(h)
     assert custom.deleted == ["sbx-sbx_k1"]
+
+
+async def test_kubernetes_eviction_detection_and_incremental_save_restore(tmp_path):
+    """Prove KubernetesBackend detects evicted/terminating/404 pods and runs incremental scan/upload/restore."""
+    import os
+
+    from kubernetes.client.exceptions import ApiException
+    from sandbox_mcp.snapshots import SnapshotStore
+
+    class StatefulCore:
+        def __init__(self):
+            self.phase = "Running"
+            self.reason = None
+            self.ready = True
+            self.deletion_timestamp = None
+            self.missing = False
+
+        def list_namespaced_pod(self, ns, label_selector):
+            pod = SimpleNamespace(
+                metadata=SimpleNamespace(name="pool-abc", deletion_timestamp=self.deletion_timestamp),
+                status=SimpleNamespace(
+                    phase=self.phase,
+                    reason=self.reason,
+                    container_statuses=[SimpleNamespace(ready=self.ready)],
+                ),
+            )
+            return SimpleNamespace(items=[pod])
+
+        def read_namespaced_pod(self, name, ns):
+            if self.missing:
+                raise ApiException(status=404, reason="Not Found")
+            return SimpleNamespace(
+                metadata=SimpleNamespace(name=name, deletion_timestamp=self.deletion_timestamp),
+                status=SimpleNamespace(
+                    phase=self.phase,
+                    reason=self.reason,
+                    container_statuses=[SimpleNamespace(ready=self.ready)],
+                ),
+            )
+
+    core = StatefulCore()
+    custom = FakeCustom()
+    kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(custom, core))
+    h = await kb.create("sbx_ev1", "python")
+
+    # Running & ready -> alive.
+    assert await kb.alive(h) is True
+
+    # Evicted pod -> NOT alive!
+    core.phase = "Failed"
+    core.reason = "Evicted"
+    assert await kb.alive(h) is False
+
+    # Terminating pod -> NOT alive!
+    core.phase = "Running"
+    core.reason = None
+    core.deletion_timestamp = "2026-12-24T00:00:00Z"
+    assert await kb.alive(h) is False
+
+    # Unready container -> NOT alive!
+    core.deletion_timestamp = None
+    core.ready = False
+    assert await kb.alive(h) is False
+
+    # Pod deleted (404) -> NOT alive!
+    core.missing = True
+    assert await kb.alive(h) is False
+
+    # Now exercise the remote Backend incremental scan / upload / restore recipes through KubernetesBackend.
+    local = LocalBackend(str(tmp_path / "boxes"))
+    local_h1 = await local.create("k8s-inc-1", "python")
+    local_h2 = await local.create("k8s-inc-2", "python")
+    snaps = SnapshotStore(f"file://{tmp_path / 'snaps'}")
+    snaps.base = f"file://{tmp_path / 'snaps'}/sandbox-snapshots"
+
+    kb.python = local.python
+
+    async def run_on(target_h):
+        async def bridged(handle, script, timeout, stdin=None, *, trusted=False, cpu_seconds=None):
+            return await local.run(target_h, script, timeout, stdin=stdin, trusted=trusted, cpu_seconds=cpu_seconds)
+
+        return bridged
+
+    kb.run = await run_on(local_h1)
+    await kb.put_file(h, "sub/a.txt", b"hello-k8s-incremental")
+    # Put a symlink and FIFO directly in local_h1 to prove remote scan_work ignores both safely.
+    os.symlink("/etc/hosts", os.path.join(local_h1["work"], "bad_link"))
+    os.mkfifo(os.path.join(local_h1["work"], "bad_fifo"))
+
+    scan1 = await kb.scan_work(h, {}, interim=False)
+    assert [c["path"] for c in scan1["changed"]] == ["sub/a.txt"]
+    entry = scan1["changed"][0]
+    assert entry["sha256"] and entry["bytes"] == len(b"hello-k8s-incremental")
+
+    # Upload blob via remote Backend.upload_work_file.
+    blob_uri = snaps.blob_place("spc_1", 1, "ses_k1", entry["sha256"])
+    ok = await kb.upload_work_file(
+        h,
+        "sub/a.txt",
+        expected_sha=entry["sha256"],
+        expected_size=entry["bytes"],
+        expected_mtime_ns=entry["mtime_ns"],
+        max_bytes=10_000_000,
+        snapshots=snaps,
+        uri=blob_uri,
+        space="spc_1",
+    )
+    assert ok is True
+
+    # Re-scan with known manifest -> 0 changes!
+    known = {"sub/a.txt": entry}
+    scan2 = await kb.scan_work(h, known, interim=False)
+    assert scan2["changed"] == [] and scan2["deleted"] == [] and "sub/a.txt" in scan2["unchanged"]
+
+    # Simulate pod eviction -> restore into brand-new pod (local_h2) via remote Backend.restore_work_file!
+    kb.run = await run_on(local_h2)
+    await kb.restore_work_file(
+        h,
+        "sub/a.txt",
+        uri=blob_uri,
+        sha256=entry["sha256"],
+        mtime_ns=entry["mtime_ns"],
+        mode=entry["mode"],
+        snapshots=snaps,
+    )
+    assert await kb.get_file(h, "sub/a.txt") == b"hello-k8s-incremental"
+    # mtime preserved across restore -> next scan sees 0 changes!
+    scan3 = await kb.scan_work(h, known, interim=False)
+    assert scan3["changed"] == [] and "sub/a.txt" in scan3["unchanged"]
+
+    await local.destroy(local_h1)
+    await local.destroy(local_h2)
+    await kb.destroy(h)

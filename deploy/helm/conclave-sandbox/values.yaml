@@ -23,7 +23,10 @@ sessions:
   poolSize: 1
   poolMinutes: 60
   retentionDays: 7
-  snapshotMaxBytes: 50000000
+  snapshotMaxBytes: 250000000
+  snapshotMaxFileBytes: 150000000
+  saveIntervalSeconds: 3
+  blobGcSeconds: 60
   upkeepSeconds: 20
   pythonMemoryMb: 1500
 

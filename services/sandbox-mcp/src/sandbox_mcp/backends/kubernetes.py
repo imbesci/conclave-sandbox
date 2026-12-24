@@ -97,6 +97,35 @@ class KubernetesBackend(Backend):
     def handle_for(self, sandbox_id: str) -> dict:
         return {"claim": f"sbx-{sandbox_id}", "namespace": self.namespace}
 
+    async def alive(self, handle: dict) -> bool:
+        """False when the pod is missing, terminating, evicted, or not ready."""
+        return await asyncio.to_thread(self._alive_sync, handle)
+
+    def _alive_sync(self, handle: dict) -> bool:
+        from kubernetes.client.exceptions import ApiException
+
+        pod_name = handle.get("pod") if isinstance(handle, dict) else None
+        ns = (handle.get("namespace") if isinstance(handle, dict) else None) or self.namespace
+        if not pod_name:
+            return False
+        _, core = self._clients()
+        try:
+            pod = core.read_namespaced_pod(pod_name, ns)
+        except ApiException as exc:
+            if exc.status in (404, 410):
+                return False
+            raise
+        meta = getattr(pod, "metadata", None)
+        if getattr(meta, "deletion_timestamp", None) is not None:
+            return False
+        st = getattr(pod, "status", None)
+        if not st or getattr(st, "phase", None) != "Running":
+            return False
+        if getattr(st, "reason", None) == "Evicted":
+            return False
+        statuses = getattr(st, "container_statuses", None) or []
+        return bool(statuses) and all(bool(getattr(c, "ready", False)) for c in statuses)
+
     async def run(
         self, handle: dict, script: str, timeout: int, stdin: str | None = None, *,
         trusted: bool = False, cpu_seconds: int | None = None,

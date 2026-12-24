@@ -14,6 +14,9 @@
 - { name: CONCLAVE_SANDBOX_POOL_MINUTES, value: {{ .Values.sessions.poolMinutes | quote }} }
 - { name: CONCLAVE_SANDBOX_RETENTION_DAYS, value: {{ .Values.sessions.retentionDays | quote }} }
 - { name: CONCLAVE_SANDBOX_SNAPSHOT_MAX_BYTES, value: {{ .Values.sessions.snapshotMaxBytes | quote }} }
+- { name: CONCLAVE_SANDBOX_SNAPSHOT_MAX_FILE_BYTES, value: {{ .Values.sessions.snapshotMaxFileBytes | quote }} }
+- { name: CONCLAVE_SANDBOX_SAVE_INTERVAL_SECONDS, value: {{ .Values.sessions.saveIntervalSeconds | quote }} }
+- { name: CONCLAVE_SANDBOX_BLOB_GC_SECONDS, value: {{ .Values.sessions.blobGcSeconds | quote }} }
 - { name: CONCLAVE_SANDBOX_UPKEEP_SECONDS, value: {{ .Values.sessions.upkeepSeconds | quote }} }
 - { name: CONCLAVE_SANDBOX_PYTHON_MEMORY_MB, value: {{ .Values.sessions.pythonMemoryMb | quote }} }
 - name: SANDBOX_DB_URL

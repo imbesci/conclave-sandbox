@@ -62,6 +62,10 @@ create table sandbox_session (
   switch_by      text,                        -- who is starting or saving it, and until when they may take
   switch_until   timestamptz,
   save_failures  int not null default 0,
+  save_seq       int not null default 0,      -- monotonically bumped on every committed incremental save
+  save_state     text not null default 'none' check (save_state in ('none', 'saved', 'partial', 'failed')),
+  save_error     text not null default '',
+  unsaved_files  text[] not null default '{}',
   waiting_for    text check (waiting_for in ('person', 'background', 'all')),
   waiting_since  timestamptz,
   waiting_until  timestamptz,
@@ -70,6 +74,7 @@ create table sandbox_session (
   snapshot_bytes bigint,
   snapshot_files int,
   snapshot_left_out text[] not null default '{}',
+  snapshot_manifest jsonb not null default '{}'::jsonb,
   snapshot_at    timestamptz,
   snapshot_pending text,                      -- being written; deleted if that never finishes
   created_at     timestamptz not null default now(),
@@ -167,9 +172,36 @@ create table sandbox_worker (
   started_at timestamptz not null default now()
 );
 
+-- Content-addressed file copies belonging to one session, under its own isolated prefix.
+-- Registered before upload so GC and close_session delete every object with DeleteObject alone (no ListBucket).
+create table sandbox_blob (
+  session_id   text not null references sandbox_session on delete cascade,
+  sha256       text not null,
+  uri          text not null,
+  bytes        bigint not null,
+  uploaded     boolean not null default false,
+  last_ref_seq int not null default 0,
+  created_at   timestamptz not null default now(),
+  last_used_at timestamptz not null default now(),
+  primary key (session_id, sha256)
+);
+create index sandbox_blob_gc on sandbox_blob (session_id, last_ref_seq, last_used_at);
+
+-- Immutable save manifests written for one session. sandbox_session.snapshot_uri is the live atomic pointer;
+-- older or uncommitted manifests are deleted by GC or when the session closes.
+create table sandbox_manifest (
+  session_id text not null references sandbox_session on delete cascade,
+  uri        text not null,
+  save_seq   int not null,
+  created_at timestamptz not null default now(),
+  primary key (session_id, uri)
+);
+create index sandbox_manifest_gc on sandbox_manifest (session_id, save_seq, created_at);
+
 alter table sandbox_event add column session_id text;
 create index sandbox_event_session on sandbox_event (session_id, at) where session_id is not null;
 
 grant select, insert, update on sandbox_session to conclave_sandbox_mcp;
 grant select, insert, update, delete
-  on sandbox_input, sandbox_session_task, sandbox_cell, sandbox_lease, sandbox_worker to conclave_sandbox_mcp;
+  on sandbox_input, sandbox_session_task, sandbox_cell, sandbox_lease, sandbox_worker, sandbox_blob, sandbox_manifest
+  to conclave_sandbox_mcp;

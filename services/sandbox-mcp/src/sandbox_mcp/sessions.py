@@ -1,8 +1,10 @@
 """One session per conversation, apart from the sandbox it happens to be running in.
 
-A session outlives questions and outlives sandboxes: while idle its files are packed into the snapshot store and its
-sandbox is destroyed; when the conversation returns it gets a clean sandbox (preferring the warm pool), restores its
-files, and tells the agent that Python restarted.
+A session outlives questions and outlives sandboxes: changed files in ``/work`` are saved incrementally after every
+mutating step and periodically during long steps as content-addressed blobs with an atomic manifest switch. Whenever a
+sandbox is gone for any reason (idle pause, crash, kill, pod eviction, node loss, or replica takeover), the next call
+starts a clean sandbox (preferring the warm pool), restores the latest committed manifest, and tells the agent that
+files are back while Python variables were lost.
 
 Every label and loaded input that ever enters a session accumulates on the session record and is synced to core's
 ``read_log`` for every later task tree that touches the session BEFORE any output or artifact is returned.
@@ -12,15 +14,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import secrets
 import socket
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import TypeVar
 
 from conclave_mcp_kit import CoreClient
 from conclave_mcp_kit.guard import Call
@@ -28,15 +33,40 @@ from conclave_mcp_kit.guard import Call
 from .backends import Backend
 from .config import Limits
 from .snapshots import SnapshotMissing, SnapshotStore, digest
-from .store import SandboxStore
+from .store import HOLDS_SANDBOX, SandboxStore
 from .worker import Worker, WorkerBusy, WorkerGone
 
 log = logging.getLogger("conclave.sandbox.sessions")
 SERVER = "sandbox"
+T = TypeVar("T")
 
 
 class SessionBusy(Exception):
     """The session is busy or sandbox capacity is full; caller should show this plain message."""
+
+
+@dataclass
+class SaveReport:
+    """Outcome of an incremental workspace save pass."""
+
+    state: str = "saved"  # 'none' | 'saved' | 'partial' | 'failed'
+    changed: bool = False
+    uploaded_blobs: int = 0
+    saved_files: int = 0
+    saved_bytes: int = 0
+    unsaved: list[str] = field(default_factory=list)
+    error: str = ""
+    warning: str = ""
+    elapsed_ms: float = 0.0
+    save_seq: int = 0
+
+    def as_payload(self) -> dict:
+        if self.state not in ("partial", "failed"):
+            return {}
+        out: dict = {"save_state": self.state, "unsaved_files": list(self.unsaved)}
+        if self.warning:
+            out["save_warning"] = self.warning
+        return out
 
 
 @dataclass
@@ -78,6 +108,8 @@ class SessionManager:
         self.limits = limits or Limits()
         self.worker = Worker(backend)
         self.holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        # Optional test hook invoked right after blob/manifest upload and right before Postgres commit_save.
+        self._before_commit_hook: Callable[[str, int, str], Awaitable[None]] | None = None
 
     # Scope & session resolution
 
@@ -157,6 +189,18 @@ class SessionManager:
             except Exception:  # noqa: BLE001
                 return
 
+    @staticmethod
+    def _lost_sandbox_notice(sess: dict) -> str:
+        has_files = bool(
+            sess.get("snapshot_uri") and sess.get("snapshot_sha") and int(sess.get("snapshot_files") or 0) > 0
+        )
+        if has_files:
+            return (
+                "The sandbox was lost and replaced; your saved files were restored, "
+                "but Python restarted so variables were lost."
+            )
+        return "The sandbox was lost and replaced; Python restarted so variables were lost."
+
     async def _acquire_lease(
         self, call: Call, scope: dict, sess: dict, kind: str, tool: str, template: str
     ) -> tuple[dict, dict, dict]:
@@ -172,14 +216,23 @@ class SessionManager:
                 fresh = await self.store.session(sess["session_id"])
                 sb = await self.store.sandbox(fresh["sandbox_id"]) if fresh else None
                 if fresh and sb and sb.get("handle"):
-                    return fresh, sb, lease
+                    is_alive = False
+                    with contextlib.suppress(Exception):
+                        is_alive = await self.backend.alive(sb["handle"])
+                    if is_alive:
+                        return fresh, sb, lease
                 await self.store.give_back(lease)
                 if fresh:
                     await self.store.lose_sandbox(
                         fresh["session_id"],
-                        "The sandbox restarted; earlier variables were lost.",
+                        self._lost_sandbox_notice(fresh),
                         sandbox_id=fresh.get("sandbox_id"),
                     )
+                    if sb and sb.get("sandbox_id"):
+                        with contextlib.suppress(Exception):
+                            await self._destroy_box(
+                                sb["sandbox_id"], sb.get("handle") or self.backend.handle_for(sb["sandbox_id"])
+                            )
                     sess = await self.store.session(fresh["session_id"]) or fresh
                 continue
 
@@ -265,20 +318,23 @@ class SessionManager:
                     return
                 await self._start_worker(sandbox_id, handle, gen=1)
             else:
-                # Claimed from warm pool: ensure worker is registered (start if missing).
-                if not handle:
-                    raise RuntimeError("warm sandbox missing handle")
+                # Claimed from warm pool: ensure sandbox is alive and worker is registered.
+                if not handle or not await self.backend.alive(handle):
+                    raise RuntimeError("warm sandbox unavailable")
                 if not await self.store.worker(sandbox_id):
                     await self._start_worker(sandbox_id, handle, gen=1)
 
             if sess.get("snapshot_uri") and sess.get("snapshot_sha"):
                 try:
-                    archive = await self.snapshots.load(sess["snapshot_uri"], sess["snapshot_sha"])
-                    await self.backend.unpack(handle, archive)
+                    if str(sess["snapshot_uri"]).endswith(".json"):
+                        await self._restore_manifest(sess, handle)
+                    else:
+                        archive = await self.snapshots.load(sess["snapshot_uri"], sess["snapshot_sha"])
+                        await self.backend.unpack(handle, archive)
                 except SnapshotMissing:
                     await self.store.set_notice(
                         session_id,
-                        "Saved files from the paused session were no longer available; started with a clean workspace.",
+                        "Saved files from the previous sandbox were no longer available; started with a clean workspace.",
                     )
 
             if not await self.store.started(session_id, self.holder):
@@ -287,6 +343,42 @@ class SessionManager:
             await self.store.lose_sandbox(session_id, "", sandbox_id=sandbox_id)
             await self._destroy_box(sandbox_id, handle or self.backend.handle_for(sandbox_id))
             raise
+
+    async def _restore_manifest(self, sess: dict, handle: dict) -> None:
+        """Load and verify the committed manifest JSON and restore every verified blob into ``/work``."""
+        raw = await self.snapshots.load(sess["snapshot_uri"], sess["snapshot_sha"])
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise SnapshotMissing("corrupt manifest json") from exc
+        if (
+            not isinstance(doc, dict)
+            or doc.get("version") != 1
+            or doc.get("session_id") != sess["session_id"]
+            or doc.get("space_id") != sess["space_id"]
+            or int(doc.get("epoch", -1)) != int(sess["epoch"])
+        ):
+            raise SnapshotMissing("manifest scope mismatch")
+        files = doc.get("files")
+        if not isinstance(files, dict):
+            raise SnapshotMissing("manifest files invalid")
+        space_id = sess["space_id"]
+        epoch = int(sess["epoch"])
+        session_id = sess["session_id"]
+        for rel_path, meta in sorted(files.items()):
+            if not isinstance(meta, dict) or not meta.get("sha256"):
+                raise SnapshotMissing(f"invalid entry for {rel_path}")
+            sha = str(meta["sha256"])
+            blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha)
+            await self.backend.restore_work_file(
+                handle,
+                rel_path,
+                uri=blob_uri,
+                sha256=sha,
+                mtime_ns=int(meta.get("mtime_ns") or 0),
+                mode=int(meta.get("mode") or 0o644),
+                snapshots=self.snapshots,
+            )
 
     async def _start_worker(self, sandbox_id: str, handle: dict, gen: int) -> dict:
         key = secrets.token_hex(32)
@@ -312,6 +404,451 @@ class SessionManager:
             await self.store.notice_seen(sess["session_id"], root_task_id, seq)
             return text
         return ""
+
+    # Immediate & periodic incremental saving
+
+    async def _retry(self, fn: Callable[[], Awaitable[T]]) -> T:
+        attempts = max(1, int(self.limits.save_retries))
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                return await fn()
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(0.1 * (2**attempt))
+        assert last_exc is not None
+        raise last_exc
+
+    @staticmethod
+    def _format_save_warning(state: str, unsaved: list[str], error: str, reasons: dict[str, str] | None = None) -> str:
+        if state == "partial":
+            shown = ", ".join(
+                f"{p} ({reasons[p]})" if reasons and p in reasons else p for p in unsaved[:8]
+            )
+            extra = f" (+{len(unsaved) - 8} more)" if len(unsaved) > 8 else ""
+            return (
+                f"Warning: {len(unsaved)} file(s) could not be saved to durable storage: {shown}{extra}. "
+                "They remain in the live sandbox while limits allow, but will be lost if the sandbox stops or is evicted."
+            )
+        if state == "failed":
+            names = ", ".join(unsaved[:8]) + (f" (+{len(unsaved) - 8} more)" if len(unsaved) > 8 else "")
+            which = f" Unsaved files: {names}." if names else ""
+            return (
+                f"Warning: failed to save workspace files to durable storage ({error or 'storage error'}).{which} "
+                "The sandbox will stay alive as long as limits allow."
+            )
+        return ""
+
+    async def save_workspace(
+        self,
+        held_or_sess: SessionLease | dict,
+        *,
+        handle: dict | None = None,
+        interim: bool = False,
+    ) -> SaveReport:
+        """Incrementally save changed files in ``/work`` under the session's prefix and switch the manifest atomically.
+
+        When ``interim=True`` (mid-step), files still open for writing or modified within ``save_settle_seconds`` are
+        not saved as complete (their previous complete copy is preserved in the manifest). When ``interim=False``
+        (step end or idle check), all changed files are saved before returning.
+        """
+        t0 = time.perf_counter()
+        if isinstance(held_or_sess, SessionLease):
+            session_id = held_or_sess.session_id
+            sandbox_id = held_or_sess.sandbox_id
+            box_handle = handle or held_or_sess.handle
+            held_lease: SessionLease | None = held_or_sess
+        else:
+            session_id = held_or_sess["session_id"]
+            sandbox_id = str(held_or_sess.get("sandbox_id") or "")
+            box_handle = handle or {}
+            held_lease = None
+
+        if not sandbox_id or not box_handle:
+            return SaveReport(state="none", elapsed_ms=round((time.perf_counter() - t0) * 1000, 2))
+
+        for _ in range(4):
+            info = await self.store.save_info(session_id)
+            if not info or info["state"] not in HOLDS_SANDBOX or info.get("sandbox_id") != sandbox_id:
+                return SaveReport(
+                    state=str((info or {}).get("save_state") or "none"),
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                )
+            space_id = info["space_id"]
+            epoch = int(info["epoch"])
+            expected_seq = int(info.get("save_seq") or 0)
+            prev_state = str(info.get("save_state") or "none")
+            raw_known = info.get("snapshot_manifest") or {}
+            known: dict[str, dict] = json.loads(raw_known) if isinstance(raw_known, str) else dict(raw_known)
+
+            try:
+                scan = await self.backend.scan_work(
+                    box_handle,
+                    known,
+                    max_files=5000,
+                    max_file_bytes=self.limits.snapshot_max_file_bytes,
+                    interim=interim,
+                    settle_seconds=self.limits.save_settle_seconds,
+                )
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)[:300]
+                if await self.backend.alive(box_handle):
+                    await self.store.record_save_failure(session_id, sandbox_id, err, list(info.get("unsaved_files") or []))
+                return SaveReport(
+                    state="failed",
+                    error=err,
+                    warning=self._format_save_warning("failed", [], err),
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    save_seq=expected_seq,
+                )
+
+            no_changes = not scan["changed"] and not scan["deleted"] and not scan["over_limit"]
+            if no_changes and (interim or prev_state in ("saved", "none")):
+                return SaveReport(
+                    state=prev_state,
+                    changed=False,
+                    saved_files=len(known),
+                    saved_bytes=int(info.get("snapshot_bytes") or 0),
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    save_seq=expected_seq,
+                )
+
+            unstable_set: set[str] = set(scan["unstable"])
+            over_limit_reasons: dict[str, str] = {p: r for p, r in scan["over_limit"]}
+            hashed_changed: list[dict] = []
+
+            for entry in scan["changed"]:
+                if entry.get("sha256"):
+                    hashed_changed.append(entry)
+                    continue
+                hashed = await self.backend.hash_work_file(
+                    box_handle,
+                    entry["path"],
+                    expected_size=int(entry["bytes"]),
+                    expected_mtime_ns=int(entry["mtime_ns"]),
+                    max_bytes=self.limits.snapshot_max_file_bytes,
+                )
+                if hashed is None and not interim:
+                    # File moved right at step end: wait briefly and re-stat once so we get a clean snapshot.
+                    await asyncio.sleep(0.05)
+                    rescan = await self.backend.scan_work(
+                        box_handle,
+                        known,
+                        max_files=5000,
+                        max_file_bytes=self.limits.snapshot_max_file_bytes,
+                        interim=False,
+                        settle_seconds=0.0,
+                    )
+                    match = next((c for c in rescan["changed"] if c["path"] == entry["path"]), None)
+                    if match:
+                        hashed = await self.backend.hash_work_file(
+                            box_handle,
+                            match["path"],
+                            expected_size=int(match["bytes"]),
+                            expected_mtime_ns=int(match["mtime_ns"]),
+                            max_bytes=self.limits.snapshot_max_file_bytes,
+                        )
+                if hashed is None:
+                    unstable_set.add(entry["path"])
+                else:
+                    hashed_changed.append({"path": entry["path"], **hashed})
+
+            new_files: dict[str, dict] = dict(scan["unchanged"])
+            # Preserve the last complete version of any file that is currently still being written.
+            for p in unstable_set:
+                if p in known:
+                    new_files[p] = known[p]
+
+            total_bytes = sum(int(m["bytes"]) for m in new_files.values())
+            to_include: dict[str, dict] = {}
+            for entry in sorted(hashed_changed, key=lambda e: (int(e["bytes"]), str(e["path"]))):
+                p = entry["path"]
+                sz = int(entry["bytes"])
+                if total_bytes + sz > self.limits.snapshot_max_bytes:
+                    over_limit_reasons[p] = f"exceeds {self.limits.snapshot_max_bytes // 1_000_000} MB workspace save limit"
+                    continue
+                to_include[p] = entry
+                total_bytes += sz
+
+            if interim and not to_include and not scan["deleted"] and not over_limit_reasons:
+                return SaveReport(
+                    state=prev_state,
+                    changed=False,
+                    saved_files=len(known),
+                    saved_bytes=int(info.get("snapshot_bytes") or 0),
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    save_seq=expected_seq,
+                )
+
+            shas_needed = sorted({e["sha256"] for e in to_include.values()})
+            already = await self.store.existing_blobs(session_id, shas_needed)
+
+            # Deduplicate uploads by SHA-256 within this pass.
+            by_sha: dict[str, list[dict]] = {}
+            for entry in to_include.values():
+                if entry["sha256"] not in already:
+                    by_sha.setdefault(entry["sha256"], []).append(entry)
+
+            uploaded_blobs = 0
+            storage_errors: dict[str, str] = {}
+            for sha, entries in by_sha.items():
+                rep = entries[0]
+                blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha)
+                await self.store.register_blob(session_id, sha, blob_uri, int(rep["bytes"]))
+                try:
+                    ok = await self._retry(
+                        lambda r=rep, u=blob_uri, s=sha, sp=space_id: self.backend.upload_work_file(
+                            box_handle,
+                            r["path"],
+                            expected_sha=s,
+                            expected_size=int(r["bytes"]),
+                            expected_mtime_ns=int(r["mtime_ns"]),
+                            max_bytes=self.limits.snapshot_max_file_bytes,
+                            snapshots=self.snapshots,
+                            uri=u,
+                            space=sp,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    err_s = str(exc)[:200] or type(exc).__name__
+                    for e in entries:
+                        storage_errors[e["path"]] = err_s
+                    continue
+                if not ok:
+                    for e in entries:
+                        unstable_set.add(e["path"])
+                        if e["path"] in known:
+                            new_files[e["path"]] = known[e["path"]]
+                    continue
+                await self.store.mark_blob_uploaded(session_id, sha)
+                already.add(sha)
+                uploaded_blobs += 1
+
+            for p, entry in to_include.items():
+                if p in storage_errors or p in unstable_set:
+                    continue
+                if entry["sha256"] in already:
+                    new_files[p] = {
+                        "sha256": entry["sha256"],
+                        "bytes": int(entry["bytes"]),
+                        "mtime_ns": int(entry["mtime_ns"]),
+                        "mode": int(entry["mode"]),
+                    }
+
+            if storage_errors:
+                unsaved = sorted(set(storage_errors.keys()) | set(over_limit_reasons.keys()))
+                err_msg = next(iter(storage_errors.values()))
+                await self.store.record_save_failure(session_id, sandbox_id, err_msg, unsaved)
+                warning = self._format_save_warning("failed", unsaved, err_msg)
+                return SaveReport(
+                    state="failed",
+                    changed=True,
+                    uploaded_blobs=uploaded_blobs,
+                    saved_files=len(known),
+                    saved_bytes=int(info.get("snapshot_bytes") or 0),
+                    unsaved=unsaved,
+                    error=err_msg,
+                    warning=warning,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    save_seq=expected_seq,
+                )
+
+            # On interim passes, if every candidate turned out unstable and nothing else changed, skip writing a manifest.
+            if interim and new_files == known and not over_limit_reasons:
+                return SaveReport(
+                    state=prev_state,
+                    changed=False,
+                    uploaded_blobs=uploaded_blobs,
+                    saved_files=len(known),
+                    saved_bytes=int(info.get("snapshot_bytes") or 0),
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    save_seq=expected_seq,
+                )
+
+            # Build, write, and atomically commit the immutable manifest.
+            next_seq = expected_seq + 1
+            unsaved_final = sorted(
+                set(over_limit_reasons.keys()) | (set(unstable_set) if not interim else set())
+            )
+            reasons = dict(over_limit_reasons)
+            if not interim:
+                for p in unstable_set:
+                    reasons.setdefault(p, "file kept changing while saving")
+            save_state = "partial" if unsaved_final else "saved"
+            save_error = "; ".join(f"{p}: {reasons.get(p, 'not saved')}" for p in unsaved_final[:5])
+
+            manifest_uri = self.snapshots.manifest_place(space_id, epoch, session_id, next_seq)
+            manifest_doc = {
+                "version": 1,
+                "session_id": session_id,
+                "space_id": space_id,
+                "epoch": epoch,
+                "seq": next_seq,
+                "saved_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "files": new_files,
+                "unsaved": unsaved_final,
+            }
+            manifest_bytes = json.dumps(manifest_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            manifest_sha = digest(manifest_bytes)
+            await self.store.register_manifest(session_id, manifest_uri, next_seq)
+
+            try:
+                await self._retry(lambda u=manifest_uri, b=manifest_bytes, sp=space_id: self.snapshots.save(u, sp, b))
+            except Exception as exc:  # noqa: BLE001
+                err_msg = str(exc)[:200] or type(exc).__name__
+                unsaved = sorted(set(to_include.keys()) | set(scan["deleted"]) | set(unsaved_final))
+                await self.store.record_save_failure(session_id, sandbox_id, err_msg, unsaved)
+                return SaveReport(
+                    state="failed",
+                    changed=True,
+                    uploaded_blobs=uploaded_blobs,
+                    saved_files=len(known),
+                    saved_bytes=int(info.get("snapshot_bytes") or 0),
+                    unsaved=unsaved,
+                    error=err_msg,
+                    warning=self._format_save_warning("failed", unsaved, err_msg),
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    save_seq=expected_seq,
+                )
+
+            if self._before_commit_hook is not None:
+                await self._before_commit_hook(session_id, next_seq, manifest_uri)
+
+            referenced_shas = sorted({str(m["sha256"]) for m in new_files.values() if m.get("sha256")})
+            total_manifest_bytes = sum(int(m["bytes"]) for m in new_files.values())
+            commit_status, committed_seq = await self.store.commit_save(
+                session_id,
+                sandbox_id,
+                expected_seq,
+                manifest_uri=manifest_uri,
+                manifest_sha=manifest_sha,
+                manifest_files=new_files,
+                total_bytes=total_manifest_bytes,
+                unsaved_files=unsaved_final,
+                save_state=save_state,
+                save_error=save_error,
+                referenced_shas=referenced_shas,
+            )
+            if commit_status == "conflict":
+                continue
+            if commit_status != "ok":
+                return SaveReport(
+                    state="failed",
+                    error="session closed or moved during save",
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                    save_seq=expected_seq,
+                )
+
+            if held_lease is not None:
+                held_lease.session.update(
+                    {
+                        "save_seq": committed_seq,
+                        "save_state": save_state,
+                        "save_error": save_error,
+                        "unsaved_files": unsaved_final,
+                        "snapshot_uri": manifest_uri,
+                        "snapshot_sha": manifest_sha,
+                        "snapshot_bytes": total_manifest_bytes,
+                        "snapshot_files": len(new_files),
+                        "snapshot_manifest": new_files,
+                    }
+                )
+            warning = self._format_save_warning(save_state, unsaved_final, save_error, reasons)
+            return SaveReport(
+                state=save_state,
+                changed=True,
+                uploaded_blobs=uploaded_blobs,
+                saved_files=len(new_files),
+                saved_bytes=total_manifest_bytes,
+                unsaved=unsaved_final,
+                error=save_error,
+                warning=warning,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+                save_seq=committed_seq,
+            )
+
+        return SaveReport(
+            state="failed",
+            error="concurrent save conflict",
+            warning=self._format_save_warning("failed", [], "concurrent save conflict"),
+            elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
+
+    async def run_with_periodic_save(
+        self,
+        held: SessionLease,
+        coro: Awaitable[T],
+        *,
+        on_cancel: Callable[[], Awaitable[object]] | None = None,
+    ) -> tuple[T, SaveReport]:
+        """Run ``coro`` while periodically saving completed files, then ALWAYS run a final save pass before returning."""
+        stop_periodic = asyncio.Event()
+
+        async def _periodic() -> None:
+            interval = max(0.1, float(self.limits.save_interval_seconds))
+            while not stop_periodic.is_set():
+                try:
+                    await asyncio.wait_for(stop_periodic.wait(), timeout=interval)
+                    return
+                except TimeoutError:
+                    pass
+                if stop_periodic.is_set():
+                    return
+                try:
+                    await self.save_workspace(held, interim=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("periodic save for %s failed: %s", held.session_id, exc)
+
+        periodic_task = asyncio.create_task(_periodic())
+        cancelled = False
+        try:
+            result = await coro
+        except asyncio.CancelledError:
+            cancelled = True
+            stop_periodic.set()
+            periodic_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await periodic_task
+            if on_cancel is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(asyncio.wait_for(on_cancel(), timeout=5.0))
+                await asyncio.sleep(0.1)
+            with contextlib.suppress(Exception):
+                if await self.backend.alive(held.handle):
+                    await asyncio.shield(asyncio.wait_for(self.save_workspace(held, interim=False), timeout=15.0))
+            raise
+        except WorkerGone:
+            # Supervisor/sandbox died abruptly mid-step (e.g. kill or eviction): never flush half-written files
+            # that SIGKILL just forced closed; completed files are already captured by periodic saves.
+            stop_periodic.set()
+            periodic_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await periodic_task
+            raise
+        except Exception:
+            stop_periodic.set()
+            periodic_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await periodic_task
+            with contextlib.suppress(Exception):
+                if await self.backend.alive(held.handle):
+                    await self.save_workspace(held, interim=False)
+            raise
+        finally:
+            if not cancelled and not periodic_task.done():
+                stop_periodic.set()
+                try:
+                    await asyncio.wait_for(periodic_task, timeout=15.0)
+                except (TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+                    periodic_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await periodic_task
+
+        report = await self.save_workspace(held, interim=False)
+        return result, report
 
     # Label & input synchronization
 
@@ -378,25 +915,55 @@ class SessionManager:
     # Persistent Python execution
 
     async def run_python(self, call: Call, held: SessionLease, cell: str, cell_ref: str, code: str, timeout: int) -> dict:
-        """Run one cell in the session's long-lived Python worker, restarting cleanly if the worker died."""
+        """Run one cell in the session's long-lived Python worker, saving periodically and at step end."""
         notices: list[str] = [held.notice] if held.notice else []
         w = await self.store.worker(held.sandbox_id)
         if not w:
             w = await self._start_worker(held.sandbox_id, held.handle, gen=1)
         try:
-            got = await self.worker.run(held.handle, w["control_key"], int(w["generation"]), cell, code, timeout)
+            got, save_report = await self.run_with_periodic_save(
+                held,
+                self.worker.run(held.handle, w["control_key"], int(w["generation"]), cell, code, timeout),
+                on_cancel=lambda: self.worker.interrupt(held.handle, w["control_key"], int(w["generation"]), cell),
+            )
         except WorkerBusy:
             raise SessionBusy("This Python session is busy running another step. Wait a moment and try again.") from None
         except WorkerGone:
-            # Supervisor died or its socket was tampered with: wipe processes, fresh key/generation, retry once.
-            w = await self._restart_worker(held.session_id, held.sandbox_id, held.handle)
-            notices.append("Python restarted; variables were lost, files are still there.")
-            try:
-                got = await self.worker.run(held.handle, w["control_key"], int(w["generation"]), cell, code, timeout)
-            except WorkerGone as exc:
+            if not await self.backend.alive(held.handle):
+                fresh = await self.store.session(held.session_id) or held.session
                 await self.store.lose_sandbox(
                     held.session_id,
-                    "The sandbox stopped responding and was replaced; earlier variables were lost.",
+                    self._lost_sandbox_notice(fresh),
+                    sandbox_id=held.sandbox_id,
+                )
+                with contextlib.suppress(Exception):
+                    await self._destroy_box(held.sandbox_id, held.handle)
+                raise RuntimeError("Sandbox was lost during execution; retry to restore saved files in a clean sandbox") from None
+            # Supervisor died or its socket was tampered with: wipe processes, fresh key/generation, retry once.
+            try:
+                w = await self._restart_worker(held.session_id, held.sandbox_id, held.handle)
+            except (OSError, RuntimeError, WorkerGone) as exc:
+                fresh = await self.store.session(held.session_id) or held.session
+                await self.store.lose_sandbox(
+                    held.session_id,
+                    self._lost_sandbox_notice(fresh),
+                    sandbox_id=held.sandbox_id,
+                )
+                with contextlib.suppress(Exception):
+                    await self._destroy_box(held.sandbox_id, held.handle)
+                raise RuntimeError("Sandbox was lost during execution; retry to restore saved files in a clean sandbox") from exc
+            notices.append("Python restarted; variables were lost, files are still there.")
+            try:
+                got, save_report = await self.run_with_periodic_save(
+                    held,
+                    self.worker.run(held.handle, w["control_key"], int(w["generation"]), cell, code, timeout),
+                    on_cancel=lambda: self.worker.interrupt(held.handle, w["control_key"], int(w["generation"]), cell),
+                )
+            except (WorkerGone, OSError) as exc:
+                fresh = await self.store.session(held.session_id) or held.session
+                await self.store.lose_sandbox(
+                    held.session_id,
+                    self._lost_sandbox_notice(fresh),
                     sandbox_id=held.sandbox_id,
                 )
                 raise RuntimeError("Python stopped responding; retry to start a clean sandbox") from exc
@@ -417,7 +984,6 @@ class SessionManager:
                 msg = "Python restarted; variables were lost, files are still there."
             notices.append(msg)
             await self.store.set_notice(held.session_id, msg)
-            # Mark notice as seen by this root task since we are returning it right now.
             fresh = await self.store.session(held.session_id)
             if fresh:
                 await self.store.notice_seen(held.session_id, call.claims.root_task, int(fresh["notice_seq"]))
@@ -437,6 +1003,7 @@ class SessionManager:
             "cells": int(got.get("cells") or 0),
             "seconds": float(got.get("seconds") or 0.0),
             "notice": " ".join(dedup_notices),
+            "save": save_report,
         }
 
     # Reset, stop, close
@@ -461,8 +1028,11 @@ class SessionManager:
             await self.close_session(existing["session_id"], reason)
             return existing
 
-    async def _finish_stop(self, sess: dict) -> bool:
-        """Pack files of a session already in ``state='saving'`` under ``self.holder``, destroy its sandbox, mark stopped."""
+    async def _finish_stop(self, sess: dict, *, force_age: bool = False) -> bool:
+        """Run a final incremental check on a session in ``state='saving'`` under ``self.holder``, then destroy its sandbox.
+
+        Never destroys the sandbox if the final save check fails (or leaves unsaved files) unless hard age limits require it.
+        """
         session_id = sess["session_id"]
         sandbox_id = sess.get("sandbox_id")
         if sess.get("background"):
@@ -470,81 +1040,70 @@ class SessionManager:
             return True
         sb = await self.store.sandbox(sandbox_id) if sandbox_id else None
         handle = sb["handle"] if sb and sb.get("handle") else None
-        uri = ""
         try:
-            snap: dict | None = None
-            kept = 0
-            skipped: list[str] = []
             if handle:
-                # Stop session Python/processes before archiving so files are quiescent.
+                is_alive = False
                 with contextlib.suppress(Exception):
-                    await self.backend.stop_processes(handle)
-                data, skipped, kept = await self.backend.pack(handle, self.limits.snapshot_max_bytes)
-                if kept > 0:
-                    uri = self.snapshots.place(sess["space_id"], sess["epoch"], session_id)
-                    if not await self.store.pending_snapshot(session_id, self.holder, uri):
+                    is_alive = await self.backend.alive(handle)
+                if is_alive:
+                    report = await self.save_workspace(sess, handle=handle, interim=False)
+                    if report.state in ("failed", "partial") and not force_age:
+                        await self.store.save_failed(
+                            session_id,
+                            self.holder,
+                            error=report.error,
+                            unsaved=report.unsaved,
+                            state=report.state,
+                        )
                         return False
-                    await self.snapshots.save(uri, sess["space_id"], data)
-                    snap = {
-                        "uri": uri,
-                        "sha": digest(data),
-                        "bytes": len(data),
-                        "files": kept,
-                        "left_out": skipped,
-                    }
+                    with contextlib.suppress(Exception):
+                        await self.backend.stop_processes(handle)
+            fresh = await self.store.session(session_id) or sess
+            kept = int(fresh.get("snapshot_files") or 0)
+            unsaved = list(fresh.get("unsaved_files") or [])
             if kept > 0:
-                notice = "Session resumed after an idle pause; your files were restored, but Python restarted so variables were lost."
-                if skipped:
-                    notice += f" ({len(skipped)} large file(s) could not be saved: {', '.join(skipped[:5])}.)"
+                notice = (
+                    "Session resumed after an idle pause; your files were restored, "
+                    "but Python restarted so variables were lost."
+                )
             else:
                 notice = "Session resumed after an idle pause; Python restarted so variables were lost."
+            if unsaved:
+                notice += f" ({len(unsaved)} file(s) could not be saved: {', '.join(unsaved[:5])}.)"
 
-            old_uri = await self.store.stopped(session_id, self.holder, snap, notice)
+            old_uri = await self.store.stopped(session_id, self.holder, None, notice)
             if old_uri is None:
-                if uri:
-                    with contextlib.suppress(Exception):
-                        await self.snapshots.delete(uri)
                 return False
             if sandbox_id:
                 await self._destroy_box(sandbox_id, handle or self.backend.handle_for(sandbox_id))
-            if old_uri:
-                with contextlib.suppress(Exception):
-                    await self.snapshots.delete(old_uri)
             return True
         except Exception as exc:  # noqa: BLE001
-            log.warning("saving session %s failed: %s", session_id, exc)
-            if uri:
-                with contextlib.suppress(Exception):
-                    await self.snapshots.delete(uri)
-            fails = await self.store.save_failed(session_id, self.holder)
-            if fails >= 3:
-                await self.store.lose_sandbox(
-                    session_id,
-                    "Session was paused after failing to save working files; Python restarted.",
-                    sandbox_id=sandbox_id,
-                )
-                if sandbox_id:
-                    await self._destroy_box(sandbox_id, handle or self.backend.handle_for(sandbox_id))
+            log.warning("idle check for session %s failed: %s", session_id, exc)
+            await self.store.save_failed(session_id, self.holder, error=str(exc)[:300])
             return False
 
     async def close_session(self, session_id: str, reason: str) -> None:
-        """Permanently close a session, destroy its sandbox, and delete any saved snapshots."""
+        """Permanently close a session, destroy its sandbox, and delete all saved blobs and manifests."""
         row = await self.store.begin_close(session_id, reason)
         if not row:
             return
         await self._finalize_closed(row)
 
     async def _finalize_closed(self, row: dict) -> None:
+        session_id = row["session_id"]
         sandbox_id = row.get("sandbox_id")
         if sandbox_id:
             sb = await self.store.sandbox(sandbox_id)
             handle = (sb["handle"] if sb and sb.get("handle") else None) or self.backend.handle_for(sandbox_id)
             await self._destroy_box(sandbox_id, handle)
-        for uri in (row.get("snapshot_uri"), row.get("snapshot_pending")):
-            if uri:
-                with contextlib.suppress(Exception):
-                    await self.snapshots.delete(uri)
-        await self.store.closed(row["session_id"])
+        uris = await self.store.session_objects(session_id)
+        for extra in (row.get("snapshot_uri"), row.get("snapshot_pending")):
+            if extra and extra not in uris:
+                uris.append(extra)
+        for uri in uris:
+            with contextlib.suppress(Exception):
+                await self.snapshots.delete(uri)
+        await self.store.closed(session_id)
 
     async def _destroy_box(self, sandbox_id: str, handle: dict) -> None:
         await self.store.stopping(sandbox_id)
@@ -553,10 +1112,10 @@ class SessionManager:
         finally:
             await self.store.released(sandbox_id)
 
-    # Periodic upkeep & warm pool
+    # Periodic upkeep, garbage collection, & warm pool
 
     async def upkeep_once(self) -> dict:
-        """One clean-up and warm-pool pass, run by only one replica at a time."""
+        """One clean-up, blob/manifest GC, liveness check, and warm-pool pass (one replica at a time)."""
         summary: dict = {
             "skipped": False,
             "closed_scopes": [],
@@ -564,6 +1123,9 @@ class SessionManager:
             "expired": [],
             "destroyed": [],
             "warmed": [],
+            "lost": [],
+            "gc_blobs": [],
+            "gc_manifests": [],
             "errors": [],
         }
         async with self.store.only_one() as mine:
@@ -579,9 +1141,19 @@ class SessionManager:
                         if sess.get("snapshot_pending"):
                             with contextlib.suppress(Exception):
                                 await self.snapshots.delete(sess["snapshot_pending"])
+                        if sess["state"] == "saving" and sess.get("sandbox_id"):
+                            sb = await self.store.sandbox(sess["sandbox_id"])
+                            if sb and sb.get("handle") and await self.backend.alive(sb["handle"]):
+                                await self.store.save_failed(
+                                    sess["session_id"],
+                                    str(sess.get("switch_by") or ""),
+                                    error="previous save timed out",
+                                    state=str(sess.get("save_state") or "failed"),
+                                )
+                                continue
                         await self.store.lose_sandbox(
                             sess["session_id"],
-                            "Session recovered after an interruption; Python restarted.",
+                            self._lost_sandbox_notice(sess),
                             sandbox_id=sess.get("sandbox_id"),
                         )
                     except Exception as exc:  # noqa: BLE001
@@ -621,7 +1193,30 @@ class SessionManager:
                             await self.close_session(sess["session_id"], "reset")
                             summary["closed_scopes"].append(sess["session_id"])
 
-                # 4. Stop idle or over-age running sessions.
+                # 4. Detect dead/evicted sandboxes on running sessions and save files produced by background jobs.
+                for sess in await self.store.running_unleased():
+                    sid = sess["session_id"]
+                    handle = sess.get("handle") or {}
+                    try:
+                        if not handle or not await self.backend.alive(handle):
+                            if await self.store.lose_sandbox(
+                                sid, self._lost_sandbox_notice(sess), sandbox_id=sess.get("sandbox_id")
+                            ):
+                                if sess.get("sandbox_id"):
+                                    with contextlib.suppress(Exception):
+                                        await self._destroy_box(
+                                            sess["sandbox_id"], handle or self.backend.handle_for(sess["sandbox_id"])
+                                        )
+                                summary["lost"].append(sid)
+                        elif sess.get("has_jobs"):
+                            running = await self.backend.jobs_running(handle)
+                            if running != bool(sess.get("has_jobs")):
+                                await self.store.set_jobs(sid, running)
+                            await self.save_workspace(sess, handle=handle, interim=running)
+                    except Exception as exc:  # noqa: BLE001
+                        summary["errors"].append(f"liveness:{sid}:{exc}")
+
+                # 5. Stop idle or over-age running sessions.
                 for sess in await self.store.unused(self.limits):
                     sid = sess["session_id"]
                     try:
@@ -637,12 +1232,12 @@ class SessionManager:
                             if running:
                                 continue
                         claimed = await self.store.begin_stop(sid, self.holder, self.limits.switch_seconds)
-                        if claimed and await self._finish_stop(claimed):
+                        if claimed and await self._finish_stop(claimed, force_age=bool(sess.get("too_old"))):
                             summary["stopped_idle"].append(sid)
                     except Exception as exc:  # noqa: BLE001
                         summary["errors"].append(f"idle:{sid}:{exc}")
 
-                # 5. Expire stopped sessions past retention_days (deletes snapshots).
+                # 6. Expire stopped sessions past retention_days (deletes all blobs and manifests).
                 for sess in await self.store.expired(self.limits):
                     try:
                         await self.close_session(sess["session_id"], "expired")
@@ -650,7 +1245,7 @@ class SessionManager:
                     except Exception as exc:  # noqa: BLE001
                         summary["errors"].append(f"expired:{sess['session_id']}:{exc}")
 
-                # 6. Legacy sandboxes without a session row (pre-0003).
+                # 7. Legacy sandboxes without a session row (pre-0003).
                 for sb in await self.store.without_session():
                     try:
                         if sb.get("space_id") is not None and sb.get("epoch") is not None:
@@ -663,7 +1258,7 @@ class SessionManager:
                     except Exception as exc:  # noqa: BLE001
                         summary["errors"].append(f"legacy:{sb['sandbox_id']}:{exc}")
 
-                # 7. Destroy surplus clean warm sandboxes and any stopping/stale sandboxes.
+                # 8. Destroy surplus clean warm sandboxes and any stopping/stale sandboxes.
                 seen_destroy: set[str] = set()
                 for sb in [*(await self.store.surplus_clean(self.limits)), *(await self.store.to_destroy(self.limits))]:
                     sbid = sb["sandbox_id"]
@@ -677,7 +1272,23 @@ class SessionManager:
                     except Exception as exc:  # noqa: BLE001
                         summary["errors"].append(f"destroy:{sbid}:{exc}")
 
-                # 8. Refill the clean warm pool.
+                # 9. Garbage-collect unreferenced blobs and superseded/uncommitted manifests past grace window.
+                for blob in await self.store.claim_gc_blobs(self.limits.blob_gc_seconds):
+                    try:
+                        await self.snapshots.delete(blob["uri"])
+                        await self.store.delete_blob_record(blob["session_id"], blob["sha256"])
+                        summary["gc_blobs"].append(blob["sha256"])
+                    except Exception as exc:  # noqa: BLE001
+                        summary["errors"].append(f"gc_blob:{blob['sha256'][:12]}:{exc}")
+                for man in await self.store.gc_manifests(self.limits.blob_gc_seconds):
+                    try:
+                        await self.snapshots.delete(man["uri"])
+                        await self.store.delete_manifest_record(man["session_id"], man["uri"])
+                        summary["gc_manifests"].append(man["uri"])
+                    except Exception as exc:  # noqa: BLE001
+                        summary["errors"].append(f"gc_manifest:{exc}")
+
+                # 10. Refill the clean warm pool.
                 for _ in range(max(0, self.limits.pool_size)):
                     box = await self.store.reserve_clean(self.backend.name, "python", self.limits)
                     if not box:

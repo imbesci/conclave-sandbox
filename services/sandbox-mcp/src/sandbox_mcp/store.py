@@ -417,12 +417,16 @@ class SandboxStore:
         )  # fmt: skip
 
     async def pick_idle(self, person: str, only_own: bool, holder: str, limits: Limits) -> dict | None:
-        """The idle session that can best do without its sandbox, now switching to "saving"."""
+        """The idle session that can best do without its sandbox, now switching to "saving".
+
+        Sessions with unsaved or failed-save files are kept alive rather than evicted for capacity.
+        """
         return await self.one(
             """update sandbox_session set state = 'saving', switch_by = %s, switch_until = now() + make_interval(secs => %s)
                where session_id = (
                  select s.session_id from sandbox_session s
                  where s.state in ('ready', 'idle') and not s.has_jobs
+                   and s.save_state not in ('failed', 'partial')
                    and not exists (select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now())
                    and ((s.started_by = %s and s.last_used_at < now() - make_interval(secs => %s))
                         or (not %s and s.last_used_at < now() - make_interval(secs => %s)))
@@ -451,8 +455,13 @@ class SandboxStore:
         )  # fmt: skip
 
     async def stopped(self, session_id: str, holder: str, snapshot: dict | None, notice: str) -> str | None:
-        """The files are safe, or given up: let go of the sandbox. Returns the older snapshot to delete, "" if none, or
-        None if the session was closed or taken over in the meantime."""
+        """The files are safe: let go of the sandbox.
+
+        When ``snapshot`` is ``None`` (the incremental-save fast path), the session's already-committed
+        ``snapshot_uri`` / ``snapshot_sha`` / ``snapshot_manifest`` are preserved untouched.
+        Returns an older snapshot URI to delete (if replaced), ``""`` if none, or ``None`` if the session
+        was closed or taken over in the meantime.
+        """
         async with self.tx() as conn:
             row = await (
                 await conn.execute(
@@ -463,7 +472,15 @@ class SandboxStore:
             if not row:
                 return None
             await self._let_go(conn, row)
-            keep = snapshot or {}
+            if snapshot is None:
+                await conn.execute(
+                    """update sandbox_session set state = 'stopped', stopped_at = now(), switch_by = null, switch_until = null,
+                         cells = 0, variables = '{}', has_jobs = false, save_failures = 0, snapshot_pending = null,
+                         notice = %s, notice_seq = notice_seq + 1
+                       where session_id = %s""",
+                    (notice, session_id),
+                )
+                return ""
             await conn.execute(
                 """update sandbox_session set state = 'stopped', stopped_at = now(), switch_by = null, switch_until = null,
                      cells = 0, variables = '{}', has_jobs = false, save_failures = 0, snapshot_pending = null,
@@ -472,21 +489,214 @@ class SandboxStore:
                      snapshot_at = case when %s::text is null then null else now() end
                    where session_id = %s""",
                 (
-                    notice, keep.get("uri"), keep.get("sha"), keep.get("bytes"), keep.get("files"), keep.get("left_out", []),
-                    keep.get("uri"), session_id,
+                    notice, snapshot.get("uri"), snapshot.get("sha"), snapshot.get("bytes"), snapshot.get("files"),
+                    snapshot.get("left_out", []), snapshot.get("uri"), session_id,
                 ),
             )  # fmt: skip
             old = row["snapshot_uri"] or ""
-            return old if old != keep.get("uri") else ""
+            return old if old != snapshot.get("uri") else ""
 
-    async def save_failed(self, session_id: str, holder: str) -> int:
-        """Back to idle to try again later. Returns how often it has failed in a row."""
+    async def save_failed(
+        self,
+        session_id: str,
+        holder: str,
+        *,
+        error: str = "",
+        unsaved: list[str] | None = None,
+        state: str = "failed",
+    ) -> int:
+        """Back to idle to keep the sandbox alive until storage recovers or hard limits expire."""
         row = await self.one(
-            """update sandbox_session set state = 'idle', save_failures = save_failures + 1, switch_by = null, switch_until = null
+            """update sandbox_session set state = 'idle', save_failures = save_failures + 1,
+                 switch_by = null, switch_until = null,
+                 save_state = %s, save_error = %s,
+                 unsaved_files = case when %s::text[] is null then unsaved_files else %s::text[] end
                where session_id = %s and state = 'saving' and switch_by = %s returning save_failures""",
-            session_id, holder,
+            state, error[:500], list(unsaved) if unsaved is not None else None,
+            list(unsaved[:100]) if unsaved is not None else None, session_id, holder,
         )  # fmt: skip
         return row["save_failures"] if row else 0
+
+    # Incremental content-addressed saves
+
+    async def save_info(self, session_id: str) -> dict | None:
+        return await self.one(
+            """select session_id, space_id, epoch, state, sandbox_id, background, save_seq, save_state, save_error,
+                      unsaved_files, snapshot_uri, snapshot_sha, snapshot_bytes, snapshot_files, snapshot_manifest
+               from sandbox_session where session_id = %s""",
+            session_id,
+        )
+
+    async def register_blob(self, session_id: str, sha256: str, uri: str, size: int) -> None:
+        await self.one(
+            """insert into sandbox_blob (session_id, sha256, uri, bytes, uploaded, last_ref_seq, last_used_at)
+               values (%s, %s, %s, %s, false, 0, now())
+               on conflict (session_id, sha256) do update set last_used_at = now(), bytes = excluded.bytes""",
+            session_id, sha256, uri, int(size),
+        )  # fmt: skip
+
+    async def mark_blob_uploaded(self, session_id: str, sha256: str) -> None:
+        await self.one(
+            "update sandbox_blob set uploaded = true, last_used_at = now() where session_id = %s and sha256 = %s",
+            session_id, sha256,
+        )
+
+    async def existing_blobs(self, session_id: str, shas: list[str]) -> set[str]:
+        """Blobs already durably uploaded for this session, touching ``last_used_at`` so GC won't reclaim them mid-save."""
+        if not shas:
+            return set()
+        rows = await self.all(
+            """update sandbox_blob set last_used_at = now()
+               where session_id = %s and sha256 = any(%s) and uploaded
+               returning sha256""",
+            session_id, list(set(shas)),
+        )
+        return {r["sha256"] for r in rows}
+
+    async def register_manifest(self, session_id: str, uri: str, save_seq: int) -> None:
+        await self.one(
+            """insert into sandbox_manifest (session_id, uri, save_seq) values (%s, %s, %s)
+               on conflict (session_id, uri) do nothing""",
+            session_id, uri, int(save_seq),
+        )
+
+    async def commit_save(
+        self,
+        session_id: str,
+        sandbox_id: str,
+        expected_seq: int,
+        *,
+        manifest_uri: str,
+        manifest_sha: str,
+        manifest_files: dict[str, dict],
+        total_bytes: int,
+        unsaved_files: list[str],
+        save_state: str,
+        save_error: str,
+        referenced_shas: list[str],
+    ) -> tuple[str, int]:
+        """Atomically switch the session's live manifest pointer if ``save_seq`` and ``sandbox_id`` still match.
+
+        Returns ``("ok", new_seq)``, ``("conflict", current_seq)``, or ``("moved", 0)``.
+        """
+        async with self.tx() as conn:
+            row = await (
+                await conn.execute(
+                    "select state, sandbox_id, save_seq from sandbox_session where session_id = %s for update",
+                    (session_id,),
+                )
+            ).fetchone()
+            if not row or row["state"] not in HOLDS_SANDBOX or row["sandbox_id"] != sandbox_id:
+                return "moved", 0
+            cur_seq = int(row["save_seq"])
+            if cur_seq != int(expected_seq):
+                return "conflict", cur_seq
+            new_seq = cur_seq + 1
+            await conn.execute(
+                """update sandbox_session set
+                     save_seq = %s, save_state = %s, save_error = %s, unsaved_files = %s,
+                     snapshot_uri = %s, snapshot_sha = %s, snapshot_bytes = %s, snapshot_files = %s,
+                     snapshot_left_out = %s, snapshot_manifest = %s::jsonb, snapshot_at = now(),
+                     save_failures = 0
+                   where session_id = %s""",
+                (
+                    new_seq, save_state, save_error[:500], list(unsaved_files[:100]),
+                    manifest_uri, manifest_sha, int(total_bytes), len(manifest_files),
+                    list(unsaved_files[:100]), json.dumps(manifest_files), session_id,
+                ),
+            )
+            if referenced_shas:
+                await conn.execute(
+                    """update sandbox_blob set last_ref_seq = %s, last_used_at = now()
+                       where session_id = %s and sha256 = any(%s)""",
+                    (new_seq, session_id, list(set(referenced_shas))),
+                )
+            return "ok", new_seq
+
+    async def record_save_failure(
+        self, session_id: str, sandbox_id: str, error: str, unsaved_files: list[str]
+    ) -> None:
+        await self.one(
+            """update sandbox_session set
+                 save_state = 'failed', save_error = %s, unsaved_files = %s, save_failures = save_failures + 1
+               where session_id = %s and sandbox_id = %s and state = any(%s)""",
+            error[:500], list(unsaved_files[:100]), session_id, sandbox_id, list(HOLDS_SANDBOX),
+        )
+
+    async def session_objects(self, session_id: str) -> list[str]:
+        """Every blob and manifest URI registered for this session (for complete deletion on close)."""
+        blobs = await self.all("select uri from sandbox_blob where session_id = %s", session_id)
+        manifests = await self.all("select uri from sandbox_manifest where session_id = %s", session_id)
+        seen: list[str] = []
+        known: set[str] = set()
+        for row in [*manifests, *blobs]:
+            u = row.get("uri")
+            if u and u not in known:
+                known.add(u)
+                seen.append(u)
+        return seen
+
+    async def claim_gc_blobs(self, grace_seconds: float, limit: int = 200) -> list[dict]:
+        """Unreferenced or uncommitted blobs past ``grace_seconds``: marked ``uploaded=false`` first so no save reuses them."""
+        async with self.tx() as conn:
+            rows = await (
+                await conn.execute(
+                    """update sandbox_blob b set uploaded = false
+                       from sandbox_session s
+                       where b.session_id = s.session_id
+                         and (b.last_ref_seq = 0 or b.last_ref_seq < s.save_seq)
+                         and b.last_used_at < now() - make_interval(secs => %s)
+                         and s.state not in ('starting', 'saving')
+                         and not exists (
+                           select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now()
+                         )
+                         and b.ctid in (
+                           select b2.ctid from sandbox_blob b2 join sandbox_session s2 using (session_id)
+                           where (b2.last_ref_seq = 0 or b2.last_ref_seq < s2.save_seq)
+                             and b2.last_used_at < now() - make_interval(secs => %s)
+                             and s2.state not in ('starting', 'saving')
+                             and not exists (
+                               select 1 from sandbox_lease l where l.session_id = s2.session_id and l.expires_at > now()
+                             )
+                           limit %s
+                         )
+                       returning b.session_id, b.sha256, b.uri""",
+                    (grace_seconds, grace_seconds, limit),
+                )
+            ).fetchall()
+            return list(rows)
+
+    async def delete_blob_record(self, session_id: str, sha256: str) -> None:
+        await self.one(
+            "delete from sandbox_blob where session_id = %s and sha256 = %s and not uploaded",
+            session_id, sha256,
+        )
+
+    async def gc_manifests(self, grace_seconds: float, limit: int = 200) -> list[dict]:
+        return await self.all(
+            """select m.session_id, m.uri from sandbox_manifest m
+               join sandbox_session s using (session_id)
+               where m.uri <> coalesce(s.snapshot_uri, '')
+                 and m.created_at < now() - make_interval(secs => %s)
+                 and s.state not in ('starting', 'saving')
+                 and not exists (
+                   select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now()
+                 )
+               order by m.created_at limit %s""",
+            grace_seconds, limit,
+        )
+
+    async def delete_manifest_record(self, session_id: str, uri: str) -> None:
+        await self.one("delete from sandbox_manifest where session_id = %s and uri = %s", session_id, uri)
+
+    async def running_unleased(self) -> list[dict]:
+        """Running sessions with no active lease, for upkeep liveness & background-job checks."""
+        return await self.all(
+            """select s.*, b.handle from sandbox_session s join sandbox b using (sandbox_id)
+               where s.state in ('ready', 'idle')
+                 and not exists (select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now())
+               order by s.last_used_at limit 200"""
+        )
 
     async def lose_sandbox(self, session_id: str, notice: str, *, sandbox_id: str | None = None) -> bool:
         """The sandbox died or never came up. The session goes back to its last saved files, if it has any."""
@@ -543,11 +753,16 @@ class SandboxStore:
             return row
 
     async def closed(self, session_id: str) -> None:
-        await self.one(
-            """update sandbox_session set state = 'closed', closed_at = now(), snapshot_uri = null, snapshot_pending = null,
-                 snapshot_sha = null, snapshot_left_out = '{}' where session_id = %s and state = 'closing'""",
-            session_id,
-        )
+        async with self.tx() as conn:
+            await conn.execute("delete from sandbox_blob where session_id = %s", (session_id,))
+            await conn.execute("delete from sandbox_manifest where session_id = %s", (session_id,))
+            await conn.execute(
+                """update sandbox_session set state = 'closed', closed_at = now(), snapshot_uri = null, snapshot_pending = null,
+                     snapshot_sha = null, snapshot_left_out = '{}', snapshot_manifest = '{}'::jsonb,
+                     save_state = 'none', save_error = '', unsaved_files = '{}'
+                   where session_id = %s and state = 'closing'""",
+                (session_id,),
+            )
 
     # Sandboxes
 

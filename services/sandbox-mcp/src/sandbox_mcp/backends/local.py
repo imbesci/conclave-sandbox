@@ -14,17 +14,26 @@ import asyncio
 import contextlib
 import ctypes
 import functools
+import hashlib
 import logging
 import os
 import resource
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import time
+import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .base import Backend, ExecResult
+from ..snapshots import STREAM_CHUNK, SnapshotChanged
+from .base import Backend, ExecResult, SandboxPathError, safe_path
+
+if TYPE_CHECKING:
+    from ..snapshots import SnapshotStore
 
 log = logging.getLogger("conclave.sandbox.local")
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -305,6 +314,370 @@ class LocalBackend(Backend):
                     if mark in Path("/proc", name, "environ").read_bytes() + b"\0":
                         out.append(int(name))
         return out
+
+    async def alive(self, handle: dict) -> bool:
+        raw = handle.get("work") if isinstance(handle, dict) else None
+        if not raw:
+            return False
+        work = Path(raw)
+        if work.parent.parent != self.root or not work.parent.name:
+            return False
+        return work.is_dir()
+
+    # Fast, symlink-safe in-process workspace scan, streaming upload, and restore.
+
+    def _open_for_write(self, work: str) -> tuple[set[int], set[tuple[int, int]]]:
+        """Inodes (and (dev, ino) pairs on Linux) currently open for writing by any process in this sandbox."""
+        pids = self._inside(work)
+        if not pids:
+            return set(), set()
+        if sys.platform == "darwin":
+            open_inos: set[int] = set()
+            try:
+                r = subprocess.run(
+                    ["lsof", "-n", "-P", "-F", "fai", "-p", ",".join(str(p) for p in pids)],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return open_inos, set()
+            acc = ""
+            ino: int | None = None
+
+            def flush() -> None:
+                if acc in ("w", "u") and ino is not None:
+                    open_inos.add(ino)
+
+            for line in r.stdout.splitlines():
+                if not line:
+                    continue
+                tag, val = line[0], line[1:]
+                if tag in ("p", "f"):
+                    flush()
+                    acc, ino = "", None
+                elif tag == "a":
+                    acc = val[:1]
+                elif tag == "i":
+                    with contextlib.suppress(ValueError):
+                        ino = int(val)
+            flush()
+            return open_inos, set()
+
+        dev_inos: set[tuple[int, int]] = set()
+        for pid in pids:
+            fd_dir = f"/proc/{pid}/fd"
+            info_dir = f"/proc/{pid}/fdinfo"
+            try:
+                fds = os.listdir(fd_dir)
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    flags = 0
+                    with open(f"{info_dir}/{fd}", errors="ignore") as f:
+                        for line in f:
+                            if line.startswith("flags:"):
+                                flags = int(line.split()[1], 8)
+                                break
+                    if (flags & 3) != 0:
+                        st = os.stat(f"{fd_dir}/{fd}")
+                        if stat.S_ISREG(st.st_mode):
+                            dev_inos.add((st.st_dev, st.st_ino))
+                except (OSError, ValueError):
+                    continue
+        return set(), dev_inos
+
+    @staticmethod
+    def _open_rel_file_safe(work: str, rel_path: str) -> tuple[int, int, str]:
+        """Walk ``rel_path`` under ``work`` with ``O_DIRECTORY | O_NOFOLLOW`` and open leaf with ``O_NOFOLLOW | O_NONBLOCK``."""
+        rel = safe_path(rel_path)
+        parts = [p for p in rel.split("/") if p and p != "."]
+        if not parts or parts[0] == ".conclave":
+            raise SandboxPathError("paths must stay inside the work folder")
+        cur = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for part in parts[:-1]:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                os.close(cur)
+                cur = nxt
+            leaf = parts[-1]
+            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur)
+            return fd, cur, leaf
+        except Exception:
+            os.close(cur)
+            raise
+
+    def _scan_work_sync(
+        self,
+        work: str,
+        known: dict[str, dict],
+        max_files: int,
+        max_file_bytes: int,
+        interim: bool,
+        settle_seconds: float,
+    ) -> dict:
+        now_ns = time.time_ns()
+        settle_ns = int(max(0.0, settle_seconds) * 1_000_000_000)
+        hard_cap = max(max_files * 4, 20_000)
+        seen: list[tuple[str, int, int, int, int, int]] = []
+
+        def walk(dfd: int, prefix: str) -> None:
+            if len(seen) >= hard_cap:
+                return
+            try:
+                with os.scandir(dfd) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError:
+                return
+            for entry in entries:
+                if len(seen) >= hard_cap:
+                    break
+                name = entry.name
+                if (not prefix and name == ".conclave") or name == "__pycache__":
+                    continue
+                try:
+                    st = os.lstat(name, dir_fd=dfd)
+                except OSError:
+                    continue
+                rel = f"{prefix}/{name}" if prefix else name
+                if stat.S_ISDIR(st.st_mode):
+                    try:
+                        sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+                    except OSError:
+                        continue
+                    try:
+                        walk(sub, rel)
+                    finally:
+                        os.close(sub)
+                elif stat.S_ISREG(st.st_mode):
+                    seen.append((rel, st.st_size, st.st_mtime_ns, st.st_mode & 0o777, st.st_dev, st.st_ino))
+
+        root_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            walk(root_fd, "")
+        finally:
+            os.close(root_fd)
+
+        over_limit: list[tuple[str, str]] = []
+        if len(seen) > max_files:
+            seen.sort(key=lambda x: (x[1], x[0]))
+            for rel, *_ in seen[max_files:]:
+                over_limit.append((rel, "exceeds file count limit"))
+            seen = seen[:max_files]
+        seen.sort(key=lambda x: x[0])
+
+        unchanged: dict[str, dict] = {}
+        candidates: list[tuple[str, int, int, int, int, int]] = []
+        seen_paths: set[str] = set()
+        for item in seen:
+            rel, size, mtime_ns, mode, dev, ino = item
+            seen_paths.add(rel)
+            prev = known.get(rel)
+            if (
+                prev is not None
+                and int(prev.get("bytes", -1)) == size
+                and int(prev.get("mtime_ns", -1)) == mtime_ns
+            ):
+                unchanged[rel] = prev
+            else:
+                candidates.append(item)
+
+        open_inos: set[int] = set()
+        open_dev_inos: set[tuple[int, int]] = set()
+        if interim and candidates:
+            open_inos, open_dev_inos = self._open_for_write(work)
+
+        changed: list[dict] = []
+        unstable: list[str] = []
+        for rel, size, mtime_ns, mode, dev, ino in candidates:
+            if interim and (ino in open_inos or (dev, ino) in open_dev_inos):
+                unstable.append(rel)
+                continue
+            if interim and (now_ns - mtime_ns) < settle_ns:
+                unstable.append(rel)
+                continue
+            if size > max_file_bytes:
+                over_limit.append((rel, f"exceeds {max_file_bytes // 1_000_000} MB file size limit"))
+                continue
+            changed.append({"path": rel, "bytes": size, "mtime_ns": mtime_ns, "mode": mode, "sha256": None})
+
+        deleted = sorted(p for p in known if p not in seen_paths)
+        return {
+            "unchanged": unchanged,
+            "changed": changed,
+            "deleted": deleted,
+            "unstable": unstable,
+            "over_limit": over_limit,
+        }
+
+    async def scan_work(
+        self,
+        handle: dict,
+        known: dict[str, dict],
+        *,
+        max_files: int = 5000,
+        max_file_bytes: int = 150_000_000,
+        interim: bool = False,
+        settle_seconds: float = 0.35,
+    ) -> dict:
+        return await asyncio.to_thread(
+            self._scan_work_sync, handle["work"], known or {}, max_files, max_file_bytes, interim, settle_seconds
+        )
+
+    def _hash_work_file_sync(
+        self, work: str, rel_path: str, expected_size: int, expected_mtime_ns: int, max_bytes: int
+    ) -> dict | None:
+        try:
+            fd, parent_fd, leaf = self._open_rel_file_safe(work, rel_path)
+        except OSError:
+            return None
+        try:
+            st1 = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st1.st_mode)
+                or st1.st_size != expected_size
+                or st1.st_mtime_ns != expected_mtime_ns
+                or st1.st_size > max_bytes
+            ):
+                return None
+            h = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = os.read(fd, STREAM_CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None
+                h.update(chunk)
+            st2 = os.fstat(fd)
+            stl = os.lstat(leaf, dir_fd=parent_fd)
+            if (
+                total != expected_size
+                or st2.st_size != expected_size
+                or st2.st_mtime_ns != expected_mtime_ns
+                or st2.st_ino != st1.st_ino
+                or stl.st_ino != st1.st_ino
+            ):
+                return None
+            return {
+                "sha256": h.hexdigest(),
+                "bytes": expected_size,
+                "mtime_ns": expected_mtime_ns,
+                "mode": st1.st_mode & 0o777,
+            }
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+            os.close(parent_fd)
+
+    async def hash_work_file(
+        self, handle: dict, rel_path: str, *, expected_size: int, expected_mtime_ns: int, max_bytes: int
+    ) -> dict | None:
+        return await asyncio.to_thread(
+            self._hash_work_file_sync, handle["work"], rel_path, expected_size, expected_mtime_ns, max_bytes
+        )
+
+    async def upload_work_file(
+        self,
+        handle: dict,
+        rel_path: str,
+        *,
+        expected_sha: str,
+        expected_size: int,
+        expected_mtime_ns: int,
+        max_bytes: int,
+        snapshots: SnapshotStore,
+        uri: str,
+        space: str,
+    ) -> bool:
+        try:
+            fd, parent_fd, leaf = self._open_rel_file_safe(handle["work"], rel_path)
+        except OSError:
+            return False
+        try:
+            st1 = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st1.st_mode)
+                or st1.st_size != expected_size
+                or st1.st_mtime_ns != expected_mtime_ns
+                or st1.st_size > max_bytes
+            ):
+                return False
+            try:
+                got_sha, total = await snapshots.save_fd(
+                    uri, space, fd, expected_sha=expected_sha, max_bytes=max_bytes
+                )
+            except SnapshotChanged:
+                return False
+            st2 = os.fstat(fd)
+            stl = os.lstat(leaf, dir_fd=parent_fd)
+            return (
+                got_sha == expected_sha
+                and total == expected_size
+                and st2.st_size == expected_size
+                and st2.st_mtime_ns == expected_mtime_ns
+                and st2.st_ino == st1.st_ino
+                and stl.st_ino == st1.st_ino
+            )
+        finally:
+            os.close(fd)
+            os.close(parent_fd)
+
+    async def restore_work_file(
+        self,
+        handle: dict,
+        rel_path: str,
+        *,
+        uri: str,
+        sha256: str,
+        mtime_ns: int,
+        mode: int,
+        snapshots: SnapshotStore,
+    ) -> None:
+        rel = safe_path(rel_path)
+        parts = [p for p in rel.split("/") if p and p != "."]
+        if not parts or parts[0] == ".conclave":
+            raise SandboxPathError("cannot restore into .conclave")
+        safe_mode = (int(mode) & 0o700) | 0o600
+        work = handle["work"]
+        cur = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        tmp_name = f".restore-{uuid.uuid4().hex[:12]}"
+        fd: int | None = None
+        try:
+            for part in parts[:-1]:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o755, dir_fd=cur)
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
+                os.close(cur)
+                cur = nxt
+            leaf = parts[-1]
+            with contextlib.suppress(FileNotFoundError):
+                if stat.S_ISLNK(os.lstat(leaf, dir_fd=cur).st_mode):
+                    raise SandboxPathError("refusing symlink target")
+            fd = os.open(tmp_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=cur)
+            try:
+                await snapshots.load_to_fd(uri, sha256, fd)
+                os.fchmod(fd, safe_mode)
+                if mtime_ns > 0:
+                    os.utime(fd, ns=(int(mtime_ns), int(mtime_ns)))
+                os.close(fd)
+                fd = None
+                os.replace(tmp_name, leaf, src_dir_fd=cur, dst_dir_fd=cur)
+            except Exception:
+                if fd is not None:
+                    os.close(fd)
+                    fd = None
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=cur)
+                raise
+        finally:
+            if fd is not None:
+                os.close(fd)
+            os.close(cur)
 
     async def destroy(self, handle: dict) -> None:
         work = Path(handle["work"])

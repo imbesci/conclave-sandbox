@@ -65,7 +65,7 @@ from .office import (
     verify_office_output_invariants,
 )
 from .office_worker import OfficeWorkerError, disable_process_dumpable, run_office_in_executor
-from .sessions import SessionBusy, SessionLease, SessionManager
+from .sessions import SaveReport, SessionBusy, SessionLease, SessionManager
 from .snapshots import SnapshotStore
 from .store import SandboxStore
 
@@ -682,10 +682,11 @@ def create(
     server = build_server(
         SERVER,
         "A persistent Linux sandbox with Python for this conversation (chat or room thread). Variables, imports, "
-        "and files survive between steps and across follow-up questions until idle or reset. No network and no "
-        "credentials. Load data with load_data(artifact_id), run code with python or exec, start fresh with reset, "
-        "and hand results back with export. Everything that comes out carries the labels of everything that ever "
-        "entered the session.",
+        "and files survive between steps and across follow-up questions; working files are saved incrementally after "
+        "every mutating step and during long steps so they restore automatically if the sandbox stops, crashes, or is "
+        "evicted. No network and no credentials. Load data with load_data(artifact_id), run code with python or exec, "
+        "start fresh with reset, and hand results back with export. Everything that comes out carries the labels of "
+        "everything that ever entered the session.",
         jwks=jwks,
     )
     server._sessions = sessions
@@ -700,11 +701,14 @@ def create(
         object_ref: str = "derived",
         evidence: dict[str, Any] | None = None,
         notice: str | None = None,
+        save: SaveReport | None = None,
     ) -> CallToolResult:
         note = held.notice if notice is None else notice
         body: dict[str, Any] = {"session_id": held.session_id, "sandbox_id": held.sandbox_id, **payload}
         if note:
             body["notice"] = note
+        if save is not None:
+            body.update(save.as_payload())
         return await labeled_result(
             call,
             core,
@@ -776,6 +780,7 @@ def create(
             return text_result(f"unknown template; choose one of {sorted(TEMPLATES)}", is_error=True)
         try:
             async with sessions.use(call, "acquire", template=template) as held:
+                save_report: SaveReport | None = None
                 if restore_artifact_id:
                     art = await loadable(call, restore_artifact_id)
                     if not art:
@@ -789,6 +794,7 @@ def create(
                     r = await backend.extract_tar(held.handle, ".conclave/restore.tgz")
                     if r.exit_code != 0:
                         return text_result(f"restore failed: {r.stderr[:300]}", is_error=True)
+                    save_report = await sessions.save_workspace(held, interim=False)
                 labels = await sessions.sync_reads(call, held)
                 await store.event(
                     held.sandbox_id,
@@ -797,18 +803,18 @@ def create(
                     "acquire",
                     {"template": template, "restore": restore_artifact_id},
                 )
-                return await out(
-                    call,
-                    held,
-                    labels,
-                    {
-                        "template": held.sandbox["template"],
-                        "backend": held.sandbox["backend"],
-                        "state": held.session["state"],
-                        "cells": int(held.session.get("cells") or 0),
-                        "variables": list(held.session.get("variables") or []),
-                    },
-                )
+                acq_payload: dict[str, Any] = {
+                    "template": held.sandbox["template"],
+                    "backend": held.sandbox["backend"],
+                    "state": held.session["state"],
+                    "cells": int(held.session.get("cells") or 0),
+                    "variables": list(held.session.get("variables") or []),
+                    "save_state": str(held.session.get("save_state") or "none"),
+                    "save_seq": int(held.session.get("save_seq") or 0),
+                }
+                if held.session.get("unsaved_files"):
+                    acq_payload["unsaved_files"] = list(held.session["unsaved_files"])
+                return await out(call, held, labels, acq_payload, save=save_report)
         except PermissionError as exc:
             return refused(exc)
         except SessionBusy as exc:
@@ -832,15 +838,18 @@ def create(
                 await sessions.taint(call, held, art["label_ids"])
                 await sessions.record_input(held, artifact_id, str(art["name"]), dest, list(art["label_ids"]))
                 await backend.put_file(held.handle, dest, data)
+                save_report = await sessions.save_workspace(held, interim=False)
                 labels = await sessions.sync_reads(call, held)
                 await store.event(
                     held.sandbox_id,
                     held.session_id,
                     call.claims.task_id,
                     "load_data",
-                    {"artifact_id": artifact_id, "path": dest, "bytes": len(data)},
+                    {"artifact_id": artifact_id, "path": dest, "bytes": len(data), "save_state": save_report.state},
                 )
-                return await out(call, held, labels, {"path": dest, "bytes": len(data), "kind": art["kind"]})
+                return await out(
+                    call, held, labels, {"path": dest, "bytes": len(data), "kind": art["kind"]}, save=save_report
+                )
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
         except SessionBusy as exc:
@@ -861,6 +870,7 @@ def create(
                     job_id = f"job_{uuid.uuid4().hex[:10]}"
                     await backend.start_job(held.handle, job_id, command)
                     await store.set_jobs(held.session_id, True)
+                    save_report = await sessions.save_workspace(held, interim=True)
                     labels = await sessions.sync_reads(call, held)
                     await store.event(
                         held.sandbox_id,
@@ -869,8 +879,10 @@ def create(
                         "exec",
                         {"command_sha256": _cmd_digest(command), "command_bytes": len(command), "job_id": job_id},
                     )
-                    return await out(call, held, labels, {"job_id": job_id, "state": "running"})
-                r = await backend.run(held.handle, command, timeout)
+                    return await out(call, held, labels, {"job_id": job_id, "state": "running"}, save=save_report)
+                r, save_report = await sessions.run_with_periodic_save(
+                    held, backend.run(held.handle, command, timeout)
+                )
                 labels = await sessions.sync_reads(call, held)
                 await store.event(
                     held.sandbox_id,
@@ -882,9 +894,10 @@ def create(
                         "command_bytes": len(command),
                         "exit_code": r.exit_code,
                         "seconds": round(time.monotonic() - t0, 2),
+                        "save_state": save_report.state,
                     },
                 )
-                return await out(call, held, labels, r.clipped())
+                return await out(call, held, labels, r.clipped(), save=save_report)
         except PermissionError as exc:
             return refused(exc)
         except SessionBusy as exc:
@@ -910,19 +923,25 @@ def create(
                 res = await sessions.run_python(
                     call, held, cell, cell_ref, code, max(1, min(timeout, MAX_TIMEOUT))
                 )
+                save_report: SaveReport | None = res.get("save")
                 labels = await sessions.sync_reads(call, held)
+                py_ev_detail: dict[str, Any] = {
+                    "cell": cell,
+                    "lines": code.count("\n") + 1,
+                    "exit_code": res["exit_code"],
+                    "seconds": res["seconds"],
+                    "died": res["died"],
+                }
+                if save_report is not None:
+                    py_ev_detail["save_state"] = save_report.state
+                    if save_report.unsaved:
+                        py_ev_detail["unsaved_files"] = save_report.unsaved[:10]
                 await store.event(
                     held.sandbox_id,
                     held.session_id,
                     call.claims.task_id,
                     "python",
-                    {
-                        "cell": cell,
-                        "lines": code.count("\n") + 1,
-                        "exit_code": res["exit_code"],
-                        "seconds": res["seconds"],
-                        "died": res["died"],
-                    },
+                    py_ev_detail,
                 )
                 # Gather session inputs + current work files so Click-to-Verify Citation Drawer displays them.
                 inputs: list[str] = []
@@ -971,11 +990,18 @@ def create(
                 if res["result"]:
                     body["result"] = res["result"]
                 return await out(
-                    call, held, labels, body, object_ref=cell_ref, evidence=ev, notice=res["notice"]
+                    call,
+                    held,
+                    labels,
+                    body,
+                    object_ref=cell_ref,
+                    evidence=ev,
+                    notice=res["notice"],
+                    save=save_report,
                 )
         except PermissionError as exc:
             return refused(exc)
-        except SessionBusy as exc:
+        except (SessionBusy, RuntimeError) as exc:
             return text_result(str(exc), is_error=True)
 
     @server.tool(name="job_status", description="State, exit code and the end of the log for a background job.")
@@ -986,10 +1012,13 @@ def create(
                 if not re.fullmatch(r"job_[0-9a-f]{10}", job_id):
                     return text_result("unknown job", is_error=True)
                 status = await backend.job_status(held.handle, job_id)
+                still_running = status.get("state") == "running"
                 if status.get("state") == "done":
-                    await store.set_jobs(held.session_id, await backend.jobs_running(held.handle))
+                    still_running = await backend.jobs_running(held.handle)
+                    await store.set_jobs(held.session_id, still_running)
+                save_report = await sessions.save_workspace(held, interim=still_running)
                 labels = await sessions.sync_reads(call, held)
-                return await out(call, held, labels, {"job_id": job_id, **status})
+                return await out(call, held, labels, {"job_id": job_id, **status}, save=save_report)
         except PermissionError as exc:
             return refused(exc)
         except SessionBusy as exc:
@@ -1005,15 +1034,16 @@ def create(
                 dest = safe_path(path)
                 await sessions.taint(call, held)
                 await backend.put_file(held.handle, dest, content.encode())
+                save_report = await sessions.save_workspace(held, interim=False)
                 labels = await sessions.sync_reads(call, held)
                 await store.event(
                     held.sandbox_id,
                     held.session_id,
                     call.claims.task_id,
                     "write_file",
-                    {"path": dest, "bytes": len(content)},
+                    {"path": dest, "bytes": len(content), "save_state": save_report.state},
                 )
-                return await out(call, held, labels, {"path": dest, "bytes": len(content.encode())})
+                return await out(call, held, labels, {"path": dest, "bytes": len(content.encode())}, save=save_report)
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
         except SessionBusy as exc:
@@ -1650,6 +1680,7 @@ def create(
 
                 _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
                 await backend.put_file(held.handle, dest, data)
+                save_report = await sessions.save_workspace(held, interim=False)
                 artifact_ids: list[str] = []
                 artifact_id: str | None = None
                 if export_artifact:
@@ -1710,6 +1741,7 @@ def create(
                     artifact_ids=artifact_ids or None,
                     object_ref=f"office:create:{fname}",
                     evidence=ev,
+                    save=save_report,
                 )
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
@@ -1846,6 +1878,7 @@ def create(
 
                 _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
                 await backend.put_file(held.handle, dest, out_bytes)
+                save_report = await sessions.save_workspace(held, interim=False)
                 artifact_ids: list[str] = []
                 new_artifact_id: str | None = None
                 if export_artifact:
@@ -1917,6 +1950,7 @@ def create(
                     artifact_ids=artifact_ids or None,
                     object_ref=f"office:mutate:{fname}",
                     evidence=ev,
+                    save=save_report,
                 )
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
@@ -2051,6 +2085,7 @@ def create(
 
                 _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
                 await backend.put_file(held.handle, safe_path(f"deliverables/{fname}"), data)
+                save_report = await sessions.save_workspace(held, interim=False)
                 uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
                 artifact_id = await core.create_artifact(
                     space_id=call.claims.space,
@@ -2113,6 +2148,7 @@ def create(
                     artifact_ids=[artifact_id],
                     object_ref=f"deliverable:{fname}",
                     evidence=ev,
+                    save=save_report,
                 )
         except PermissionError as exc:
             return refused(exc)

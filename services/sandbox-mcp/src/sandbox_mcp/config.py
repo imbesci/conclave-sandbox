@@ -31,9 +31,15 @@ class Limits:
     #: Clean sandboxes with Python already started, kept waiting for the next session.
     pool_size: int = _env("POOL_SIZE", 1, int)
     pool_minutes: float = _env("POOL_MINUTES", 60)
-    #: Files kept for a session that isn't running.
+    #: Files kept for a session across steps, crashes, evictions, and pauses.
     retention_days: float = _env("RETENTION_DAYS", 7)
-    snapshot_max_bytes: int = _env("SNAPSHOT_MAX_BYTES", 50_000_000, int)
+    snapshot_max_bytes: int = _env("SNAPSHOT_MAX_BYTES", 250_000_000, int)
+    snapshot_max_file_bytes: int = _env("SNAPSHOT_MAX_FILE_BYTES", 150_000_000, int)
+    #: Periodic mid-step saving and file stability / retry / garbage-collection settings.
+    save_interval_seconds: float = _env("SAVE_INTERVAL_SECONDS", 3.0)
+    save_settle_seconds: float = _env("SAVE_SETTLE_SECONDS", 0.35)
+    save_retries: int = _env("SAVE_RETRIES", 3, int)
+    blob_gc_seconds: float = _env("BLOB_GC_SECONDS", 60.0)
     #: Seconds a call waits for a free sandbox, and for its turn, before it answers with a plain message.
     queue_wait: float = _env("QUEUE_WAIT_SECONDS", 45)
     busy_wait: float = _env("BUSY_WAIT_SECONDS", 30)
