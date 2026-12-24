@@ -192,7 +192,15 @@ class Backend(ABC):
             timeout=15,
             trusted=True,
         )
-        return r.exit_code == 0 and r.stdout.strip() == "ok"
+        if r.timed_out:
+            raise TimeoutError("workspace mark check timed out")
+        if r.exit_code == 0:
+            verdict = r.stdout.strip()
+            if verdict == "ok":
+                return True
+            if verdict in ("bad", "ended"):
+                return False
+        raise RuntimeError(f"workspace mark check indeterminate (exit {r.exit_code}): {r.stderr.strip()[:200]}")
 
     # Where the session's Python lives. See py_worker.
 

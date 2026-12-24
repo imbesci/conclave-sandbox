@@ -78,7 +78,19 @@ class DockerBackend(Backend):
         if not cid:
             return False
         r = await self._docker("inspect", "-f", "{{.State.Running}}", cid, timeout=15)
-        return r.exit_code == 0 and r.stdout.strip() == "true"
+        if r.timed_out:
+            raise TimeoutError(f"docker inspect timed out for {cid}")
+        if r.exit_code == 0:
+            state = r.stdout.strip().lower()
+            if state == "true":
+                return True
+            if state == "false":
+                return False
+            raise RuntimeError(f"unexpected docker inspect state for {cid}: {state[:100]}")
+        err = r.stderr.lower()
+        if "no such object" in err or "no such container" in err:
+            return False
+        raise RuntimeError(f"docker inspect failed for {cid}: {r.stderr.strip()[:200]}")
 
     async def run(
         self, handle: dict, script: str, timeout: int, stdin: str | None = None, *,

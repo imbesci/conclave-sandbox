@@ -34,7 +34,7 @@ from .backends import Backend
 from .config import Limits
 from .snapshots import SnapshotMissing, SnapshotStore, digest, new_blob_nonce
 from .store import HOLDS_SANDBOX, LiveWorker, SandboxStore
-from .worker import Worker, WorkerBusy, WorkerEnded, WorkerGone
+from .worker import Worker, WorkerBusy, WorkerEnded, WorkerGone, WorkerUnreachable
 
 log = logging.getLogger("conclave.sandbox.sessions")
 SERVER = "sandbox"
@@ -114,6 +114,7 @@ class SessionManager:
         self.holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         # Optional test hook invoked right after blob/manifest upload and right before Postgres commit_save.
         self._before_commit_hook: Callable[[str, int, str], Awaitable[None]] | None = None
+        self._health_retry_delay: float = 0.2
 
     # Scope & session resolution
 
@@ -214,42 +215,97 @@ class SessionManager:
             except Exception as exc:  # noqa: BLE001
                 log.debug("lease heartbeat ping for %s failed transiently: %s", sandbox_id, exc)
 
-    async def _sandbox_healthy(self, sb: dict) -> tuple[bool, str]:
-        """Verify the sandbox is alive, its supervisor has not self-ended, and its workspace marker is intact."""
+    async def _probe_bool(self, fn: Callable[[], Awaitable[bool]], *, retries: int = 2) -> bool | None:
+        """Ask a yes/no backend health question, retrying transient errors; return None when still unknown."""
+        attempts = max(1, retries + 1)
+        for attempt in range(attempts):
+            try:
+                return bool(await fn())
+            except Exception as exc:  # noqa: BLE001
+                log.debug("sandbox health probe attempt %d/%d failed: %s", attempt + 1, attempts, exc)
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(self._health_retry_delay * (2**attempt))
+        return None
+
+    async def _probe_alive_and_mark(self, handle: dict, expected_mark: str, *, retries: int = 2) -> tuple[str, str]:
+        """Tri-state liveness + workspace mark probe: ('healthy' | 'dead' | 'unknown', reason)."""
+        alive = await self._probe_bool(lambda: self.backend.alive(handle), retries=retries)
+        if alive is False:
+            return "dead", "dead"
+        if alive is None:
+            return "unknown", "alive_err"
+        mark_ok = await self._probe_bool(lambda: self.backend.check_workspace_mark(handle, expected_mark), retries=retries)
+        if mark_ok is False:
+            return "dead", "lost"
+        if mark_ok is None:
+            return "unknown", "mark_err"
+        return "healthy", "ok"
+
+    async def _handle_unknown_health(self, sandbox_id: str | None) -> bool:
+        """Record indeterminate health; return True only once the sandbox stayed unreachable past grace."""
+        if not sandbox_id:
+            return True
+        return await self.store.mark_unreachable(sandbox_id, self.limits.health_unknown_seconds)
+
+    async def _sandbox_healthy(self, sb: dict) -> tuple[str, str]:
+        """Tri-state sandbox health check: ``('healthy' | 'dead' | 'unknown', reason)``.
+
+        Only a definite negative answer (missing/exited pod or container, supervisor ``ended``, or wrong
+        workspace marker) returns ``'dead'``. Transient API/network errors and timeouts return ``'unknown'``
+        so callers keep the session alive and retry rather than destroying live Python variables.
+        """
         handle = sb.get("handle") or {}
         if not handle:
-            return False, "no_handle"
-        is_alive = False
-        with contextlib.suppress(Exception):
-            is_alive = await self.backend.alive(handle)
-        if not is_alive:
-            return False, "dead"
-        w = await self.store.worker(sb["sandbox_id"])
+            return "dead", "no_handle"
+        sbid = sb.get("sandbox_id")
+        is_alive = await self._probe_bool(lambda: self.backend.alive(handle))
+        if is_alive is False:
+            return "dead", "dead"
+        if is_alive is None:
+            return "unknown", "alive_err"
+        w = await self.store.worker(sbid) if sbid else None
         expected_mark = str((w or {}).get("workspace_mark") or sb.get("workspace_mark") or "")
         if w:
-            try:
-                pong = await self.worker.ping(handle, str(w["control_key"]), int(w["generation"]), wait=5)
-            except WorkerEnded:
-                return False, "ended"
-            except WorkerGone:
-                # External kill of supervisor (not self-ended): keep sandbox ONLY if ended tombstone is absent
-                # and the workspace marker is intact, so run_python can restart the worker in place.
-                ok = False
-                with contextlib.suppress(Exception):
-                    ok = await self.backend.check_workspace_mark(handle, expected_mark)
-                return (True, "worker_gone") if ok else (False, "lost")
-            except Exception:  # noqa: BLE001
-                ok = False
-                with contextlib.suppress(Exception):
-                    ok = await self.backend.check_workspace_mark(handle, expected_mark)
-                return (True, "ping_err") if ok else (False, "lost")
-            if expected_mark and not pong.get("mark_ok", True):
-                return False, "workspace_lost"
-            return True, "ok"
-        ok = False
-        with contextlib.suppress(Exception):
-            ok = await self.backend.check_workspace_mark(handle, expected_mark)
-        return (True, "ok") if ok else (False, "lost")
+            pong: dict | None = None
+            ping_state = "ok"
+            for attempt in range(2):
+                try:
+                    pong = await self.worker.ping(handle, str(w["control_key"]), int(w["generation"]), wait=5)
+                    ping_state = "ok"
+                    break
+                except WorkerEnded:
+                    return "dead", "ended"
+                except WorkerGone:
+                    ping_state = "worker_gone"
+                    break
+                except (WorkerUnreachable, Exception) as exc:  # noqa: BLE001
+                    log.debug("sandbox ping attempt %d/2 failed transiently for %s: %s", attempt + 1, sbid, exc)
+                    ping_state = "ping_err"
+                    if attempt == 0:
+                        await asyncio.sleep(self._health_retry_delay)
+            if ping_state == "ok" and pong is not None:
+                if expected_mark and not pong.get("mark_ok", True):
+                    return "dead", "workspace_lost"
+                if sbid:
+                    await self.store.clear_unreachable(sbid)
+                return "healthy", "ok"
+            # Supervisor died externally or ping timed out: verify workspace mark before deciding.
+            mark_ok = await self._probe_bool(lambda: self.backend.check_workspace_mark(handle, expected_mark))
+            if mark_ok is True:
+                if sbid:
+                    await self.store.clear_unreachable(sbid)
+                return "healthy", ping_state
+            if mark_ok is False:
+                return "dead", "lost"
+            return "unknown", f"{ping_state}_and_mark_err"
+        mark_ok = await self._probe_bool(lambda: self.backend.check_workspace_mark(handle, expected_mark))
+        if mark_ok is True:
+            if sbid:
+                await self.store.clear_unreachable(sbid)
+            return "healthy", "ok"
+        if mark_ok is False:
+            return "dead", "lost"
+        return "unknown", "mark_err"
 
     @staticmethod
     def _lost_sandbox_notice(sess: dict) -> str:
@@ -277,11 +333,21 @@ class SessionManager:
             if status == "ok" and lease is not None:
                 fresh = await self.store.session(sess["session_id"])
                 sb = await self.store.sandbox(fresh["sandbox_id"]) if fresh else None
+                health = "dead"
                 if fresh and sb and sb.get("handle"):
-                    healthy, _ = await self._sandbox_healthy(sb)
-                    if healthy:
+                    health, _ = await self._sandbox_healthy(sb)
+                    if health == "healthy":
                         return fresh, sb, lease
                 await self.store.give_back(lease)
+                if (
+                    health == "unknown"
+                    and sb
+                    and sb.get("sandbox_id")
+                    and not await self._handle_unknown_health(sb["sandbox_id"])
+                ):
+                    raise SessionBusy(
+                        "This Python session is temporarily unreachable; please try again in a moment."
+                    )
                 if fresh:
                     await self.store.lose_sandbox(
                         fresh["session_id"],
@@ -385,8 +451,8 @@ class SessionManager:
                 w = await self._start_worker(sandbox_id, handle, gen=1, ws_mark=ws_mark)
             else:
                 # Claimed from warm pool: verify sandbox and supervisor are healthy (not self-ended or wiped).
-                healthy, why = await self._sandbox_healthy(box)
-                if not healthy:
+                health, why = await self._sandbox_healthy(box)
+                if health != "healthy":
                     raise _WarmSandboxDead(f"warm sandbox unavailable ({why})")
                 assert handle is not None
                 w = await self.store.worker(sandbox_id)
@@ -628,11 +694,8 @@ class SessionManager:
                 )
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)[:300]
-                if await self.backend.alive(box_handle) and await self.backend.check_workspace_mark(
-                    box_handle, info.workspace_mark
-                ):
-                    await self.store.record_save_failure(session_id, sandbox_id, err, list(info.unsaved_files))
-                else:
+                probe_state, _ = await self._probe_alive_and_mark(box_handle, info.workspace_mark)
+                if probe_state == "dead":
                     notice = self._lost_sandbox_notice(
                         {
                             "snapshot_uri": info.snapshot_uri,
@@ -643,6 +706,10 @@ class SessionManager:
                     await self.store.lose_sandbox(session_id, notice, sandbox_id=sandbox_id)
                     with contextlib.suppress(Exception):
                         await self._destroy_box(sandbox_id, box_handle)
+                else:
+                    if probe_state == "unknown":
+                        await self._handle_unknown_health(sandbox_id)
+                    await self.store.record_save_failure(session_id, sandbox_id, err, list(info.unsaved_files))
                 return SaveReport(
                     state="failed",
                     error=err,
@@ -1162,12 +1229,14 @@ class SessionManager:
                 "Sandbox was lost during execution; retry to restore saved files in a clean sandbox"
             ) from None
         except WorkerGone:
-            still_valid = False
-            with contextlib.suppress(Exception):
-                still_valid = await self.backend.alive(held.handle) and await self.backend.check_workspace_mark(
-                    held.handle, expected_mark
-                )
-            if not still_valid:
+            probe_state, _ = await self._probe_alive_and_mark(held.handle, expected_mark)
+            if probe_state == "unknown":
+                if not await self._handle_unknown_health(held.sandbox_id):
+                    raise SessionBusy(
+                        "This Python session is temporarily unreachable; please try again in a moment."
+                    ) from None
+                probe_state = "dead"
+            if probe_state != "healthy":
                 fresh = await self.store.session(held.session_id) or held.session
                 await self.store.lose_sandbox(
                     held.session_id,
@@ -1282,8 +1351,21 @@ class SessionManager:
         handle = sb["handle"] if sb and sb.get("handle") else None
         try:
             if handle and sb:
-                healthy, _ = await self._sandbox_healthy(sb)
-                if healthy:
+                health, _ = await self._sandbox_healthy(sb)
+                if health == "unknown":
+                    gave_up = await self._handle_unknown_health(sandbox_id)
+                    if not gave_up and not force_age:
+                        cur = await self.store.session(session_id)
+                        if cur and cur["state"] == "saving":
+                            await self.store.save_failed(
+                                session_id,
+                                self.holder,
+                                error="sandbox temporarily unreachable",
+                                state=str(cur.get("save_state") or "failed"),
+                            )
+                        return False
+                    health = "dead"
+                if health == "healthy":
                     report = await self.save_workspace(sess, handle=handle, interim=False)
                     if report.state in ("failed", "partial") and not force_age:
                         cur = await self.store.session(session_id)
@@ -1408,17 +1490,32 @@ class SessionManager:
             return summary
         sem = asyncio.Semaphore(16)
 
+        async def _retire_unknown(lw: LiveWorker, reason: str) -> None:
+            gave_up = await self._handle_unknown_health(lw.sandbox_id)
+            if gave_up:
+                await self._retire_dead_worker(lw)
+                if lw.session_id:
+                    summary["lost"].append(lw.session_id)
+                else:
+                    summary["destroyed"].append(lw.sandbox_id)
+            else:
+                summary["errors"].append(f"hb:{lw.sandbox_id}:{reason}")
+
         async def _one(lw: LiveWorker) -> None:
             if not self.backend.owns(lw.handle):
                 return
             async with sem:
                 try:
-                    if not await self.backend.alive(lw.handle):
+                    alive = await self._probe_bool(lambda: self.backend.alive(lw.handle))
+                    if alive is False:
                         await self._retire_dead_worker(lw)
                         if lw.session_id:
                             summary["lost"].append(lw.session_id)
                         else:
                             summary["destroyed"].append(lw.sandbox_id)
+                        return
+                    if alive is None:
+                        await _retire_unknown(lw, "alive_unknown")
                         return
                     pong = await self.worker.ping(lw.handle, lw.control_key, lw.generation, wait=5)
                     if lw.workspace_mark and not pong.get("mark_ok", True):
@@ -1428,6 +1525,7 @@ class SessionManager:
                         else:
                             summary["destroyed"].append(lw.sandbox_id)
                         return
+                    await self.store.clear_unreachable(lw.sandbox_id)
                     summary["pinged"] += 1
                 except WorkerEnded:
                     await self._retire_dead_worker(lw)
@@ -1440,14 +1538,18 @@ class SessionManager:
                         await self._retire_dead_worker(lw)
                         summary["destroyed"].append(lw.sandbox_id)
                     else:
-                        mark_ok = False
-                        with contextlib.suppress(Exception):
-                            mark_ok = await self.backend.check_workspace_mark(lw.handle, lw.workspace_mark)
-                        if not mark_ok:
+                        mark_ok = await self._probe_bool(
+                            lambda: self.backend.check_workspace_mark(lw.handle, lw.workspace_mark)
+                        )
+                        if mark_ok is False:
                             await self._retire_dead_worker(lw)
                             summary["lost"].append(lw.session_id)
-                except Exception as exc:  # noqa: BLE001
-                    summary["errors"].append(f"hb:{lw.sandbox_id}:{exc}")
+                        elif mark_ok is None:
+                            await _retire_unknown(lw, "mark_unknown")
+                        else:
+                            await self.store.clear_unreachable(lw.sandbox_id)
+                except (WorkerUnreachable, Exception) as exc:  # noqa: BLE001
+                    await _retire_unknown(lw, str(exc))
 
         await asyncio.gather(*(_one(lw) for lw in workers))
         return summary
@@ -1505,8 +1607,10 @@ class SessionManager:
                         if sess["state"] == "saving" and sess.get("sandbox_id"):
                             sb = await self.store.sandbox(sess["sandbox_id"])
                             if sb and sb.get("handle"):
-                                healthy, _ = await self._sandbox_healthy(sb)
-                                if healthy:
+                                health, _ = await self._sandbox_healthy(sb)
+                                if health == "healthy" or (
+                                    health == "unknown" and not await self._handle_unknown_health(sb["sandbox_id"])
+                                ):
                                     await self.store.save_failed(
                                         sess["session_id"],
                                         str(sess.get("switch_by") or ""),
@@ -1561,14 +1665,19 @@ class SessionManager:
                     sid = sess["session_id"]
                     handle = sess.get("handle") or {}
                     try:
-                        healthy, _ = await self._sandbox_healthy(
+                        health, _ = await self._sandbox_healthy(
                             {
                                 "sandbox_id": sess.get("sandbox_id"),
                                 "handle": handle,
                                 "workspace_mark": sess.get("workspace_mark") or "",
                             }
                         )
-                        if not healthy:
+                        if health == "unknown":
+                            if not await self._handle_unknown_health(sess.get("sandbox_id")):
+                                summary["errors"].append(f"liveness:{sid}:unknown")
+                                continue
+                            health = "dead"
+                        if health != "healthy":
                             if await self.store.lose_sandbox(
                                 sid, self._lost_sandbox_notice(sess), sandbox_id=sess.get("sandbox_id")
                             ):

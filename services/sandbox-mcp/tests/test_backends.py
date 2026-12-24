@@ -489,3 +489,63 @@ def test_kubernetes_concurrent_exec_and_rest_do_not_clobber_api_client(monkeypat
     assert shared_api.call_api == orig_call_api
     assert len(closed_clients) == 16
 
+
+async def test_a26_docker_alive_and_check_mark_distinguish_definite_from_unknown():
+    """A26: only definite answers (not found, exited, wrong marker) return False; timeouts and API errors must raise."""
+    from sandbox_mcp.backends.base import ExecResult
+    from sandbox_mcp.backends.docker import DockerBackend
+
+    db = DockerBackend()
+    h = {"container": "conclave-sbx-sbx_1"}
+
+    async def ret(res: ExecResult):
+        async def _fake(*args, **kw):
+            return res
+
+        return _fake
+
+    db._docker = await ret(ExecResult(0, "true\n", ""))
+    assert await db.alive(h) is True
+
+    db._docker = await ret(ExecResult(0, "false\n", ""))
+    assert await db.alive(h) is False
+
+    db._docker = await ret(ExecResult(1, "", "Error: No such object: conclave-sbx-sbx_1\n"))
+    assert await db.alive(h) is False
+
+    db._docker = await ret(ExecResult(-9, "", "", timed_out=True))
+    with pytest.raises((TimeoutError, RuntimeError)):
+        await db.alive(h)
+
+    db._docker = await ret(ExecResult(1, "", "Cannot connect to the Docker daemon\n"))
+    with pytest.raises(RuntimeError):
+        await db.alive(h)
+
+    # Remote Backend.check_workspace_mark: definite ok/bad/ended vs indeterminate timeout/error.
+    kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(FakeCustom(), FakeCore()))
+    kh = {"claim": "sbx-1", "sandbox": "pool-abc", "pod": "pool-abc", "namespace": "sandboxes"}
+
+    async def run_returning(res: ExecResult):
+        async def _fake(handle, script, timeout, stdin=None, *, trusted=False, cpu_seconds=None):
+            return res
+
+        return _fake
+
+    kb.run = await run_returning(ExecResult(0, "ok\n", ""))
+    assert await kb.check_workspace_mark(kh, "abc") is True
+
+    kb.run = await run_returning(ExecResult(0, "bad\n", ""))
+    assert await kb.check_workspace_mark(kh, "abc") is False
+
+    kb.run = await run_returning(ExecResult(0, "ended\n", ""))
+    assert await kb.check_workspace_mark(kh, "abc") is False
+
+    kb.run = await run_returning(ExecResult(-9, "", "", timed_out=True))
+    with pytest.raises((TimeoutError, RuntimeError)):
+        await kb.check_workspace_mark(kh, "abc")
+
+    kb.run = await run_returning(ExecResult(1, "", "apiserver unavailable"))
+    with pytest.raises(RuntimeError):
+        await kb.check_workspace_mark(kh, "abc")
+
+

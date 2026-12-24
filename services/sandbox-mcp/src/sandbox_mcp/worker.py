@@ -35,6 +35,10 @@ class WorkerEnded(WorkerGone):
     """The supervisor ended itself (e.g. quiet timeout); this sandbox is finished and must never be reused."""
 
 
+class WorkerUnreachable(Exception):
+    """The exec probe timed out or failed transiently before getting a definite answer from the supervisor."""
+
+
 class WorkerBusy(Exception):
     pass
 
@@ -82,6 +86,10 @@ class Worker:
         r = await b.run(handle, script, timeout=wait, stdin=line, trusted=True)
         if r.exit_code == py_worker.EXIT_ENDED:
             raise WorkerEnded(op)
+        if op in ("ping", "interrupt") and (
+            r.timed_out or r.exit_code not in (0, py_worker.EXIT_NO_WORKER)
+        ):
+            raise WorkerUnreachable(f"{op} failed transiently (exit={r.exit_code}, timed_out={r.timed_out})")
         # Whatever came back, only a reply sealed with the key for this very question counts.
         body = py_worker.unseal(raw, "reply", r.stdout.encode()) if r.exit_code == 0 else None
         if not body or body.get("nonce") != nonce or body.get("gen") != gen:
