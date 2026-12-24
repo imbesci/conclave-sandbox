@@ -94,7 +94,13 @@ class KubernetesBackend(Backend):
         custom.delete_namespaced_custom_object(GROUP_EXT, VERSION, self.namespace, "sandboxclaims", name)
         raise TimeoutError("no sandbox became ready in time")
 
-    async def run(self, handle: dict, script: str, timeout: int, stdin: str | None = None) -> ExecResult:
+    def handle_for(self, sandbox_id: str) -> dict:
+        return {"claim": f"sbx-{sandbox_id}", "namespace": self.namespace}
+
+    async def run(
+        self, handle: dict, script: str, timeout: int, stdin: str | None = None, *,
+        trusted: bool = False, cpu_seconds: int | None = None,
+    ) -> ExecResult:  # fmt: skip
         return await asyncio.to_thread(self._run_sync, handle, script, timeout, stdin)
 
     def _run_sync(self, handle: dict, script: str, timeout: int, stdin: str | None) -> ExecResult:

@@ -1,13 +1,12 @@
-"""Sandbox MCP server: a computer for each task tree, with label tracking on everything that comes out.
+"""Sandbox MCP server: one persistent Python session per conversation, with label tracking on everything that comes out.
 
-One sandbox per root task and epoch, created on first use. The sandbox holds no credentials and has no route
-to data: data goes in only as artifacts the data servers exported, which this server copies in after checking
-they belong to the space and the epoch may read them.
+One session per chat, room thread, or background run, backed by a clean sandbox on demand. The sandbox holds no
+credentials and has no route to data: data goes in only as artifacts the data servers exported, which this server copies
+in after checking they belong to the space and the epoch may read them.
 
-Label rule: a sandbox's label set is the union of every label that went in, from loaded artifacts and from
-the task tree's context (anything the agent writes or runs may contain what it has read). Everything that comes
-out (command output, file contents, listings, exports, snapshots) carries the whole set, and is reported to
-core as a read, so delivery and flow checks see it.
+Label rule: a session's label set is the union of every label that ever entered it, across every question and across
+idle pause/restore cycles. Everything that comes out carries the whole set and is synced to core's read log for the
+calling task tree before any output or artifact is returned.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import bz2
+import contextlib
 import hashlib
 import html
 import io
@@ -29,9 +29,11 @@ import time
 import uuid
 import zipfile
 import zlib
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+import uvicorn
 from conclave_contracts import CONCLAVE_META_KEY, ToolResultMeta
 from conclave_mcp_kit import (
     ArtifactStore,
@@ -40,13 +42,14 @@ from conclave_mcp_kit import (
     build_server,
     labeled_result,
     refused,
-    serve,
     text_result,
 )
 from conclave_mcp_kit.guard import Call
+from conclave_mcp_kit.server import http_app as kit_http_app
 from mcp.types import CallToolResult, TextContent
 
 from .backends import Backend, SandboxPathError, backend_from_env, safe_path
+from .config import Limits
 from .deliverables import (
     DeliverableProvenance,
     build_ic_memo_pdf,
@@ -62,6 +65,8 @@ from .office import (
     verify_office_output_invariants,
 )
 from .office_worker import OfficeWorkerError, disable_process_dumpable, run_office_in_executor
+from .sessions import SessionBusy, SessionLease, SessionManager
+from .snapshots import SnapshotStore
 from .store import SandboxStore
 
 SERVER = "sandbox"
@@ -658,52 +663,48 @@ def _name(path: str, name: str | None) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", base)[:120]
 
 
-def create(core: CoreClient | None = None, backend: Backend | None = None, store: SandboxStore | None = None,
-           artifacts: ArtifactStore | None = None, jwks: dict | None = None):
+def create(
+    core: CoreClient | None = None,
+    backend: Backend | None = None,
+    store: SandboxStore | None = None,
+    artifacts: ArtifactStore | None = None,
+    snapshots: SnapshotStore | None = None,
+    limits: Limits | None = None,
+    jwks: dict | None = None,
+):
     core = core or CoreClient(SERVER)
     backend = backend or backend_from_env()
     store = store or SandboxStore()
     artifacts = artifacts or ArtifactStore()
+    snapshots = snapshots or SnapshotStore()
+    sessions = SessionManager(core, backend, store, snapshots, limits=limits)
     guard = Guard(SERVER, core)
     server = build_server(
         SERVER,
-        "A Linux sandbox with Python for this task. It has no network and no credentials. Load data with "
-        "load_data(artifact_id) from an export, run code with python or exec, and hand results back with export. "
-        "Everything that comes out carries the labels of everything that went in.",
+        "A persistent Linux sandbox with Python for this conversation (chat or room thread). Variables, imports, "
+        "and files survive between steps and across follow-up questions until idle or reset. No network and no "
+        "credentials. Load data with load_data(artifact_id), run code with python or exec, start fresh with reset, "
+        "and hand results back with export. Everything that comes out carries the labels of everything that ever "
+        "entered the session.",
         jwks=jwks,
     )
-
-    async def sandbox_for(call: Call, template: str = "python") -> dict:
-        root, epoch = call.claims.root_task, call.claims.epoch
-        row = await store.active(root, epoch)
-        if row and row["handle"]:
-            return row
-        row, created = await store.claim(root, call.claims.space, epoch, template, backend.name)
-        if created:
-            try:
-                handle = await backend.create(row["sandbox_id"], template)
-            except Exception:
-                await store.release(row["sandbox_id"])
-                raise
-            await store.set_handle(row["sandbox_id"], handle)
-            row["handle"] = handle
-        return row
-
-    async def taint(call: Call, sb: dict, extra: list[int] | None = None) -> list[int]:
-        """Whatever the agent sends in may hold anything its task tree has read."""
-        context = await core.label_set(call.claims.task_id)
-        return await store.add_labels(sb["sandbox_id"], sorted(set(context) | set(extra or [])))
+    server._sessions = sessions
 
     async def out(
         call: Call,
-        sb: dict,
+        held: SessionLease,
         labels: list[int],
         payload: dict,
         artifact_ids: list[str] | None = None,
         *,
         object_ref: str = "derived",
         evidence: dict[str, Any] | None = None,
+        notice: str | None = None,
     ) -> CallToolResult:
+        note = held.notice if notice is None else notice
+        body: dict[str, Any] = {"session_id": held.session_id, "sandbox_id": held.sandbox_id, **payload}
+        if note:
+            body["notice"] = note
         return await labeled_result(
             call,
             core,
@@ -711,7 +712,7 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             [],
             extra_label_ids=labels,
             artifact_ids=artifact_ids,
-            payload=[{"sandbox_id": sb["sandbox_id"], **payload}],
+            payload=[body],
             extra_object_ref=object_ref,
             extra_evidence=evidence,
         )
@@ -752,10 +753,6 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             return "[REDACTED: blocked by credential or export deny policy]"
         return snippet
 
-    async def start(tool: str) -> tuple[Call, dict]:
-        call = await guard.check(tool)
-        return call, await sandbox_for(call)
-
     async def loadable(call: Call, artifact_id: str) -> dict | None:
         """An artifact can go in only if it belongs to this space, meets private-room epoch bounds, and is readable."""
         try:
@@ -766,7 +763,10 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             return None
         return art
 
-    @server.tool(name="acquire", description="Start (or return) this task's sandbox. Optionally restore a snapshot artifact.")
+    @server.tool(
+        name="acquire",
+        description="Start (or return) this conversation's sandbox session. Optionally restore a snapshot artifact.",
+    )
     async def acquire(template: str = "python", restore_artifact_id: str | None = None) -> CallToolResult:
         try:
             call = await guard.check("acquire")
@@ -774,40 +774,77 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             return refused(exc)
         if template not in TEMPLATES:
             return text_result(f"unknown template; choose one of {sorted(TEMPLATES)}", is_error=True)
-        sb = await sandbox_for(call, template)
-        labels = list(sb["label_ids"])
-        if restore_artifact_id:
-            art = await loadable(call, restore_artifact_id)
-            if not art:
-                return text_result("that artifact isn't available here", is_error=True)
-            data = await artifacts.get(art["uri"])
-            await backend.put_file(sb["handle"], ".conclave/restore.tgz", data)
-            r = await backend.extract_tar(sb["handle"], ".conclave/restore.tgz")
-            if r.exit_code != 0:
-                return text_result(f"restore failed: {r.stderr[:300]}", is_error=True)
-            labels = await taint(call, sb, art["label_ids"])
-        await store.event(sb["sandbox_id"], call.claims.task_id, "acquire", {"template": template, "restore": restore_artifact_id})
-        return await out(call, sb, labels, {"template": sb["template"], "backend": sb["backend"]})
+        try:
+            async with sessions.use(call, "acquire", template=template) as held:
+                if restore_artifact_id:
+                    art = await loadable(call, restore_artifact_id)
+                    if not art:
+                        return text_result("that artifact isn't available here", is_error=True)
+                    data = await artifacts.get(art["uri"])
+                    await sessions.taint(call, held, art["label_ids"])
+                    await sessions.record_input(
+                        held, restore_artifact_id, str(art["name"]), ".conclave/restore.tgz", list(art["label_ids"])
+                    )
+                    await backend.put_file(held.handle, ".conclave/restore.tgz", data)
+                    r = await backend.extract_tar(held.handle, ".conclave/restore.tgz")
+                    if r.exit_code != 0:
+                        return text_result(f"restore failed: {r.stderr[:300]}", is_error=True)
+                labels = await sessions.sync_reads(call, held)
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "acquire",
+                    {"template": template, "restore": restore_artifact_id},
+                )
+                return await out(
+                    call,
+                    held,
+                    labels,
+                    {
+                        "template": held.sandbox["template"],
+                        "backend": held.sandbox["backend"],
+                        "state": held.session["state"],
+                        "cells": int(held.session.get("cells") or 0),
+                        "variables": list(held.session.get("variables") or []),
+                    },
+                )
+        except PermissionError as exc:
+            return refused(exc)
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
 
     @server.tool(name="load_data", description="Copy an exported artifact into the sandbox (default path: data/<name>).")
     async def load_data(artifact_id: str, path: str | None = None) -> CallToolResult:
         try:
-            call, sb = await start("load_data")
-            art = await loadable(call, artifact_id)
-            if not art:
-                return text_result("that artifact isn't available here", is_error=True)
-            dest = safe_path(path or f"data/{art['name']}")
-            uri = str(art.get("uri") or "")
-            if (not uri or uri.startswith("inline://")) and art.get("inline_content") is not None:
-                data = str(art["inline_content"]).encode("utf-8")
-            else:
-                data = await artifacts.get(uri)
-            await backend.put_file(sb["handle"], dest, data)
+            call = await guard.check("load_data")
+            async with sessions.use(call, "load_data") as held:
+                art = await loadable(call, artifact_id)
+                if not art:
+                    return text_result("that artifact isn't available here", is_error=True)
+                dest = safe_path(path or f"data/{art['name']}")
+                uri = str(art.get("uri") or "")
+                if (not uri or uri.startswith("inline://")) and art.get("inline_content") is not None:
+                    data = str(art["inline_content"]).encode("utf-8")
+                else:
+                    data = await artifacts.get(uri)
+                # Record labels and input BEFORE placing bytes in the sandbox.
+                await sessions.taint(call, held, art["label_ids"])
+                await sessions.record_input(held, artifact_id, str(art["name"]), dest, list(art["label_ids"]))
+                await backend.put_file(held.handle, dest, data)
+                labels = await sessions.sync_reads(call, held)
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "load_data",
+                    {"artifact_id": artifact_id, "path": dest, "bytes": len(data)},
+                )
+                return await out(call, held, labels, {"path": dest, "bytes": len(data), "kind": art["kind"]})
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
-        labels = await taint(call, sb, art["label_ids"])
-        await store.event(sb["sandbox_id"], call.claims.task_id, "load_data", {"artifact_id": artifact_id, "path": dest, "bytes": len(data)})
-        return await out(call, sb, labels, {"path": dest, "bytes": len(data), "kind": art["kind"]})
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
 
     @server.tool(
         name="exec",
@@ -815,264 +852,385 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
     )
     async def exec_(command: str, timeout: int = 120, background: bool = False) -> CallToolResult:
         try:
-            call, sb = await start("exec")
+            call = await guard.check("exec")
+            async with sessions.use(call, "exec") as held:
+                await sessions.taint(call, held)
+                timeout = max(1, min(timeout, MAX_TIMEOUT))
+                t0 = time.monotonic()
+                if background:
+                    job_id = f"job_{uuid.uuid4().hex[:10]}"
+                    await backend.start_job(held.handle, job_id, command)
+                    await store.set_jobs(held.session_id, True)
+                    labels = await sessions.sync_reads(call, held)
+                    await store.event(
+                        held.sandbox_id,
+                        held.session_id,
+                        call.claims.task_id,
+                        "exec",
+                        {"command_sha256": _cmd_digest(command), "command_bytes": len(command), "job_id": job_id},
+                    )
+                    return await out(call, held, labels, {"job_id": job_id, "state": "running"})
+                r = await backend.run(held.handle, command, timeout)
+                labels = await sessions.sync_reads(call, held)
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "exec",
+                    {
+                        "command_sha256": _cmd_digest(command),
+                        "command_bytes": len(command),
+                        "exit_code": r.exit_code,
+                        "seconds": round(time.monotonic() - t0, 2),
+                    },
+                )
+                return await out(call, held, labels, r.clipped())
         except PermissionError as exc:
             return refused(exc)
-        labels = await taint(call, sb)
-        timeout = max(1, min(timeout, MAX_TIMEOUT))
-        t0 = time.monotonic()
-        if background:
-            job_id = f"job_{uuid.uuid4().hex[:10]}"
-            await backend.start_job(sb["handle"], job_id, command)
-            await store.event(sb["sandbox_id"], call.claims.task_id, "exec",
-                              {"command_sha256": _cmd_digest(command), "command_bytes": len(command), "job_id": job_id})
-            return await out(call, sb, labels, {"job_id": job_id, "state": "running"})
-        r = await backend.run(sb["handle"], command, timeout)
-        await store.event(sb["sandbox_id"], call.claims.task_id, "exec",
-                          {"command_sha256": _cmd_digest(command), "command_bytes": len(command),
-                           "exit_code": r.exit_code, "seconds": round(time.monotonic() - t0, 2)})
-        return await out(call, sb, labels, r.clipped())
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
 
-    @server.tool(name="python", description="Run Python code (pandas, numpy, duckdb and matplotlib are installed). Save files to keep them.")
+    @server.tool(
+        name="python",
+        description=(
+            "Run Python code in this conversation's persistent Python session. Variables, imports, and data frames "
+            "survive between steps and follow-up questions; files stay in the work folder. Installed libraries: "
+            "pandas, numpy, pyarrow, duckdb, matplotlib, scipy, statsmodels, numpy_financial, QuantLib, pypdf, "
+            "pdfplumber, reportlab, openpyxl, lxml, and Extend-HQ Office processors."
+        ),
+    )
     async def python(code: str, timeout: int = 120) -> CallToolResult:
         try:
-            call, sb = await start("python")
+            call = await guard.check("python")
+            async with sessions.use(call, "python", kind="run") as held:
+                await sessions.taint(call, held)
+                cell_ts = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+                cell = f".conclave/cells/{cell_ts}.py"
+                cell_ref = f"cell-{cell_ts}"
+                res = await sessions.run_python(
+                    call, held, cell, cell_ref, code, max(1, min(timeout, MAX_TIMEOUT))
+                )
+                labels = await sessions.sync_reads(call, held)
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "python",
+                    {
+                        "cell": cell,
+                        "lines": code.count("\n") + 1,
+                        "exit_code": res["exit_code"],
+                        "seconds": res["seconds"],
+                        "died": res["died"],
+                    },
+                )
+                # Gather session inputs + current work files so Click-to-Verify Citation Drawer displays them.
+                inputs: list[str] = []
+                seen_inputs: set[str] = set()
+                with contextlib.suppress(Exception):
+                    for inp in await sessions.session_inputs(held.session_id):
+                        p = str(inp.get("path") or inp.get("name") or "")
+                        if p and not p.startswith(".conclave/") and p not in seen_inputs:
+                            seen_inputs.add(p)
+                            inputs.append(p)
+                with contextlib.suppress(Exception):
+                    raw_files = await backend.list_files(held.handle, ".")
+                    for item in raw_files:
+                        p = item.get("path") if isinstance(item, dict) else str(item)
+                        if p and not p.startswith(".conclave/") and p not in seen_inputs:
+                            seen_inputs.add(p)
+                            inputs.append(p)
+                inputs = inputs[:20]
+
+                rt_cfg = await core.runtime_config(max_age=2.0)
+                extra_rx = str(rt_cfg.get("export_deny_regex") or "")
+                ev_stdout = res["stdout"]
+                if res["result"]:
+                    ev_stdout = f"{ev_stdout.rstrip()}\n=> {res['result']}" if ev_stdout.strip() else res["result"]
+                ev = {
+                    "kind": "sandbox_cell",
+                    "title": f"Python cell ({cell_ref})",
+                    "cell": cell,
+                    "session_id": held.session_id,
+                    "code": _redact_evidence_text(code, 8000, extra_rx),
+                    "inputs": inputs,
+                    "stdout": _redact_evidence_text(ev_stdout, 4000, extra_rx),
+                    "stderr": _redact_evidence_text(res["stderr"], 1500, extra_rx),
+                    "exit_code": res["exit_code"],
+                }
+                body: dict[str, Any] = {
+                    "cell_ref": cell_ref,
+                    "exit_code": res["exit_code"],
+                    "stdout": res["stdout"],
+                    "stderr": res["stderr"],
+                    "timed_out": res["timed_out"],
+                    "variables": res["variables"],
+                    "cells": res["cells"],
+                    "seconds": res["seconds"],
+                }
+                if res["result"]:
+                    body["result"] = res["result"]
+                return await out(
+                    call, held, labels, body, object_ref=cell_ref, evidence=ev, notice=res["notice"]
+                )
         except PermissionError as exc:
             return refused(exc)
-        labels = await taint(call, sb)
-        cell_ts = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
-        cell = f".conclave/cells/{cell_ts}.py"
-        cell_ref = f"cell-{cell_ts}"
-        await backend.put_file(sb["handle"], cell, code.encode())
-        t0 = time.monotonic()
-        # Cells live in a subfolder, so put the work folder on the path: code can then import files saved there.
-        r = await backend.run(sb["handle"], f'PYTHONPATH="$PWD" python3 {cell}', max(1, min(timeout, MAX_TIMEOUT)))
-        clipped = r.clipped()
-        await store.event(
-            sb["sandbox_id"],
-            call.claims.task_id,
-            "python",
-            {"cell": cell, "lines": code.count("\n") + 1, "exit_code": r.exit_code, "seconds": round(time.monotonic() - t0, 2)},
-        )
-        # Gather loaded input files so Click-to-Verify Citation Drawer displays the Python cell + its inputs!
-        try:
-            raw_files = await backend.list_files(sb["handle"], ".")
-            inputs = [
-                p
-                for item in raw_files
-                for p in (item.get("path") if isinstance(item, dict) else str(item),)
-                if p and not p.startswith(".conclave/")
-            ][:20]
-        except Exception:  # noqa: BLE001
-            inputs = []
-        # M12: Redact any credentials or deny-regex hits before persisting python cell evidence in read_log!
-        rt_cfg = await core.runtime_config(max_age=2.0)
-        extra_rx = str(rt_cfg.get("export_deny_regex") or "")
-
-        ev = {
-            "kind": "sandbox_cell",
-            "title": f"Python cell ({cell_ref})",
-            "cell": cell,
-            "code": _redact_evidence_text(code, 8000, extra_rx),
-            "inputs": inputs,
-            "stdout": _redact_evidence_text(clipped["stdout"], 4000, extra_rx),
-            "stderr": _redact_evidence_text(clipped["stderr"], 1500, extra_rx),
-            "exit_code": r.exit_code,
-        }
-        return await out(call, sb, labels, {"cell_ref": cell_ref, **clipped}, object_ref=cell_ref, evidence=ev)
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
 
     @server.tool(name="job_status", description="State, exit code and the end of the log for a background job.")
     async def job_status(job_id: str) -> CallToolResult:
         try:
-            call, sb = await start("job_status")
-            if not re.fullmatch(r"job_[0-9a-f]{10}", job_id):
-                return text_result("unknown job", is_error=True)
-            status = await backend.job_status(sb["handle"], job_id)
+            call = await guard.check("job_status")
+            async with sessions.use(call, "job_status") as held:
+                if not re.fullmatch(r"job_[0-9a-f]{10}", job_id):
+                    return text_result("unknown job", is_error=True)
+                status = await backend.job_status(held.handle, job_id)
+                if status.get("state") == "done":
+                    await store.set_jobs(held.session_id, await backend.jobs_running(held.handle))
+                labels = await sessions.sync_reads(call, held)
+                return await out(call, held, labels, {"job_id": job_id, **status})
         except PermissionError as exc:
             return refused(exc)
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
         except FileNotFoundError:
             return text_result("unknown job", is_error=True)
-        return await out(call, sb, list(sb["label_ids"]), {"job_id": job_id, **status})
 
     @server.tool(name="write_file", description="Write a text file in the work folder.")
     async def write_file(path: str, content: str) -> CallToolResult:
         try:
-            call, sb = await start("write_file")
-            dest = safe_path(path)
-            labels = await taint(call, sb)
-            await backend.put_file(sb["handle"], dest, content.encode())
+            call = await guard.check("write_file")
+            async with sessions.use(call, "write_file") as held:
+                dest = safe_path(path)
+                await sessions.taint(call, held)
+                await backend.put_file(held.handle, dest, content.encode())
+                labels = await sessions.sync_reads(call, held)
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "write_file",
+                    {"path": dest, "bytes": len(content)},
+                )
+                return await out(call, held, labels, {"path": dest, "bytes": len(content.encode())})
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
-        await store.event(sb["sandbox_id"], call.claims.task_id, "write_file", {"path": dest, "bytes": len(content)})
-        return await out(call, sb, labels, {"path": dest, "bytes": len(content.encode())})
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
 
     @server.tool(name="read_file", description="Read a text file from the work folder (up to 200 KB).")
     async def read_file(path: str) -> CallToolResult:
         try:
-            call, sb = await start("read_file")
-            data = await backend.get_file(sb["handle"], safe_path(path), max_bytes=200_000)
+            call = await guard.check("read_file")
+            async with sessions.use(call, "read_file") as held:
+                data = await backend.get_file(held.handle, safe_path(path), max_bytes=200_000)
+                labels = await sessions.sync_reads(call, held)
+                try:
+                    text = data.decode()
+                except UnicodeDecodeError:
+                    return text_result("binary file; export it instead", is_error=True)
+                return await out(call, held, labels, {"path": path, "content": text})
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
         except FileNotFoundError as exc:
             return text_result(str(exc), is_error=True)
-        try:
-            text = data.decode()
-        except UnicodeDecodeError:
-            return text_result("binary file; export it instead", is_error=True)
-        return await out(call, sb, list(sb["label_ids"]), {"path": path, "content": text})
 
     @server.tool(name="list_files", description="List files in the work folder (three levels deep).")
     async def list_files(path: str = ".") -> CallToolResult:
         try:
-            call, sb = await start("list_files")
-            files = await backend.list_files(sb["handle"], safe_path(path))
+            call = await guard.check("list_files")
+            async with sessions.use(call, "list_files") as held:
+                files = await backend.list_files(held.handle, safe_path(path))
+                labels = await sessions.sync_reads(call, held)
+                return await out(call, held, labels, {"files": files})
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
         except FileNotFoundError as exc:
             return text_result(str(exc), is_error=True)
-        return await out(call, sb, list(sb["label_ids"]), {"files": files})
 
     @server.tool(name="export", description="Save a file from the sandbox as an artifact the space can see. Returns its artifact id.")
     async def export(path: str, name: str | None = None) -> CallToolResult:
         try:
-            call, sb = await start("export")
-            src = safe_path(path)
-            data = await backend.get_file(sb["handle"], src)
+            call = await guard.check("export")
+            async with sessions.use(call, "export") as held:
+                src = safe_path(path)
+                data = await backend.get_file(held.handle, src)
+                rt_cfg = await core.runtime_config(max_age=2.0)
+                extra_rx = str(rt_cfg.get("export_deny_regex") or "")
+                blocked = await asyncio.to_thread(_scan_payload, data, extra_regex=extra_rx)
+                if blocked:
+                    return text_result(blocked, is_error=True)
+                await sessions.taint(call, held)
+                labels = await sessions.sync_reads(call, held)
+                fname = _name(src, name)
+                content_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
+                gate = await core.check_tool_approval(
+                    call.claims.task_id,
+                    "sandbox.export",
+                    {"path": src, "name": fname, "bytes": len(data), "content_sha256": content_sha256},
+                )
+                gstatus = gate.get("status")
+                if gstatus == "approval_required" and gate.get("approval_id"):
+                    meta = ToolResultMeta(
+                        label_ids=labels,
+                        server=SERVER,
+                        epoch=call.claims.epoch,
+                        task_id=call.claims.task_id,
+                        status="approval_required",
+                        approval_id=gate["approval_id"],
+                    )
+                    return CallToolResult(
+                        content=[
+                            TextContent(
+                                type="text",
+                                text=json.dumps({"status": "approval_required", "approval_id": gate["approval_id"]}),
+                            )
+                        ],
+                        isError=False,
+                        _meta={CONCLAVE_META_KEY: meta.model_dump()},
+                    )
+                if gstatus in ("declined", "blocked"):
+                    return text_result(str(gate.get("reason") or "export declined by approval policy"), is_error=True)
+                if gstatus not in ("ok", "approved"):
+                    return text_result("export refused: unexpected approval gate state", is_error=True)
+                uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
+                _EXT_KINDS = {
+                    ".pptx": "pptx",
+                    ".docx": "docx",
+                    ".xlsx": "xlsx",
+                    ".pdf": "pdf",
+                    ".csv": "csv",
+                    ".md": "markdown",
+                    ".html": "html",
+                    ".svg": "svg",
+                    ".png": "png",
+                    ".jpg": "jpeg",
+                    ".jpeg": "jpeg",
+                }
+                ext = posixpath.splitext(fname)[1].lower()
+                kind = _EXT_KINDS.get(ext) or (mimetypes.guess_type(fname)[0] or "application/octet-stream").split("/")[-1]
+                render_mode = (
+                    kind
+                    if kind in ("pptx", "docx", "xlsx", "pdf", "csv", "markdown", "html", "svg", "png", "jpeg")
+                    else None
+                )
+                artifact_id = await core.create_artifact(
+                    space_id=call.claims.space,
+                    epoch=call.claims.epoch,
+                    task_id=call.claims.task_id,
+                    label_ids=labels,
+                    uri=uri,
+                    kind=kind,
+                    name=fname,
+                    size_bytes=len(data),
+                    render_mode=render_mode,
+                )
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "export",
+                    {"path": src, "artifact_id": artifact_id, "bytes": len(data)},
+                )
+                return await out(
+                    call,
+                    held,
+                    labels,
+                    {"artifact_id": artifact_id, "name": fname, "bytes": len(data)},
+                    artifact_ids=[artifact_id],
+                )
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
         except FileNotFoundError as exc:
             return text_result(str(exc), is_error=True)
-        rt_cfg = await core.runtime_config(max_age=2.0)
-        extra_rx = str(rt_cfg.get("export_deny_regex") or "")
-        # H4 & N3: Universal recursive scan handles EOCD/prefixed ZIPs, gzip, bz2, xz, tar, UTF-16, entities & XML tags!
-        blocked = await asyncio.to_thread(_scan_payload, data, extra_regex=extra_rx)
-        if blocked:
-            return text_result(blocked, is_error=True)
-        labels = await taint(call, sb)
-        fname = _name(src, name)
-        content_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
-        # Server-side content-bound declarative approval gate (prevents TOCTOU overwrite & direct bypasses).
-        gate = await core.check_tool_approval(
-            call.claims.task_id,
-            "sandbox.export",
-            {"path": src, "name": fname, "bytes": len(data), "content_sha256": content_sha256},
-        )
-        gstatus = gate.get("status")
-        if gstatus == "approval_required" and gate.get("approval_id"):
-            meta = ToolResultMeta(
-                label_ids=labels,
-                server=SERVER,
-                epoch=call.claims.epoch,
-                task_id=call.claims.task_id,
-                status="approval_required",
-                approval_id=gate["approval_id"],
-            )
-            return CallToolResult(
-                content=[
-                    TextContent(
-                        type="text",
-                        text=json.dumps({"status": "approval_required", "approval_id": gate["approval_id"]}),
-                    )
-                ],
-                isError=False,
-                _meta={CONCLAVE_META_KEY: meta.model_dump()},
-            )
-        if gstatus in ("declined", "blocked"):
-            return text_result(str(gate.get("reason") or "export declined by approval policy"), is_error=True)
-        if gstatus not in ("ok", "approved"):
-            return text_result("export refused: unexpected approval gate state", is_error=True)
-        uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
-        _EXT_KINDS = {
-            ".pptx": "pptx",
-            ".docx": "docx",
-            ".xlsx": "xlsx",
-            ".pdf": "pdf",
-            ".csv": "csv",
-            ".md": "markdown",
-            ".html": "html",
-            ".svg": "svg",
-            ".png": "png",
-            ".jpg": "jpeg",
-            ".jpeg": "jpeg",
-        }
-        ext = posixpath.splitext(fname)[1].lower()
-        kind = _EXT_KINDS.get(ext) or (mimetypes.guess_type(fname)[0] or "application/octet-stream").split("/")[-1]
-        render_mode = kind if kind in ("pptx", "docx", "xlsx", "pdf", "csv", "markdown", "html", "svg", "png", "jpeg") else None
-        artifact_id = await core.create_artifact(
-            space_id=call.claims.space, epoch=call.claims.epoch, task_id=call.claims.task_id,
-            label_ids=labels, uri=uri, kind=kind, name=fname, size_bytes=len(data),
-            render_mode=render_mode,
-        )
-        await store.event(sb["sandbox_id"], call.claims.task_id, "export", {"path": src, "artifact_id": artifact_id, "bytes": len(data)})
-        return await out(call, sb, labels, {"artifact_id": artifact_id, "name": fname, "bytes": len(data)}, artifact_ids=[artifact_id])
 
     @server.tool(name="snapshot", description="Save the whole work folder as an artifact, to restore later with acquire.")
     async def snapshot() -> CallToolResult:
         try:
-            call, sb = await start("snapshot")
-        except PermissionError as exc:
-            return refused(exc)
-        r = await backend.run(
-            sb["handle"],
-            "mkdir -p .conclave && rm -f .conclave/snapshot.tar .conclave/snapshot.tar.gz .conclave/snapshot.tgz "
-            "&& tar cf .conclave/snapshot.tar --exclude=./.conclave . "
-            "&& gzip -n .conclave/snapshot.tar "
-            "&& mv .conclave/snapshot.tar.gz .conclave/snapshot.tgz",
-            timeout=300,
-        )
-        if r.exit_code != 0:
-            return text_result(f"snapshot failed: {r.stderr[:300]}", is_error=True)
-        try:
-            data = await backend.get_file(sb["handle"], ".conclave/snapshot.tgz")
+            call = await guard.check("snapshot")
+            async with sessions.use(call, "snapshot") as held:
+                r = await backend.run(
+                    held.handle,
+                    "mkdir -p .conclave && rm -f .conclave/snapshot.tar .conclave/snapshot.tar.gz .conclave/snapshot.tgz "
+                    "&& tar cf .conclave/snapshot.tar --exclude=./.conclave . "
+                    "&& gzip -n .conclave/snapshot.tar "
+                    "&& mv .conclave/snapshot.tar.gz .conclave/snapshot.tgz",
+                    timeout=300,
+                )
+                if r.exit_code != 0:
+                    return text_result(f"snapshot failed: {r.stderr[:300]}", is_error=True)
+                data = await backend.get_file(held.handle, ".conclave/snapshot.tgz")
+                rt_cfg = await core.runtime_config(max_age=2.0)
+                blocked, content_sha256, content_bytes = await asyncio.to_thread(
+                    _inspect_tar_gz, data, extra_regex=str(rt_cfg.get("export_deny_regex") or "")
+                )
+                if blocked:
+                    return text_result(blocked, is_error=True)
+                await sessions.taint(call, held)
+                labels = await sessions.sync_reads(call, held)
+                gate = await core.check_tool_approval(
+                    call.claims.task_id,
+                    "sandbox.snapshot",
+                    {"name": "snapshot.tgz", "bytes": content_bytes, "content_sha256": content_sha256},
+                )
+                gstatus = gate.get("status")
+                if gstatus == "approval_required" and gate.get("approval_id"):
+                    meta = ToolResultMeta(
+                        label_ids=labels,
+                        server=SERVER,
+                        epoch=call.claims.epoch,
+                        task_id=call.claims.task_id,
+                        status="approval_required",
+                        approval_id=gate["approval_id"],
+                    )
+                    return CallToolResult(
+                        content=[
+                            TextContent(
+                                type="text",
+                                text=json.dumps({"status": "approval_required", "approval_id": gate["approval_id"]}),
+                            )
+                        ],
+                        isError=False,
+                        _meta={CONCLAVE_META_KEY: meta.model_dump()},
+                    )
+                if gstatus in ("declined", "blocked"):
+                    return text_result(str(gate.get("reason") or "snapshot declined by approval policy"), is_error=True)
+                if gstatus not in ("ok", "approved"):
+                    return text_result("snapshot refused: unexpected approval gate state", is_error=True)
+                uri = await artifacts.put(call.claims.space, call.claims.epoch, "snapshot.tgz", data)
+                artifact_id = await core.create_artifact(
+                    space_id=call.claims.space,
+                    epoch=call.claims.epoch,
+                    task_id=call.claims.task_id,
+                    label_ids=labels,
+                    uri=uri,
+                    kind="snapshot",
+                    name="snapshot.tgz",
+                    size_bytes=len(data),
+                )
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "snapshot",
+                    {"artifact_id": artifact_id, "bytes": len(data)},
+                )
+                return await out(
+                    call, held, labels, {"artifact_id": artifact_id, "bytes": len(data)}, artifact_ids=[artifact_id]
+                )
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
         except FileNotFoundError as exc:
             return text_result(str(exc), is_error=True)
-        rt_cfg = await core.runtime_config(max_age=2.0)
-        blocked, content_sha256, content_bytes = await asyncio.to_thread(
-            _inspect_tar_gz, data, extra_regex=str(rt_cfg.get("export_deny_regex") or "")
-        )
-        if blocked:
-            return text_result(blocked, is_error=True)
-        labels = await taint(call, sb)
-        # Server-side content-bound declarative approval gate on sandbox.snapshot (H3).
-        # Digest is computed canonically over sorted file contents so approvals match across wall-clock seconds.
-        gate = await core.check_tool_approval(
-            call.claims.task_id,
-            "sandbox.snapshot",
-            {"name": "snapshot.tgz", "bytes": content_bytes, "content_sha256": content_sha256},
-        )
-        gstatus = gate.get("status")
-        if gstatus == "approval_required" and gate.get("approval_id"):
-            meta = ToolResultMeta(
-                label_ids=labels,
-                server=SERVER,
-                epoch=call.claims.epoch,
-                task_id=call.claims.task_id,
-                status="approval_required",
-                approval_id=gate["approval_id"],
-            )
-            return CallToolResult(
-                content=[
-                    TextContent(
-                        type="text",
-                        text=json.dumps({"status": "approval_required", "approval_id": gate["approval_id"]}),
-                    )
-                ],
-                isError=False,
-                _meta={CONCLAVE_META_KEY: meta.model_dump()},
-            )
-        if gstatus in ("declined", "blocked"):
-            return text_result(str(gate.get("reason") or "snapshot declined by approval policy"), is_error=True)
-        if gstatus not in ("ok", "approved"):
-            return text_result("snapshot refused: unexpected approval gate state", is_error=True)
-        uri = await artifacts.put(call.claims.space, call.claims.epoch, "snapshot.tgz", data)
-        artifact_id = await core.create_artifact(
-            space_id=call.claims.space, epoch=call.claims.epoch, task_id=call.claims.task_id,
-            label_ids=labels, uri=uri, kind="snapshot", name="snapshot.tgz", size_bytes=len(data),
-        )
-        await store.event(sb["sandbox_id"], call.claims.task_id, "snapshot", {"artifact_id": artifact_id, "bytes": len(data)})
-        return await out(call, sb, labels, {"artifact_id": artifact_id, "bytes": len(data)}, artifact_ids=[artifact_id])
 
     async def _task_created_iso(call: Call) -> str:
         """Fetch immutable root task creation timestamp so audit trails carry a real date while remaining
@@ -1156,7 +1314,7 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
 
     async def _load_office_input(
         call: Call,
-        sb: dict,
+        held: SessionLease,
         path: str | None,
         artifact_id: str | None,
         *,
@@ -1176,13 +1334,17 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             data = await artifacts.get(art["uri"])
             if len(data) > MAX_OFFICE_INPUT_BYTES:
                 raise ValueError(f"Office file exceeds maximum input size ({MAX_OFFICE_INPUT_BYTES} bytes)")
-            labels = await taint(call, sb, art["label_ids"]) if taint_now else list(sb["label_ids"])
+            if taint_now:
+                labels = await sessions.taint(call, held, art["label_ids"])
+                await sessions.record_input(held, artifact_id, str(art["name"]), str(art["name"]), list(art["label_ids"]))
+            else:
+                labels = list(held.session["label_ids"])
             return data, str(art["name"]), labels, art
         src = safe_path(path or "")
-        data = await backend.get_file(sb["handle"], src, max_bytes=MAX_OFFICE_INPUT_BYTES)
+        data = await backend.get_file(held.handle, src, max_bytes=MAX_OFFICE_INPUT_BYTES)
         if len(data) > MAX_OFFICE_INPUT_BYTES:
             raise ValueError(f"Office file exceeds maximum input size ({MAX_OFFICE_INPUT_BYTES} bytes)")
-        labels = list(sb["label_ids"])
+        labels = list(held.session["label_ids"])
         return data, src, labels, None
 
     @server.tool(
@@ -1204,76 +1366,81 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         table_format: Literal["html", "markdown", "csv"] = "markdown",
     ) -> CallToolResult:
         try:
-            call, sb = await start("office_inspect")
-            data, src_name, pre_labels, art = await _load_office_input(
-                call, sb, path, artifact_id, taint_now=False
-            )
+            call = await guard.check("office_inspect")
+            async with sessions.use(call, "office_inspect") as held:
+                data, src_name, pre_labels, art = await _load_office_input(
+                    call, held, path, artifact_id, taint_now=False
+                )
+                gate_args: dict[str, Any] = {"name": src_name, "bytes": len(data)}
+                if artifact_id:
+                    gate_args["artifact_id"] = artifact_id
+                else:
+                    gate_args["path"] = src_name
+                gate = await core.check_tool_approval(call.claims.task_id, "sandbox.office_inspect", gate_args)
+                gstatus = gate.get("status")
+                if gstatus == "approval_required" and gate.get("approval_id"):
+                    return _approval_required_result(call, pre_labels, gate["approval_id"])
+                if gstatus in ("declined", "blocked"):
+                    return text_result(str(gate.get("reason") or "office inspect declined by approval policy"), is_error=True)
+                if gstatus not in ("ok", "approved"):
+                    return text_result("office inspect refused: unexpected approval gate state", is_error=True)
+
+                await sessions.taint(call, held, art["label_ids"] if art else None)
+                if art and artifact_id:
+                    await sessions.record_input(held, artifact_id, str(art["name"]), str(art["name"]), list(art["label_ids"]))
+                labels = await sessions.sync_reads(call, held)
+                try:
+                    validate_office_input_bounds(data)
+                    worker_res = await run_office_in_executor(
+                        backend,
+                        held.handle,
+                        "inspect",
+                        data=data,
+                        params={
+                            "filename": src_name,
+                            "sheet_name": sheet_name,
+                            "include_revisions": include_revisions,
+                            "include_notes": include_notes,
+                            "export_html": export_html,
+                            "table_format": table_format,
+                        },
+                    )
+                    inspected = _cap_server_inspect_payload(worker_res["result"])
+                except (ValueError, OfficeWorkerError) as exc:
+                    return await labeled_error(call, labels, f"office inspect failed: {exc}")
+
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "office_inspect",
+                    {"source": src_name, "bytes": len(data)},
+                )
+                rt_cfg = await core.runtime_config(max_age=2.0)
+                extra_rx = str(rt_cfg.get("export_deny_regex") or "")
+                safe_src = _redact_evidence_text(src_name, 300, extra_rx)
+                ev = {
+                    "kind": "sandbox_cell",
+                    "title": _redact_evidence_text(f"Office inspect {posixpath.basename(src_name)}", 200, extra_rx),
+                    "inputs": [safe_src],
+                    "code": _redact_evidence_text(f"# Extend-HQ Office Inspect on {src_name}", 500, extra_rx),
+                    "stdout": _redact_evidence_text(f"Inspected {posixpath.basename(src_name)} ({len(data)} bytes)", 500, extra_rx),
+                    "exit_code": 0,
+                }
+                return await out(
+                    call,
+                    held,
+                    labels,
+                    {**inspected, "source": src_name},
+                    object_ref=f"office:inspect:{_name(src_name, None)}",
+                    evidence=ev,
+                )
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
         except (FileNotFoundError, ValueError) as exc:
             return text_result(str(exc), is_error=True)
-
-        # H2: Enforce approval policies (including sandbox.load_data when artifact_id is provided) BEFORE reading content!
-        gate_args: dict[str, Any] = {"name": src_name, "bytes": len(data)}
-        if artifact_id:
-            gate_args["artifact_id"] = artifact_id
-        else:
-            gate_args["path"] = src_name
-        gate = await core.check_tool_approval(call.claims.task_id, "sandbox.office_inspect", gate_args)
-        gstatus = gate.get("status")
-        if gstatus == "approval_required" and gate.get("approval_id"):
-            return _approval_required_result(call, pre_labels, gate["approval_id"])
-        if gstatus in ("declined", "blocked"):
-            return text_result(str(gate.get("reason") or "office inspect declined by approval policy"), is_error=True)
-        if gstatus not in ("ok", "approved"):
-            return text_result("office inspect refused: unexpected approval gate state", is_error=True)
-
-        labels = await taint(call, sb, art["label_ids"] if art else None)
-        try:
-            validate_office_input_bounds(data)
-            worker_res = await run_office_in_executor(
-                backend,
-                sb["handle"],
-                "inspect",
-                data=data,
-                params={
-                    "filename": src_name,
-                    "sheet_name": sheet_name,
-                    "include_revisions": include_revisions,
-                    "include_notes": include_notes,
-                    "export_html": export_html,
-                    "table_format": table_format,
-                },
-            )
-            inspected = _cap_server_inspect_payload(worker_res["result"])
-        except (ValueError, OfficeWorkerError) as exc:
-            return await labeled_error(call, labels, f"office inspect failed: {exc}")
-
-        await store.event(
-            sb["sandbox_id"],
-            call.claims.task_id,
-            "office_inspect",
-            {"source": src_name, "bytes": len(data)},
-        )
-        rt_cfg = await core.runtime_config(max_age=2.0)
-        extra_rx = str(rt_cfg.get("export_deny_regex") or "")
-        safe_src = _redact_evidence_text(src_name, 300, extra_rx)
-        ev = {
-            "kind": "sandbox_cell",
-            "title": _redact_evidence_text(f"Office inspect {posixpath.basename(src_name)}", 200, extra_rx),
-            "inputs": [safe_src],
-            "code": _redact_evidence_text(f"# Extend-HQ Office Inspect on {src_name}", 500, extra_rx),
-            "stdout": _redact_evidence_text(f"Inspected {posixpath.basename(src_name)} ({len(data)} bytes)", 500, extra_rx),
-            "exit_code": 0,
-        }
-        return await out(
-            call,
-            sb,
-            labels,
-            {**inspected, "source": src_name},
-            object_ref=f"office:inspect:{_name(src_name, None)}",
-            evidence=ev,
-        )
 
     @server.tool(
         name="office_export_html",
@@ -1291,56 +1458,62 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         sheet_name: str | None = None,
     ) -> CallToolResult:
         try:
-            call, sb = await start("office_export_html")
-            data, src_name, pre_labels, art = await _load_office_input(
-                call, sb, path, artifact_id, taint_now=False
-            )
+            call = await guard.check("office_export_html")
+            async with sessions.use(call, "office_export_html") as held:
+                data, src_name, pre_labels, art = await _load_office_input(
+                    call, held, path, artifact_id, taint_now=False
+                )
+                gate_args: dict[str, Any] = {"name": src_name, "bytes": len(data)}
+                if artifact_id:
+                    gate_args["artifact_id"] = artifact_id
+                else:
+                    gate_args["path"] = src_name
+                gate = await core.check_tool_approval(call.claims.task_id, "sandbox.office_export_html", gate_args)
+                gstatus = gate.get("status")
+                if gstatus == "approval_required" and gate.get("approval_id"):
+                    return _approval_required_result(call, pre_labels, gate["approval_id"])
+                if gstatus in ("declined", "blocked"):
+                    return text_result(str(gate.get("reason") or "office export declined by approval policy"), is_error=True)
+                if gstatus not in ("ok", "approved"):
+                    return text_result("office export refused: unexpected approval gate state", is_error=True)
+
+                await sessions.taint(call, held, art["label_ids"] if art else None)
+                if art and artifact_id:
+                    await sessions.record_input(held, artifact_id, str(art["name"]), str(art["name"]), list(art["label_ids"]))
+                labels = await sessions.sync_reads(call, held)
+                try:
+                    validate_office_input_bounds(data)
+                    worker_res = await run_office_in_executor(
+                        backend,
+                        held.handle,
+                        "export_content",
+                        data=data,
+                        params={
+                            "filename": src_name,
+                            "table_format": table_format,
+                            "include_revisions": include_revisions,
+                            "include_notes": include_notes,
+                            "sheet_name": sheet_name,
+                        },
+                    )
+                    exported = _cap_server_inspect_payload(worker_res["result"])
+                except (ValueError, OfficeWorkerError) as exc:
+                    return await labeled_error(call, labels, f"office export failed: {exc}")
+
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "office_export_html",
+                    {"source": src_name, "table_format": table_format},
+                )
+                return await out(call, held, labels, {**exported, "source": src_name})
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
         except (FileNotFoundError, ValueError) as exc:
             return text_result(str(exc), is_error=True)
-
-        gate_args: dict[str, Any] = {"name": src_name, "bytes": len(data)}
-        if artifact_id:
-            gate_args["artifact_id"] = artifact_id
-        else:
-            gate_args["path"] = src_name
-        gate = await core.check_tool_approval(call.claims.task_id, "sandbox.office_export_html", gate_args)
-        gstatus = gate.get("status")
-        if gstatus == "approval_required" and gate.get("approval_id"):
-            return _approval_required_result(call, pre_labels, gate["approval_id"])
-        if gstatus in ("declined", "blocked"):
-            return text_result(str(gate.get("reason") or "office export declined by approval policy"), is_error=True)
-        if gstatus not in ("ok", "approved"):
-            return text_result("office export refused: unexpected approval gate state", is_error=True)
-
-        labels = await taint(call, sb, art["label_ids"] if art else None)
-        try:
-            validate_office_input_bounds(data)
-            worker_res = await run_office_in_executor(
-                backend,
-                sb["handle"],
-                "export_content",
-                data=data,
-                params={
-                    "filename": src_name,
-                    "table_format": table_format,
-                    "include_revisions": include_revisions,
-                    "include_notes": include_notes,
-                    "sheet_name": sheet_name,
-                },
-            )
-            exported = _cap_server_inspect_payload(worker_res["result"])
-        except (ValueError, OfficeWorkerError) as exc:
-            return await labeled_error(call, labels, f"office export failed: {exc}")
-
-        await store.event(
-            sb["sandbox_id"],
-            call.claims.task_id,
-            "office_export_html",
-            {"source": src_name, "table_format": table_format},
-        )
-        return await out(call, sb, labels, {**exported, "source": src_name})
 
     @server.tool(
         name="office_create",
@@ -1376,169 +1549,172 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         artifact_name: str | None = None,
     ) -> CallToolResult:
         try:
-            call, sb = await start("office_create")
-            dest = safe_path(path)
+            call = await guard.check("office_create")
+            async with sessions.use(call, "office_create") as held:
+                dest = safe_path(path)
+                fmt = format.lower().strip()
+                if fmt not in ("docx", "xlsx", "pptx"):
+                    return text_result("unsupported Office format; choose docx, xlsx, or pptx", is_error=True)
+                if not dest.lower().endswith(f".{fmt}"):
+                    dest = f"{dest}.{fmt}"
+
+                rt_cfg = await core.runtime_config(max_age=2.0)
+                extra_rx = str(rt_cfg.get("export_deny_regex") or "")
+                raw_blob = json.dumps(
+                    {
+                        "title": title,
+                        "subtitle": subtitle,
+                        "sections": sections or [],
+                        "tables": tables or [],
+                        "assumptions": assumptions or [],
+                        "sheets": sheets or [],
+                        "comments": comments or [],
+                    },
+                    default=str,
+                ).encode("utf-8", errors="replace")
+                raw_blocked = await asyncio.to_thread(_scan_export_normalized, raw_blob, extra_regex=extra_rx)
+                if raw_blocked:
+                    return text_result(raw_blocked, is_error=True)
+
+                create_params: dict[str, Any] = {"format": fmt, "title": title, "subtitle": subtitle}
+                if fmt == "xlsx":
+                    create_params.update(
+                        {"tables": tables, "assumptions": assumptions, "sheets": sheets, "template": "office_create_xlsx"}
+                    )
+                elif fmt == "docx":
+                    create_params.update(
+                        {"sections": sections, "tables": tables, "comments": comments, "template": "office_create_docx"}
+                    )
+                else:
+                    create_params.update(
+                        {
+                            "sections": sections,
+                            "tables": tables,
+                            "template": "office_create_pptx",
+                            "theme": theme,
+                            "include_provenance_slide": include_provenance_slide,
+                        }
+                    )
+
+                await sessions.taint(call, held)
+                labels = await sessions.sync_reads(call, held)
+                created_iso = await _task_created_iso(call)
+                snap_key = f"office_create:{dest}:{hashlib.sha256(raw_blob).hexdigest()}:{fmt}:{theme}:{include_provenance_slide}"
+                prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
+                try:
+                    worker_res = await run_office_in_executor(
+                        backend,
+                        held.handle,
+                        "create",
+                        params=dict(create_params),
+                        provenance=prov,
+                    )
+                    data: bytes = worker_res["data"]
+                    meta_info: dict[str, Any] = _whitelist_worker_meta(worker_res.get("meta"))
+                    await asyncio.to_thread(
+                        verify_office_output_invariants, data, fmt=fmt, expected_provenance=prov
+                    )
+                except (ValueError, OfficeWorkerError) as exc:
+                    return await labeled_error(call, labels, f"office create failed: {exc}")
+
+                blocked = await asyncio.to_thread(_scan_zip_xml, data, extra_regex=extra_rx)
+                if blocked:
+                    return await labeled_error(call, labels, blocked)
+
+                fname = _name(dest, artifact_name)
+                if not fname.lower().endswith(f".{fmt}"):
+                    fname = f"{fname}.{fmt}"
+                content_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
+
+                gate = await core.check_tool_approval(
+                    call.claims.task_id,
+                    "sandbox.office_create",
+                    {
+                        "path": dest,
+                        "name": fname,
+                        "format": fmt,
+                        "export_artifact": bool(export_artifact),
+                        "bytes": len(data),
+                        "content_sha256": content_sha256,
+                    },
+                )
+                gstatus = gate.get("status")
+                if gstatus == "approval_required" and gate.get("approval_id"):
+                    return _approval_required_result(call, labels, gate["approval_id"])
+                if gstatus in ("declined", "blocked"):
+                    return await labeled_error(
+                        call, labels, str(gate.get("reason") or "office creation declined by approval policy")
+                    )
+                if gstatus not in ("ok", "approved"):
+                    return await labeled_error(call, labels, "office creation refused: unexpected approval gate state")
+
+                _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
+                await backend.put_file(held.handle, dest, data)
+                artifact_ids: list[str] = []
+                artifact_id: str | None = None
+                if export_artifact:
+                    uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
+                    artifact_id = await core.create_artifact(
+                        space_id=call.claims.space,
+                        epoch=call.claims.epoch,
+                        task_id=call.claims.task_id,
+                        label_ids=labels,
+                        uri=uri,
+                        kind=fmt,
+                        name=fname,
+                        size_bytes=len(data),
+                        content_sha256=content_sha256,
+                        render_mode=fmt,
+                        title=title or fname,
+                    )
+                    artifact_ids.append(artifact_id)
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "office_create",
+                    {"path": dest, "artifact_id": artifact_id, "format": fmt, "bytes": len(data), "sources": cited[:50]},
+                )
+                ev = {
+                    "kind": "sandbox_cell",
+                    "title": _redact_evidence_text(f"Created {fname} ({meta_info.get('processor')})", 200, extra_rx),
+                    "format": fmt,
+                    "artifact_id": artifact_id,
+                    "watermark": _redact_evidence_text(prov.watermark, 500, extra_rx),
+                    "inputs": [_redact_evidence_text(c, 200, extra_rx) for c in cited[:20]],
+                    "code": _redact_evidence_text(
+                        f"# Extend-HQ Office Create ({meta_info.get('processor')}) -> {dest}", 500, extra_rx
+                    ),
+                    "stdout": _redact_evidence_text(
+                        f"Created {dest} ({len(data)} bytes, sha256={content_sha256[:23]}…)", 500, extra_rx
+                    ),
+                    "exit_code": 0,
+                }
+                payload_out: dict[str, Any] = {
+                    **meta_info,
+                    "path": dest,
+                    "name": fname,
+                    "format": fmt,
+                    "bytes": len(data),
+                    "content_sha256": content_sha256,
+                    "watermark": prov.watermark,
+                    "sources": cited,
+                }
+                if artifact_id:
+                    payload_out["artifact_id"] = artifact_id
+                return await out(
+                    call,
+                    held,
+                    labels,
+                    payload_out,
+                    artifact_ids=artifact_ids or None,
+                    object_ref=f"office:create:{fname}",
+                    evidence=ev,
+                )
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
-        fmt = format.lower().strip()
-        if fmt not in ("docx", "xlsx", "pptx"):
-            return text_result("unsupported Office format; choose docx, xlsx, or pptx", is_error=True)
-        if not dest.lower().endswith(f".{fmt}"):
-            dest = f"{dest}.{fmt}"
-
-        rt_cfg = await core.runtime_config(max_age=2.0)
-        extra_rx = str(rt_cfg.get("export_deny_regex") or "")
-        raw_blob = json.dumps(
-            {
-                "title": title,
-                "subtitle": subtitle,
-                "sections": sections or [],
-                "tables": tables or [],
-                "assumptions": assumptions or [],
-                "sheets": sheets or [],
-                "comments": comments or [],
-            },
-            default=str,
-        ).encode("utf-8", errors="replace")
-        raw_blocked = await asyncio.to_thread(_scan_export_normalized, raw_blob, extra_regex=extra_rx)
-        if raw_blocked:
-            return text_result(raw_blocked, is_error=True)
-
-        create_params: dict[str, Any] = {"format": fmt, "title": title, "subtitle": subtitle}
-        if fmt == "xlsx":
-            create_params.update(
-                {"tables": tables, "assumptions": assumptions, "sheets": sheets, "template": "office_create_xlsx"}
-            )
-        elif fmt == "docx":
-            create_params.update(
-                {"sections": sections, "tables": tables, "comments": comments, "template": "office_create_docx"}
-            )
-        else:
-            create_params.update(
-                {
-                    "sections": sections,
-                    "tables": tables,
-                    "template": "office_create_pptx",
-                    "theme": theme,
-                    "include_provenance_slide": include_provenance_slide,
-                }
-            )
-
-        created_iso = await _task_created_iso(call)
-        # Snapshot cited sources deterministically per (root_task, call_key) so embedded document provenance
-        # carries real primary sources while remaining byte-identical to the approved SHA-256 across retries!
-        snap_key = f"office_create:{dest}:{hashlib.sha256(raw_blob).hexdigest()}:{fmt}:{theme}:{include_provenance_slide}"
-        prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
-        labels = await taint(call, sb)
-        try:
-            worker_res = await run_office_in_executor(
-                backend,
-                sb["handle"],
-                "create",
-                params=dict(create_params),
-                provenance=prov,
-            )
-            data: bytes = worker_res["data"]
-            meta_info: dict[str, Any] = _whitelist_worker_meta(worker_res.get("meta"))
-            await asyncio.to_thread(
-                verify_office_output_invariants, data, fmt=fmt, expected_provenance=prov
-            )
-        except (ValueError, OfficeWorkerError) as exc:
-            return await labeled_error(call, labels, f"office create failed: {exc}")
-
-        blocked = await asyncio.to_thread(_scan_zip_xml, data, extra_regex=extra_rx)
-        if blocked:
-            return await labeled_error(call, labels, blocked)
-
-        fname = _name(dest, artifact_name)
-        if not fname.lower().endswith(f".{fmt}"):
-            fname = f"{fname}.{fmt}"
-        content_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
-
-        gate = await core.check_tool_approval(
-            call.claims.task_id,
-            "sandbox.office_create",
-            {
-                "path": dest,
-                "name": fname,
-                "format": fmt,
-                "export_artifact": bool(export_artifact),
-                "bytes": len(data),
-                "content_sha256": content_sha256,
-            },
-        )
-        gstatus = gate.get("status")
-        if gstatus == "approval_required" and gate.get("approval_id"):
-            return _approval_required_result(call, labels, gate["approval_id"])
-        if gstatus in ("declined", "blocked"):
-            return await labeled_error(
-                call, labels, str(gate.get("reason") or "office creation declined by approval policy")
-            )
-        if gstatus not in ("ok", "approved"):
-            return await labeled_error(call, labels, "office creation refused: unexpected approval gate state")
-
-        _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
-        await backend.put_file(sb["handle"], dest, data)
-        artifact_ids: list[str] = []
-        artifact_id: str | None = None
-        if export_artifact:
-            uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
-            artifact_id = await core.create_artifact(
-                space_id=call.claims.space,
-                epoch=call.claims.epoch,
-                task_id=call.claims.task_id,
-                label_ids=labels,
-                uri=uri,
-                kind=fmt,
-                name=fname,
-                size_bytes=len(data),
-                content_sha256=content_sha256,
-                render_mode=fmt,
-                title=title or fname,
-            )
-            artifact_ids.append(artifact_id)
-        await store.event(
-            sb["sandbox_id"],
-            call.claims.task_id,
-            "office_create",
-            {"path": dest, "artifact_id": artifact_id, "format": fmt, "bytes": len(data), "sources": cited[:50]},
-        )
-        ev = {
-            "kind": "sandbox_cell",
-            "title": _redact_evidence_text(f"Created {fname} ({meta_info.get('processor')})", 200, extra_rx),
-            "format": fmt,
-            "artifact_id": artifact_id,
-            "watermark": _redact_evidence_text(prov.watermark, 500, extra_rx),
-            "inputs": [_redact_evidence_text(c, 200, extra_rx) for c in cited[:20]],
-            "code": _redact_evidence_text(
-                f"# Extend-HQ Office Create ({meta_info.get('processor')}) -> {dest}", 500, extra_rx
-            ),
-            "stdout": _redact_evidence_text(
-                f"Created {dest} ({len(data)} bytes, sha256={content_sha256[:23]}…)", 500, extra_rx
-            ),
-            "exit_code": 0,
-        }
-        payload_out: dict[str, Any] = {
-            **meta_info,
-            "path": dest,
-            "name": fname,
-            "format": fmt,
-            "bytes": len(data),
-            "content_sha256": content_sha256,
-            "watermark": prov.watermark,
-            "sources": cited,
-        }
-        if artifact_id:
-            payload_out["artifact_id"] = artifact_id
-        return await out(
-            call,
-            sb,
-            labels,
-            payload_out,
-            artifact_ids=artifact_ids or None,
-            object_ref=f"office:create:{fname}",
-            evidence=ev,
-        )
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
 
     @server.tool(
         name="office_mutate",
@@ -1569,176 +1745,185 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         artifact_name: str | None = None,
     ) -> CallToolResult:
         try:
-            call, sb = await start("office_mutate")
-            # Do NOT permanently taint the sandbox before validation, DLP, and approval checks pass!
-            src_bytes, src_name, pre_labels, src_art = await _load_office_input(
-                call, sb, path, artifact_id, taint_now=False
-            )
-            dest = safe_path(output_path or (path if path else f"mutated/{posixpath.basename(src_name)}"))
+            call = await guard.check("office_mutate")
+            async with sessions.use(call, "office_mutate") as held:
+                src_bytes, src_name, pre_labels, src_art = await _load_office_input(
+                    call, held, path, artifact_id, taint_now=False
+                )
+                dest = safe_path(output_path or (path if path else f"mutated/{posixpath.basename(src_name)}"))
+                ctx_labels = await core.label_set(call.claims.task_id)
+                src_art_labels = list(src_art["label_ids"]) if src_art else []
+                prospective_labels = sorted(set(pre_labels) | set(ctx_labels) | set(src_art_labels))
+                if not operations:
+                    return await labeled_error(call, prospective_labels, "operations list must not be empty")
+
+                rt_cfg = await core.runtime_config(max_age=2.0)
+                extra_rx = str(rt_cfg.get("export_deny_regex") or "")
+                raw_ops_blob = json.dumps({"title": title, "operations": operations}, default=str).encode(
+                    "utf-8", errors="replace"
+                )
+                raw_blocked = await asyncio.to_thread(_scan_export_normalized, raw_ops_blob, extra_regex=extra_rx)
+                if raw_blocked:
+                    return await labeled_error(call, prospective_labels, raw_blocked)
+
+                created_iso = await _task_created_iso(call)
+                src_sha = hashlib.sha256(src_bytes).hexdigest()[:24]
+                snap_key = f"office_mutate:{src_name}:{src_sha}:{dest}:{hashlib.sha256(raw_ops_blob).hexdigest()}"
+                prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
+                mutate_params: dict[str, Any] = {
+                    "filename": src_name,
+                    "operations": operations,
+                    "title": title,
+                }
+                try:
+                    validate_office_input_bounds(src_bytes)
+                    worker_res = await run_office_in_executor(
+                        backend,
+                        held.handle,
+                        "mutate",
+                        data=src_bytes,
+                        params=dict(mutate_params),
+                        provenance=prov,
+                    )
+                    out_bytes: bytes = worker_res["data"]
+                    meta_info: dict[str, Any] = _whitelist_worker_meta(worker_res.get("meta"))
+                    fmt: str = str(worker_res["format"]).lower()
+                    if fmt not in ("docx", "xlsx", "pptx"):
+                        raise ValueError("unsupported Office format")
+                    await asyncio.to_thread(
+                        verify_office_output_invariants,
+                        out_bytes,
+                        original_bytes=src_bytes,
+                        fmt=fmt,
+                        expected_provenance=prov,
+                    )
+                except (ValueError, OfficeWorkerError) as exc:
+                    return await labeled_error(call, prospective_labels, f"office mutate failed: {exc}")
+
+                blocked = await asyncio.to_thread(_scan_zip_xml, out_bytes, extra_regex=extra_rx)
+                if blocked:
+                    return await labeled_error(call, prospective_labels, blocked)
+
+                if not dest.lower().endswith(f".{fmt}"):
+                    dest = f"{posixpath.splitext(dest)[0]}.{fmt}"
+                fname = _name(dest, artifact_name)
+                if not fname.lower().endswith(f".{fmt}"):
+                    fname = f"{fname}.{fmt}"
+                content_sha256 = "sha256:" + hashlib.sha256(out_bytes).hexdigest()
+
+                gate_args: dict[str, Any] = {
+                    "source": src_name,
+                    "output_path": dest,
+                    "name": fname,
+                    "format": fmt,
+                    "export_artifact": bool(export_artifact),
+                    "operation_count": len(operations),
+                    "bytes": len(out_bytes),
+                    "content_sha256": content_sha256,
+                }
+                if artifact_id:
+                    gate_args["artifact_id"] = artifact_id
+                gate = await core.check_tool_approval(call.claims.task_id, "sandbox.office_mutate", gate_args)
+                gstatus = gate.get("status")
+                if gstatus == "approval_required" and gate.get("approval_id"):
+                    return _approval_required_result(call, prospective_labels, gate["approval_id"])
+                if gstatus in ("declined", "blocked"):
+                    return await labeled_error(
+                        call, prospective_labels, str(gate.get("reason") or "office mutation declined by approval policy")
+                    )
+                if gstatus not in ("ok", "approved"):
+                    return await labeled_error(
+                        call, prospective_labels, "office mutation refused: unexpected approval gate state"
+                    )
+
+                # Approval passed: permanently record session taint & input before writing to /work or exporting.
+                await sessions.taint(call, held, src_art_labels or None)
+                if src_art and artifact_id:
+                    await sessions.record_input(
+                        held, artifact_id, str(src_art["name"]), str(src_art["name"]), src_art_labels
+                    )
+                labels = await sessions.sync_reads(call, held)
+
+                _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
+                await backend.put_file(held.handle, dest, out_bytes)
+                artifact_ids: list[str] = []
+                new_artifact_id: str | None = None
+                if export_artifact:
+                    uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, out_bytes)
+                    new_artifact_id = await core.create_artifact(
+                        space_id=call.claims.space,
+                        epoch=call.claims.epoch,
+                        task_id=call.claims.task_id,
+                        label_ids=labels,
+                        uri=uri,
+                        kind=fmt,
+                        name=fname,
+                        size_bytes=len(out_bytes),
+                        content_sha256=content_sha256,
+                        render_mode=fmt,
+                        parent_artifact_id=artifact_id or None,
+                    )
+                    artifact_ids.append(new_artifact_id)
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "office_mutate",
+                    {
+                        "source": src_name,
+                        "output_path": dest,
+                        "artifact_id": new_artifact_id,
+                        "format": fmt,
+                        "operations": len(operations),
+                        "bytes": len(out_bytes),
+                        "sources": cited[:50],
+                    },
+                )
+                ev = {
+                    "kind": "sandbox_cell",
+                    "title": _redact_evidence_text(f"Mutated {fname} ({meta_info.get('processor')})", 200, extra_rx),
+                    "format": fmt,
+                    "artifact_id": new_artifact_id,
+                    "watermark": _redact_evidence_text(prov.watermark, 500, extra_rx),
+                    "inputs": [_redact_evidence_text(x, 200, extra_rx) for x in [src_name, *cited][:20]],
+                    "code": _redact_evidence_text(
+                        f"# Extend-HQ Office Mutate ({meta_info.get('processor')}) {src_name} -> {dest}\n# {len(operations)} operation(s)",
+                        500,
+                        extra_rx,
+                    ),
+                    "stdout": _redact_evidence_text(
+                        f"Mutated {dest} ({len(out_bytes)} bytes, sha256={content_sha256[:23]}…)", 500, extra_rx
+                    ),
+                    "exit_code": 0,
+                }
+                payload_out: dict[str, Any] = {
+                    **meta_info,
+                    "source": src_name,
+                    "output_path": dest,
+                    "name": fname,
+                    "format": fmt,
+                    "bytes": len(out_bytes),
+                    "content_sha256": content_sha256,
+                    "watermark": prov.watermark,
+                    "sources": cited,
+                }
+                if new_artifact_id:
+                    payload_out["artifact_id"] = new_artifact_id
+                return await out(
+                    call,
+                    held,
+                    labels,
+                    payload_out,
+                    artifact_ids=artifact_ids or None,
+                    object_ref=f"office:mutate:{fname}",
+                    evidence=ev,
+                )
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
         except (FileNotFoundError, ValueError) as exc:
             return text_result(str(exc), is_error=True)
-
-        ctx_labels = await core.label_set(call.claims.task_id)
-        src_art_labels = list(src_art["label_ids"]) if src_art else []
-        prospective_labels = sorted(set(pre_labels) | set(ctx_labels) | set(src_art_labels))
-        if not operations:
-            return await labeled_error(call, prospective_labels, "operations list must not be empty")
-
-        rt_cfg = await core.runtime_config(max_age=2.0)
-        extra_rx = str(rt_cfg.get("export_deny_regex") or "")
-        raw_ops_blob = json.dumps({"title": title, "operations": operations}, default=str).encode(
-            "utf-8", errors="replace"
-        )
-        raw_blocked = await asyncio.to_thread(_scan_export_normalized, raw_ops_blob, extra_regex=extra_rx)
-        if raw_blocked:
-            return await labeled_error(call, prospective_labels, raw_blocked)
-
-        created_iso = await _task_created_iso(call)
-        src_sha = hashlib.sha256(src_bytes).hexdigest()[:24]
-        snap_key = f"office_mutate:{src_name}:{src_sha}:{dest}:{hashlib.sha256(raw_ops_blob).hexdigest()}"
-        prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
-        mutate_params: dict[str, Any] = {
-            "filename": src_name,
-            "operations": operations,
-            "title": title,
-        }
-        try:
-            validate_office_input_bounds(src_bytes)
-            worker_res = await run_office_in_executor(
-                backend,
-                sb["handle"],
-                "mutate",
-                data=src_bytes,
-                params=dict(mutate_params),
-                provenance=prov,
-            )
-            out_bytes: bytes = worker_res["data"]
-            meta_info: dict[str, Any] = _whitelist_worker_meta(worker_res.get("meta"))
-            fmt: str = str(worker_res["format"]).lower()
-            if fmt not in ("docx", "xlsx", "pptx"):
-                raise ValueError("unsupported Office format")
-            await asyncio.to_thread(
-                verify_office_output_invariants,
-                out_bytes,
-                original_bytes=src_bytes,
-                fmt=fmt,
-                expected_provenance=prov,
-            )
-        except (ValueError, OfficeWorkerError) as exc:
-            return await labeled_error(call, prospective_labels, f"office mutate failed: {exc}")
-
-        blocked = await asyncio.to_thread(_scan_zip_xml, out_bytes, extra_regex=extra_rx)
-        if blocked:
-            return await labeled_error(call, prospective_labels, blocked)
-
-        if not dest.lower().endswith(f".{fmt}"):
-            dest = f"{posixpath.splitext(dest)[0]}.{fmt}"
-        fname = _name(dest, artifact_name)
-        if not fname.lower().endswith(f".{fmt}"):
-            fname = f"{fname}.{fmt}"
-        content_sha256 = "sha256:" + hashlib.sha256(out_bytes).hexdigest()
-
-        gate_args: dict[str, Any] = {
-            "source": src_name,
-            "output_path": dest,
-            "name": fname,
-            "format": fmt,
-            "export_artifact": bool(export_artifact),
-            "operation_count": len(operations),
-            "bytes": len(out_bytes),
-            "content_sha256": content_sha256,
-        }
-        if artifact_id:
-            gate_args["artifact_id"] = artifact_id
-        gate = await core.check_tool_approval(call.claims.task_id, "sandbox.office_mutate", gate_args)
-        gstatus = gate.get("status")
-        if gstatus == "approval_required" and gate.get("approval_id"):
-            return _approval_required_result(call, prospective_labels, gate["approval_id"])
-        if gstatus in ("declined", "blocked"):
-            return await labeled_error(
-                call, prospective_labels, str(gate.get("reason") or "office mutation declined by approval policy")
-            )
-        if gstatus not in ("ok", "approved"):
-            return await labeled_error(call, prospective_labels, "office mutation refused: unexpected approval gate state")
-
-        # Approval passed: now permanently record sandbox taint before writing to /work or exporting!
-        labels = await taint(call, sb, src_art_labels or None)
-
-        _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
-        await backend.put_file(sb["handle"], dest, out_bytes)
-        artifact_ids: list[str] = []
-        new_artifact_id: str | None = None
-        if export_artifact:
-            uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, out_bytes)
-            new_artifact_id = await core.create_artifact(
-                space_id=call.claims.space,
-                epoch=call.claims.epoch,
-                task_id=call.claims.task_id,
-                label_ids=labels,
-                uri=uri,
-                kind=fmt,
-                name=fname,
-                size_bytes=len(out_bytes),
-                content_sha256=content_sha256,
-                render_mode=fmt,
-                parent_artifact_id=artifact_id or None,
-            )
-            artifact_ids.append(new_artifact_id)
-        await store.event(
-            sb["sandbox_id"],
-            call.claims.task_id,
-            "office_mutate",
-            {
-                "source": src_name,
-                "output_path": dest,
-                "artifact_id": new_artifact_id,
-                "format": fmt,
-                "operations": len(operations),
-                "bytes": len(out_bytes),
-                "sources": cited[:50],
-            },
-        )
-        ev = {
-            "kind": "sandbox_cell",
-            "title": _redact_evidence_text(f"Mutated {fname} ({meta_info.get('processor')})", 200, extra_rx),
-            "format": fmt,
-            "artifact_id": new_artifact_id,
-            "watermark": _redact_evidence_text(prov.watermark, 500, extra_rx),
-            "inputs": [_redact_evidence_text(x, 200, extra_rx) for x in [src_name, *cited][:20]],
-            "code": _redact_evidence_text(
-                f"# Extend-HQ Office Mutate ({meta_info.get('processor')}) {src_name} -> {dest}\n# {len(operations)} operation(s)",
-                500,
-                extra_rx,
-            ),
-            "stdout": _redact_evidence_text(
-                f"Mutated {dest} ({len(out_bytes)} bytes, sha256={content_sha256[:23]}…)", 500, extra_rx
-            ),
-            "exit_code": 0,
-        }
-        payload_out: dict[str, Any] = {
-            **meta_info,
-            "source": src_name,
-            "output_path": dest,
-            "name": fname,
-            "format": fmt,
-            "bytes": len(out_bytes),
-            "content_sha256": content_sha256,
-            "watermark": prov.watermark,
-            "sources": cited,
-        }
-        if new_artifact_id:
-            payload_out["artifact_id"] = new_artifact_id
-        return await out(
-            call,
-            sb,
-            labels,
-            payload_out,
-            artifact_ids=artifact_ids or None,
-            object_ref=f"office:mutate:{fname}",
-            evidence=ev,
-        )
 
     @server.tool(
         name="render_deliverable",
@@ -1762,195 +1947,244 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         filename: str | None = None,
     ) -> CallToolResult:
         try:
-            call, sb = await start("render_deliverable")
+            call = await guard.check("render_deliverable")
+            async with sessions.use(call, "render_deliverable") as held:
+                fmt = format.lower().strip()
+                if fmt not in ("docx", "xlsx", "pptx", "pdf"):
+                    return text_result("unsupported deliverable format; choose docx, xlsx, pptx, or pdf", is_error=True)
+
+                rt_cfg = await core.runtime_config(max_age=2.0)
+                extra_rx = str(rt_cfg.get("export_deny_regex") or "")
+                raw_input_blob = json.dumps(
+                    {
+                        "title": title,
+                        "subtitle": subtitle,
+                        "sections": sections or [],
+                        "tables": tables or [],
+                        "assumptions": assumptions or [],
+                    },
+                    default=str,
+                ).encode("utf-8", errors="replace")
+                raw_blocked = await asyncio.to_thread(_scan_export_normalized, raw_input_blob, extra_regex=extra_rx)
+                if raw_blocked:
+                    return text_result(raw_blocked, is_error=True)
+
+                default_name = f"{_name(title.lower().replace(' ', '-'), None)}.{fmt}"
+                fname = _name(filename or default_name, None)
+                if not fname.lower().endswith(f".{fmt}"):
+                    fname = f"{fname}.{fmt}"
+                kind = fmt
+
+                async def _build_bytes(prov_obj: DeliverableProvenance) -> bytes:
+                    if fmt == "pdf":
+                        return await asyncio.to_thread(
+                            build_ic_memo_pdf,
+                            title=title,
+                            subtitle=subtitle,
+                            sections=sections,
+                            tables=tables,
+                            provenance=prov_obj,
+                        )
+                    w_params: dict[str, Any] = {"format": fmt, "title": title, "subtitle": subtitle}
+                    if fmt == "docx":
+                        w_params.update({"sections": sections, "tables": tables, "template": "ic_memo_docx"})
+                    elif fmt == "xlsx":
+                        w_params.update({"tables": tables, "assumptions": assumptions, "template": "financial_model_xlsx"})
+                    else:
+                        w_params.update(
+                            {
+                                "sections": sections,
+                                "tables": tables,
+                                "template": "ic_memo_pptx",
+                                "theme": theme,
+                                "include_provenance_slide": include_provenance_slide,
+                            }
+                        )
+                    res = await run_office_in_executor(backend, held.handle, "create", params=w_params, provenance=prov_obj)
+                    out_b: bytes = res["data"]
+                    await asyncio.to_thread(
+                        verify_office_output_invariants, out_b, fmt=fmt, expected_provenance=prov_obj
+                    )
+                    return out_b
+
+                await sessions.taint(call, held)
+                labels = await sessions.sync_reads(call, held)
+                created_iso = await _task_created_iso(call)
+                snap_key = f"render_deliverable:{fname}:{fmt}:{template}:{theme}:{include_provenance_slide}:{hashlib.sha256(raw_input_blob).hexdigest()}"
+                prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
+                try:
+                    data = await _build_bytes(prov)
+                except (ValueError, OfficeWorkerError) as exc:
+                    return await labeled_error(call, labels, f"deliverable render failed: {exc}")
+
+                blocked = await asyncio.to_thread(
+                    _scan_zip_xml if fmt in ("docx", "xlsx", "pptx") else _scan_export_normalized,
+                    data,
+                    extra_regex=extra_rx,
+                )
+                if blocked:
+                    return await labeled_error(call, labels, blocked)
+
+                content_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
+                gate = await core.check_tool_approval(
+                    call.claims.task_id,
+                    "sandbox.render_deliverable",
+                    {
+                        "path": f"deliverables/{fname}",
+                        "name": fname,
+                        "format": fmt,
+                        "template": template,
+                        "export_artifact": True,
+                        "bytes": len(data),
+                        "content_sha256": content_sha256,
+                    },
+                )
+                gstatus = gate.get("status")
+                if gstatus == "approval_required" and gate.get("approval_id"):
+                    return _approval_required_result(call, labels, gate["approval_id"])
+                if gstatus in ("declined", "blocked"):
+                    return await labeled_error(
+                        call, labels, str(gate.get("reason") or "deliverable declined by approval policy")
+                    )
+                if gstatus not in ("ok", "approved"):
+                    return await labeled_error(call, labels, "deliverable refused: unexpected approval gate state")
+
+                _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
+                await backend.put_file(held.handle, safe_path(f"deliverables/{fname}"), data)
+                uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
+                artifact_id = await core.create_artifact(
+                    space_id=call.claims.space,
+                    epoch=call.claims.epoch,
+                    task_id=call.claims.task_id,
+                    label_ids=labels,
+                    uri=uri,
+                    kind=kind,
+                    name=fname,
+                    size_bytes=len(data),
+                    content_sha256=content_sha256,
+                    render_mode=fmt,
+                    title=title or fname,
+                )
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "render_deliverable",
+                    {
+                        "artifact_id": artifact_id,
+                        "name": fname,
+                        "format": fmt,
+                        "template": template,
+                        "bytes": len(data),
+                        "sources": cited[:50],
+                    },
+                )
+                ev = {
+                    "kind": "sandbox_cell",
+                    "title": _redact_evidence_text(f"Deliverable {fname} ({fmt.upper()})", 200, extra_rx),
+                    "template": template,
+                    "format": fmt,
+                    "artifact_id": artifact_id,
+                    "watermark": _redact_evidence_text(prov.watermark, 500, extra_rx),
+                    "inputs": [_redact_evidence_text(c, 200, extra_rx) for c in cited[:20]],
+                    "code": _redact_evidence_text(
+                        f"# Conclave Deliverable Generator ({template} -> {fname})\n# Embedded watermark: {prov.watermark}",
+                        500,
+                        extra_rx,
+                    ),
+                    "stdout": _redact_evidence_text(
+                        f"Generated {fname} ({len(data)} bytes, sha256={content_sha256[:23]}…)", 500, extra_rx
+                    ),
+                    "exit_code": 0,
+                }
+                return await out(
+                    call,
+                    held,
+                    labels,
+                    {
+                        "artifact_id": artifact_id,
+                        "name": fname,
+                        "format": fmt,
+                        "bytes": len(data),
+                        "watermark": prov.watermark,
+                        "content_sha256": content_sha256,
+                        "sources": cited,
+                    },
+                    artifact_ids=[artifact_id],
+                    object_ref=f"deliverable:{fname}",
+                    evidence=ev,
+                )
         except PermissionError as exc:
             return refused(exc)
-        fmt = format.lower().strip()
-        if fmt not in ("docx", "xlsx", "pptx", "pdf"):
-            return text_result("unsupported deliverable format; choose docx, xlsx, pptx, or pdf", is_error=True)
+        except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
 
-        # M11: Scan unencoded raw deliverable inputs BEFORE rendering so XML escaping (&amp;) or PDF line-wrapping
-        # can never evade credential or export_deny_regex checks!
-        rt_cfg = await core.runtime_config(max_age=2.0)
-        extra_rx = str(rt_cfg.get("export_deny_regex") or "")
-        raw_input_blob = json.dumps(
-            {
-                "title": title,
-                "subtitle": subtitle,
-                "sections": sections or [],
-                "tables": tables or [],
-                "assumptions": assumptions or [],
-            },
-            default=str,
-        ).encode("utf-8", errors="replace")
-        raw_blocked = await asyncio.to_thread(_scan_export_normalized, raw_input_blob, extra_regex=extra_rx)
-        if raw_blocked:
-            return text_result(raw_blocked, is_error=True)
-
-        default_name = f"{_name(title.lower().replace(' ', '-'), None)}.{fmt}"
-        fname = _name(filename or default_name, None)
-        if not fname.lower().endswith(f".{fmt}"):
-            fname = f"{fname}.{fmt}"
-        kind = fmt
-
-        async def _build_bytes(prov_obj: DeliverableProvenance) -> bytes:
-            if fmt == "pdf":
-                return await asyncio.to_thread(
-                    build_ic_memo_pdf,
-                    title=title,
-                    subtitle=subtitle,
-                    sections=sections,
-                    tables=tables,
-                    provenance=prov_obj,
-                )
-            w_params: dict[str, Any] = {"format": fmt, "title": title, "subtitle": subtitle}
-            if fmt == "docx":
-                w_params.update({"sections": sections, "tables": tables, "template": "ic_memo_docx"})
-            elif fmt == "xlsx":
-                w_params.update({"tables": tables, "assumptions": assumptions, "template": "financial_model_xlsx"})
-            else:
-                w_params.update(
-                    {
-                        "sections": sections,
-                        "tables": tables,
-                        "template": "ic_memo_pptx",
-                        "theme": theme,
-                        "include_provenance_slide": include_provenance_slide,
-                    }
-                )
-            res = await run_office_in_executor(backend, sb["handle"], "create", params=w_params, provenance=prov_obj)
-            out_b: bytes = res["data"]
-            await asyncio.to_thread(
-                verify_office_output_invariants, out_b, fmt=fmt, expected_provenance=prov_obj
-            )
-            return out_b
-
-        created_iso = await _task_created_iso(call)
-        # Deterministically snapshot real cited sources so embedded document provenance carries primary sources
-        # AND remains byte-identical to the approved SHA-256 across retries/wakes!
-        snap_key = f"render_deliverable:{fname}:{fmt}:{template}:{theme}:{include_provenance_slide}:{hashlib.sha256(raw_input_blob).hexdigest()}"
-        prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
-        labels = await taint(call, sb)
+    @server.tool(
+        name="reset",
+        description=(
+            "Start fresh: wipe this conversation's running Python, variables, and working files. "
+            "The next step will start in a clean sandbox."
+        ),
+    )
+    async def reset() -> CallToolResult:
         try:
-            data = await _build_bytes(prov)
-        except (ValueError, OfficeWorkerError) as exc:
-            return await labeled_error(call, labels, f"deliverable render failed: {exc}")
-
-        blocked = await asyncio.to_thread(
-            _scan_zip_xml if fmt in ("docx", "xlsx", "pptx") else _scan_export_normalized,
-            data,
-            extra_regex=extra_rx,
-        )
-        if blocked:
-            return await labeled_error(call, labels, blocked)
-
-        content_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
-        gate = await core.check_tool_approval(
-            call.claims.task_id,
-            "sandbox.render_deliverable",
-            {
-                "path": f"deliverables/{fname}",
-                "name": fname,
-                "format": fmt,
-                "template": template,
-                "export_artifact": True,
-                "bytes": len(data),
-                "content_sha256": content_sha256,
-            },
-        )
-        gstatus = gate.get("status")
-        if gstatus == "approval_required" and gate.get("approval_id"):
-            return _approval_required_result(call, labels, gate["approval_id"])
-        if gstatus in ("declined", "blocked"):
-            return await labeled_error(
-                call, labels, str(gate.get("reason") or "deliverable declined by approval policy")
+            call = await guard.check("reset")
+            had = await sessions.reset(call, reason="reset")
+        except PermissionError as exc:
+            return refused(exc)
+        if had and had.get("sandbox_id"):
+            await store.event(had["sandbox_id"], had["session_id"], call.claims.task_id, "reset", {})
+        return text_result(
+            json.dumps(
+                {
+                    "reset": True,
+                    "had_session": bool(had),
+                    "message": "Python session cleared; the next step will start fresh.",
+                }
             )
-        if gstatus not in ("ok", "approved"):
-            return await labeled_error(call, labels, "deliverable refused: unexpected approval gate state")
-
-        _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
-        # Save a copy in /work/deliverables and upload the EXACT approved bytes to ArtifactStore.
-        await backend.put_file(sb["handle"], safe_path(f"deliverables/{fname}"), data)
-        uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
-        artifact_id = await core.create_artifact(
-            space_id=call.claims.space,
-            epoch=call.claims.epoch,
-            task_id=call.claims.task_id,
-            label_ids=labels,
-            uri=uri,
-            kind=kind,
-            name=fname,
-            size_bytes=len(data),
-            content_sha256=content_sha256,
-            render_mode=fmt,
-            title=title or fname,
-        )
-        await store.event(
-            sb["sandbox_id"],
-            call.claims.task_id,
-            "render_deliverable",
-            {
-                "artifact_id": artifact_id,
-                "name": fname,
-                "format": fmt,
-                "template": template,
-                "bytes": len(data),
-                "sources": cited[:50],
-            },
-        )
-        ev = {
-            "kind": "sandbox_cell",
-            "title": _redact_evidence_text(f"Deliverable {fname} ({fmt.upper()})", 200, extra_rx),
-            "template": template,
-            "format": fmt,
-            "artifact_id": artifact_id,
-            "watermark": _redact_evidence_text(prov.watermark, 500, extra_rx),
-            "inputs": [_redact_evidence_text(c, 200, extra_rx) for c in cited[:20]],
-            "code": _redact_evidence_text(
-                f"# Conclave Deliverable Generator ({template} -> {fname})\n# Embedded watermark: {prov.watermark}",
-                500,
-                extra_rx,
-            ),
-            "stdout": _redact_evidence_text(
-                f"Generated {fname} ({len(data)} bytes, sha256={content_sha256[:23]}…)", 500, extra_rx
-            ),
-            "exit_code": 0,
-        }
-        return await out(
-            call,
-            sb,
-            labels,
-            {
-                "artifact_id": artifact_id,
-                "name": fname,
-                "format": fmt,
-                "bytes": len(data),
-                "watermark": prov.watermark,
-                "content_sha256": content_sha256,
-                "sources": cited,
-            },
-            artifact_ids=[artifact_id],
-            object_ref=f"deliverable:{fname}",
-            evidence=ev,
         )
 
-    @server.tool(name="release", description="Shut the sandbox down. Unsaved files are lost; snapshot or export first.")
+    @server.tool(name="release", description="Shut this conversation's sandbox session down. Unsaved files are lost; snapshot or export first.")
     async def release() -> CallToolResult:
         try:
             call = await guard.check("release")
+            had = await sessions.reset(call, reason="release")
         except PermissionError as exc:
             return refused(exc)
-        sb = await store.active(call.claims.root_task, call.claims.epoch)
-        if not sb:
+        if not had:
             return text_result(json.dumps({"released": False, "reason": "no sandbox"}))
-        await backend.destroy(sb["handle"])
-        await store.release(sb["sandbox_id"])
-        await store.event(sb["sandbox_id"], call.claims.task_id, "release", {})
-        return text_result(json.dumps({"released": True, "sandbox_id": sb["sandbox_id"]}))
+        if had.get("sandbox_id"):
+            await store.event(had["sandbox_id"], had["session_id"], call.claims.task_id, "release", {})
+        return text_result(
+            json.dumps({"released": True, "session_id": had["session_id"], "sandbox_id": had.get("sandbox_id")})
+        )
 
     return server
 
 
+def http_app(server, *, upkeep: bool = True):
+    """Wrap the Streamable HTTP app so periodic clean-up and warm-pool refill run with the server."""
+    app = kit_http_app(server)
+    mgr: SessionManager | None = getattr(server, "_sessions", None)
+    if not upkeep or mgr is None:
+        return app
+    inner = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(starlette_app):
+        async with inner(starlette_app) as state:
+            task = asyncio.create_task(mgr.upkeep_loop())
+            try:
+                yield state
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    app.router.lifespan_context = lifespan
+    return app
+
+
 def main() -> None:
     disable_process_dumpable()
-    serve(create(), 8301)
+    uvicorn.run(http_app(create()), host="0.0.0.0", port=int(os.environ.get("PORT", "8301")))

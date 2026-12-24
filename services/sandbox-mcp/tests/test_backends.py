@@ -73,3 +73,58 @@ async def test_kubernetes_create_waits_for_the_claim_and_finds_the_pod():
     assert custom.created[0][1] == "sandboxclaims"
     await b.destroy(handle)
     assert custom.deleted == ["sbx-sbx_1"]
+
+
+async def test_kubernetes_backend_runs_worker_pack_unpack_and_jobs(tmp_path):
+    """Run the exact same Worker, pack/unpack, and job recipes through KubernetesBackend by bridging _run_sync to a local dir."""
+    import asyncio
+    import secrets
+
+    from sandbox_mcp.worker import Worker
+
+    local = LocalBackend(str(tmp_path))
+    local_h = await local.create("k8s-sim", "python")
+    # Run KubernetesBackend with its _run_sync bridged to LocalBackend so every shared Backend/Worker recipe runs identically.
+    custom = FakeCustom()
+    kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(custom, FakeCore()))
+    kb.work_dir = lambda h: local.work_dir(local_h)
+    kb.control_dir = lambda h: local.control_dir(local_h)
+    kb.python = local.python
+    kb.runner_config = lambda h: local.runner_config(local_h)
+
+    async def bridged_run(handle, script, timeout, stdin=None, *, trusted=False, cpu_seconds=None):
+        return await local.run(local_h, script, timeout, stdin=stdin, trusted=trusted, cpu_seconds=cpu_seconds)
+
+    kb.run = bridged_run
+    h = await kb.create("sbx_k1", "python")
+    assert kb.handle_for("sbx_k1") == {"claim": "sbx-sbx_k1", "namespace": "sandboxes"}
+
+    # Persistent Python worker works through KubernetesBackend.
+    w = Worker(kb)
+    key = secrets.token_hex(32)
+    await w.start(h, key, 1)
+    r1 = await w.run(h, key, 1, ".conclave/cells/c1.py", "a = 21\na * 2", 30)
+    assert r1["exit_code"] == 0 and r1["result"] == "42"
+    r2 = await w.run(h, key, 1, ".conclave/cells/c2.py", "open('k8s.txt', 'w').write(str(a))\na + 1", 30)
+    assert r2["exit_code"] == 0 and r2["result"] == "22"
+
+    # Pack and restore into a second clean sandbox.
+    archive, skipped, kept = await kb.pack(h, max_bytes=1_000_000)
+    assert kept == 1 and skipped == []
+    local_h2 = await local.create("k8s-sim-2", "python")
+    await local.unpack(local_h2, archive)
+    assert await local.get_file(local_h2, "k8s.txt") == b"21"
+
+    # Background jobs via file locks work identically.
+    await kb.start_job(h, "job_0123456789", "echo hello-k8s")
+    for _ in range(30):
+        st = await kb.job_status(h, "job_0123456789")
+        if st["state"] == "done":
+            break
+        await asyncio.sleep(0.1)
+    assert st["state"] == "done" and st["exit_code"] == 0 and "hello-k8s" in st["log_tail"]
+
+    await local.destroy(local_h)
+    await local.destroy(local_h2)
+    await kb.destroy(h)
+    assert custom.deleted == ["sbx-sbx_k1"]

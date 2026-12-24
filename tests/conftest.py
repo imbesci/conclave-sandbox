@@ -68,6 +68,9 @@ def stack():
         CONCLAVE_ARTIFACT_BASE=f"file://{tempfile.mkdtemp()}",
         CONCLAVE_SANDBOX_BACKEND="local",
         CONCLAVE_SANDBOX_ROOT=tempfile.mkdtemp(),
+        CONCLAVE_SANDBOX_MAX_TOTAL="24",
+        CONCLAVE_SANDBOX_MAX_PER_PERSON="16",
+        CONCLAVE_SANDBOX_POOL_SIZE="0",
     )
     from conclave_db import apply_migrations
     from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
