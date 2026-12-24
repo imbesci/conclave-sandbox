@@ -788,4 +788,22 @@ async def test_a29_batched_transfer_chunked_k8s_put_and_security(tmp_path, monke
         await local.destroy(h2)
 
 
+def test_a80_snapshot_store_s3_default_avoids_artifacts_prefix(monkeypatch):
+    """A80: default S3 SnapshotStore base sits under top-level sandbox-snapshots/, never nested under artifacts/."""
+    from sandbox_mcp.snapshots import SnapshotStore
+
+    monkeypatch.delenv("CONCLAVE_SNAPSHOT_BASE", raising=False)
+    s = SnapshotStore("s3://my-bucket/artifacts")
+    assert s.base == "s3://my-bucket/sandbox-snapshots"
+    s_trailing = SnapshotStore("s3://my-bucket/artifacts/")
+    assert s_trailing.base == "s3://my-bucket/sandbox-snapshots"
+    # Local file:// stores keep <base>/sandbox-snapshots, and explicit CONCLAVE_SNAPSHOT_BASE still wins.
+    s_local = SnapshotStore("file:///tmp/art")
+    assert s_local.base == "file:///tmp/art/sandbox-snapshots"
+    monkeypatch.setenv("CONCLAVE_SNAPSHOT_BASE", "s3://custom-bucket/custom-snaps/")
+    s_env = SnapshotStore("s3://my-bucket/artifacts")
+    assert s_env.base == "s3://custom-bucket/custom-snaps"
+
+
+
 
