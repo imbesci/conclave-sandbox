@@ -17,7 +17,7 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 
-from .base import WORKDIR, Backend, ExecResult
+from .base import MAX_STREAM_BYTES, TOO_MUCH, WORKDIR, Backend, ExecResult
 
 GROUP_EXT = "extensions.agents.x-k8s.io"
 GROUP_CORE = "agents.x-k8s.io"
@@ -188,6 +188,18 @@ class KubernetesBackend(Backend):
             close_client()
         out: list[str] = []
         err: list[str] = []
+        room = {"out": MAX_STREAM_BYTES, "err": MAX_STREAM_BYTES}
+
+        def take() -> bool:
+            """Collect what has arrived; false once a stream has brought more than this server is willing to hold."""
+            if resp.peek_stdout():
+                out.append(resp.read_stdout())
+                room["out"] -= len(out[-1])
+            if resp.peek_stderr():
+                err.append(resp.read_stderr())
+                room["err"] -= len(err[-1])
+            return min(room.values()) >= 0
+
         stdin_chunk = 65_536
         try:
             deadline = time.monotonic() + timeout + 15
@@ -199,10 +211,8 @@ class KubernetesBackend(Backend):
                     pos += stdin_chunk
                     if pos < total_in:
                         resp.update(timeout=0)
-                        if resp.peek_stdout():
-                            out.append(resp.read_stdout())
-                        if resp.peek_stderr():
-                            err.append(resp.read_stderr())
+                        if not take():
+                            return ExecResult(1, "", TOO_MUCH)
             next_ping = time.monotonic() + PING_SECONDS
             while resp.is_open() and time.monotonic() < deadline:
                 resp.update(timeout=1)
@@ -211,14 +221,9 @@ class KubernetesBackend(Backend):
                     next_ping = time.monotonic() + PING_SECONDS
                     with contextlib.suppress(Exception):
                         resp.sock.ping()
-                if resp.peek_stdout():
-                    out.append(resp.read_stdout())
-                if resp.peek_stderr():
-                    err.append(resp.read_stderr())
-            if resp.peek_stdout():
-                out.append(resp.read_stdout())
-            if resp.peek_stderr():
-                err.append(resp.read_stderr())
+                if not take():
+                    return ExecResult(1, "", TOO_MUCH)
+            take()
             code = resp.returncode
         finally:
             resp.close()

@@ -881,7 +881,7 @@ def create(
                     )
                     return await out(call, held, labels, {"job_id": job_id, "state": "running"}, save=save_report)
                 r, save_report = await sessions.run_with_periodic_save(
-                    held, backend.run(held.handle, command, timeout)
+                    held, backend.run_command(held.handle, command, timeout)
                 )
                 labels = await sessions.sync_reads(call, held)
                 await store.event(

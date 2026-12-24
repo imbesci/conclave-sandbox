@@ -7,9 +7,10 @@ processes, a non-root user, and /work on a size-limited tmpfs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 
-from .base import WORKDIR, Backend, ExecResult
+from .base import TOO_MUCH, WORKDIR, Backend, ExecResult, collect
 
 
 class DockerBackend(Backend):
@@ -25,15 +26,16 @@ class DockerBackend(Backend):
             stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
-        try:
-            out, err = await asyncio.wait_for(proc.communicate(stdin.encode() if stdin is not None else None), timeout + 10)
-        except TimeoutError:
-            proc.kill()
-            out, err = await proc.communicate()
+
+        def kill() -> None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+
+        out, err, cut = await collect(proc, stdin, timeout + 10, kill)
+        if cut == "size":
+            return ExecResult(1, "", TOO_MUCH)
+        if cut:
             return ExecResult(-9, out.decode(errors="replace"), err.decode(errors="replace"), timed_out=True)
-        except asyncio.CancelledError:
-            proc.kill()
-            raise
         return ExecResult(proc.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace"))
 
     async def create(self, sandbox_id: str, template: str) -> dict:

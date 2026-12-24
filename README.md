@@ -10,7 +10,7 @@ describes for Laminar), running on Agent Sandbox warm pools on EKS Fargate.
 | `acquire` | Start or return this task tree's sandbox; optionally restore a snapshot artifact |
 | `load_data` | Copy an exported artifact in (default `data/<name>`) |
 | `python` | Run Python (pandas, numpy, duckdb, matplotlib, scipy, statsmodels) |
-| `exec` | Run a shell command; `background=true` returns a job id |
+| `exec` | Run a shell command; of long output the start and the end come back. `background=true` returns a job id |
 | `job_status` | State, exit code and log tail of a background job |
 | `write_file`, `read_file`, `list_files` | Files in the work folder |
 | `export` | Save a file as an artifact the space can see |

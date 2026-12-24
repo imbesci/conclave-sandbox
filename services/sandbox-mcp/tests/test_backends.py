@@ -807,3 +807,97 @@ def test_a80_snapshot_store_s3_default_avoids_artifacts_prefix(monkeypatch):
 
 
 
+
+
+async def test_a_command_that_prints_a_lot_sends_only_its_start_and_end(tmp_path):
+    from sandbox_mcp.backends.base import KEEP_BYTES, MAX_OUTPUT
+
+    b = LocalBackend(str(tmp_path))
+    h = await b.create("loud", "python")
+    try:
+        loud = "echo first; head -c 30000000 /dev/zero | tr '\\0' x; echo; echo last; echo oops >&2; exit 7"
+        r = await b.run_command(h, loud, 60)
+        assert (r.exit_code, r.stderr, r.timed_out) == (7, "oops\n", False)
+        assert len(r.stdout) < 2 * KEEP_BYTES + 100
+        assert r.stdout.startswith("first\nxxx") and r.stdout.endswith("xxx\nlast\n") and "[clipped]" in r.stdout
+        shown = r.clipped()["stdout"]
+        assert MAX_OUTPUT <= len(shown) < MAX_OUTPUT + 100 and shown.endswith("last\n")
+
+        # A short one comes through as it is: quotes, several lines, nothing to read on stdin, the work folder.
+        r = await b.run_command(h, "printf '%s\\n' \"it's\" 'é'\npwd > where\ncat; test -s where", 30)
+        assert (r.exit_code, r.stdout, r.stderr) == (0, "it's\né\n", "")
+        exact = await b.run_command(h, f"head -c {2 * KEEP_BYTES} /dev/zero | tr '\\0' y", 30)
+        assert exact.stdout == "y" * (2 * KEEP_BYTES)
+
+        # Out of time while printing: still stopped, and it says what it printed up to then.
+        slow = await b.run_command(h, "echo begun; yes", 1)
+        assert slow.timed_out and slow.exit_code != 0
+        assert slow.stdout.startswith("begun\ny\n") and len(slow.stdout) < 2 * KEEP_BYTES + 100
+        quiet = await b.run_command(h, "echo begun; sleep 30", 1)
+        assert quiet.timed_out and quiet.stdout == "begun\n"
+    finally:
+        await b.destroy(h)
+
+
+async def test_a_flooded_channel_is_cut_off_instead_of_filling_the_server(tmp_path, monkeypatch):
+    """Session code can write past the wrapper, so each transport also stops at a limit of its own."""
+    import asyncio
+    import time
+
+    from kubernetes import stream as kubernetes_stream
+    from sandbox_mcp.backends import base, kubernetes
+    from sandbox_mcp.backends.docker import DockerBackend
+
+    assert base.MAX_STREAM_BYTES > base.MAX_EXPORT_BYTES * 4 / 3  # files come back as base64 through the same channel
+    monkeypatch.setattr(base, "MAX_STREAM_BYTES", 1_000_000)
+    monkeypatch.setattr(kubernetes, "MAX_STREAM_BYTES", 1_000_000)
+    local = LocalBackend(str(tmp_path))
+    h = await local.create("flood", "python")
+    t0 = time.monotonic()
+    try:
+        r = await local.run(h, "yes", 60)
+        assert (r.exit_code, r.stdout, r.stderr, r.timed_out) == (1, "", base.TOO_MUCH, False)
+        r = await local.run(h, "yes >&2", 60)
+        assert (r.exit_code, r.stderr) == (1, base.TOO_MUCH)
+        fine = await local.run(h, "head -c 900000 /dev/zero | tr '\\0' z", 60)
+        assert fine.exit_code == 0 and len(fine.stdout) == 900_000
+    finally:
+        await local.destroy(h)
+
+    docker = tmp_path / "docker"
+    docker.write_text("#!/bin/sh\nexec yes\n")
+    docker.chmod(0o755)
+    r = await DockerBackend("image", str(docker)).run({"container": "c"}, "yes", 60)
+    assert (r.exit_code, r.stderr) == (1, base.TOO_MUCH)
+
+    class Flood:
+        sock = SimpleNamespace(ping=lambda: None)
+        returncode = None
+        frames = 0
+        closed = False
+
+        def is_open(self):
+            return not self.closed
+
+        def update(self, timeout=0):
+            self.frames += 1
+
+        def peek_stdout(self):
+            return "x"
+
+        def read_stdout(self):
+            return "x" * 100_000
+
+        def peek_stderr(self):
+            return ""
+
+        def close(self):
+            self.closed = True
+
+    flood = Flood()
+    monkeypatch.setattr(kubernetes_stream, "stream", lambda *a, **k: flood)
+    kb = KubernetesBackend(namespace="sandboxes", pools={}, api=(None, None))
+    monkeypatch.setattr(kb, "_exec_core", lambda: (SimpleNamespace(connect_get_namespaced_pod_exec=None), lambda: None))
+    r = await asyncio.wait_for(kb.run({"pod": "p", "namespace": "n"}, "yes", 60), 30)
+    assert (r.exit_code, r.stderr, flood.frames, flood.closed) == (1, base.TOO_MUCH, 11, True)
+    assert time.monotonic() - t0 < 30

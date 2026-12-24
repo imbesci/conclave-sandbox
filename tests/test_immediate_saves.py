@@ -773,7 +773,7 @@ async def test_epoch_change_background_run_and_security_protections(core, stack,
     assert r_bg2["content"] == "bg-alive"
 
     # End background run -> upkeep deletes every blob & manifest!
-    core.post(f"{s}/v1/tasks/{bg_task}/status", json={"status": "done"}).raise_for_status()
+    core.post(f"{s}/v1/tasks/{bg_task}/status", json={"status": "cancelled"}).raise_for_status()
     up_bg = await mgr.upkeep_once()
     assert bg_sess in up_bg["closed_scopes"]
     assert [p for p in _snap_files(snaps) if bg_sess in str(p)] == []

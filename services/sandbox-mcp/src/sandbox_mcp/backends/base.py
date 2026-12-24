@@ -7,6 +7,7 @@ content never depends on a transport's stdin handling.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import hashlib
@@ -34,6 +35,62 @@ SMALL_FILE_BYTES = 1_000_000
 BATCH_MAX_FILES = 500
 JOB_CPU_SECONDS = 8 * 3600
 MAX_EXPORT_BYTES = int(os.environ.get("CONCLAVE_SANDBOX_MAX_EXPORT_BYTES", str(10_000_000)))
+#: The most this server takes from one stream of one command. Far above what our own recipes print (files as base64), so
+#: only something that floods the channel meets it; without it one command could use up the server's memory.
+MAX_STREAM_BYTES = max(64_000_000, MAX_EXPORT_BYTES * 2)
+TOO_MUCH = f"The command printed more than {MAX_STREAM_BYTES // 1_000_000} MB, so its output was cut off."
+#: Of a person's or an agent's command, each stream keeps this many bytes from its start and from its end.
+KEEP_BYTES = MAX_OUTPUT * 2
+#: Killed for running out of time, as `timeout -s KILL` and as the local backend say it.
+KILLED = (137, -9)
+
+# Runs a command inside the sandbox and passes on only the start and the end of what it prints, so a command that prints
+# for minutes costs the server nothing. The start goes out as it comes, the end once the command is done or out of time.
+# It stays in the command's process group: whatever stops the group stops both.
+_LIMITED = """
+import os, selectors, signal, subprocess, sys, time
+command, seconds, keep = sys.argv[1], float(sys.argv[2]), int(sys.argv[3])
+until = time.monotonic() + seconds
+def put(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+p = subprocess.Popen(["sh", "-c", command], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+sel = selectors.DefaultSelector()
+ends = {}
+for pipe, fd in ((p.stdout, 1), (p.stderr, 2)):
+    sel.register(pipe, selectors.EVENT_READ, fd)
+    ends[fd] = [keep, bytearray(), False]
+def finish():
+    for fd, (_, tail, cut) in ends.items():
+        put(fd, (b"\\n...[clipped]...\\n" if cut else b"") + bytes(tail[-keep:]))
+late = False
+while sel.get_map() and not late:
+    for key, _ in sel.select(max(0, min(1, until - time.monotonic()))):
+        data = os.read(key.fd, 65536)
+        if not data:
+            sel.unregister(key.fileobj)
+            continue
+        end = ends[key.data]
+        now, rest = data[:end[0]], data[end[0]:]
+        end[0] -= len(now)
+        put(key.data, now)
+        end[1] += rest
+        if len(end[1]) > keep + 65536:
+            end[2] = True
+            del end[1][:-keep]
+    late = time.monotonic() >= until
+if not late:
+    try:
+        p.wait(max(0.01, until - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        late = True
+for end in ends.values():
+    end[2] = end[2] or len(end[1]) > keep
+finish()
+if late:
+    os.killpg(0, signal.SIGKILL)
+os._exit(p.returncode if p.returncode >= 0 else 128 - p.returncode)
+"""
 
 
 @dataclass
@@ -48,6 +105,64 @@ class ExecResult:
             return s if len(s) <= MAX_OUTPUT else s[: MAX_OUTPUT // 2] + "\n...[clipped]...\n" + s[-MAX_OUTPUT // 2 :]
 
         return {"exit_code": self.exit_code, "stdout": clip(self.stdout), "stderr": clip(self.stderr), "timed_out": self.timed_out}
+
+
+class _TooMuch(Exception):
+    pass
+
+
+async def collect(
+    proc: asyncio.subprocess.Process, stdin: str | None, timeout: float, kill: Callable[[], None]
+) -> tuple[bytes, bytes, str]:
+    """``communicate`` with a limit on time and on how much is held. The last part says why it was cut: time, size or ""."""
+    held = {proc.stdout: bytearray(), proc.stderr: bytearray()}
+
+    async def feed() -> None:
+        if stdin is None:
+            return
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            proc.stdin.write(stdin.encode())
+            await proc.stdin.drain()
+        proc.stdin.close()
+
+    async def read(stream: asyncio.StreamReader) -> None:
+        while chunk := await stream.read(65_536):
+            held[stream] += chunk
+            if len(held[stream]) > MAX_STREAM_BYTES:
+                raise _TooMuch
+
+    async def everything(*steps: Awaitable[Any], seconds: float) -> None:
+        tasks = [asyncio.ensure_future(s) for s in steps]
+        try:
+            await asyncio.wait_for(asyncio.gather(*tasks), seconds)
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def discard(stream: asyncio.StreamReader) -> None:
+        while await stream.read(65_536):
+            pass
+
+    async def stopped(reader: Callable[[asyncio.StreamReader], Awaitable[None]]) -> None:
+        """Kill it and see it end. asyncio only calls a process ended once its pipes are read empty."""
+        kill()
+        with contextlib.suppress(_TooMuch, TimeoutError):
+            await everything(reader(proc.stdout), reader(proc.stderr), proc.wait(), seconds=5)
+
+    why = ""
+    try:
+        await everything(feed(), read(proc.stdout), read(proc.stderr), proc.wait(), seconds=timeout)
+    except _TooMuch:
+        why = "size"
+        await stopped(discard)
+    except TimeoutError:
+        why = "time"
+        await stopped(read)  # what it printed just before still counts
+    except asyncio.CancelledError:
+        kill()
+        raise
+    return bytes(held[proc.stdout]), bytes(held[proc.stderr]), why
 
 
 class SandboxPathError(ValueError):
@@ -102,6 +217,14 @@ class Backend(ABC):
         ``trusted`` is only for our own supervisor and its client, never for anything a person or an agent wrote. In a
         container it changes nothing; the local backend runs them outside the profile that confines session code.
         """
+
+    async def run_command(self, handle: dict, command: str, timeout: int) -> ExecResult:
+        """Run a person's or an agent's shell command, keeping only the start and the end of what it prints."""
+        args = " ".join(shlex.quote(a) for a in (_LIMITED, command, str(timeout), str(KEEP_BYTES)))
+        # The command is stopped inside, in time to still say what it printed; the outer limit is a backstop.
+        r = await self.run(handle, f"exec {shlex.quote(self.python())} -I -S -c {args}", timeout + 5)
+        r.timed_out = r.timed_out or r.exit_code in KILLED
+        return r
 
     @abstractmethod
     async def destroy(self, handle: dict) -> None:

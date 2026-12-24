@@ -31,7 +31,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..snapshots import STREAM_CHUNK, SnapshotChanged
-from .base import UNREADABLE_NAME, Backend, ExecResult, SandboxPathError, readable_name, safe_path
+from .base import (
+    TOO_MUCH,
+    UNREADABLE_NAME,
+    Backend,
+    ExecResult,
+    SandboxPathError,
+    collect,
+    readable_name,
+    safe_path,
+)
 
 if TYPE_CHECKING:
     from ..snapshots import SnapshotStore
@@ -278,14 +287,11 @@ class LocalBackend(Backend):
                 os.killpg(proc.pid, signal.SIGKILL)
 
         try:
-            out, err = await asyncio.wait_for(proc.communicate(stdin.encode() if stdin is not None else None), timeout)
-        except TimeoutError:
-            kill()
-            out, err = await proc.communicate()
-            return ExecResult(-9, out.decode(errors="replace"), err.decode(errors="replace"), timed_out=True)
-        except asyncio.CancelledError:
-            kill()
-            raise
+            out, err, cut = await collect(proc, stdin, timeout, kill)
+            if cut == "size":
+                return ExecResult(1, "", TOO_MUCH)
+            if cut:
+                return ExecResult(-9, out.decode(errors="replace"), err.decode(errors="replace"), timed_out=True)
         finally:
             # A foreground command (cpu_seconds is None) must not leave stray background processes running after it ends.
             if not trusted and cpu_seconds is None:
