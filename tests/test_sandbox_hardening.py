@@ -36,7 +36,16 @@ from sandbox_mcp.snapshots import SnapshotStore
 from sandbox_mcp.store import SandboxStore
 from sandbox_mcp.worker import Worker
 
-from tests.conftest import BASE, Served, _fresh_db
+from tests.conftest import (
+    BASE,
+    Served,
+    _free_port,
+    _fresh_db,
+    cleanup_sandbox_root,
+    cleanup_temp_dir,
+    register_sandbox_root,
+    register_temp_dir,
+)
 
 
 async def _call(core: httpx.Client, broker_url: str, sandbox_url: str, task_id: str, name: str, args: dict | None = None):
@@ -87,19 +96,9 @@ async def _artifact(
     return r.json()["artifact_id"]
 
 
-def _stop_all_local_boxes(backend: LocalBackend) -> None:
-    root = Path(backend.root)
-    if not root.exists():
-        return
-    for entry in list(root.iterdir()):
-        if entry.is_dir():
-            with contextlib.suppress(Exception):
-                asyncio.run(backend.destroy(backend.handle_for(entry.name)))
-
-
 @pytest.fixture
 def isolated_env(stack, world):
-    cleanups: list[tuple[Served, LocalBackend, str, list[str]]] = []
+    cleanups: list[tuple[Served, str, str, str]] = []
 
     def make(*, limits: Limits | None = None):
         from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
@@ -112,8 +111,8 @@ def isolated_env(stack, world):
         host = BASE.split("@", 1)[-1]
         state_url = f"postgresql://conclave_sandbox_mcp@{host}/{db_name}"
 
-        root = tempfile.mkdtemp(prefix="sbx-hrd-root-")
-        snap_dir = tempfile.mkdtemp(prefix="sbx-hrd-snap-")
+        root = register_sandbox_root(tempfile.mkdtemp(prefix="sbx-hrd-root-"))
+        snap_dir = register_temp_dir(tempfile.mkdtemp(prefix="sbx-hrd-snap-"))
         b = LocalBackend(root)
         snaps = SnapshotStore(f"file://{snap_dir}")
         snaps.base = f"file://{snap_dir}/sandbox-snapshots"
@@ -126,21 +125,18 @@ def isolated_env(stack, world):
             limits=limits or Limits(pool_size=0),
         )
         served = Served(kit_http_app(srv), f"sandbox-hrd-{tag}")
-        cleanups.append((served, b, db_name, [root, snap_dir]))
+        cleanups.append((served, db_name, root, snap_dir))
         return served, srv._sessions, b, snaps, state_url
 
-    yield make
-    for s, b, db_name, dirs in cleanups:
-        s.stop()
-        _stop_all_local_boxes(b)
-        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
-            conn.execute(f"drop database if exists {db_name} with (force)")
-        for d in dirs:
-            for dirpath, dirnames, _ in os.walk(d, topdown=True):
-                for dn in dirnames:
-                    with contextlib.suppress(OSError):
-                        os.chmod(os.path.join(dirpath, dn), 0o700)
-            shutil.rmtree(d, ignore_errors=True)
+    try:
+        yield make
+    finally:
+        for s, db_name, root, snap_dir in cleanups:
+            s.stop()
+            cleanup_sandbox_root(root)
+            cleanup_temp_dir(snap_dir)
+            with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
+                conn.execute(f"drop database if exists {db_name} with (force)")
 
 
 # ---------------------------------------------------------------------------
@@ -815,3 +811,237 @@ async def test_py_worker_blocks_forgery_and_stops_all_stray_activity_after_step(
                     probe.unlink()
     finally:
         await b.destroy(h)
+
+
+# ---------------------------------------------------------------------------
+# Extra finding: Python sessions must not outlive a server gone for good,
+# while surviving a normal server restart within the quiet window + sweeping leftovers at start.
+# ---------------------------------------------------------------------------
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _spawn_sandbox_server(
+    *,
+    port: int,
+    state_url: str,
+    root: str,
+    snap_dir: str,
+    quiet_seconds: float,
+    upkeep_seconds: float,
+) -> subprocess.Popen:
+    env = {
+        **os.environ,
+        "PORT": str(port),
+        "SANDBOX_DB_URL": state_url,
+        "CONCLAVE_SANDBOX_BACKEND": "local",
+        "CONCLAVE_SANDBOX_ROOT": root,
+        "CONCLAVE_SNAPSHOT_BASE": f"file://{snap_dir}/sandbox-snapshots",
+        "CONCLAVE_SANDBOX_POOL_SIZE": "0",
+        "CONCLAVE_SANDBOX_SUPERVISOR_QUIET_SECONDS": str(quiet_seconds),
+        "CONCLAVE_SANDBOX_UPKEEP_SECONDS": str(upkeep_seconds),
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "sandbox_mcp"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate(timeout=2)
+            raise RuntimeError(f"sandbox-mcp exited early: {out.decode()} {err.decode()}")
+        try:
+            r = httpx.get(f"http://127.0.0.1:{port}/healthz", timeout=1.0)
+            if r.status_code == 200:
+                return proc
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.1)
+    proc.kill()
+    proc.wait(timeout=5)
+    raise RuntimeError("sandbox-mcp did not become healthy in time")
+
+
+async def test_orphaned_supervisor_exits_and_removes_folder_after_hard_server_kill(core, stack, world):
+    """Kill sandbox-mcp with SIGKILL: after supervisor_quiet_seconds without contact, supervisor + runner exit
+    and the local sandbox folder is removed (while upkeep pings keep it alive as long as the server lives)."""
+    import signal
+
+    from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
+    from sandbox_mcp.py_worker import _children
+
+    tag = uuid.uuid4().hex[:8]
+    db_name = f"conclave_sandbox_kill_{tag}"
+    admin_url = _fresh_db(db_name)
+    apply_store_migrations(admin_url, "sandbox_mcp")
+    host = BASE.split("@", 1)[-1]
+    state_url = f"postgresql://conclave_sandbox_mcp@{host}/{db_name}"
+    root = register_sandbox_root(tempfile.mkdtemp(prefix="sbx-kill-root-"))
+    snap_dir = register_temp_dir(tempfile.mkdtemp(prefix="sbx-kill-snap-"))
+    port = _free_port()
+    proc: subprocess.Popen | None = None
+    try:
+        proc = _spawn_sandbox_server(
+            port=port,
+            state_url=state_url,
+            root=root,
+            snap_dir=snap_dir,
+            quiet_seconds=2.0,
+            upkeep_seconds=0.5,
+        )
+        sb_url = f"http://127.0.0.1:{port}"
+        s, b = stack["session"].url, stack["broker"].url
+        room = _new_room(core, s, name=f"Kill Room {tag}")
+        t1 = _new_task(core, s, room)
+
+        res = _payload(
+            await _call(core, b, sb_url, t1, "python", {"code": "secret_val = 777\nopen('durable.txt', 'w').write('ok')\nsecret_val"})
+        )
+        assert res["result"] == "777"
+        box_id = res["sandbox_id"]
+        box_dir = Path(root) / box_id
+        sup_pid = int((box_dir / "ctl" / "pid").read_text().strip())
+        kids = _children(sup_pid)
+        assert kids, "expected live runner child under supervisor"
+        runner_pid = kids[0]
+        assert _pid_alive(sup_pid) and _pid_alive(runner_pid)
+
+        # While the server IS alive, upkeep pings keep the supervisor alive well past quiet_seconds (2.0s).
+        await asyncio.sleep(2.8)
+        assert _pid_alive(sup_pid) and _pid_alive(runner_pid) and box_dir.is_dir()
+        still = _payload(await _call(core, b, sb_url, t1, "python", {"code": "secret_val + 1"}))
+        assert still["result"] == "778" and still["sandbox_id"] == box_id
+
+        # Hard-kill the server (SIGKILL) and never restart it.
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+        proc = None
+
+        # After quiet_seconds (2.0s), supervisor + runner MUST exit and remove the local sandbox folder!
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline:
+            if not _pid_alive(sup_pid) and not _pid_alive(runner_pid) and not box_dir.exists():
+                break
+            await asyncio.sleep(0.15)
+        assert not _pid_alive(sup_pid), f"orphaned supervisor {sup_pid} stayed alive after hard server kill"
+        assert not _pid_alive(runner_pid), f"orphaned runner {runner_pid} stayed alive after hard server kill"
+        assert not box_dir.exists(), f"orphaned sandbox folder {box_dir} was not removed"
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        cleanup_sandbox_root(root)
+        cleanup_temp_dir(snap_dir)
+        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
+            conn.execute(f"drop database if exists {db_name} with (force)")
+
+
+async def test_server_restart_within_quiet_limit_keeps_python_session_and_sweeps_leftovers(core, stack, world):
+    """A normal server restart within supervisor_quiet_seconds preserves the live Python session and its
+    in-memory variables, while startup leftover sweep cleans up untracked orphan sandbox folders."""
+    import signal
+
+    from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
+
+    tag = uuid.uuid4().hex[:8]
+    db_name = f"conclave_sandbox_rst_{tag}"
+    admin_url = _fresh_db(db_name)
+    apply_store_migrations(admin_url, "sandbox_mcp")
+    host = BASE.split("@", 1)[-1]
+    state_url = f"postgresql://conclave_sandbox_mcp@{host}/{db_name}"
+    root = register_sandbox_root(tempfile.mkdtemp(prefix="sbx-rst-root-"))
+    snap_dir = register_temp_dir(tempfile.mkdtemp(prefix="sbx-rst-snap-"))
+    port1 = _free_port()
+    port2 = _free_port()
+    proc1: subprocess.Popen | None = None
+    proc2: subprocess.Popen | None = None
+    try:
+        proc1 = _spawn_sandbox_server(
+            port=port1,
+            state_url=state_url,
+            root=root,
+            snap_dir=snap_dir,
+            quiet_seconds=20.0,
+            upkeep_seconds=0.5,
+        )
+        s, b = stack["session"].url, stack["broker"].url
+        room = _new_room(core, s, name=f"Restart Room {tag}")
+        t1 = _new_task(core, s, room)
+
+        res1 = _payload(
+            await _call(
+                core,
+                b,
+                f"http://127.0.0.1:{port1}",
+                t1,
+                "python",
+                {"code": "kept_across_restart = 999\nopen('keep.txt', 'w').write('survived')\nkept_across_restart"},
+            )
+        )
+        assert res1["result"] == "999"
+        box_id = res1["sandbox_id"]
+        box_dir = Path(root) / box_id
+        sup_pid = int((box_dir / "ctl" / "pid").read_text().strip())
+
+        # Plant an untracked leftover orphan folder on disk (not in Postgres).
+        orphan_dir = Path(root) / "sbx_orphan_leftover"
+        (orphan_dir / "work").mkdir(parents=True)
+        (orphan_dir / "work" / "stale.txt").write_text("leftover")
+
+        # Hard-kill server #1 and start server #2 well within quiet_seconds (20s).
+        os.kill(proc1.pid, signal.SIGKILL)
+        proc1.wait(timeout=5)
+        proc1 = None
+
+        proc2 = _spawn_sandbox_server(
+            port=port2,
+            state_url=state_url,
+            root=root,
+            snap_dir=snap_dir,
+            quiet_seconds=20.0,
+            upkeep_seconds=0.5,
+        )
+
+        # Startup leftover sweep removes the orphan folder while keeping the live session's sandbox intact.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and orphan_dir.exists():
+            await asyncio.sleep(0.1)
+        assert not orphan_dir.exists(), "startup leftover sweep did not remove orphan folder"
+        assert box_dir.is_dir() and _pid_alive(sup_pid)
+
+        # Next call on server #2 reuses the SAME supervisor & runner with Python variables intact!
+        res2 = _payload(
+            await _call(
+                core,
+                b,
+                f"http://127.0.0.1:{port2}",
+                t1,
+                "python",
+                {"code": "kept_across_restart + 1"},
+            )
+        )
+        assert res2["result"] == "1000"
+        assert res2["sandbox_id"] == box_id
+        assert int((box_dir / "ctl" / "pid").read_text().strip()) == sup_pid
+        rd = _payload(await _call(core, b, f"http://127.0.0.1:{port2}", t1, "read_file", {"path": "keep.txt"}))
+        assert rd["content"] == "survived"
+
+        # Clean session teardown via reset.
+        await _call(core, b, f"http://127.0.0.1:{port2}", t1, "reset")
+    finally:
+        for p in (proc1, proc2):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+        cleanup_sandbox_root(root)
+        cleanup_temp_dir(snap_dir)
+        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
+            conn.execute(f"drop database if exists {db_name} with (force)")

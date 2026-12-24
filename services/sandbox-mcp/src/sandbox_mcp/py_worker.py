@@ -22,8 +22,10 @@ import hmac
 import json
 import os
 import selectors
+import shutil
 import signal
 import socket
+import stat
 import struct
 import sys
 import time
@@ -171,6 +173,94 @@ def _runner_seatbelt_pids(mark: str, root: str) -> list[int]:
         and libc.sandbox_check(p, b"file-read-data", path_filter | no_report, mark_b) == 0
         and libc.sandbox_check(p, b"file-read-xattr", path_filter | no_report, mark_b) == 1
     ]
+
+
+def _sandbox_pids(work: str, root: str) -> list[int]:
+    """Every process confined to ``work`` under ``root`` (including detached background jobs)."""
+    me = os.getpid()
+    if sys.platform == "darwin" and work and root:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.sandbox_check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        no_report, path_filter = 0x40000000, 1
+        root_b, work_b = root.encode(), work.encode()
+        count = libc.proc_listallpids(None, 0)
+        if count <= 0:
+            return []
+        pids = (ctypes.c_int * (count + 200))()
+        count = libc.proc_listallpids(pids, ctypes.sizeof(pids))
+        return [
+            p
+            for p in pids[:count]
+            if p > 1
+            and p != me
+            and libc.sandbox_check(p, b"file-read-data", path_filter | no_report, root_b) == 1
+            and libc.sandbox_check(p, b"file-read-data", path_filter | no_report, work_b) == 0
+        ]
+    if sys.platform.startswith("linux") and work and os.path.isdir("/proc"):
+        mark = b"HOME=" + work.encode() + b"\0"
+        out: list[int] = []
+        for name in os.listdir("/proc"):
+            if name.isdigit() and int(name) != me:
+                with contextlib.suppress(OSError), open(f"/proc/{name}/environ", "rb") as f:
+                    if mark in f.read() + b"\0":
+                        out.append(int(name))
+        return out
+    return []
+
+
+def _unlock_tree_safe(root: str) -> None:
+    """Restore owner rwx on directories under ``root`` without following symlinks."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def _walk(dir_fd: int) -> None:
+        with contextlib.suppress(OSError):
+            os.fchmod(dir_fd, 0o700)
+        try:
+            names = os.listdir(dir_fd)
+        except OSError:
+            return
+        for name in names:
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                with contextlib.suppress(OSError):
+                    os.chmod(name, 0o700, dir_fd=dir_fd)
+                try:
+                    sub_fd = os.open(name, flags, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                try:
+                    _walk(sub_fd)
+                finally:
+                    os.close(sub_fd)
+
+    try:
+        top_fd = os.open(root, flags)
+    except OSError:
+        return
+    try:
+        _walk(top_fd)
+    finally:
+        os.close(top_fd)
+
+
+def _clear_dir_contents(path: str) -> None:
+    """Remove every entry inside ``path`` (keeping ``path`` itself) without following symlinks."""
+    _unlock_tree_safe(path)
+    try:
+        entries = list(os.scandir(path))
+    except OSError:
+        return
+    for entry in entries:
+        with contextlib.suppress(OSError):
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=True)
+            else:
+                os.unlink(entry.path)
 
 
 def _memory_mb(pid: int, extra_pids: list[int] = ()) -> float:
@@ -657,14 +747,40 @@ class Supervisor:
             f.write(str(os.getpid()))
         self.inode = os.stat(SOCKET).st_ino
 
-    def quit(self) -> None:
+    def quit(self, *, cleanup: bool = False) -> None:
         self.kill_runner()
+        if cleanup:
+            if self.lsock is not None:
+                with contextlib.suppress(OSError):
+                    self.lsock.close()
+                self.lsock = None
+            work = str(self.cfg.get("work") or "")
+            root = str(self.cfg.get("sandbox_root") or "")
+            cleanup_dir = str(self.cfg.get("cleanup_dir") or "")
+            if cleanup_dir:
+                for _ in range(3):
+                    strays = _sandbox_pids(work, root)
+                    if not strays:
+                        break
+                    for pid in strays:
+                        with contextlib.suppress(OSError):
+                            os.kill(pid, signal.SIGKILL)
+                    time.sleep(0.05)
+                with contextlib.suppress(OSError):
+                    os.chdir("/")
+                _unlock_tree_safe(cleanup_dir)
+                shutil.rmtree(cleanup_dir, ignore_errors=True)
+            elif self.cfg.get("cleanup_work") and work:
+                _clear_dir_contents(work)
         os._exit(0)
 
     def forever(self) -> None:
         self.sel.register(self.lsock, selectors.EVENT_READ)
+        self.last_used = time.monotonic()
+        quiet = max(0.5, float(self.cfg.get("max_quiet", 180.0)))
+        poll_s = min(5.0, max(0.2, quiet / 4.0))
         while True:
-            if self.sel.select(5):
+            if self.sel.select(poll_s):
                 self.accept()
                 continue
             for s in list(self.old):
@@ -675,13 +791,15 @@ class Supervisor:
                 if why and self.cells:
                     self.start_runner()
                     self.lost = why
-            # The sandbox was thrown away, another worker took over, or everyone forgot about us.
+            # The sandbox was thrown away, another worker took over, or the server is gone for good.
             try:
                 same = os.stat(SOCKET).st_ino == self.inode
             except OSError:
                 same = False
-            if not same or time.monotonic() - self.last_used > float(self.cfg.get("max_quiet", 7200)):
+            if not same:
                 self.quit()
+            if time.monotonic() - self.last_used > quiet:
+                self.quit(cleanup=True)
 
 
 def supervisor_main(cfg: dict) -> None:

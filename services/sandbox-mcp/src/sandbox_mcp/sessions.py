@@ -412,7 +412,7 @@ class SessionManager:
     async def _start_worker(self, sandbox_id: str, handle: dict, gen: int) -> dict:
         key = secrets.token_hex(32)
         await self.store.set_worker(sandbox_id, gen, key)
-        await self.worker.start(handle, key, gen)
+        await self.worker.start(handle, key, gen, max_quiet=self.limits.supervisor_quiet_seconds)
         return {"sandbox_id": sandbox_id, "generation": gen, "control_key": key}
 
     async def _restart_worker(self, session_id: str, sandbox_id: str, handle: dict) -> dict:
@@ -1266,13 +1266,31 @@ class SessionManager:
                                             sess["sandbox_id"], handle or self.backend.handle_for(sess["sandbox_id"])
                                         )
                                 summary["lost"].append(sid)
-                        elif sess.get("has_jobs"):
+                            continue
+                        if sess.get("has_jobs"):
                             running = await self.backend.jobs_running(handle)
                             if running != bool(sess.get("has_jobs")):
                                 await self.store.set_jobs(sid, running)
                             await self.save_workspace(sess, handle=handle, interim=running)
+                        # Heartbeat live supervisor so it stays alive while the server is running (without extending idle_minutes).
+                        if handle and sess.get("sandbox_id"):
+                            w = await self.store.worker(sess["sandbox_id"])
+                            if w:
+                                with contextlib.suppress(Exception):
+                                    await self.worker.ping(handle, w["control_key"], int(w["generation"]))
                     except Exception as exc:  # noqa: BLE001
                         summary["errors"].append(f"liveness:{sid}:{exc}")
+
+                # 4b. Heartbeat clean warm-pool supervisors; drop any whose worker died.
+                for ww in await self.store.warm_workers():
+                    try:
+                        await self.worker.ping(ww["handle"], ww["control_key"], int(ww["generation"]))
+                    except WorkerGone:
+                        with contextlib.suppress(Exception):
+                            if await self._destroy_box(ww["sandbox_id"], ww["handle"]):
+                                summary["destroyed"].append(ww["sandbox_id"])
+                    except Exception as exc:  # noqa: BLE001
+                        summary["errors"].append(f"warm_ping:{ww['sandbox_id']}:{exc}")
 
                 # 5. Stop idle or over-age running sessions.
                 for sess in await self.store.unused(self.limits):
@@ -1370,7 +1388,31 @@ class SessionManager:
                         break
         return summary
 
+    async def sweep_leftovers(self) -> list[str]:
+        """Destroy any backend sandboxes (folders, containers, claims) not tracked as live in Postgres."""
+        swept: list[str] = []
+        async with self.store.only_one() as mine:
+            if not mine:
+                return swept
+            async with self.store.one_connection():
+                live = await self.store.live_sandbox_ids()
+                for sbx_id, handle in await self.backend.list_sandboxes():
+                    if sbx_id in live:
+                        continue
+                    try:
+                        await self.backend.destroy(handle)
+                        swept.append(sbx_id)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("leftover sweep failed for %s: %s", sbx_id, exc)
+        return swept
+
     async def upkeep_loop(self) -> None:
+        try:
+            await self.sweep_leftovers()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("startup leftover sweep failed: %s", exc)
         while True:
             try:
                 await self.upkeep_once()
@@ -1378,4 +1420,4 @@ class SessionManager:
                 raise
             except Exception as exc:  # noqa: BLE001
                 log.warning("upkeep round failed: %s", exc)
-            await asyncio.sleep(max(1.0, self.limits.upkeep_seconds))
+            await asyncio.sleep(max(0.2, self.limits.upkeep_seconds))

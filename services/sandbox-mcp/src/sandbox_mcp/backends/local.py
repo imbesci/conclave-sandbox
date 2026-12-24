@@ -204,10 +204,11 @@ class LocalBackend(Backend):
             "env": self._env(handle["work"]),
             "runner_prefix": self._prefix(self.confinement, handle["work"], runner_mark=runner_mark),
             "rlimits": limits,
+            "cleanup_dir": os.path.realpath(str(Path(handle["work"]).parent)),
+            "sandbox_root": os.path.realpath(self.root),
         }
         if self.confinement == "seatbelt":
             cfg["runner_mark"] = runner_mark
-            cfg["sandbox_root"] = os.path.realpath(self.root)
         return cfg
 
     # The sandbox
@@ -334,6 +335,15 @@ class LocalBackend(Backend):
         if work.parent.parent != self.root or not work.parent.name:
             return False
         return work.is_dir()
+
+    async def list_sandboxes(self) -> list[tuple[str, dict]]:
+        if not self.root.is_dir():
+            return []
+        return [
+            (entry.name, self.handle_for(entry.name))
+            for entry in self.root.iterdir()
+            if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith(".")
+        ]
 
     # Fast, symlink-safe in-process workspace scan, streaming upload, and restore.
 

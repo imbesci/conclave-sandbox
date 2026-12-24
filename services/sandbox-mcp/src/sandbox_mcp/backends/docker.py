@@ -55,6 +55,24 @@ class DockerBackend(Backend):
     def handle_for(self, sandbox_id: str) -> dict:
         return {"container": f"conclave-sbx-{sandbox_id}"}
 
+    def runner_config(self, handle: dict) -> dict:
+        return {**super().runner_config(handle), "cleanup_work": True}
+
+    async def list_sandboxes(self) -> list[tuple[str, dict]]:
+        r = await self._docker(
+            "ps", "-a", "--filter", "label=conclave.sandbox",
+            "--format", '{{.Label "conclave.sandbox"}}\t{{.Names}}',
+            timeout=15,
+        )
+        if r.exit_code != 0:
+            return []
+        out: list[tuple[str, dict]] = []
+        for line in r.stdout.splitlines():
+            sbx_id, _, name = line.partition("\t")
+            if sbx_id.strip() and name.strip():
+                out.append((sbx_id.strip(), {"container": name.strip()}))
+        return out
+
     async def alive(self, handle: dict) -> bool:
         cid = handle.get("container") if isinstance(handle, dict) else None
         if not cid:

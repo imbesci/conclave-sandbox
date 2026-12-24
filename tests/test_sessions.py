@@ -25,7 +25,15 @@ from sandbox_mcp.server import create
 from sandbox_mcp.snapshots import SnapshotStore
 from sandbox_mcp.store import SandboxStore
 
-from tests.conftest import BASE, Served, _fresh_db
+from tests.conftest import (
+    BASE,
+    Served,
+    _fresh_db,
+    cleanup_sandbox_root,
+    cleanup_temp_dir,
+    register_sandbox_root,
+    register_temp_dir,
+)
 
 
 async def _call(core: httpx.Client, broker_url: str, sandbox_url: str, task_id: str, name: str, args: dict | None = None):
@@ -87,7 +95,7 @@ async def _artifact(core: httpx.Client, session_url: str, space: str, epoch: int
 @pytest.fixture
 def custom_sandbox(stack):
     """Spin up an isolated sandbox-mcp server with its own state DB, Limits, root dir, and snapshot dir."""
-    started: list[tuple[Served, str]] = []
+    started: list[tuple[Served, str, str, str]] = []
 
     def make(*, limits: Limits | None = None, backend: LocalBackend | None = None):
         from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
@@ -100,8 +108,8 @@ def custom_sandbox(stack):
         host = BASE.split("@", 1)[-1]
         state_url = f"postgresql://conclave_sandbox_mcp@{host}/{db_name}"
 
-        root = tempfile.mkdtemp(prefix="sbx-root-")
-        snap_dir = tempfile.mkdtemp(prefix="sbx-snap-")
+        root = register_sandbox_root(tempfile.mkdtemp(prefix="sbx-root-"))
+        snap_dir = register_temp_dir(tempfile.mkdtemp(prefix="sbx-snap-"))
         b = backend or LocalBackend(root)
         snaps = SnapshotStore(f"file://{snap_dir}")
         snaps.base = f"file://{snap_dir}/sandbox-snapshots"
@@ -114,14 +122,20 @@ def custom_sandbox(stack):
             limits=limits or Limits(),
         )
         served = Served(kit_http_app(srv), f"sandbox-custom-{tag}")
-        started.append((served, db_name))
+        started.append((served, db_name, str(b.root), snap_dir))
+        if str(b.root) != root:
+            register_sandbox_root(str(b.root))
         return served, srv._sessions, b, snaps, state_url
 
-    yield make
-    for s, db_name in started:
-        s.stop()
-        with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
-            conn.execute(f"drop database if exists {db_name} with (force)")
+    try:
+        yield make
+    finally:
+        for s, db_name, root_dir, snap_dir in started:
+            s.stop()
+            cleanup_sandbox_root(root_dir)
+            cleanup_temp_dir(snap_dir)
+            with psycopg.connect(f"{BASE}/postgres", autocommit=True) as conn:
+                conn.execute(f"drop database if exists {db_name} with (force)")
 
 
 async def test_python_persists_across_steps_and_followup_questions(core, stack, world):

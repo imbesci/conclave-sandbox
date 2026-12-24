@@ -108,6 +108,10 @@ class Backend(ABC):
         """What the supervisor needs to know to start session code confined the way this backend confines it."""
         return {"memory_mb": self.memory_mb}
 
+    async def list_sandboxes(self) -> list[tuple[str, dict]]:
+        """Return ``(sandbox_id, handle)`` pairs currently present on the backend, for startup orphan sweep."""
+        return []
+
     async def stop_processes(self, handle: dict) -> None:
         """Kill every session process in the sandbox, so that a new supervisor starts with nobody watching."""
         # Preserve PID 1 (and under Docker `--init`, its single keepalive `sleep infinity` child) plus our own session.

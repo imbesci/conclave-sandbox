@@ -937,6 +937,21 @@ class SandboxStore:
             limits.pool_size, limits.max_total,
         )  # fmt: skip
 
+    async def live_sandbox_ids(self) -> set[str]:
+        """Every sandbox_id Postgres still considers present on the backend."""
+        rows = await self.all(
+            "select sandbox_id from sandbox where status in ('starting', 'ready', 'active', 'stopping')"
+        )
+        return {str(r["sandbox_id"]) for r in rows}
+
+    async def warm_workers(self) -> list[dict]:
+        """Ready warm-pool sandboxes with a running supervisor to heartbeat while the server is alive."""
+        return await self.all(
+            """select b.sandbox_id, b.handle, w.generation, w.control_key
+               from sandbox b join sandbox_worker w using (sandbox_id)
+               where b.status = 'ready' and b.handle <> '{}'"""
+        )
+
     # Deliverables
 
     async def snapshot_sources(self, root_task_id: str, call_digest: str, sources: list[str]) -> list[str]:

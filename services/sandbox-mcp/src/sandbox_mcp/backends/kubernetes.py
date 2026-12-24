@@ -97,6 +97,26 @@ class KubernetesBackend(Backend):
     def handle_for(self, sandbox_id: str) -> dict:
         return {"claim": f"sbx-{sandbox_id}", "namespace": self.namespace}
 
+    def runner_config(self, handle: dict) -> dict:
+        return {**super().runner_config(handle), "cleanup_work": True}
+
+    async def list_sandboxes(self) -> list[tuple[str, dict]]:
+        return await asyncio.to_thread(self._list_sandboxes_sync)
+
+    def _list_sandboxes_sync(self) -> list[tuple[str, dict]]:
+        custom, _ = self._clients()
+        resp = custom.list_namespaced_custom_object(
+            GROUP_EXT, VERSION, self.namespace, "sandboxclaims", label_selector="conclave/sandbox"
+        )
+        out: list[tuple[str, dict]] = []
+        for item in (resp or {}).get("items") or []:
+            meta = item.get("metadata") or {}
+            name = meta.get("name")
+            sbx_id = (meta.get("labels") or {}).get("conclave/sandbox")
+            if sbx_id and name:
+                out.append((str(sbx_id), {"claim": str(name), "namespace": self.namespace}))
+        return out
+
     async def alive(self, handle: dict) -> bool:
         """False when the pod is missing, terminating, evicted, or not ready."""
         return await asyncio.to_thread(self._alive_sync, handle)
