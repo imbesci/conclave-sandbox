@@ -31,12 +31,15 @@ class DockerBackend(Backend):
             proc.kill()
             out, err = await proc.communicate()
             return ExecResult(-9, out.decode(errors="replace"), err.decode(errors="replace"), timed_out=True)
+        except asyncio.CancelledError:
+            proc.kill()
+            raise
         return ExecResult(proc.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace"))
 
     async def create(self, sandbox_id: str, template: str) -> dict:
         name = f"conclave-sbx-{sandbox_id}"
         r = await self._docker(
-            "run", "-d", "--name", name, "--label", f"conclave.sandbox={sandbox_id}",
+            "run", "-d", "--init", "--name", name, "--label", f"conclave.sandbox={sandbox_id}",
             "--network", "none", "--read-only",
             "--tmpfs", "/tmp:rw,size=256m",
             "--tmpfs", f"{WORKDIR}:rw,exec,size=2g,uid=10001,gid=10001",
@@ -49,7 +52,20 @@ class DockerBackend(Backend):
             raise RuntimeError(f"docker run failed: {r.stderr.strip()[:300]}")
         return {"container": name}
 
-    async def run(self, handle: dict, script: str, timeout: int, stdin: str | None = None) -> ExecResult:
+    def handle_for(self, sandbox_id: str) -> dict:
+        return {"container": f"conclave-sbx-{sandbox_id}"}
+
+    async def alive(self, handle: dict) -> bool:
+        cid = handle.get("container") if isinstance(handle, dict) else None
+        if not cid:
+            return False
+        r = await self._docker("inspect", "-f", "{{.State.Running}}", cid, timeout=15)
+        return r.exit_code == 0 and r.stdout.strip() == "true"
+
+    async def run(
+        self, handle: dict, script: str, timeout: int, stdin: str | None = None, *,
+        trusted: bool = False, cpu_seconds: int | None = None,
+    ) -> ExecResult:  # fmt: skip
         args = ["exec", "-w", WORKDIR]
         if stdin is not None:
             args.append("-i")
@@ -60,4 +76,6 @@ class DockerBackend(Backend):
         return r
 
     async def destroy(self, handle: dict) -> None:
-        await self._docker("rm", "-f", handle["container"])
+        r = await self._docker("rm", "-f", handle["container"])
+        if r.exit_code != 0 and "No such container" not in r.stderr:
+            raise RuntimeError(f"docker rm failed: {r.stderr.strip()[:300]}")

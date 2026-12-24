@@ -102,15 +102,18 @@ async def test_artifacts_must_belong_to_the_space_and_epoch_scope(core, stack, w
     assert text(a) == text(b) == text(c), "forbidden, foreign and missing look the same"
 
 
-async def test_one_sandbox_per_task_tree(core, stack, world, task):
+async def test_one_sandbox_per_conversation(core, stack, world, task):
     root = task()
     child = task(parent=root)
-    other = task()
+    followup = task()
+    other_space = task(space="personal_ana", who="ana")
     await tool(core, stack, root, "write_file", {"path": "notes/plan.md", "content": "step 1"})
     seen = await tool(core, stack, child, "read_file", {"path": "notes/plan.md"})
-    assert payload(seen)["content"] == "step 1", "subagents share their root task's sandbox"
-    missing = await tool(core, stack, other, "read_file", {"path": "notes/plan.md"})
-    assert missing.is_error, "another task tree gets its own sandbox"
+    assert payload(seen)["content"] == "step 1", "subagents share their conversation's session"
+    seen_followup = await tool(core, stack, followup, "read_file", {"path": "notes/plan.md"})
+    assert payload(seen_followup)["content"] == "step 1", "follow-up questions share the session"
+    missing = await tool(core, stack, other_space, "read_file", {"path": "notes/plan.md"})
+    assert missing.is_error, "another space gets its own isolated session"
 
 
 async def test_no_network_and_time_limits(core, stack, world, task):
@@ -136,6 +139,7 @@ async def test_symlinks_and_credentials_are_blocked(core, stack, world, task):
     await tool(core, stack, t, "write_file", {"path": "leak.txt", "content": f"token={fake_jwt}"})
     exp = await tool(core, stack, t, "export", {"path": "leak.txt"})
     assert exp.is_error and "credential" in text(exp)
+    await tool(core, stack, t, "reset")
 
 
 async def test_paths_stay_in_the_work_folder(core, stack, world, task):
@@ -208,6 +212,7 @@ async def test_snapshot_blocks_credentials_and_export_enforces_content_bound_pol
     await tool(core, stack, t_cred, "write_file", {"path": "secret.txt", "content": fake_jwt})
     snap_blocked = await tool(core, stack, t_cred, "snapshot")
     assert snap_blocked.is_error and "credential" in text(snap_blocked)
+    await tool(core, stack, t_cred, "reset")
 
     # 2. Live platform_config.export_deny_regex blocks matching sandbox exports!
     core.post(
@@ -227,6 +232,7 @@ async def test_snapshot_blocks_credentials_and_export_enforces_content_bound_pol
             f"{s}/v1/config/platform",
             json={"actor": "sb_comp", "reason": "clear regex", "export_deny_regex": ""},
         ).raise_for_status()
+        await tool(core, stack, t_rx, "reset")
 
     # 3. Server-side declarative approval policy on sandbox.export is content-bound (prevents TOCTOU overwrite!).
     pol = core.post(
@@ -1452,13 +1458,15 @@ async def test_deliverables_embed_real_cited_sources_deterministically_and_no_pr
         apr_row = core.get(f"{s}/v1/approvals/{aid}", params={"viewer": "sbx_comp"}).json()
         approved_sha = apr_row["summary"]["args"]["content_sha256"]
 
-        # Critical invariant: sandbox MUST NOT be tainted with world["falcon"] before approval!
+        # Critical invariant: sandbox & session MUST NOT be tainted with world["falcon"] before approval!
         with psycopg.connect(os.environ["SANDBOX_DB_URL"]) as conn:
             row = conn.execute(
-                "select label_ids from sandbox where root_task_id = %s", (t_mut,)
+                "select s.label_ids, b.label_ids from sandbox_session s join sandbox b using (sandbox_id) "
+                "where s.space_id = 'personal_ana' and s.state not in ('closing', 'closed', 'failed')"
             ).fetchone()
             assert row is not None
-            assert world["falcon"] not in (row[0] or []), "pre-approval office_mutate must not taint sandbox!"
+            assert world["falcon"] not in (row[0] or []), "pre-approval office_mutate must not taint session!"
+            assert world["falcon"] not in (row[1] or []), "pre-approval office_mutate must not taint sandbox!"
 
         # Now add a sibling read BEFORE approving and retrying -> approved SHA still matches deterministically!
         core.post(
@@ -1483,12 +1491,13 @@ async def test_deliverables_embed_real_cited_sources_deterministically_and_no_pr
         d_out = payload(done)
         assert d_out["content_sha256"] == approved_sha
         assert d_out.get("artifact_id")
-        # After approval passes, sandbox IS tainted with falcon_xl's label!
+        # After approval passes, both session and sandbox ARE tainted with falcon_xl's label!
         with psycopg.connect(os.environ["SANDBOX_DB_URL"]) as conn:
             row2 = conn.execute(
-                "select label_ids from sandbox where root_task_id = %s", (t_mut,)
+                "select s.label_ids, b.label_ids from sandbox_session s join sandbox b using (sandbox_id) "
+                "where s.space_id = 'personal_ana' and s.state not in ('closing', 'closed', 'failed')"
             ).fetchone()
-            assert world["falcon"] in (row2[0] or [])
+            assert row2 is not None and world["falcon"] in (row2[0] or []) and world["falcon"] in (row2[1] or [])
     finally:
         core.delete(f"{s}/v1/approval-policies/{pol['policy_id']}", params={"actor": "sbx_comp"})
 
