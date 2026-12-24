@@ -51,6 +51,15 @@ import extend_pages
 import extend_slides
 from lxml import etree as LET
 
+from .pptx_builder import SLIDE_H as _PPTX_SLIDE_H
+from .pptx_builder import SLIDE_W as _PPTX_SLIDE_W
+from .pptx_builder import _normalize_section as _normalize_pptx_section
+from .pptx_builder import build_cover_slide as _build_pptx_cover_slide
+from .pptx_builder import build_modern_content_slide as _build_pptx_modern_slide
+from .pptx_builder import build_provenance_appendix_slide as _build_pptx_prov_slide
+from .pptx_builder import build_section_divider_slide as _build_pptx_divider_slide
+from .pptx_builder import resolve_theme as _resolve_pptx_theme
+
 # Aligned archive & input bounds shared between office.py and server.py (H1, M8).
 MAX_OFFICE_INPUT_BYTES = int(os.environ.get("CONCLAVE_OFFICE_MAX_INPUT_BYTES", str(10_000_000)))
 MAX_ARCHIVE_ENTRIES = 5_000
@@ -4199,6 +4208,23 @@ def export_pptx_html(
     }
 
 
+_REL_IMAGE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+
+
+def _pptx_slide_rels_xml(extra_image_rels: list[tuple[str, str]] | None = None) -> str:
+    extra = "".join(
+        f'<Relationship Id="{_xml_esc_attr(rid)}" Type="{_REL_IMAGE}" Target="{_xml_esc_attr(tgt)}"/>'
+        for rid, tgt in (extra_image_rels or [])
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+        f"{extra}"
+        "</Relationships>"
+    )
+
+
 def _build_content_slide(
     *,
     heading: str,
@@ -4206,22 +4232,33 @@ def _build_content_slide(
     bullets: list[str] | None = None,
     table: dict[str, Any] | None = None,
     watermark: str = "",
-) -> str:
-    shapes = [_pptx_textbox(2, "Banner", 0, 0, 9144000, 900000, [(heading, 2400, "FFFFFF", True)], fill_hex="1E3F9E")]
-    if table and (table.get("columns") or table.get("rows")):
-        cols = [str(c) for c in (table.get("columns") or [])]
-        rows = list(table.get("rows") or [])
-        shapes.append(_pptx_table_frame(3, "Table", 548640, 1200000, 8046720, 4400000, cols, rows))
-    else:
-        paras: list[tuple[str, int, str, bool]] = []
-        if text:
-            paras.append((str(text), 1600, "2B2D33", False))
-        for b in bullets or []:
-            paras.append((f"• {b}", 1500, "2B2D33", False))
-        shapes.append(_pptx_textbox(3, "Body", 548640, 1150000, 8046720, 4600000, paras or [("No items.", 1400, "666666", False)]))
-    if watermark:
-        shapes.append(_pptx_textbox(4, "Footer", 548640, 6200000, 8046720, 400000, [(watermark, 900, "6B7280", False)]))
-    return _pptx_slide_xml(shapes)
+    section: dict[str, Any] | None = None,
+    deck_title: str = "",
+    slide_num: int = 0,
+    total_slides: int = 0,
+    theme_name: str | None = None,
+    media_out: list[tuple[str, bytes]] | None = None,
+    media_counter: list[int] | None = None,
+) -> tuple[str, list[tuple[str, str]]]:
+    sec = dict(section) if isinstance(section, dict) else {}
+    if heading and not sec.get("heading") and not sec.get("title"):
+        sec["heading"] = heading
+    if text is not None and not sec.get("text"):
+        sec["text"] = text
+    if bullets is not None and not sec.get("bullets"):
+        sec["bullets"] = list(bullets)
+    if table is not None and not sec.get("table"):
+        sec["table"] = table
+    return _build_pptx_modern_slide(
+        section=sec,
+        deck_title=deck_title or heading,
+        slide_num=slide_num,
+        total_slides=total_slides,
+        watermark=watermark,
+        theme=_resolve_pptx_theme(theme_name),
+        media_out=media_out if media_out is not None else [],
+        media_counter=media_counter if media_counter is not None else [0],
+    )
 
 
 def create_pptx(
@@ -4232,76 +4269,136 @@ def create_pptx(
     tables: list[dict[str, Any]] | None = None,
     provenance: DeliverableProvenance,
     template: str = "ic_memo_pptx",
+    theme: str | None = None,
+    include_provenance_slide: bool = False,
+    kicker: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Create a styled OOXML `.pptx` deck with native DrawingML tables, valid `notesMaster` + speaker notes,
-    and mandatory Extend-HQ `extend_slides` round-trip verification."""
-    slides: list[tuple[str, str | None]] = []
-    slides.append(
-        (
-            _pptx_slide_xml(
-                [
-                    _pptx_textbox(2, "Title", 548640, 1600000, 8046720, 1400000, [(title, 3600, "FFFFFF", True)]),
-                    _pptx_textbox(
-                        3,
-                        "Subtitle",
-                        548640,
-                        3050000,
-                        8046720,
-                        800000,
-                        [(subtitle or "Investment Committee Memorandum · Conclave Verified", 1800, "C9D6F2", False)],
-                    ),
-                    _pptx_textbox(4, "Watermark", 548640, 6100000, 8046720, 450000, [(provenance.watermark, 1000, "D6E0F5", False)]),
-                ],
-                bg_hex="1E3F9E",
-            ),
-            None,
+    """Create a modern 16:9 widescreen OOXML `.pptx` deck with KPI cards, high-DPI charts,
+    auto-proportioned native DrawingML tables, speaker notes, and Extend-HQ `extend_slides` verification."""
+    deck_theme = _resolve_pptx_theme(theme)
+    raw_sections = (
+        list(sections)
+        if sections is not None
+        else (
+            []
+            if tables
+            else [{"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}]
         )
     )
-
-    for sec in sections or [{"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}]:
-        slides.append(
-            (
-                _build_content_slide(
-                    heading=str(sec.get("heading") or "Analysis"),
-                    text=sec.get("text"),
-                    bullets=list(sec.get("bullets") or []),
-                    table=sec.get("table"),
-                    watermark=provenance.watermark,
-                ),
-                str(sec["notes"]) if sec.get("notes") else None,
+    norm_sections: list[dict[str, Any]] = []
+    for i, raw_sec in enumerate(raw_sections):
+        norm = _normalize_pptx_section(raw_sec)
+        has_any = (
+            norm["layout"] == "section"
+            or bool(norm["bullets"])
+            or bool(norm["text"])
+            or bool(norm["metrics"])
+            or bool(norm["table"])
+            or bool(norm["chart"])
+            or bool(norm["columns"])
+            or bool(norm["callout"])
+        )
+        if not has_any:
+            raise ValueError(
+                f"slide section {i + 1} ('{norm['heading']}') has no content; provide at least one of: "
+                "bullets, text, metrics, table, chart, columns, callout, or layout='section'"
             )
-        )
+        norm_sections.append(norm)
 
-    for tbl in tables or []:
-        tname = str(tbl.get("name") or "Key Metrics")
-        slides.append(
-            (
-                _build_content_slide(heading=tname, table=tbl, watermark=provenance.watermark),
-                str(tbl["notes"]) if tbl.get("notes") else None,
-            )
-        )
-
-    prov_lines: list[tuple[str, int, str, bool]] = [
-        (f"Space: {provenance.space_id}  (Epoch {provenance.epoch})", 1500, "1E3F9E", True),
-        (f"Task: {provenance.task_id}  ·  Root: {provenance.root_task_id}", 1300, "2B2D33", False),
-        ("Office Processor: Extend-HQ extend-slides", 1300, "2B2D33", False),
-        (f"Generated (UTC): {provenance.generated_at}", 1300, "2B2D33", False),
-        ("Verified Sources:", 1400, "1E3F9E", True),
-    ] + [(f"• {s}", 1300, "2B2D33", False) for s in (provenance.sources or ["workspace-derived"])[:12]]
-    slides.append(
-        (
-            _pptx_slide_xml(
-                [
-                    _pptx_textbox(
-                        2, "Banner", 0, 0, 9144000, 900000, [("Conclave Data Provenance & Audit Trail", 2400, "FFFFFF", True)], fill_hex="1E3F9E"
-                    ),
-                    _pptx_textbox(3, "Prov", 548640, 1150000, 8046720, 4700000, prov_lines),
-                    _pptx_textbox(4, "Footer", 548640, 6200000, 8046720, 400000, [(provenance.watermark, 900, "6B7280", False)]),
-                ]
-            ),
-            None,
-        )
+    extra_tables = list(tables or [])
+    total_slides = 1 + len(norm_sections) + len(extra_tables) + (1 if include_provenance_slide else 0)
+    date_label = str(provenance.generated_at or "").split("T")[0] or "Conclave"
+    slide_footer_wm = f"CONCLAVE VERIFIED · {date_label}"
+    cover_kicker = (kicker or ("INVESTMENT COMMITTEE MEMORANDUM" if template == "ic_memo_pptx" else "EXECUTIVE BRIEFING")).strip()
+    cover_notes = "\n".join(
+        [
+            f"Conclave Provenance — {provenance.watermark}",
+            f"Space: {provenance.space_id} (Epoch {provenance.epoch})",
+            f"Task: {provenance.task_id} · Root: {provenance.root_task_id}",
+            f"Generated (UTC): {provenance.generated_at}",
+            *([f"Sources: {', '.join(provenance.sources[:12])}"] if provenance.sources else []),
+        ]
     )
+
+    media_parts: list[tuple[str, bytes]] = []
+    media_counter = [0]
+    slides: list[tuple[str, str | None, list[tuple[str, str]]]] = [
+        (
+            _build_pptx_cover_slide(
+                title=title,
+                subtitle=subtitle,
+                date_label=date_label,
+                watermark=slide_footer_wm,
+                theme=deck_theme,
+                kicker=cover_kicker,
+            ),
+            cover_notes,
+            [],
+        )
+    ]
+
+    sec_divider_idx = 0
+    slide_cursor = 2
+    for norm in norm_sections:
+        if norm["layout"] == "section":
+            sec_divider_idx += 1
+            sxml = _build_pptx_divider_slide(
+                section_num=sec_divider_idx,
+                heading=norm["heading"],
+                subtitle=norm["subtitle"] or norm["text"],
+                watermark=slide_footer_wm,
+                theme=deck_theme,
+            )
+            slides.append((sxml, norm["notes"], []))
+        else:
+            sxml, rels = _build_pptx_modern_slide(
+                section=norm,
+                deck_title=title,
+                slide_num=slide_cursor,
+                total_slides=total_slides,
+                watermark=slide_footer_wm,
+                theme=deck_theme,
+                media_out=media_parts,
+                media_counter=media_counter,
+            )
+            slides.append((sxml, norm["notes"], rels))
+        slide_cursor += 1
+
+    for tbl in extra_tables:
+        tname = str(tbl.get("name") or tbl.get("heading") or tbl.get("title") or "Key Metrics")
+        sxml, rels = _build_pptx_modern_slide(
+            section={
+                "heading": tname,
+                "kicker": str(tbl.get("kicker") or "DATA SUMMARY"),
+                "subtitle": str(tbl.get("subtitle") or ""),
+                "table": tbl,
+            },
+            deck_title=title,
+            slide_num=slide_cursor,
+            total_slides=total_slides,
+            watermark=slide_footer_wm,
+            theme=deck_theme,
+            media_out=media_parts,
+            media_counter=media_counter,
+        )
+        slides.append((sxml, str(tbl["notes"]) if tbl.get("notes") else None, rels))
+        slide_cursor += 1
+
+    if include_provenance_slide:
+        prov_xml = _build_pptx_prov_slide(
+            space_id=provenance.space_id,
+            epoch=provenance.epoch,
+            task_id=provenance.task_id,
+            root_task_id=provenance.root_task_id,
+            generated_at=provenance.generated_at,
+            sources=list(provenance.sources or []),
+            deck_title=title,
+            slide_num=slide_cursor,
+            total_slides=total_slides,
+            watermark=slide_footer_wm,
+            theme=deck_theme,
+        )
+        slides.append((prov_xml, None, []))
 
     overrides = [
         f'<Override PartName="/ppt/presentation.xml" ContentType="{_CT_PPTX_MAIN}"/>',
@@ -4316,16 +4413,20 @@ def create_pptx(
         "ppt/slideLayouts/_rels/slideLayout1.xml.rels": _PPTX_SLIDE_LAYOUT_RELS.encode(),
         "ppt/theme/theme1.xml": _PPTX_THEME_XML.encode(),
     }
-    for i, (sxml, _) in enumerate(slides, start=1):
+    for m_path, m_bytes in media_parts:
+        parts[m_path] = m_bytes
+    for i, (sxml, _, extra_rels) in enumerate(slides, start=1):
         overrides.append(f'<Override PartName="/ppt/slides/slide{i}.xml" ContentType="{_CT_SLIDE}"/>')
         parts[f"ppt/slides/slide{i}.xml"] = sxml.encode()
-        parts[f"ppt/slides/_rels/slide{i}.xml.rels"] = _PPTX_SLIDE_RELS.encode()
+        parts[f"ppt/slides/_rels/slide{i}.xml.rels"] = _pptx_slide_rels_xml(extra_rels).encode()
 
+    png_default = '<Default Extension="png" ContentType="image/png"/>' if media_parts else ""
     content_types = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
         '<Default Extension="xml" ContentType="application/xml"/>'
+        f"{png_default}"
         + "".join(overrides)
         + "</Types>"
     )
@@ -4343,7 +4444,7 @@ def create_pptx(
         'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
         '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>'
         f"<p:sldIdLst>{sld_ids}</p:sldIdLst>"
-        '<p:sldSz cx="9144000" cy="6858000"/>'
+        f'<p:sldSz cx="{_PPTX_SLIDE_W}" cy="{_PPTX_SLIDE_H}" type="screen16x9"/>'
         '<p:notesSz cx="6858000" cy="9144000"/>'
         "</p:presentation>"
     )
@@ -4363,7 +4464,7 @@ def create_pptx(
     parts["ppt/_rels/presentation.xml.rels"] = pres_rels.encode()
 
     # Write any speaker notes with proper notesMaster wiring (M3).
-    for i, (_, notes_txt) in enumerate(slides, start=1):
+    for i, (_, notes_txt, _) in enumerate(slides, start=1):
         if notes_txt:
             _write_notes_slide(parts, f"ppt/slides/slide{i}.xml", notes_txt)
 
@@ -4626,14 +4727,43 @@ def mutate_pptx(
             ]
             next_num = (max(existing_nums) + 1) if existing_nums else 1
             new_part = f"ppt/slides/slide{next_num}.xml"
-            new_xml = _build_content_slide(
-                heading=str(op_spec.get("heading") or "New Slide"),
+            existing_media_nums = [
+                int(m.group(1))
+                for p in parts
+                if (m := re.fullmatch(r"ppt/media/chart(\d+)\.png", p))
+            ]
+            add_media: list[tuple[str, bytes]] = []
+            add_counter = [max(existing_media_nums, default=0)]
+            new_xml, extra_img_rels = _build_content_slide(
+                heading=str(op_spec.get("heading") or op_spec.get("title") or "New Slide"),
                 text=op_spec.get("text"),
-                bullets=list(op_spec.get("bullets") or []),
+                bullets=list(op_spec.get("bullets") or []) if op_spec.get("bullets") is not None else None,
                 table=op_spec.get("table"),
                 watermark=watermark,
+                section=op_spec,
+                deck_title=title or "",
+                slide_num=len(ordered) + 1,
+                total_slides=len(ordered) + 1,
+                theme_name=op_spec.get("theme"),
+                media_out=add_media,
+                media_counter=add_counter,
             )
             parts[new_part] = new_xml.encode()
+            for m_path, m_bytes in add_media:
+                parts[m_path] = m_bytes
+            if add_media and "[Content_Types].xml" in parts:
+                ct_root = _parse_xml(parts["[Content_Types].xml"])
+                has_png = any(
+                    el.get("Extension", "").lower() == "png"
+                    for el in ct_root.findall(f"{{{_NS_CT}}}Default")
+                )
+                if not has_png:
+                    LET.SubElement(
+                        ct_root,
+                        f"{{{_NS_CT}}}Default",
+                        {"Extension": "png", "ContentType": "image/png"},
+                    )
+                    parts["[Content_Types].xml"] = _to_xml_bytes(ct_root)
             layout_target = "../slideLayouts/slideLayout1.xml"
             if ordered:
                 first_rels_path = f"ppt/slides/_rels/{posixpath.basename(ordered[0][2])}.rels"
@@ -4648,6 +4778,12 @@ def mutate_pptx(
                 f"{{{_NS_REL}}}Relationship",
                 {"Id": "rId1", "Type": _REL_SLIDE_LAYOUT, "Target": layout_target},
             )
+            for rid, tgt in extra_img_rels:
+                LET.SubElement(
+                    new_rels_root,
+                    f"{{{_NS_REL}}}Relationship",
+                    {"Id": rid, "Type": _REL_IMAGE, "Target": tgt},
+                )
             parts[f"ppt/slides/_rels/slide{next_num}.xml.rels"] = _to_xml_bytes(new_rels_root)
             parts["[Content_Types].xml"] = _ensure_content_type_override(
                 parts["[Content_Types].xml"], f"/{new_part}", _CT_SLIDE

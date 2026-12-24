@@ -981,10 +981,26 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         if gstatus not in ("ok", "approved"):
             return text_result("export refused: unexpected approval gate state", is_error=True)
         uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
-        kind = (mimetypes.guess_type(fname)[0] or "application/octet-stream").split("/")[-1]
+        _EXT_KINDS = {
+            ".pptx": "pptx",
+            ".docx": "docx",
+            ".xlsx": "xlsx",
+            ".pdf": "pdf",
+            ".csv": "csv",
+            ".md": "markdown",
+            ".html": "html",
+            ".svg": "svg",
+            ".png": "png",
+            ".jpg": "jpeg",
+            ".jpeg": "jpeg",
+        }
+        ext = posixpath.splitext(fname)[1].lower()
+        kind = _EXT_KINDS.get(ext) or (mimetypes.guess_type(fname)[0] or "application/octet-stream").split("/")[-1]
+        render_mode = kind if kind in ("pptx", "docx", "xlsx", "pdf", "csv", "markdown", "html", "svg", "png", "jpeg") else None
         artifact_id = await core.create_artifact(
             space_id=call.claims.space, epoch=call.claims.epoch, task_id=call.claims.task_id,
             label_ids=labels, uri=uri, kind=kind, name=fname, size_bytes=len(data),
+            render_mode=render_mode,
         )
         await store.event(sb["sandbox_id"], call.claims.task_id, "export", {"path": src, "artifact_id": artifact_id, "bytes": len(data)})
         return await out(call, sb, labels, {"artifact_id": artifact_id, "name": fname, "bytes": len(data)}, artifact_ids=[artifact_id])
@@ -1316,9 +1332,19 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
     @server.tool(
         name="office_create",
         description=(
-            "Create a Word (.docx), Excel (.xlsx with live evaluated formulas via DukeSheets), or PowerPoint "
-            "(.pptx with native DrawingML tables & speaker notes) file using Extend-HQ processors, with embedded "
-            "Conclave provenance, formula-injection guards, DLP scanning, and optional artifact export."
+            "Create an executive-grade Word (.docx), Excel (.xlsx with live evaluated formulas via DukeSheets), or "
+            "16:9 widescreen PowerPoint (.pptx with KPI cards, high-DPI charts, styled tables, multi-column cards, "
+            "callouts, and speaker notes) file using Extend-HQ processors, with embedded provenance and DLP scanning.\n"
+            "For PPTX, each item in `sections` is one slide and supports:\n"
+            "- `heading` (str, required): slide title; optional `kicker` (short category tag), `subtitle` (takeaway line), "
+            "`layout` ('section' for a dark divider slide), `notes` (speaker notes)\n"
+            "- `metrics` (list of 2-4 KPI cards): `{label, value, delta?, tone?: 'positive'|'negative'|'warning'}`\n"
+            "- `chart`: `{type: 'bar'|'horizontal_bar'|'grouped_bar'|'stacked_bar'|'line'|'area'|'donut'|'waterfall', "
+            "title?, labels: [...], series: [{name, values: [...]}], value_prefix?, value_suffix?}` (auto-splits side-by-side with bullets/text)\n"
+            "- `table`: `{columns: [...], rows: [[...]], total_row?: bool, footnote?: str}` (auto-proportioned, numeric right-aligned)\n"
+            "- `columns` (list of 2-3 cards): `{heading, bullets?: [...], text?, tone?}`\n"
+            "- `bullets` (list[str], supports `**Bold lead:** text`), `text` (str), `callout`: `{title?, text, tone?}`.\n"
+            "Pass `theme`: 'institutional' (crisp light + navy, default), 'midnight' (dark executive), or 'forest' (emerald)."
         ),
     )
     async def office_create(
@@ -1331,6 +1357,8 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         assumptions: list[dict[str, Any]] | None = None,
         sheets: list[dict[str, Any]] | None = None,
         comments: list[dict[str, Any]] | None = None,
+        theme: Literal["institutional", "midnight", "forest"] = "institutional",
+        include_provenance_slide: bool = False,
         export_artifact: bool = True,
         artifact_name: str | None = None,
     ) -> CallToolResult:
@@ -1373,7 +1401,15 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
                 {"sections": sections, "tables": tables, "comments": comments, "template": "office_create_docx"}
             )
         else:
-            create_params.update({"sections": sections, "tables": tables, "template": "office_create_pptx"})
+            create_params.update(
+                {
+                    "sections": sections,
+                    "tables": tables,
+                    "template": "office_create_pptx",
+                    "theme": theme,
+                    "include_provenance_slide": include_provenance_slide,
+                }
+            )
 
         created_iso = await _task_created_iso(call)
         # M5 + N6: Keep volatile sibling sources out of document bytes so (1) retries after sibling reads
@@ -1687,8 +1723,9 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         name="render_deliverable",
         description=(
             "Generate a board-ready deliverable (.docx Word memo via extend-pages, .xlsx financial model with live "
-            "evaluated Excel formulas via DukeSheets, .pptx IC memo deck via extend-slides, or .pdf IC memo) "
-            "carrying embedded Conclave provenance metadata & watermarks, and export it as an artifact."
+            "evaluated Excel formulas via DukeSheets, 16:9 widescreen .pptx IC deck with KPI cards, high-DPI charts, "
+            "styled tables & callouts via extend-slides, or .pdf IC memo) carrying embedded Conclave provenance, and export it as an artifact.\n"
+            "For PPTX `sections`, pass `{heading, kicker?, subtitle?, layout?, metrics?, chart?, table?, columns?, bullets?, text?, callout?, notes?}`."
         ),
     )
     async def render_deliverable(
@@ -1699,6 +1736,8 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
         sections: list[dict[str, Any]] | None = None,
         tables: list[dict[str, Any]] | None = None,
         assumptions: list[dict[str, Any]] | None = None,
+        theme: Literal["institutional", "midnight", "forest"] = "institutional",
+        include_provenance_slide: bool = False,
         filename: str | None = None,
     ) -> CallToolResult:
         try:
@@ -1749,7 +1788,15 @@ def create(core: CoreClient | None = None, backend: Backend | None = None, store
             elif fmt == "xlsx":
                 w_params.update({"tables": tables, "assumptions": assumptions, "template": "financial_model_xlsx"})
             else:
-                w_params.update({"sections": sections, "tables": tables, "template": "ic_memo_pptx"})
+                w_params.update(
+                    {
+                        "sections": sections,
+                        "tables": tables,
+                        "template": "ic_memo_pptx",
+                        "theme": theme,
+                        "include_provenance_slide": include_provenance_slide,
+                    }
+                )
             res = await run_office_in_executor(backend, sb["handle"], "create", params=w_params, provenance=prov_obj)
             out_b: bytes = res["data"]
             await asyncio.to_thread(

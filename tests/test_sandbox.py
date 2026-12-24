@@ -650,7 +650,7 @@ async def test_extend_hq_office_mcp_tools_lifecycle_and_ifc(core, stack, world, 
             ],
         },
     )
-    assert not ppt_mut.is_error and payload(ppt_mut)["slide_count"] == 4
+    assert not ppt_mut.is_error and payload(ppt_mut)["slide_count"] == 3
     ppt_html = await tool(core, stack, t, "office_export_html", {"path": "decks/ic.pptx"})
     assert not ppt_html.is_error and "$25M" in payload(ppt_html)["content"] and "Refinancing wall 2028" in payload(ppt_html)["content"]
 
@@ -1162,3 +1162,157 @@ def test_excel_sort_rows_and_clear_fill_preserve_formulas_and_styles():
     # Unsupported op lists valid ops clearly so agents never guess blindly.
     with pytest.raises(ValueError, match="Supported ops:.*sort_rows.*clear_fill"):
         mutate_xlsx(raw, [{"op": "bogus_op"}])
+
+
+def test_modern_16x9_pptx_kpis_charts_tables_determinism_and_schema_validation():
+    """Executive 16:9 PPTX generator produces widescreen slides with KPI cards, high-DPI deterministic PNG charts,
+    proportional tables, forgiving key aliases, optional provenance appendix, and clear errors on empty slides."""
+    import io
+    import zipfile
+
+    from sandbox_mcp.office import DeliverableProvenance, create_pptx, verify_office_output_invariants
+
+    prov = DeliverableProvenance(
+        space_id="sp_demo",
+        epoch=2,
+        task_id="t_demo1",
+        root_task_id="t_demo1",
+        sources=["Credit_Equities_Desk_Portfolio_Tracker_Dec2026.xlsx"],
+        generated_at="2026-12-23T22:00:00Z",
+    )
+    sections = [
+        {
+            "kicker": "PORTFOLIO SNAPSHOT",
+            "title": "Executive Summary",  # forgiving alias for `heading`
+            "subtitle": "Combined $670M gross exposure with 72.8% Investment Grade credit quality.",
+            "metrics": [
+                {"label": "Gross Exposure", "value": "$670M", "delta": "+4.2% QoQ", "tone": "positive"},
+                {"label": "Limit Utilization", "value": "56.1%", "delta": "$525M headroom"},
+                {"label": "IG Allocation", "value": "72.8%", "delta": "+180 bps vs Q3", "tone": "positive"},
+                {"label": "Unrealized P&L", "value": "+$18.4M", "delta": "Across 14 positions", "tone": "positive"},
+            ],
+            "columns": [
+                {
+                    "heading": "Credit Desk Highlights",
+                    "bullets": [
+                        "**Utilities Overweight:** Harbor Utilities 2030 notes lead carry at +145 bps OAS.",
+                        "**Tight Risk Discipline:** Northwind Logistics capped below 4.75x covenant ceiling.",
+                    ],
+                },
+                {
+                    "heading": "Q1 2027 Priorities",
+                    "bullets": [
+                        "**Refinancing Wall:** Monitor 2028 maturities in Kestrel Pharma.",
+                        "**Dry Powder:** Retain $150M liquidity for Q1 primary new-issue calendar.",
+                    ],
+                },
+            ],
+            "callout": {"title": "Committee Action", "text": "Maintain current credit limits and approve +$25M Utilities IG allocation.", "tone": "positive"},
+        },
+        {
+            "kicker": "SECTOR ALLOCATION",
+            "heading": "Exposure by Sector & Desk",
+            "subtitle": "Utilities and Transport account for 61% of deployed capital.",
+            "chart": {
+                "type": "grouped_bar",
+                "title": "Deployed Capital ($M)",
+                "labels": ["Utilities", "Transport", "Healthcare", "Industrials", "Tech"],
+                "series": [
+                    {"name": "Credit", "values": [180, 145, 95, 65, 45]},
+                    {"name": "Equities", "values": [55, 30, 25, 15, 15]},
+                ],
+                "value_prefix": "$",
+                "value_suffix": "M",
+            },
+            "bullets": [
+                "**Utilities ($235M):** Core defensive anchor with regulated rate-base growth.",
+                "**Transport ($175M):** Northwind TLB hedged via 5Y CDS protection.",
+                "**Healthcare ($120M):** Kestrel Pharma sized for 2028 patent cliff.",
+            ],
+        },
+        {
+            "kicker": "RATING MIX",
+            "heading": "Credit Quality Distribution",
+            "chart": {
+                "type": "donut",
+                "labels": ["A- / A", "BBB", "BB", "B+"],
+                "series": [{"name": "Exposure", "values": [240, 248, 132, 50]}],
+                "value_prefix": "$",
+                "value_suffix": "M",
+            },
+            "text": "Portfolio maintains a solid **72.8% Investment Grade** core with selective BB crossover exposure.",
+        },
+        {
+            "kicker": "HOLDINGS SCHEDULE",
+            "heading": "Top Credit & Equity Positions",
+            "table": {
+                "columns": ["Issuer", "Sector", "Rating", "Notional ($M)", "Price", "P&L ($M)"],
+                "rows": [
+                    ["Harbor Utilities", "Utilities", "A-", "$180.0", "101.2", "+$5.4"],
+                    ["Northwind Logistics", "Transport", "BB", "$145.0", "96.5", "+$4.1"],
+                    ["Kestrel Pharma", "Healthcare", "BBB", "$95.0", "99.8", "+$2.8"],
+                    ["Total Top 3", "", "", "$420.0", "99.3", "+$12.3"],
+                ],
+                "footnote": "Source: Credit & Equities Desk Portfolio Tracker, December 2026.",
+            },
+        },
+    ]
+
+    b1, meta1 = create_pptx(
+        title="Credit & Equities Desk Review",
+        subtitle="December 2026 Portfolio Snapshot & Q1 2027 Outlook",
+        sections=sections,
+        provenance=prov,
+        theme="institutional",
+    )
+    b2, _ = create_pptx(
+        title="Credit & Equities Desk Review",
+        subtitle="December 2026 Portfolio Snapshot & Q1 2027 Outlook",
+        sections=sections,
+        provenance=prov,
+        theme="institutional",
+    )
+    # 100% byte-deterministic across retries even with rendered matplotlib PNGs!
+    assert b1 == b2
+    assert meta1["slide_count"] == 5  # Cover + 4 slides (no junk provenance slide by default)
+    verify_office_output_invariants(b1, fmt="pptx", expected_provenance=prov)
+
+    with zipfile.ZipFile(io.BytesIO(b1)) as zf:
+        names = set(zf.namelist())
+        pres = zf.read("ppt/presentation.xml").decode("utf-8")
+        assert 'cx="12192000" cy="6858000" type="screen16x9"' in pres
+        assert "ppt/media/chart1.png" in names
+        assert "ppt/media/chart2.png" in names
+        assert 'Extension="png"' in zf.read("[Content_Types].xml").decode("utf-8")
+        # Provenance stored cleanly in slide 1 speaker notes + custom props + subtle slide footers (no internal IDs on slides).
+        assert "CONCLAVE VERIFIED" in zf.read("ppt/notesSlides/notesSlide1.xml").decode("utf-8")
+        s2_xml = zf.read("ppt/slides/slide2.xml").decode("utf-8")
+        assert "Executive Summary" in s2_xml
+        assert "CONCLAVE VERIFIED" in s2_xml
+        assert "tsk_demo" not in s2_xml
+        assert "No items." not in s2_xml
+
+    # Table `headers` alias (common LLM schema variant) renders exact headers rather than "Col 1".
+    b_hdr, _ = create_pptx(
+        title="Header Alias Check",
+        sections=[{"heading": "Holdings", "table": {"headers": ["Issuer", "Notional"], "rows": [["Northwind", "$68M"]]}}],
+        provenance=prov,
+    )
+    with zipfile.ZipFile(io.BytesIO(b_hdr)) as zf:
+        s2_hdr = zf.read("ppt/slides/slide2.xml").decode("utf-8")
+        assert "Issuer" in s2_hdr and "Notional" in s2_hdr and "Col 1" not in s2_hdr
+
+    # Optional provenance appendix slide and dark midnight theme work cleanly.
+    b_dark, meta_dark = create_pptx(
+        title="Midnight Executive Deck",
+        sections=[{"layout": "section", "heading": "Part I: Macro"}, {"heading": "Rates", "content": ["Fed on hold"]}],
+        provenance=prov,
+        theme="midnight",
+        include_provenance_slide=True,
+    )
+    assert meta_dark["slide_count"] == 4  # Cover + Divider + Rates + Provenance appendix
+    verify_office_output_invariants(b_dark, fmt="pptx", expected_provenance=prov)
+
+    # Empty section raises a clear, actionable ValueError instead of generating blank "Analysis / No items." slides!
+    with pytest.raises(ValueError, match="slide section 1.*has no content"):
+        create_pptx(title="Broken", sections=[{"unknown_field": 123}], provenance=prov)

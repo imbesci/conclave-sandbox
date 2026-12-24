@@ -199,6 +199,7 @@ def _safe_error_message(exc: Exception) -> str:
             "reorder_slides",
             "replace_text",
             "missing provenance",
+            "slide section",
         )
         if any(msg.startswith(p) for p in safe_prefixes):
             return msg
@@ -249,10 +250,11 @@ def _prov_to_dict(prov: DeliverableProvenance | None) -> dict[str, Any] | None:
 
 @functools.lru_cache(maxsize=1)
 def _runtime_bundle_b64() -> str:
-    """Package `office.py` and `office_worker.py` in memory for zero-disk execution inside executor sandboxes."""
+    """Package `pptx_builder.py`, `office.py`, and `office_worker.py` in memory for zero-disk execution inside executor sandboxes."""
     here = Path(__file__).resolve().parent
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("pptx_builder.py", (here / "pptx_builder.py").read_bytes())
         zf.writestr("office.py", (here / "office.py").read_bytes())
         zf.writestr("office_worker.py", (here / "office_worker.py").read_bytes())
     return base64.b64encode(buf.getvalue()).decode("ascii")
@@ -264,6 +266,9 @@ _EXECUTOR_BOOTSTRAP = (
     "env=json.loads(raw.decode('utf-8')); "
     "z=zipfile.ZipFile(io.BytesIO(base64.b64decode(env['code_b64']))); "
     "pkg=types.ModuleType('sandbox_mcp'); pkg.__path__=[]; sys.modules['sandbox_mcp']=pkg; "
+    "m_pb=types.ModuleType('sandbox_mcp.pptx_builder'); m_pb.__package__='sandbox_mcp'; "
+    "sys.modules['sandbox_mcp.pptx_builder']=m_pb; "
+    "exec(compile(z.read('pptx_builder.py'), 'pptx_builder.py', 'exec'), m_pb.__dict__); "
     "m_off=types.ModuleType('sandbox_mcp.office'); m_off.__package__='sandbox_mcp'; "
     "sys.modules['sandbox_mcp.office']=m_off; "
     "exec(compile(z.read('office.py'), 'office.py', 'exec'), m_off.__dict__); "
