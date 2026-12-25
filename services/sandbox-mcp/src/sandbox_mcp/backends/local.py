@@ -283,7 +283,8 @@ class LocalBackend(Backend):
         )
 
         def kill() -> None:
-            with contextlib.suppress(ProcessLookupError):
+            # macOS returns EPERM (PermissionError) when signaling a process group whose leader is already exiting/zombie.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
 
         try:
