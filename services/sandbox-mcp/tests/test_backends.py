@@ -905,3 +905,43 @@ async def test_a_flooded_channel_is_cut_off_instead_of_filling_the_server(tmp_pa
     r = await asyncio.wait_for(kb.run({"pod": "p", "namespace": "n"}, "yes", 60), 30)
     assert (r.exit_code, r.stderr, flood.frames, flood.closed) == (1, base.TOO_MUCH, 11, True)
     assert time.monotonic() - t0 < 30
+
+
+async def test_fs_ops_error_messages_non_symlink_enotdir_and_non_ascii_mark(tmp_path):
+    """L1/L2/L3: remote errors stay concise, file-in-the-way raises RuntimeError (not path escape), non-ASCII mark -> False."""
+    import os
+    from pathlib import Path
+
+    from sandbox_mcp.backends import base
+    from sandbox_mcp.backends.base import Backend
+
+    local = LocalBackend(str(tmp_path))
+    h = await local.create("errcheck", "python")
+    try:
+        work = Path(h["work"])
+        # L1 & L2: writing under a regular file raises RuntimeError with concise error text (not SandboxPathError)
+        await local.put_file(h, "blocker", b"plain")
+        with pytest.raises(RuntimeError, match="FileExistsError|NotADirectoryError"):
+            await local.put_file(h, "blocker/child.txt", b"small")
+
+        # Multi-part put_file (> PART_BYTES) through place_file also raises RuntimeError for a regular-file blocker,
+        # while a symlink parent still raises SandboxPathError.
+        orig_part = base.PART_BYTES
+        base.PART_BYTES = 16
+        try:
+            with pytest.raises(RuntimeError, match="NotADirectoryError|FileExistsError"):
+                await local.put_file(h, "blocker/big.txt", b"x" * 64)
+            os.symlink("/tmp", work / "symdir")
+            with pytest.raises(SandboxPathError):
+                await local.put_file(h, "symdir/big.txt", b"x" * 64)
+        finally:
+            base.PART_BYTES = orig_part
+
+        # L3: non-ASCII workspace_mark returns False instead of crashing with TypeError in hmac.compare_digest
+        mark_file = work / ".conclave" / "workspace_mark"
+        mark_file.parent.mkdir(parents=True, exist_ok=True)
+        mark_file.write_bytes("café\n".encode())
+        assert await local.check_workspace_mark(h, "expected") is False
+        assert await Backend.check_workspace_mark(local, h, "expected") is False
+    finally:
+        await local.destroy(h)

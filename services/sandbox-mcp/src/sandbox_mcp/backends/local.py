@@ -14,8 +14,6 @@ import asyncio
 import contextlib
 import ctypes
 import functools
-import hashlib
-import hmac
 import logging
 import os
 import resource
@@ -25,20 +23,18 @@ import signal
 import stat
 import subprocess
 import sys
-import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..snapshots import STREAM_CHUNK, SnapshotChanged
+from ..snapshots import SnapshotChanged
+from . import fs_ops
 from .base import (
     TOO_MUCH,
-    UNREADABLE_NAME,
     Backend,
     ExecResult,
     SandboxPathError,
     collect,
-    readable_name,
     safe_path,
 )
 
@@ -358,56 +354,11 @@ class LocalBackend(Backend):
 
     @staticmethod
     def _write_mark_sync(work: str, mark: str) -> None:
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        root = os.open(work, flags)
-        cdir = -1
-        fd = -1
-        try:
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(".conclave", 0o755, dir_fd=root)
-            cdir = os.open(".conclave", flags, dir_fd=root)
-            with contextlib.suppress(FileNotFoundError):
-                st = os.lstat("workspace_mark", dir_fd=cdir)
-                if stat.S_ISLNK(st.st_mode):
-                    os.unlink("workspace_mark", dir_fd=cdir)
-                else:
-                    os.chmod("workspace_mark", 0o600, dir_fd=cdir)
-            tmp = f".workspace_mark.{uuid.uuid4().hex[:8]}"
-            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=cdir)
-            os.write(fd, (mark + "\n").encode("ascii"))
-            os.fchmod(fd, 0o444)
-            os.close(fd)
-            fd = -1
-            os.replace(tmp, "workspace_mark", src_dir_fd=cdir, dst_dir_fd=cdir)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-            if cdir >= 0:
-                os.close(cdir)
-            os.close(root)
+        fs_ops.write_mark(work, mark)
 
     @staticmethod
     def _check_mark_sync(work: str, expected_mark: str) -> bool:
-        if not expected_mark:
-            return True
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        root = cdir = fd = -1
-        try:
-            root = os.open(work, flags)
-            cdir = os.open(".conclave", flags, dir_fd=root)
-            fd = os.open("workspace_mark", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cdir)
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
-                return False
-            actual = os.read(fd, 256).decode("utf-8", "replace").strip()
-            return hmac.compare_digest(actual, expected_mark)
-        except OSError:
-            return False
-        finally:
-            for f in (fd, cdir, root):
-                if f >= 0:
-                    with contextlib.suppress(OSError):
-                        os.close(f)
+        return fs_ops.check_mark(work, "", expected_mark) == "ok"
 
     async def write_workspace_mark(self, handle: dict, mark: str) -> None:
         await asyncio.to_thread(self._write_mark_sync, handle["work"], mark)
@@ -493,23 +444,10 @@ class LocalBackend(Backend):
 
     @staticmethod
     def _open_rel_file_safe(work: str, rel_path: str) -> tuple[int, int, str]:
-        """Walk ``rel_path`` under ``work`` with ``O_DIRECTORY | O_NOFOLLOW`` and open leaf with ``O_NOFOLLOW | O_NONBLOCK``."""
-        rel = safe_path(rel_path)
-        parts = [p for p in rel.split("/") if p and p != "."]
-        if not parts or parts[0] == ".conclave":
-            raise SandboxPathError("paths must stay inside the work folder")
-        cur = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            for part in parts[:-1]:
-                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
-                os.close(cur)
-                cur = nxt
-            leaf = parts[-1]
-            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur)
-            return fd, cur, leaf
-        except Exception:
-            os.close(cur)
-            raise
+            return fs_ops.open_rel_safe(work, rel_path)
+        except fs_ops.FsPathError as exc:
+            raise SandboxPathError(str(exc)) from exc
 
     def _scan_work_sync(
         self,
@@ -524,121 +462,33 @@ class LocalBackend(Backend):
         expected_mark: str = "",
         ended: bool = False,
     ) -> dict:
-        if ended or (expected_mark and not self._check_mark_sync(work, expected_mark)):
-            return {
-                "unchanged": {},
-                "changed": [],
-                "deleted": [],
-                "unstable": [],
-                "over_limit": [],
-                "workspace_lost": True,
-            }
-        now_ns = time.time_ns()
-        settle_ns = int(max(0.0, settle_seconds) * 1_000_000_000)
-        hard_cap = max(max_files * 4, 20_000)
-        seen: list[tuple[str, int, int, int, int, int]] = []
-
-        def walk(dfd: int, prefix: str) -> None:
-            if len(seen) >= hard_cap:
-                return
-            try:
-                with os.scandir(dfd) as it:
-                    entries = sorted(it, key=lambda e: e.name)
-            except OSError:
-                return
-            for entry in entries:
-                if len(seen) >= hard_cap:
-                    break
-                name = entry.name
-                if (not prefix and name == ".conclave") or name == "__pycache__":
-                    continue
-                shown = readable_name(name)
-                if shown is not None:
-                    over_limit.append((f"{prefix}/{shown}" if prefix else shown, UNREADABLE_NAME))
-                    continue
-                try:
-                    st = os.lstat(name, dir_fd=dfd)
-                except OSError:
-                    continue
-                rel = f"{prefix}/{name}" if prefix else name
-                if stat.S_ISDIR(st.st_mode):
-                    try:
-                        sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
-                    except OSError:
-                        continue
-                    try:
-                        walk(sub, rel)
-                    finally:
-                        os.close(sub)
-                elif stat.S_ISREG(st.st_mode):
-                    seen.append((rel, st.st_size, st.st_mtime_ns, st.st_mode & 0o777, st.st_dev, st.st_ino))
-
-        over_limit: list[tuple[str, str]] = []
-        root_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            walk(root_fd, "")
-        finally:
-            os.close(root_fd)
-
-        if len(seen) > max_files:
-            seen.sort(key=lambda x: (x[1], x[0]))
-            for rel, *_ in seen[max_files:]:
-                over_limit.append((rel, "exceeds file count limit"))
-            seen = seen[:max_files]
-        seen.sort(key=lambda x: x[0])
-
-        unchanged: dict[str, dict] = {}
-        candidates: list[tuple[str, int, int, int, int, int]] = []
-        seen_paths: set[str] = set()
-        for item in seen:
-            rel, size, mtime_ns, mode, dev, ino = item
-            seen_paths.add(rel)
-            prev = known.get(rel)
-            if (
-                prev is not None
-                and int(prev.get("bytes", -1)) == size
-                and int(prev.get("mtime_ns", -1)) == mtime_ns
-            ):
-                unchanged[rel] = prev
-            else:
-                candidates.append(item)
-
-        open_inos: set[int] = set()
-        open_dev_inos: set[tuple[int, int]] = set()
-        if check_open_write and candidates:
-            open_inos, open_dev_inos = self._open_for_write(work)
-
-        changed: list[dict] = []
-        unstable: list[str] = []
-        for rel, size, mtime_ns, mode, dev, ino in candidates:
-            if check_open_write and (ino in open_inos or (dev, ino) in open_dev_inos):
-                unstable.append(rel)
-                continue
-            if (interim or (check_open_write and rel not in own_paths)) and (now_ns - mtime_ns) < settle_ns:
-                unstable.append(rel)
-                continue
-            if size > max_file_bytes:
-                over_limit.append((rel, f"exceeds {max_file_bytes // 1_000_000} MB file size limit"))
-                continue
-            changed.append({"path": rel, "bytes": size, "mtime_ns": mtime_ns, "mode": mode, "sha256": None})
-
-        if expected_mark and not self._check_mark_sync(work, expected_mark):
-            return {
-                "unchanged": {},
-                "changed": [],
-                "deleted": [],
-                "unstable": [],
-                "over_limit": [],
-                "workspace_lost": True,
-            }
-        deleted = sorted(p for p in known if p not in seen_paths)
+        known_compact = {
+            p: [int(m.get("bytes", -1)), int(m.get("mtime_ns", -1))]
+            for p, m in known.items()
+            if isinstance(m, dict)
+        }
+        raw = fs_ops.scan_work(
+            work,
+            known_compact,
+            max_files=max_files,
+            max_file_bytes=max_file_bytes,
+            interim=interim,
+            check_open=check_open_write,
+            own_paths=own_paths,
+            settle_ns=int(max(0.0, settle_seconds) * 1_000_000_000),
+            expected_mark=expected_mark,
+            control_dir="",
+            ended=ended,
+            open_writer_fn=lambda: self._open_for_write(work),
+            do_hash=False,
+        )
         return {
-            "unchanged": unchanged,
-            "changed": changed,
-            "deleted": deleted,
-            "unstable": unstable,
-            "over_limit": over_limit,
-            "workspace_lost": False,
+            "unchanged": {p: known[p] for p in raw["unchanged"] if p in known},
+            "changed": raw["changed"],
+            "deleted": raw["deleted"],
+            "unstable": raw["unstable"],
+            "over_limit": [(str(p), str(r)) for p, r in raw["over_limit"]],
+            "workspace_lost": raw["workspace_lost"],
         }
 
     async def scan_work(
@@ -672,50 +522,7 @@ class LocalBackend(Backend):
     def _hash_work_file_sync(
         self, work: str, rel_path: str, expected_size: int, expected_mtime_ns: int, max_bytes: int
     ) -> dict | None:
-        try:
-            fd, parent_fd, leaf = self._open_rel_file_safe(work, rel_path)
-        except OSError:
-            return None
-        try:
-            st1 = os.fstat(fd)
-            if (
-                not stat.S_ISREG(st1.st_mode)
-                or st1.st_size != expected_size
-                or st1.st_mtime_ns != expected_mtime_ns
-                or st1.st_size > max_bytes
-            ):
-                return None
-            h = hashlib.sha256()
-            total = 0
-            while True:
-                chunk = os.read(fd, STREAM_CHUNK)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    return None
-                h.update(chunk)
-            st2 = os.fstat(fd)
-            stl = os.lstat(leaf, dir_fd=parent_fd)
-            if (
-                total != expected_size
-                or st2.st_size != expected_size
-                or st2.st_mtime_ns != expected_mtime_ns
-                or st2.st_ino != st1.st_ino
-                or stl.st_ino != st1.st_ino
-            ):
-                return None
-            return {
-                "sha256": h.hexdigest(),
-                "bytes": expected_size,
-                "mtime_ns": expected_mtime_ns,
-                "mode": st1.st_mode & 0o777,
-            }
-        except OSError:
-            return None
-        finally:
-            os.close(fd)
-            os.close(parent_fd)
+        return fs_ops.hash_file(work, rel_path, expected_size, expected_mtime_ns, max_bytes)
 
     async def hash_work_file(
         self, handle: dict, rel_path: str, *, expected_size: int, expected_mtime_ns: int, max_bytes: int
@@ -901,41 +708,7 @@ class LocalBackend(Backend):
 
     @staticmethod
     def _unlock_tree_safe(root_dir: Path) -> None:
-        """Make non-symlink directories inside ``root_dir`` owner-writable so ``rmtree`` can wipe chmod-0500/0000 trees."""
-        with contextlib.suppress(OSError):
-            os.chmod(root_dir, 0o700)
-
-        def walk(dfd: int) -> None:
-            try:
-                with os.scandir(dfd) as it:
-                    names = [e.name for e in it]
-            except OSError:
-                return
-            for name in names:
-                try:
-                    st = os.lstat(name, dir_fd=dfd)
-                except OSError:
-                    continue
-                if stat.S_ISDIR(st.st_mode):
-                    with contextlib.suppress(OSError):
-                        os.chmod(name, 0o700, dir_fd=dfd)
-                    try:
-                        sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
-                    except OSError:
-                        continue
-                    try:
-                        walk(sub)
-                    finally:
-                        os.close(sub)
-
-        try:
-            root_fd = os.open(root_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError:
-            return
-        try:
-            walk(root_fd)
-        finally:
-            os.close(root_fd)
+        fs_ops.unlock_tree_safe(str(root_dir))
 
     async def destroy(self, handle: dict) -> None:
         work = Path(handle["work"])

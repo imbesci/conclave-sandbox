@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import os
+import re
 import shutil
 import socket
 import tempfile
@@ -21,7 +22,9 @@ import pytest
 import uvicorn
 
 BASE = os.environ.get("CONCLAVE_TEST_PG", "postgresql://postgres@localhost:5432")
-PREFIX = "conclave_sandbox_test"
+PREFIX = os.environ.get("CONCLAVE_TEST_DB", "conclave_sandbox_test")
+if not re.fullmatch(r"conclave_sandbox_test[a-z0-9_]*", PREFIX):
+    raise ValueError(f"CONCLAVE_TEST_DB must start with conclave_sandbox_test: {PREFIX!r}")
 TOKEN = "test-token"
 
 _REGISTERED_ROOTS: set[str] = set()
