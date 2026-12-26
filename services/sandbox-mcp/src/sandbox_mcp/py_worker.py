@@ -438,7 +438,11 @@ class Supervisor:
         theirs.close()
         self.runner, self.runner_stopped, self.chan, self.cells = pid, False, ours, 0
         with contextlib.suppress(OSError):
-            ours.sendall(code + json.dumps(self.cfg.get("prewarm", [])).encode() + b"\n")
+            init_payload = {
+                "prewarm": self.cfg.get("prewarm", []),
+                "helpers": self.cfg.get("helpers_code", ""),
+            }
+            ours.sendall(code + json.dumps(init_payload).encode() + b"\n")
 
     def _limits(self) -> None:
         import resource
@@ -1001,10 +1005,16 @@ def runner_main(fd: int) -> None:
         return data
 
     def line() -> bytes:
-        data = b""
-        while not data.endswith(b"\n"):
-            data += exactly(1)
-        return data
+        chunks: list[bytes] = []
+        while True:
+            part = _sock.recv(65536, socket.MSG_PEEK)
+            if not part:
+                os._exit(0)
+            nl = part.find(b"\n")
+            if nl >= 0:
+                chunks.append(exactly(nl + 1))
+                return b"".join(chunks)
+            chunks.append(exactly(len(part)))
 
     def pandas_display() -> None:
         """Without a terminal pandas cuts wide tables; show what a person would want to read."""
@@ -1098,7 +1108,19 @@ def runner_main(fd: int) -> None:
         finally:
             in_cell = asked = False
 
-    for name in json.loads(line()):
+    init_msg = json.loads(line())
+    prewarm_list = init_msg if isinstance(init_msg, list) else list(init_msg.get("prewarm") or [])
+    helpers_src = init_msg.get("helpers", "") if isinstance(init_msg, dict) else ""
+    helpers_init_error: str | None = None
+    if helpers_src:
+        try:
+            hmod = types.ModuleType("conclave_helpers")
+            hmod.__file__ = "<conclave_helpers>"
+            exec(compile(helpers_src, "<conclave_helpers>", "exec"), hmod.__dict__)  # noqa: S102
+            sys.modules["conclave_helpers"] = hmod
+        except Exception as exc:  # noqa: BLE001
+            helpers_init_error = f"conclave_helpers failed to initialize: {exc}\n"
+    for name in prewarm_list:
         with contextlib.suppress(Exception):
             importlib.import_module(name)
     pandas_display()
@@ -1127,6 +1149,9 @@ def runner_main(fd: int) -> None:
         err = stream(2) if err.closed else err
         nothing = open(os.devnull) if nothing.closed else nothing  # noqa: SIM115
         sys.stdin, sys.stdout, sys.stderr = nothing, out, err  # input() finds the end at once instead of waiting
+        if helpers_init_error:
+            err.write(helpers_init_error)
+            helpers_init_error = None
         with contextlib.suppress(OSError):
             os.chdir(work)
         # The runner writes the cell's file, never the supervisor: a link planted here can only fool this sandbox.

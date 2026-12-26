@@ -9,7 +9,7 @@ import shlex
 from functools import lru_cache
 from pathlib import Path
 
-from . import py_worker
+from . import py_worker, sandbox_helpers
 from .backends import Backend
 
 #: Seconds a cell gets to stop by itself after its time is up, before its Python is ended.
@@ -52,6 +52,11 @@ def _code() -> str:
     return Path(py_worker.__file__).read_text()
 
 
+@lru_cache(maxsize=1)
+def _helpers_code() -> str:
+    return Path(sandbox_helpers.__file__).read_text()
+
+
 class Worker:
     def __init__(self, backend: Backend) -> None:
         self.backend = backend
@@ -66,6 +71,7 @@ class Worker:
             "key": key,
             "gen": gen,
             "code": _code(),
+            "helpers_code": _helpers_code(),
             "work": b.work_dir(handle),
             "control": b.control_dir(handle),
             "prewarm": PREWARM,

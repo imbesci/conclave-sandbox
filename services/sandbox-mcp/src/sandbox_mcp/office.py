@@ -34,6 +34,7 @@ Security & compliance guarantees:
 
 from __future__ import annotations
 
+import codecs
 import csv
 import html as html_mod
 import io
@@ -41,8 +42,13 @@ import json
 import os
 import posixpath
 import re
+import struct
+import tarfile
 import tempfile
+import threading
+import time
 import zipfile
+from collections.abc import Callable, Container, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -81,6 +87,16 @@ _INVALID_SHEET_CHARS_RE = re.compile(r"[:\\/?*\[\]]")
 
 # Safe XXE-disabled lxml parser (zero network, no entity expansion, no huge_tree).
 _XML_PARSER = LET.XMLParser(resolve_entities=False, no_network=True, huge_tree=False, recover=False)
+_AUDIT_XML_PARSER = LET.XMLParser(
+    resolve_entities=False,
+    no_network=True,
+    dtd_validation=False,
+    load_dtd=False,
+    huge_tree=False,
+    recover=False,
+    remove_comments=True,
+    remove_pis=True,
+)
 
 # OOXML namespaces
 _NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
@@ -153,6 +169,10 @@ def _parse_xml(raw: bytes) -> LET._Element:
     return LET.fromstring(raw, parser=_XML_PARSER)
 
 
+def _parse_audit_xml(raw: bytes) -> LET._Element:
+    return LET.fromstring(raw, parser=_AUDIT_XML_PARSER)
+
+
 def _to_xml_bytes(root: LET._Element) -> bytes:
     return LET.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
 
@@ -185,25 +205,132 @@ def escape_spreadsheet_text(text: str) -> str:
 # LEXICAL EXCEL FORMULA VALIDATOR (C1, H3, H5)
 # ==============================================================================
 
-_XLFN_SAFE_FUNCTIONS = frozenset(
-    {
-        "IFS",
-        "IFNA",
-        "XLOOKUP",
-        "MAXIFS",
-        "MINIFS",
-        "SWITCH",
-        "TEXTJOIN",
-        "CONCAT",
-        "STDEV.S",
-        "STDEV.P",
-        "VAR.S",
-        "VAR.P",
-        "PERCENTILE.INC",
-        "PERCENTILE.EXC",
-        "RANK.EQ",
-    }
+_XLWS_SAFE_FUNCTIONS = frozenset({"FILTER", "SORT"})
+
+_XLFN_SAFE_FUNCTIONS = (
+    frozenset(
+        {
+            "ANCHORARRAY",
+            "SINGLE",
+            "AGGREGATE",
+            "IFS",
+            "IFNA",
+            "XLOOKUP",
+            "XMATCH",
+            "MAXIFS",
+            "MINIFS",
+            "SWITCH",
+            "TEXTJOIN",
+            "CONCAT",
+            "TEXTBEFORE",
+            "TEXTAFTER",
+            "TEXTSPLIT",
+            "SORTBY",
+            "UNIQUE",
+            "LET",
+            "SEQUENCE",
+            "TAKE",
+            "DROP",
+            "HSTACK",
+            "VSTACK",
+            "CHOOSECOLS",
+            "CHOOSEROWS",
+            "TOCOL",
+            "TOROW",
+            "STDEV.S",
+            "STDEV.P",
+            "VAR.S",
+            "VAR.P",
+            "PERCENTILE.INC",
+            "PERCENTILE.EXC",
+            "QUARTILE.INC",
+            "QUARTILE.EXC",
+            "PERCENTRANK.INC",
+            "PERCENTRANK.EXC",
+            "RANK.EQ",
+            "RANK.AVG",
+            "MODE.SNGL",
+            "COVARIANCE.P",
+            "COVARIANCE.S",
+            "CONFIDENCE.NORM",
+            "CONFIDENCE.T",
+            "ERF.PRECISE",
+            "ERFC.PRECISE",
+            "FORECAST.LINEAR",
+            "NORM.S.DIST",
+            "NORM.S.INV",
+            "NORM.DIST",
+            "NORM.INV",
+            "T.DIST",
+            "T.DIST.2T",
+            "T.INV",
+            "T.INV.2T",
+            "LOGNORM.DIST",
+            "LOGNORM.INV",
+            "EXPON.DIST",
+            "POISSON.DIST",
+            "BINOM.DIST",
+            "CHISQ.DIST",
+            "F.DIST",
+            "CEILING.MATH",
+            "FLOOR.MATH",
+            "ISO.CEILING",
+            "DAYS",
+            "ISOWEEKNUM",
+            "PDURATION",
+            "RRI",
+            "XOR",
+            "NUMBERVALUE",
+            "UNICHAR",
+            "UNICODE",
+            "T.TEST",
+            "T.DIST.RT",
+            "BETA.DIST",
+            "BETA.INV",
+            "GAMMA",
+            "GAMMA.DIST",
+            "GAMMA.INV",
+            "GAMMALN.PRECISE",
+            "F.TEST",
+            "F.DIST.RT",
+            "F.INV",
+            "F.INV.RT",
+            "CHISQ.TEST",
+            "CHISQ.DIST.RT",
+            "CHISQ.INV",
+            "CHISQ.INV.RT",
+            "Z.TEST",
+            "WEIBULL.DIST",
+            "HYPGEOM.DIST",
+            "NEGBINOM.DIST",
+            "BINOM.INV",
+            "BITAND",
+            "BITOR",
+            "BITXOR",
+            "BITLSHIFT",
+            "BITRSHIFT",
+            "BASE",
+            "DECIMAL",
+            "COT",
+            "COTH",
+            "CSC",
+            "CSCH",
+            "SEC",
+            "SECH",
+            "ACOT",
+            "ACOTH",
+            "COMBINA",
+            "PERMUTATIONA",
+            "PHI",
+            "GAUSS",
+            "MUNIT",
+            "ARABIC",
+        }
+    )
+    | _XLWS_SAFE_FUNCTIONS
 )
+
+_XLFN_NO_AUTOPREFIX = frozenset({"ISO.CEILING", "AGGREGATE"})
 
 _SAFE_EXCEL_FUNCTION_NAMES = (
     frozenset(
@@ -213,13 +340,51 @@ _SAFE_EXCEL_FUNCTION_NAMES = (
             "SUMIFS",
             "SUMPRODUCT",
             "SUMSQ",
+            "SUMX2MY2",
+            "SUMX2PY2",
+            "SUMXMY2",
+            "SUBTOTAL",
+            "AGGREGATE",
+            "ERF",
+            "ERFC",
+            "ADDRESS",
+            "GETPIVOTDATA",
+            "CONFIDENCE",
+            "COUPDAYSNC",
+            "COUPDAYS",
+            "COUPNCD",
+            "COUPNUM",
+            "COUPPCD",
+            "PEARSON",
+            "RSQ",
+            "SLOPE",
+            "INTERCEPT",
+            "STEYX",
+            "FORECAST",
+            "CONVERT",
+            "DELTA",
+            "GESTEP",
+            "FACT",
+            "COMBIN",
+            "PERMUT",
+            "GCD",
+            "LCM",
+            "QUOTIENT",
+            "MDETERM",
+            "MINVERSE",
+            "MMULT",
+            "TRANSPOSE",
             "AVERAGE",
+            "AVERAGEA",
             "AVERAGEIF",
             "AVERAGEIFS",
             "MIN",
+            "MINA",
             "MAX",
+            "MAXA",
             "COUNT",
             "COUNTA",
+            "COUNTBLANK",
             "COUNTIF",
             "COUNTIFS",
             "ROUND",
@@ -233,6 +398,8 @@ _SAFE_EXCEL_FUNCTION_NAMES = (
             "MOD",
             "SIGN",
             "TRUNC",
+            "EVEN",
+            "ODD",
             "PI",
             "POWER",
             "SQRT",
@@ -240,42 +407,118 @@ _SAFE_EXCEL_FUNCTION_NAMES = (
             "LOG",
             "LOG10",
             "EXP",
+            "SIN",
+            "COS",
+            "TAN",
+            "ASIN",
+            "ACOS",
+            "ATAN",
+            "ATAN2",
+            "RADIANS",
+            "DEGREES",
+            "RAND",
+            "RANDBETWEEN",
             "PRODUCT",
             "IF",
             "IFERROR",
             "AND",
             "OR",
             "NOT",
+            "TRUE",
+            "FALSE",
             "NPV",
             "IRR",
+            "MIRR",
             "XIRR",
             "XNPV",
             "PMT",
+            "IPMT",
+            "PPMT",
+            "CUMIPMT",
+            "CUMPRINC",
+            "ISPMT",
             "PV",
             "FV",
+            "FVSCHEDULE",
             "RATE",
             "NPER",
             "SLN",
+            "SYD",
             "DB",
             "DDB",
+            "VDB",
             "EFFECT",
             "NOMINAL",
+            "PRICE",
+            "PRICEMAT",
+            "YIELD",
+            "YIELDDISC",
+            "DURATION",
+            "MDURATION",
+            "ACCRINT",
+            "ACCRINTM",
+            "COUPDAYBS",
+            "DISC",
+            "INTRATE",
+            "RECEIVED",
+            "TBILLEQ",
+            "TBILLPRICE",
+            "TBILLYIELD",
+            "DOLLARDE",
+            "DOLLARFR",
             "MEDIAN",
             "STDEV",
             "STDEVP",
             "VAR",
+            "VARP",
             "PERCENTILE",
+            "QUARTILE",
+            "PERCENTRANK",
             "RANK",
             "LARGE",
             "SMALL",
+            "CORREL",
+            "COVAR",
+            "LINEST",
+            "FREQUENCY",
+            "TRIMMEAN",
+            "TREND",
+            "GROWTH",
+            "NORMSDIST",
+            "NORMSINV",
+            "NORMDIST",
+            "NORMINV",
+            "GEOMEAN",
+            "HARMEAN",
+            "AVEDEV",
+            "DEVSQ",
+            "SKEW",
+            "KURT",
+            "MODE",
             "VLOOKUP",
             "HLOOKUP",
+            "LOOKUP",
             "INDEX",
             "MATCH",
             "CHOOSE",
+            "ROW",
+            "ROWS",
+            "COLUMN",
+            "COLUMNS",
             "ISBLANK",
             "ISNUMBER",
             "ISERROR",
+            "ISERR",
+            "ISNA",
+            "ISODD",
+            "ISEVEN",
+            "ISLOGICAL",
+            "ISTEXT",
+            "ISNONTEXT",
+            "ISREF",
+            "N",
+            "T",
+            "NA",
             "LEFT",
             "RIGHT",
             "MID",
@@ -288,20 +531,125 @@ _SAFE_EXCEL_FUNCTION_NAMES = (
             "FIND",
             "SEARCH",
             "SUBSTITUTE",
+            "REPLACE",
             "REPT",
             "CONCATENATE",
+            "EXACT",
+            "CHAR",
+            "CODE",
+            "FIXED",
+            "DOLLAR",
             "TEXT",
             "VALUE",
             "DATE",
+            "DATEVALUE",
+            "TIME",
+            "TIMEVALUE",
             "TODAY",
+            "NOW",
             "YEAR",
             "MONTH",
             "DAY",
+            "HOUR",
+            "MINUTE",
+            "SECOND",
+            "YEARFRAC",
+            "DAYS360",
+            "WEEKDAY",
+            "WEEKNUM",
             "EOMONTH",
             "EDATE",
             "DATEDIF",
             "NETWORKDAYS",
+            "NETWORKDAYS.INTL",
             "WORKDAY",
+            "WORKDAY.INTL",
+            "EASTERSUNDAY",
+            "FORMULA",
+            "FORMULATEXT",
+            "SINH",
+            "COSH",
+            "TANH",
+            "ASINH",
+            "ACOSH",
+            "ATANH",
+            "BIN2DEC",
+            "BIN2HEX",
+            "BIN2OCT",
+            "DEC2BIN",
+            "DEC2HEX",
+            "DEC2OCT",
+            "HEX2BIN",
+            "HEX2DEC",
+            "HEX2OCT",
+            "OCT2BIN",
+            "OCT2DEC",
+            "OCT2HEX",
+            "BESSELI",
+            "BESSELJ",
+            "BESSELK",
+            "BESSELY",
+            "COMPLEX",
+            "IMABS",
+            "IMAGINARY",
+            "IMARGUMENT",
+            "IMCONJUGATE",
+            "IMCOS",
+            "IMDIV",
+            "IMEXP",
+            "IMLN",
+            "IMLOG10",
+            "IMLOG2",
+            "IMPOWER",
+            "IMPRODUCT",
+            "IMREAL",
+            "IMSIN",
+            "IMSQRT",
+            "IMSUB",
+            "IMSUM",
+            "GAMMALN",
+            "GAMMADIST",
+            "GAMMAINV",
+            "BETADIST",
+            "BETAINV",
+            "TTEST",
+            "TDIST",
+            "TINV",
+            "FTEST",
+            "FDIST",
+            "FINV",
+            "CHITEST",
+            "CHIDIST",
+            "CHIINV",
+            "ZTEST",
+            "WEIBULL",
+            "HYPGEOMDIST",
+            "NEGBINOMDIST",
+            "BINOMDIST",
+            "CRITBINOM",
+            "POISSON",
+            "EXPONDIST",
+            "LOGNORMDIST",
+            "LOGINV",
+            "FISHER",
+            "FISHERINV",
+            "STANDARDIZE",
+            "MULTINOMIAL",
+            "SERIESSUM",
+            "SQRTPI",
+            "FACTDOUBLE",
+            "PROB",
+            "ROMAN",
+            "RAWSUBTRACT",
+            "WEEKNUM_OOO",
+            "ROUNDSIG",
+            "WEEKS",
+            "MONTHS",
+            "YEARS",
+            "ISLEAPYEAR",
+            "DAYSINMONTH",
+            "DAYSINYEAR",
+            "WEEKSINYEAR",
         }
     )
     | _XLFN_SAFE_FUNCTIONS
@@ -311,7 +659,53 @@ _CELL_REF_RE = re.compile(r"^\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6}$", re.IGNORECASE)
 _COL_ONLY_RE = re.compile(r"^\$?[A-Z]{1,3}$", re.IGNORECASE)
 _ROW_ONLY_RE = re.compile(r"^\$[1-9][0-9]{0,6}$")
 _NUM_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
-_UNQUOTED_IDENT_RE = re.compile(r"^[A-Za-z_\\$][A-Za-z0-9_.\\$]*")
+_ERROR_LIT_RE = re.compile(r"^#(?:N/A|REF!|DIV/0!|VALUE!|NAME\?|NUM!|NULL!|CALC!|SPILL!)", re.IGNORECASE)
+_UNQUOTED_IDENT_RE = re.compile(r"^(?:[^\W\d]|[_$])(?:\w|[.$])*")
+_STRUCT_REF_EXT_RE = re.compile(r"https?://|ftp://|file:|\\\\|//|\||[A-Za-z]:[\\/]", re.IGNORECASE)
+_AFTER_STRUCT_BANG_RE = re.compile(r"^\s*[^+\-*/&,)=<>^;{}\s\[\]]+!")
+
+
+def _scan_struct_ref(body: str, start: int, *, allow_empty: bool = False) -> int | None:
+    """Scan a balanced Excel structured table reference `[...]` (max depth 2, honoring `'` escapes)
+    while rejecting external workbook refs (`[book.xlsx]Sheet1!A1`), URLs, UNC paths, and pipes."""
+    n = len(body)
+    if start >= n or body[start] != "[":
+        return None
+    i = start + 1
+    depth = 1
+    buf: list[str] = []
+    while i < n and depth > 0:
+        ch = body[i]
+        if ch == "'" and i + 1 < n and body[i + 1] in ("'", "[", "]", "#", "@"):
+            buf.append(body[i + 1])
+            i += 2
+            continue
+        if ch == "[":
+            depth += 1
+            if depth > 2:
+                return None
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "]":
+            depth -= 1
+            if depth > 0:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch in ("\n", "\r", "|"):
+            return None
+        buf.append(ch)
+        i += 1
+    if depth != 0:
+        return None
+    inner = "".join(buf)
+    if (not inner and not allow_empty) or _STRUCT_REF_EXT_RE.search(inner):
+        return None
+    # External workbook ref: `[book.xlsx]Sheet1!` or `[1]Sheet1!` has a sheet name + `!` immediately after `]`.
+    if _AFTER_STRUCT_BANG_RE.match(body[i:]):
+        return None
+    return i
 
 
 def _col_to_index(col_s: str) -> int:
@@ -332,7 +726,11 @@ def _is_valid_cell_ref(tok: str) -> bool:
     return 1 <= col_n <= 16_384 and 1 <= row_n <= 1_048_576
 
 
-def _tokenize_excel_formula(body: str) -> list[tuple[str, str]] | None:
+def _tokenize_excel_formula(
+    body: str,
+    *,
+    allow_pivot_quoted_names: bool = False,
+) -> list[tuple[str, str]] | None:
     """Lex an Excel formula body (without leading `=`) into typed tokens. Returns None on illegal syntax."""
     tokens: list[tuple[str, str]] = []
     i = 0
@@ -342,8 +740,21 @@ def _tokenize_excel_formula(body: str) -> list[tuple[str, str]] | None:
         if ch.isspace():
             i += 1
             continue
-        # Pipe / external workbook brackets are NEVER allowed (blocks DDE `=CMD|...` and `[evil.xlsx]`).
-        if ch in ("|", "[", "]"):
+        # Pipe is NEVER allowed (blocks DDE `=CMD|...`).
+        if ch == "|":
+            return None
+        # Bare structured table reference (`[@Price]`, `[[#This Row],[Amount]]`, `[#Headers]`).
+        # External workbook refs like `[book.xlsx]Sheet1!A1` do not start with `[@`/`[#`/`[[` and are blocked.
+        if ch == "[":
+            if body[i : i + 2] not in ("[@", "[#", "[["):
+                return None
+            after = _scan_struct_ref(body, i)
+            if after is None:
+                return None
+            tokens.append(("REF", body[i:after]))
+            i = after
+            continue
+        if ch == "]":
             return None
         # Double-quoted string literal: `"..."` with `""` escaping.
         if ch == '"':
@@ -360,7 +771,9 @@ def _tokenize_excel_formula(body: str) -> list[tuple[str, str]] | None:
             tokens.append(("STRING", body[i : j + 1]))
             i = j + 1
             continue
-        # Quoted sheet reference: `'Sheet Name'!A1` (reject `[` or `]` inside quoted sheet name!).
+        # Quoted sheet reference: `'Sheet Name'!A1` or 3-D range `'Q1 X:Q4 X'!B2` (reject external links/paths!),
+        # OR inside PivotTable calculated fields/items (`allow_pivot_quoted_names=True`), a single-quoted field/item
+        # identifier like `'Unit Price'*Qty` without `!` (M-3).
         if ch == "'":
             j = i + 1
             while j < n:
@@ -370,17 +783,36 @@ def _tokenize_excel_formula(body: str) -> list[tuple[str, str]] | None:
                         continue
                     break
                 j += 1
-            if j >= n or body[j] != "'" or j + 1 >= n or body[j + 1] != "!":
+            if j >= n or body[j] != "'":
                 return None
-            sheet_raw = body[i + 1 : j].replace("''", "'")
-            if not sheet_raw or _INVALID_SHEET_CHARS_RE.search(sheet_raw):
-                return None
-            tokens.append(("SHEET", body[i : j + 2]))
-            i = j + 2
-            continue
+            inner = body[i + 1 : j].replace("''", "'")
+            if j + 1 < n and body[j + 1] == "!":
+                if not inner or "//" in inner or "\\" in inner or "://" in inner:
+                    return None
+                sheet_parts = inner.split(":") if inner.count(":") == 1 else [inner]
+                if any(not sp or _INVALID_SHEET_CHARS_RE.search(sp) for sp in sheet_parts):
+                    return None
+                tokens.append(("SHEET", body[i : j + 2]))
+                i = j + 2
+                continue
+            if allow_pivot_quoted_names:
+                # M-1: Field captions may legitimately hold `[`, `]`, and `|` (`'Rev [USD]'`): the whole quoted name is
+                # ONE identifier that must still match a declared field/item name, and is never callable.
+                if not inner or "://" in inner or "\\" in inner:
+                    return None
+                tokens.append(("IDENT", inner))
+                i = j + 1
+                continue
+            return None
         # Postfix percent operator (`50%`, `A1%`, `(A1+B1)%`)
         if ch == "%":
             tokens.append(("PERCENT", "%"))
+            i += 1
+            continue
+        # Array constant delimiters (`{1,2;3,4}`)
+        if ch in "{};":
+            kind = {"{": "LBRACE", "}": "RBRACE", ";": "SEMI"}[ch]
+            tokens.append((kind, ch))
             i += 1
             continue
         # Two-char comparison operators.
@@ -393,6 +825,18 @@ def _tokenize_excel_formula(body: str) -> list[tuple[str, str]] | None:
             tokens.append((kind, ch))
             i += 1
             continue
+        # Spill range operator (`B2#`, never `B2##`) or Excel error literals (`#N/A`, `#REF!`, ...).
+        if ch == "#":
+            if tokens and tokens[-1][0] == "REF" and not tokens[-1][1].endswith("#") and not _ERROR_LIT_RE.match(body[i:]):
+                tokens[-1] = ("REF", tokens[-1][1] + "#")
+                i += 1
+                continue
+            em = _ERROR_LIT_RE.match(body[i:])
+            if not em:
+                return None
+            tokens.append(("ERROR", em.group(0).upper()))
+            i += len(em.group(0))
+            continue
         # Numbers (including `.5`, `1e-5`).
         if ch.isdigit() or (ch == "." and i + 1 < n and body[i + 1].isdigit()):
             m = _NUM_RE.match(body[i:])
@@ -401,7 +845,7 @@ def _tokenize_excel_formula(body: str) -> list[tuple[str, str]] | None:
             tokens.append(("NUMBER", m.group(0)))
             i += len(m.group(0))
             continue
-        # Identifiers, cell references, `$1` row refs, function names, or unquoted sheet references (`Sheet1!`).
+        # Identifiers, structured table refs (`Table1[Amount]`, `Table1[]`), cell/row/col refs, functions, or unquoted sheets (`Übersicht!`).
         m = _UNQUOTED_IDENT_RE.match(body[i:])
         if m:
             ident = m.group(0)
@@ -411,6 +855,13 @@ def _tokenize_excel_formula(body: str) -> list[tuple[str, str]] | None:
                     return None
                 tokens.append(("SHEET", ident + "!"))
                 i = end + 1
+                continue
+            if end < n and body[end] == "[":
+                after = _scan_struct_ref(body, end, allow_empty=True)
+                if after is None:
+                    return None
+                tokens.append(("REF", body[i:after]))
+                i = after
                 continue
             k = end
             while k < n and body[k].isspace():
@@ -477,7 +928,9 @@ def _normalize_xlfn_formula(expr: str) -> str:
             k = end
             while k < n and body[k].isspace():
                 k += 1
-            if k < n and body[k] == "(" and ident.upper() in _XLFN_SAFE_FUNCTIONS:
+            if k < n and body[k] == "(" and ident.upper() in _XLWS_SAFE_FUNCTIONS:
+                out.append(f"_xlfn._xlws.{ident.upper()}")
+            elif k < n and body[k] == "(" and ident.upper() in _XLFN_SAFE_FUNCTIONS and ident.upper() not in _XLFN_NO_AUTOPREFIX:
                 out.append(f"_xlfn.{ident.upper()}")
             else:
                 out.append(ident)
@@ -486,6 +939,243 @@ def _normalize_xlfn_formula(expr: str) -> str:
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def explain_unsafe_excel_formula(
+    expr: str,
+    *,
+    allowed_names: frozenset[str] | set[str] | None = None,
+    allowed_names_lower: Container[str] | None = None,
+    require_leading_equals: bool = True,
+    allow_multi_area: bool = False,
+    allow_pivot_quoted_names: bool = False,
+) -> str | None:
+    """Return ``None`` if ``expr`` is a safe Excel formula, else a short diagnostic naming the offending token/reason."""
+    if not expr or len(expr) > 8_192:
+        return "empty or oversized formula"
+    if require_leading_equals:
+        if not expr.startswith("="):
+            return "missing leading '='"
+        body = expr[1:].strip()
+    else:
+        body = expr[1:].strip() if expr.startswith("=") else expr.strip()
+    if not body:
+        return "empty formula body"
+
+    tokens = _tokenize_excel_formula(body, allow_pivot_quoted_names=allow_pivot_quoted_names)
+    if not tokens:
+        return "disallowed syntax, external reference, or unclosed quote"
+
+    allowed_lower = (
+        allowed_names_lower
+        if allowed_names_lower is not None
+        else ({nm.lower() for nm in allowed_names} if allowed_names else frozenset())
+    )
+    # Stack frames: {"kind": "FUNC"|"PAREN"|"ARRAY", "fn": str, "arg_idx": int, "locals": set[str]}
+    frames: list[dict[str, Any]] = []
+    expect_operand = True
+    idx = 0
+    total = len(tokens)
+
+    def _in_array() -> bool:
+        return bool(frames and frames[-1]["kind"] == "ARRAY")
+
+    def _all_let_locals() -> set[str]:
+        out: set[str] = set()
+        for fr in frames:
+            if fr["locals"]:
+                out |= fr["locals"]
+        return out
+
+    while idx < total:
+        kind, val = tokens[idx]
+        if _in_array():
+            if kind == "RBRACE":
+                if expect_operand:
+                    return "empty array constant element"
+                frames.pop()
+                expect_operand = False
+                idx += 1
+                continue
+            if kind in ("COMMA", "SEMI"):
+                if expect_operand:
+                    return "missing array constant element"
+                expect_operand = True
+                idx += 1
+                continue
+            if kind == "OP" and val in ("+", "-") and expect_operand:
+                idx += 1
+                continue
+            if kind in ("NUMBER", "STRING", "BOOL", "ERROR") and expect_operand:
+                expect_operand = False
+                idx += 1
+                continue
+            return f"disallowed token {val!r} in array constant"
+
+        if kind == "LBRACE":
+            if not expect_operand:
+                return "unexpected '{'"
+            frames.append({"kind": "ARRAY", "fn": "", "arg_idx": 0, "locals": set()})
+            expect_operand = True
+            idx += 1
+            continue
+        if kind in ("RBRACE", "SEMI"):
+            return f"unexpected {val!r}"
+        if kind == "FUNC":
+            if not expect_operand:
+                return f"unexpected function call {val}"
+            if val.startswith("_XLFN._XLWS."):
+                base_fn = val.removeprefix("_XLFN._XLWS.")
+                if base_fn not in _XLWS_SAFE_FUNCTIONS:
+                    return f"disallowed function {val!r}"
+            elif val.startswith("_XLFN."):
+                base_fn = val.removeprefix("_XLFN.")
+                if base_fn not in _XLFN_SAFE_FUNCTIONS:
+                    return f"disallowed function {val!r}"
+            else:
+                base_fn = val
+                if val not in _SAFE_EXCEL_FUNCTION_NAMES:
+                    return f"disallowed function {val!r}"
+            if idx + 1 >= total or tokens[idx + 1][0] != "LPAREN":
+                return f"missing '(' after {val!r}"
+            frames.append({"kind": "FUNC", "fn": base_fn, "arg_idx": 0, "locals": set()})
+            expect_operand = True
+            idx += 2
+            continue
+        if kind == "LPAREN":
+            if not expect_operand:
+                return "unexpected '('"
+            frames.append({"kind": "PAREN", "fn": "", "arg_idx": 0, "locals": set()})
+            expect_operand = True
+            idx += 1
+            continue
+        if kind == "RPAREN":
+            if not frames:
+                return "unmatched ')'"
+            top = frames[-1]
+            if expect_operand:
+                # Allow empty arg list `TODAY()`, `ROW()` OR trailing omitted arg `IF(a,b,)` inside FUNC calls.
+                if top["kind"] != "FUNC":
+                    return "empty parentheses"
+                prev_k = tokens[idx - 1][0] if idx > 0 else ""
+                if prev_k not in ("LPAREN", "COMMA"):
+                    return "missing operand before ')'"
+            frames.pop()
+            expect_operand = False
+            idx += 1
+            continue
+        if kind == "PERCENT":
+            if expect_operand:
+                return "unexpected '%'"
+            idx += 1
+            continue
+        if kind == "SHEET":
+            if not expect_operand:
+                return f"unexpected sheet prefix {val!r}"
+            if idx + 1 >= total or tokens[idx + 1][0] not in ("REF", "COL", "ROW", "NUMBER", "ERROR"):
+                return f"invalid target after sheet prefix {val!r}"
+            idx += 1
+            continue
+        if kind in ("COL", "ROW"):
+            prev_colon = idx > 0 and tokens[idx - 1][0] == "COLON"
+            next_colon = idx + 1 < total and tokens[idx + 1][0] == "COLON"
+            if expect_operand and (prev_colon or next_colon):
+                expect_operand = False
+                idx += 1
+                continue
+            # A 1-3 letter bare word (e.g. `x`, `y`, `Tax`, `Rev`) tokenizes as COL; allow it as a LET local or declared name.
+            if kind == "COL" and expect_operand and not val.startswith("$"):
+                if (
+                    frames
+                    and frames[-1]["kind"] == "FUNC"
+                    and frames[-1]["fn"] == "LET"
+                    and frames[-1]["arg_idx"] % 2 == 0
+                    and idx + 1 < total
+                    and tokens[idx + 1][0] == "COMMA"
+                ):
+                    raw_low = val.lower()
+                    frames[-1]["locals"].add(raw_low)
+                    frames[-1]["locals"].add(f"_xlpm.{raw_low}")
+                    expect_operand = False
+                    idx += 1
+                    continue
+                if val.lower() in allowed_lower or val.lower() in _all_let_locals():
+                    expect_operand = False
+                    idx += 1
+                    continue
+            return f"unexpected {kind.lower()} reference {val!r}"
+        if kind == "IDENT":
+            if not expect_operand:
+                return f"unexpected identifier {val!r}"
+            # Inside LET(name1, val1, ..., body), even-indexed bare or `_xlpm.` identifiers followed by ',' bind local names.
+            if (
+                frames
+                and frames[-1]["kind"] == "FUNC"
+                and frames[-1]["fn"] == "LET"
+                and frames[-1]["arg_idx"] % 2 == 0
+                and idx + 1 < total
+                and tokens[idx + 1][0] == "COMMA"
+            ):
+                raw_low = val.lower()
+                if raw_low.startswith("_xlpm."):
+                    bare = raw_low.removeprefix("_xlpm.")
+                    if not bare or "." in bare:
+                        return f"invalid LET parameter {val!r}"
+                    frames[-1]["locals"].add(raw_low)
+                    frames[-1]["locals"].add(bare)
+                else:
+                    frames[-1]["locals"].add(raw_low)
+                    frames[-1]["locals"].add(f"_xlpm.{raw_low}")
+                expect_operand = False
+                idx += 1
+                continue
+            if val.lower() not in allowed_lower and val.lower() not in _all_let_locals():
+                return f"unknown identifier {val!r}"
+            expect_operand = False
+            idx += 1
+            continue
+        if kind in ("REF", "NUMBER", "STRING", "BOOL", "ERROR"):
+            if not expect_operand:
+                return f"unexpected operand {val!r}"
+            expect_operand = False
+            idx += 1
+            continue
+        if kind == "COLON":
+            if expect_operand or idx == 0 or tokens[idx - 1][0] not in ("REF", "COL", "ROW", "NUMBER", "RPAREN"):
+                return "invalid range operator ':'"
+            expect_operand = True
+            idx += 1
+            continue
+        if kind == "COMMA":
+            if not frames and not allow_multi_area:
+                return "unexpected ',' outside function call"
+            if frames and frames[-1]["kind"] == "FUNC":
+                # Omitted arguments like INDEX(A1:C3,,2) are valid inside function calls.
+                frames[-1]["arg_idx"] += 1
+                expect_operand = True
+                idx += 1
+                continue
+            if expect_operand:
+                return "missing operand before ','"
+            expect_operand = True
+            idx += 1
+            continue
+        if kind == "OP":
+            if expect_operand:
+                if val not in ("+", "-"):
+                    return f"unexpected operator {val!r}"
+                idx += 1
+                continue
+            expect_operand = True
+            idx += 1
+            continue
+        return f"unexpected token {val!r}"
+
+    if frames:
+        return "unclosed parenthesis or brace"
+    if expect_operand:
+        return "incomplete expression"
+    return None
 
 
 def is_safe_excel_formula(
@@ -499,121 +1189,20 @@ def is_safe_excel_formula(
 
     Blocks ALL exfiltration/command/volatile/dynamic-eval functions (`WEBSERVICE`, `HYPERLINK`, `IMAGE`,
     `_xlfn.IMAGE`, `FILTERXML`, `ENCODEURL`, `INDIRECT`, `OFFSET`, `EVALUATE`, `CALL`, `REGISTER`, `CMD`,
-    `DDE`, `RTD`, `_xll.*`) and external workbook links (`[...]`), while permitting valid financial formulas,
-    allow-listed `_xlfn.*` future functions (`_xlfn.XLOOKUP`, `_xlfn.IFNA`, `_xlfn.IFS`), string literals,
-    quoted sheet names, `$1:$1` row ranges, `A1%`, and multi-area defined names (C1, H3, H5, N1, N8).
+    `DDE`, `RTD`, `_xll.*`) and external workbook links (`[...]`), while permitting pure financial/stats/lookup
+    functions, allow-listed `_xlfn.*` functions (`XLOOKUP`, `FILTER`, `LET`, `IFNA`, `IFS`, etc.), structured
+    table references (`Table1[Amount]`, `[@Price]`), omitted function arguments (`INDEX(A1:C3,,2)`), array
+    constants, Unicode sheet names, quoted sheet names, `$1:$1` row ranges, `A1%`, and multi-area defined names.
     """
-    if not expr or len(expr) > 2_000:
-        return False
-    if require_leading_equals:
-        if not expr.startswith("="):
-            return False
-        body = expr[1:].strip()
-    else:
-        body = expr[1:].strip() if expr.startswith("=") else expr.strip()
-    if not body:
-        return False
-
-    tokens = _tokenize_excel_formula(body)
-    if not tokens:
-        return False
-
-    allowed_lower = {nm.lower() for nm in (allowed_names or ())}
-    depth = 0
-    # Track whether the previous token completed an operand value (forbids adjacent `REF REF`, e.g. `AB1 CD2`).
-    expect_operand = True
-    idx = 0
-    total = len(tokens)
-    while idx < total:
-        kind, val = tokens[idx]
-        if kind == "FUNC":
-            if not expect_operand:
-                return False
-            if val.startswith("_XLFN."):
-                if val[6:] not in _XLFN_SAFE_FUNCTIONS:
-                    return False
-            elif val not in _SAFE_EXCEL_FUNCTION_NAMES:
-                return False
-            if idx + 1 >= total or tokens[idx + 1][0] != "LPAREN":
-                return False
-            depth += 1
-            expect_operand = True
-            idx += 2
-            continue
-        if kind == "LPAREN":
-            if not expect_operand:
-                return False
-            depth += 1
-            expect_operand = True
-            idx += 1
-            continue
-        if kind == "RPAREN":
-            if depth <= 0:
-                return False
-            if expect_operand and not (idx >= 2 and tokens[idx - 1][0] == "LPAREN" and tokens[idx - 2][0] == "FUNC"):
-                return False
-            depth -= 1
-            expect_operand = False
-            idx += 1
-            continue
-        if kind == "PERCENT":
-            if expect_operand:
-                return False
-            idx += 1
-            continue
-        if kind == "SHEET":
-            if not expect_operand:
-                return False
-            if idx + 1 >= total or tokens[idx + 1][0] not in ("REF", "COL", "ROW", "NUMBER"):
-                return False
-            idx += 1
-            continue
-        if kind in ("COL", "ROW"):
-            prev_colon = idx > 0 and tokens[idx - 1][0] == "COLON"
-            next_colon = idx + 1 < total and tokens[idx + 1][0] == "COLON"
-            if not expect_operand or not (prev_colon or next_colon):
-                return False
-            expect_operand = False
-            idx += 1
-            continue
-        if kind == "IDENT":
-            if not expect_operand:
-                return False
-            if val.lower() not in allowed_lower:
-                return False
-            expect_operand = False
-            idx += 1
-            continue
-        if kind in ("REF", "NUMBER", "STRING", "BOOL"):
-            if not expect_operand:
-                return False
-            expect_operand = False
-            idx += 1
-            continue
-        if kind == "COLON":
-            if expect_operand or idx == 0 or tokens[idx - 1][0] not in ("REF", "COL", "ROW", "NUMBER"):
-                return False
-            expect_operand = True
-            idx += 1
-            continue
-        if kind == "COMMA":
-            if (depth <= 0 and not allow_multi_area) or expect_operand:
-                return False
-            expect_operand = True
-            idx += 1
-            continue
-        if kind == "OP":
-            if expect_operand:
-                if val not in ("+", "-"):
-                    return False
-                idx += 1
-                continue
-            expect_operand = True
-            idx += 1
-            continue
-        return False
-
-    return depth == 0 and not expect_operand
+    return (
+        explain_unsafe_excel_formula(
+            expr,
+            allowed_names=allowed_names,
+            require_leading_equals=require_leading_equals,
+            allow_multi_area=allow_multi_area,
+        )
+        is None
+    )
 
 
 # ==============================================================================
@@ -642,37 +1231,381 @@ class DeliverableProvenance:
         )
 
 
-def validate_office_input_bounds(data: bytes) -> None:
-    """Enforce strict byte-size and ZIP archive bounds BEFORE passing untrusted bytes to any parser (H1, M8, N3)."""
+_ZIP_EOCD_SIG = b"PK\x05\x06"
+_ZIP_MAX_EOCD_SPAN = 65_557  # 22-byte EOCD record + maximum 65,535-byte archive comment
+_ZIP_MAX_NUL_PADDING = 10_240  # `bsdtar --format zip -cf -` pads stdout to a 10,240-byte block boundary
+# L-3: Every rolling tail buffer MUST cover the whole window `find_zip_eocd` accepts (75,797 bytes), otherwise NUL
+# padding pushes the EOCD signature out of the buffer and hides a prefixed ZIP.
+_ZIP_TAIL_SCAN_BYTES = 76_800
+
+
+class ZipTailBuffer:
+    """L-3: Rolling window over the last `_ZIP_TAIL_SCAN_BYTES` of a stream, used to spot appended/prefixed ZIPs."""
+
+    __slots__ = ("_buf",)
+
+    def __init__(self, initial: bytes = b"") -> None:
+        self._buf = bytearray(initial[-_ZIP_TAIL_SCAN_BYTES:])
+
+    def push(self, chunk: bytes) -> None:
+        if len(chunk) >= _ZIP_TAIL_SCAN_BYTES:
+            self._buf = bytearray(chunk[-_ZIP_TAIL_SCAN_BYTES:])
+            return
+        self._buf.extend(chunk)
+        if len(self._buf) > _ZIP_TAIL_SCAN_BYTES:
+            del self._buf[: len(self._buf) - _ZIP_TAIL_SCAN_BYTES]
+
+    def has_eocd(self) -> bool:
+        return _ZIP_EOCD_SIG in self._buf
+
+
+def has_aligned_zip_eocd(data: bytes) -> bool:
+    """L-3: True when ANY EOCD signature in the tail window ends (record + comment + all-NUL padding) exactly at EOF.
+
+    `zipfile.is_zipfile` stops looking 65,557 bytes before EOF, so it misses a prefixed ZIP with a long comment and
+    NUL padding. Checking every signature (not only the last) also stops a decoy signature inside the comment."""
+    n = len(data)
+    tail = data[max(0, n - _ZIP_TAIL_SCAN_BYTES) :]
+    m = len(tail)
+    content_end = len(tail.rstrip(b"\x00"))
+    idx = tail.find(_ZIP_EOCD_SIG)
+    while idx != -1 and idx + 22 <= m:
+        end = idx + 22 + struct.unpack_from("<H", tail, idx + 20)[0]
+        if content_end <= end <= m and m - end <= _ZIP_MAX_NUL_PADDING:
+            return True
+        idx = tail.find(_ZIP_EOCD_SIG, idx + 4)
+    return False
+
+
+def find_zip_eocd(data: bytes) -> tuple[int, int, int, int, int] | None:
+    """H-4 / M-1 / M-5: Locate the ZIP End of Central Directory record BEFORE constructing `zipfile.ZipFile`.
+
+    Requires the VERY LAST `PK\\x05\\x06` signature in the tail to be exact EOF-aligned (blocking comment-embedded
+    second EOCDs), refuses ZIP64 locators when no EOCD sentinel is present (M-1: blocks ZIP64/EOCD directory split
+    polyglots), and verifies every non-sentinel EOCD field agrees with the ZIP64 EOCD record.
+    Returns `(eocd_pos, entries_total, cd_size, cd_offset, comment_len)` or `None`.
+    """
+    n = len(data)
+    if n < 22:
+        return None
+    search_start = max(0, n - _ZIP_MAX_EOCD_SPAN - _ZIP_MAX_NUL_PADDING)
+    idx = data.rfind(_ZIP_EOCD_SIG, search_start)
+    if idx < 0 or idx + 22 > n:
+        return None
+    comment_len = struct.unpack_from("<H", data, idx + 20)[0]
+    eocd_end = idx + 22 + comment_len
+    if eocd_end > n:
+        return None
+    if eocd_end < n:
+        # L-5: `bsdtar --format zip -cf -` pads stdout to a 10,240-byte block boundary with all-NUL bytes.
+        # Allow strictly all-NUL padding <= 10,240 bytes; reject ANY non-NUL trailing bytes!
+        trailing = data[eocd_end:]
+        if len(trailing) > _ZIP_MAX_NUL_PADDING or trailing.strip(b"\x00"):
+            return None
+    disk, cd_disk, entries_disk, entries_total, cd_size, cd_offset = struct.unpack_from("<HHHHII", data, idx + 4)
+    has_sentinel = (
+        disk == 0xFFFF
+        or cd_disk == 0xFFFF
+        or entries_disk == 0xFFFF
+        or entries_total == 0xFFFF
+        or cd_size == 0xFFFFFFFF
+        or cd_offset == 0xFFFFFFFF
+    )
+    loc_pos = idx - 20
+    has_z64_loc = loc_pos >= 0 and data[loc_pos : loc_pos + 4] == b"PK\x06\x07"
+    if has_z64_loc:
+        # M-1: Accept valid ZIP64 archives written by `zip -` / `bsdtar --options zip:zip64` (even without 0xFFFF
+        # sentinels) ONLY when EVERY non-sentinel EOCD field strictly agrees with the ZIP64 EOCD record!
+        z64_disk, z64_off, total_disks = struct.unpack_from("<IQI", data, loc_pos + 4)
+        if z64_disk != 0 or total_disks > 1 or z64_off + 56 > loc_pos or data[z64_off : z64_off + 4] != b"PK\x06\x06":
+            return None
+        z64_rec_size = struct.unpack_from("<Q", data, z64_off + 4)[0]
+        if z64_off + 12 + z64_rec_size != loc_pos:
+            return None
+        z64_disk_num, z64_cd_disk, z64_entries_disk, z64_entries_total, z64_cd_size, z64_cd_offset = struct.unpack_from(
+            "<IIQQQQ", data, z64_off + 16
+        )
+        if z64_disk_num != 0 or z64_cd_disk != 0 or z64_entries_disk != z64_entries_total:
+            return None
+        if disk != 0xFFFF and disk != z64_disk_num:
+            return None
+        if cd_disk != 0xFFFF and cd_disk != z64_cd_disk:
+            return None
+        if entries_disk != 0xFFFF and entries_disk != z64_entries_disk:
+            return None
+        if entries_total != 0xFFFF and entries_total != z64_entries_total:
+            return None
+        if cd_size != 0xFFFFFFFF and cd_size != z64_cd_size:
+            return None
+        if cd_offset != 0xFFFFFFFF and cd_offset != z64_cd_offset:
+            return None
+        if z64_off < z64_cd_offset + z64_cd_size:
+            return None
+        entries_total, cd_size, cd_offset = z64_entries_total, z64_cd_size, z64_cd_offset
+    elif has_sentinel:
+        return None
+    return idx, entries_total, cd_size, cd_offset, comment_len
+
+
+def validate_zip_pre_open(data: bytes, *, max_entries: int) -> tuple[int, int, int, int, int]:
+    """H-4: Bound and walk the raw ZIP Central Directory BEFORE `zipfile.ZipFile` allocates any `ZipInfo` objects.
+
+    Rejects understated EOCD counts (e.g. EOCD claiming 1 entry over 430k real CD records) and unaligned trailing EOCDs.
+    Handles prefixed ZIPs cleanly so DLP scans still report `"credential"` before `validate_zip_strict_layout` refuses them.
+    """
+    eocd = find_zip_eocd(data)
+    if eocd is None:
+        raise ValueError("corrupt or unreadable ZIP archive (missing EOF-aligned EOCD)")
+    eocd_pos, entries_total, cd_size, cd_offset, _comment_len = eocd
+    if entries_total > max_entries:
+        raise ValueError("Office archive exceeds maximum entry count")
+    if cd_size > max(20_000_000, max_entries * 2_048):
+        raise ValueError("Office archive central directory exceeds size limit")
+    # Locate actual central directory end (accounting for optional ZIP64 EOCD + locator or prepended prefix bytes).
+    cd_end = eocd_pos
+    loc_pos = eocd_pos - 20
+    if loc_pos >= 0 and data[loc_pos : loc_pos + 4] == b"PK\x06\x07":
+        z64_off = struct.unpack_from("<Q", data, loc_pos + 8)[0]
+        if z64_off + 56 <= loc_pos and data[z64_off : z64_off + 4] == b"PK\x06\x06":
+            cd_end = z64_off
+    actual_cd_start = cd_end - cd_size
+    if actual_cd_start < 0 or cd_offset < 0 or actual_cd_start < cd_offset:
+        raise ValueError("corrupt ZIP central directory bounds")
+    # Walk raw PK\x01\x02 records directly in O(1) RAM before `zipfile.ZipFile` ever runs!
+    pos = actual_cd_start
+    actual = 0
+    while pos < cd_end:
+        if pos + 46 > cd_end or data[pos : pos + 4] != b"PK\x01\x02":
+            raise ValueError("corrupt ZIP central directory record")
+        actual += 1
+        if actual > max_entries:
+            raise ValueError("Office archive exceeds maximum entry count")
+        fn_len, ex_len, cm_len = struct.unpack_from("<HHH", data, pos + 28)
+        pos += 46 + fn_len + ex_len + cm_len
+    if pos != cd_end or actual != entries_total:
+        raise ValueError("corrupt ZIP central directory entry count")
+    return eocd
+
+
+def zip_entry_data_slice(data: bytes, info: zipfile.ZipInfo) -> memoryview:
+    """M-2: Return a zero-copy `memoryview` of `info`'s exact raw compressed payload bytes after verifying its LFH."""
+    off = info.header_offset
+    if off < 0 or off + 30 > len(data) or data[off : off + 4] != b"PK\x03\x04":
+        raise ValueError("corrupt ZIP local file header")
+    lfh_flags = struct.unpack_from("<H", data, off + 6)[0]
+    lfh_comp_type = struct.unpack_from("<H", data, off + 8)[0]
+    lfh_crc, lfh_csize, lfh_usize, lfh_fn_len, lfh_ex_len = struct.unpack_from("<IIIHH", data, off + 14)
+    if lfh_comp_type != info.compress_type:
+        raise ValueError("ambiguous ZIP layout: local/central compression method mismatch")
+    if not (lfh_flags & 0x08):
+        if lfh_csize != 0xFFFFFFFF and lfh_csize != info.compress_size:
+            raise ValueError("ambiguous ZIP layout: local/central compressed size mismatch")
+        if lfh_usize != 0xFFFFFFFF and lfh_usize != info.file_size:
+            raise ValueError("ambiguous ZIP layout: local/central uncompressed size mismatch")
+        if lfh_crc != info.CRC:
+            raise ValueError("ambiguous ZIP layout: local/central CRC mismatch")
+    start = off + 30 + lfh_fn_len + lfh_ex_len
+    end = start + info.compress_size
+    if end > len(data):
+        raise ValueError("corrupt ZIP entry bounds")
+    return memoryview(data)[start:end]
+
+
+def iter_verified_zip_chunks(
+    data: bytes,
+    info: zipfile.ZipInfo,
+    *,
+    chunk_size: int = 262_144,
+    max_entry_bytes: int,
+    max_total_remaining: int,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+):
+    """M-2: Stream-decompress a `ZIP_STORED` or `ZIP_DEFLATED` entry directly from `data` without trusting
+    `info.file_size` to truncate the DEFLATE stream! Yields every actual decompressed chunk and raises `ValueError`
+    if actual uncompressed length != `info.file_size`, CRC mismatches, or trailing bytes follow DEFLATE EOF."""
+    import zlib
+
+    raw_mv = zip_entry_data_slice(data, info)
+    cap = min(max_entry_bytes, max_total_remaining)
+    if info.compress_type == zipfile.ZIP_STORED:
+        if info.file_size != info.compress_size:
+            raise ValueError("ambiguous ZIP layout: stored entry size mismatch")
+        if len(raw_mv) > cap:
+            raise ValueError("deliverable exceeds decompressed size limit")
+        crc = 0
+        pos = 0
+        n = len(raw_mv)
+        while pos < n:
+            _check_audit_abort(deadline, cancel_event)
+            piece = bytes(raw_mv[pos : pos + chunk_size])
+            pos += len(piece)
+            crc = zlib.crc32(piece, crc)
+            yield piece
+        if (crc & 0xFFFFFFFF) != info.CRC:
+            raise ValueError("corrupt ZIP entry CRC")
+        return
+    if info.compress_type != zipfile.ZIP_DEFLATED:
+        raise ValueError(f"unsupported ZIP compression method ({info.compress_type})")
+    n = len(raw_mv)
+    # M-4: Legitimate zero-byte deflated entries in Excel workbooks can have 0 raw bytes (or 2-byte empty stream).
+    if n == 0:
+        if info.file_size == 0 and info.CRC == 0:
+            return
+        raise ValueError("truncated ZIP deflate stream")
+    dec = zlib.decompressobj(-zlib.MAX_WBITS)
+    crc = 0
+    total_out = 0
+    pos = 0
+    while not dec.eof:
+        _check_audit_abort(deadline, cancel_event)
+        room = cap - total_out + 1
+        if room <= 0:
+            raise ValueError("deliverable exceeds decompressed size limit")
+        step = min(chunk_size, room)
+        if dec.unconsumed_tail:
+            out = dec.decompress(dec.unconsumed_tail, step)
+        elif pos < n:
+            inp = bytes(raw_mv[pos : pos + 65_536])
+            pos += len(inp)
+            out = dec.decompress(inp, step)
+        else:
+            # M-4: Drain pending zlib output remaining after all input bytes were consumed (e.g. 262,165 zero bytes!).
+            out = dec.decompress(b"", step)
+            if not out and not dec.eof:
+                out = dec.flush(step)
+            if not out and not dec.eof:
+                raise ValueError("truncated ZIP deflate stream")
+        if out:
+            total_out += len(out)
+            if total_out > cap:
+                raise ValueError("deliverable exceeds decompressed size limit")
+            crc = zlib.crc32(out, crc)
+            yield out
+    # Drain any final buffered bytes after `dec.eof` became True.
+    tail_out = dec.flush()
+    if tail_out:
+        total_out += len(tail_out)
+        if total_out > cap:
+            raise ValueError("deliverable exceeds decompressed size limit")
+        crc = zlib.crc32(tail_out, crc)
+        yield tail_out
+    if dec.unused_data or pos < n:
+        raise ValueError("ambiguous ZIP layout: trailing bytes inside compressed entry")
+    if total_out != info.file_size:
+        raise ValueError("ambiguous ZIP layout: declared file_size does not match decompressed stream")
+    if (crc & 0xFFFFFFFF) != info.CRC:
+        raise ValueError("corrupt ZIP entry CRC")
+
+
+def validate_zip_strict_layout(
+    data: bytes,
+    infos: list[zipfile.ZipInfo],
+    *,
+    eocd: tuple[int, int, int, int, int],
+) -> None:
+    """M-5: Reject ambiguous/polyglot ZIP layouts (prepended ZIPs like `creds.zip + clean.zip`, comment-embedded
+    ZIPs where `ditto` and Python disagree, unreferenced gaps/entries missing from the central directory, or trailing data)."""
+    eocd_pos, _entries_total, cd_size, cd_offset, comment_len = eocd
+    eocd_end = eocd_pos + 22 + comment_len
+    if eocd_end > len(data):
+        raise ValueError("ambiguous ZIP layout: truncated EOCD comment")
+    if eocd_end < len(data):
+        trailing = data[eocd_end:]
+        if len(trailing) > _ZIP_MAX_NUL_PADDING or trailing.strip(b"\x00"):
+            raise ValueError("ambiguous ZIP layout: trailing bytes after EOCD")
+    comment_bytes = data[eocd_pos + 22 : eocd_end]
+    if b"PK\x05\x06" in comment_bytes or b"PK\x03\x04" in comment_bytes:
+        raise ValueError("ambiguous ZIP layout: ZIP signatures inside archive comment")
+    if not infos:
+        if cd_offset != 0 or cd_size != 0 or eocd_pos != 0:
+            raise ValueError("ambiguous ZIP layout: unreferenced bytes in empty archive")
+        return
+    ordered = sorted(infos, key=lambda inf: inf.header_offset)
+    if ordered[0].header_offset != 0 or data[:4] != b"PK\x03\x04":
+        raise ValueError("ambiguous ZIP layout: archive does not start at offset 0")
+    cursor = 0
+    n_infos = len(ordered)
+    for idx, info in enumerate(ordered):
+        if info.header_offset != cursor:
+            raise ValueError("ambiguous ZIP layout: unreferenced gap or missing central-directory entry")
+        if cursor + 30 > len(data) or data[cursor : cursor + 4] != b"PK\x03\x04":
+            raise ValueError("corrupt ZIP local file header")
+        lfh_flags = struct.unpack_from("<H", data, cursor + 6)[0]
+        lfh_fname_len, lfh_extra_len = struct.unpack_from("<HH", data, cursor + 26)
+        data_end = cursor + 30 + lfh_fname_len + lfh_extra_len + info.compress_size
+        next_expected = ordered[idx + 1].header_offset if (idx + 1) < n_infos else cd_offset
+        if lfh_flags & 0x08:
+            dd_gap = next_expected - data_end
+            if data[data_end : data_end + 4] == b"PK\x07\x08":
+                if dd_gap not in (16, 24):
+                    raise ValueError("ambiguous ZIP layout: unexpected gap after data descriptor")
+            elif dd_gap not in (12, 20):
+                raise ValueError("ambiguous ZIP layout: unexpected gap after data descriptor")
+            cursor = next_expected
+        else:
+            cursor = data_end
+    if cursor != cd_offset:
+        raise ValueError("ambiguous ZIP layout: unreferenced bytes before central directory")
+    cd_end = cd_offset + cd_size
+    if cd_end > eocd_pos:
+        raise ValueError("corrupt ZIP central directory bounds")
+    if cd_end < eocd_pos:
+        # Only a ZIP64 EOCD + locator whose `z64_off == cd_end` may sit between central directory end and EOCD!
+        loc_pos = eocd_pos - 20
+        if not (
+            loc_pos >= cd_end
+            and data[cd_end : cd_end + 4] == b"PK\x06\x06"
+            and data[loc_pos : loc_pos + 4] == b"PK\x06\x07"
+            and struct.unpack_from("<Q", data, loc_pos + 8)[0] == cd_end
+        ):
+            raise ValueError("ambiguous ZIP layout: unreferenced bytes between central directory and EOCD")
+
+
+def validate_office_input_bounds(
+    data: bytes,
+    *,
+    max_input_bytes: int = MAX_OFFICE_INPUT_BYTES,
+    max_entries: int = MAX_ARCHIVE_ENTRIES,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_ratio: int = MAX_ARCHIVE_RATIO,
+) -> None:
+    """Enforce strict byte-size and ZIP archive bounds BEFORE passing untrusted bytes to any parser (H1, H4, H5, M5, M8, N3)."""
     if not data:
         raise ValueError("empty Office file")
-    if len(data) > MAX_OFFICE_INPUT_BYTES:
-        raise ValueError(f"Office file exceeds maximum input size ({MAX_OFFICE_INPUT_BYTES} bytes)")
+    if len(data) > max_input_bytes:
+        raise ValueError(f"Office file exceeds maximum input size ({max_input_bytes} bytes)")
     is_zip = data[:4] == b"PK\x03\x04" or zipfile.is_zipfile(io.BytesIO(data))
     if not is_zip:
         return
     if data[:4] != b"PK\x03\x04":
         raise ValueError("corrupt or unreadable OOXML archive")
+    eocd = validate_zip_pre_open(data, max_entries=max_entries)
     try:
         with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
             infos = zf.infolist()
-            if len(infos) > MAX_ARCHIVE_ENTRIES:
+            if len(infos) > max_entries:
                 raise ValueError("Office archive exceeds maximum entry count")
+            validate_zip_strict_layout(data, infos, eocd=eocd)
             total = 0
             for info in infos:
+                # H-5: Reject bz2/LZMA ZIP entries whose decompressed output Python's zipfile doesn't bound per read!
+                if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    raise ValueError(f"unsupported ZIP compression method: {info.compress_type}")
                 norm = posixpath.normpath(info.filename)
                 if info.filename.startswith("/") or norm == ".." or norm.startswith("../"):
                     raise ValueError("Office archive contains unsafe path")
-                if info.file_size > MAX_ARCHIVE_ENTRY_BYTES:
+                if info.file_size > max_entry_bytes:
                     raise ValueError("Office archive entry exceeds size limit")
                 if (
                     info.file_size > 1_000_000
                     and info.compress_size > 0
-                    and (info.file_size / info.compress_size) > MAX_ARCHIVE_RATIO
+                    and (info.file_size / info.compress_size) > max_ratio
                 ):
                     raise ValueError("Office archive exceeds compression ratio limit")
                 total += info.file_size
-                if total > MAX_ARCHIVE_TOTAL_BYTES:
+                if total > max_total_bytes:
                     raise ValueError("Office archive exceeds total decompressed size limit")
     except zipfile.BadZipFile as exc:
         raise ValueError("corrupt or unreadable OOXML archive") from exc
@@ -684,18 +1617,38 @@ def _zip_write(zf: zipfile.ZipFile, name: str, data: str | bytes) -> None:
     zf.writestr(info, data.encode() if isinstance(data, str) else data)
 
 
-def _read_zip_parts(data: bytes) -> dict[str, bytes]:
-    validate_office_input_bounds(data)
+def _read_zip_parts(
+    data: bytes,
+    *,
+    max_input_bytes: int = MAX_OFFICE_INPUT_BYTES,
+    max_entries: int = MAX_ARCHIVE_ENTRIES,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_ratio: int = MAX_ARCHIVE_RATIO,
+) -> dict[str, bytes]:
+    validate_office_input_bounds(
+        data,
+        max_input_bytes=max_input_bytes,
+        max_entries=max_entries,
+        max_entry_bytes=max_entry_bytes,
+        max_total_bytes=max_total_bytes,
+        max_ratio=max_ratio,
+    )
     parts: dict[str, bytes] = {}
+    seen_names: set[str] = set()
     total = 0
     try:
         with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
             for info in zf.infolist():
+                key_low = info.filename.lower()
+                if key_low in seen_names:
+                    raise ValueError(f"Office archive contains duplicate entry: {info.filename}")
+                seen_names.add(key_low)
                 raw = zf.read(info.filename)
-                if len(raw) > MAX_ARCHIVE_ENTRY_BYTES:
+                if len(raw) > max_entry_bytes:
                     raise ValueError("Office archive entry exceeds size limit")
                 total += len(raw)
-                if total > MAX_ARCHIVE_TOTAL_BYTES:
+                if total > max_total_bytes:
                     raise ValueError("Office archive exceeds total decompressed size limit")
                 parts[info.filename] = raw
     except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError) as exc:
@@ -1200,12 +2153,73 @@ def _neutralize_dangerous_word_fields(xml_bytes: bytes) -> tuple[bytes | None, i
     return (_to_xml_bytes(root) if removed_count else None), removed_count
 
 
-def _sanitize_ooxml_parts(parts: dict[str, bytes]) -> list[str]:
+def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embeddings: bool = False) -> list[str]:
     """Strip VBA macros, Excel 4.0 macrosheets/dialogsheets, external connections/queryTables, customUI,
     altChunk (`aFChunk`), ActiveX controls, unsafe OLE/external-template/external-media/non-HTTP-hyperlink
     relationships, dangling r:id elements, and DDE/INCLUDE Word fields across ALL XML parts regardless of
-    folder names or Transitional/Strict namespaces (M6, N5, Issue 2, B1, B2)."""
+    folder names or Transitional/Strict namespaces (M6, N5, Issue 2, B1, B2).
+
+    When ``allow_chart_xlsx_embeddings`` is True on a PowerPoint deck, native chart backing workbooks
+    (``ppt/embeddings/*.xlsx`` referenced solely by ``ppt/charts/_rels/*.rels`` ``package`` relationships,
+    never ``oleObject``) are kept so callers can recursively sanitize and formula-audit them (M-6).
+    """
+    from urllib.parse import unquote
+
     removed: list[str] = []
+
+    def _resolve_rel_target(owner_part: str | None, raw_target: str) -> str | None:
+        tgt = unquote(raw_target.split("#", 1)[0].strip())
+        if not tgt or "://" in tgt or tgt.startswith("mailto:"):
+            return None
+        if tgt.startswith("/"):
+            return posixpath.normpath(tgt.lstrip("/"))
+        base = posixpath.dirname(owner_part) if owner_part else ""
+        return posixpath.normpath(posixpath.join(base, tgt))
+
+    allowed_chart_xlsx: set[str] = set()
+    has_ppt_main = any(k.lower() == "ppt/presentation.xml" for k in parts)
+    has_word_main = any(k.lower() == "word/document.xml" for k in parts)
+    if allow_chart_xlsx_embeddings and (has_ppt_main or has_word_main):
+        chart_pkg_targets: set[str] = set()
+        non_chart_emb_targets: set[str] = set()
+        for rpath, rraw in parts.items():
+            rlow_p = rpath.lower()
+            if not rlow_p.endswith(".rels"):
+                continue
+            owner = _owner_part_from_rels_path(rpath)
+            try:
+                r_root = _parse_xml(rraw)
+            except Exception:  # noqa: BLE001, S112
+                continue
+            for rel in r_root.findall(f"{{{_NS_REL}}}Relationship"):
+                if (rel.get("TargetMode") or "").lower() == "external":
+                    continue
+                tgt = (rel.get("Target") or "").strip()
+                res = _resolve_rel_target(owner, tgt)
+                if not res:
+                    continue
+                res_low = res.lower()
+                rsuffix = (rel.get("Type") or "").lower().rsplit("/", 1)[-1]
+                is_ppt_chart = (
+                    has_ppt_main
+                    and rlow_p.startswith("ppt/charts/_rels/")
+                    and rsuffix == "package"
+                    and res_low.startswith("ppt/embeddings/")
+                    and res_low.endswith(".xlsx")
+                )
+                is_word_chart = (
+                    has_word_main
+                    and rlow_p.startswith("word/charts/_rels/")
+                    and rsuffix == "package"
+                    and res_low.startswith("word/embeddings/")
+                    and res_low.endswith(".xlsx")
+                )
+                if is_ppt_chart or is_word_chart:
+                    chart_pkg_targets.add(res_low)
+                elif "/embeddings/" in res_low or res_low.startswith(("ppt/embeddings/", "word/embeddings/")):
+                    non_chart_emb_targets.add(res_low)
+        allowed_chart_xlsx = chart_pkg_targets - non_chart_emb_targets
+
     dangerous_part_prefixes = (
         "word/activeX/",
         "ppt/activeX/",
@@ -1228,6 +2242,8 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes]) -> list[str]:
     }
     for pname in list(parts.keys()):
         low = pname.lower()
+        if low in allowed_chart_xlsx:
+            continue
         if (
             pname in dangerous_exact
             or (low.endswith(".bin") and "vba" in low)
@@ -1240,20 +2256,11 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes]) -> list[str]:
                 parts["[Content_Types].xml"] = _remove_content_type_override(parts["[Content_Types].xml"], f"/{pname}")
 
     # Strip dangerous relationships, track removed rIds per owning XML part, and drop orphaned target parts (N5, Issue 2, B1).
-    def _resolve_rel_target(owner_part: str | None, raw_target: str) -> str | None:
-        tgt = raw_target.split("#", 1)[0].strip()
-        if not tgt or "://" in tgt or tgt.startswith("mailto:"):
-            return None
-        if tgt.startswith("/"):
-            return posixpath.normpath(tgt.lstrip("/"))
-        base = posixpath.dirname(owner_part) if owner_part else ""
-        return posixpath.normpath(posixpath.join(base, tgt))
-
     removed_rids_by_owner: dict[str, set[str]] = {}
     stripped_rel_targets: set[str] = set()
     remaining_rel_targets: set[str] = set()
     for rpath in list(parts.keys()):
-        if not rpath.endswith(".rels"):
+        if not rpath.lower().endswith(".rels"):
             continue
         try:
             r_root = _parse_xml(parts[rpath])
@@ -1269,6 +2276,17 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes]) -> list[str]:
             target = (rel.get("Target") or "").strip()
             tlow = target.lower()
             resolved_target = _resolve_rel_target(owner, target) if tmode != "external" else None
+            if (
+                resolved_target
+                and resolved_target.lower() in allowed_chart_xlsx
+                and rsuffix == "package"
+                and (
+                    (rpath.lower().startswith("ppt/charts/_rels/") and resolved_target.lower().startswith("ppt/embeddings/"))
+                    or (rpath.lower().startswith("word/charts/_rels/") and resolved_target.lower().startswith("word/embeddings/"))
+                )
+            ):
+                remaining_rel_targets.add(resolved_target)
+                continue
             bad_external_hyperlink = (
                 tmode == "external"
                 and rsuffix == "hyperlink"
@@ -1328,14 +2346,14 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes]) -> list[str]:
 
     # Remove XML elements referencing stripped r:ids so Office sees ZERO dangling references (N5).
     for owner_part, bad_rids in removed_rids_by_owner.items():
-        if owner_part in parts and owner_part.endswith(".xml"):
+        if owner_part in parts and owner_part.lower().endswith(".xml"):
             cleaned_xml = _strip_dangling_rid_elements(parts[owner_part], bad_rids)
             if cleaned_xml is not None:
                 parts[owner_part] = cleaned_xml
 
-    # Neutralize dangerous Word fields across EVERY XML part (regardless of folder name or comments.xml, B1/B2).
+    # Neutralize dangerous Word fields across EVERY XML part (regardless of folder name including docProps/, M-2).
     for pname in list(parts.keys()):
-        if not pname.endswith(".xml") or pname in ("[Content_Types].xml",) or pname.startswith(("docProps/", "docMetadata/")):
+        if not pname.lower().endswith(".xml") or pname.lower() == "[content_types].xml":
             continue
         cleaned_w, cnt = _neutralize_dangerous_word_fields(parts[pname])
         if cleaned_w is not None and cnt:
@@ -1601,13 +2619,21 @@ def _extract_named_range_defs(wb: duke_sheets.Workbook) -> list[tuple[str, str]]
 def _audit_workbook_formulas(wb: duke_sheets.Workbook) -> list[dict[str, Any]]:
     """Audit EVERY defined name AND EVERY formula cell against the strict allow-list parser (C1, H3, N1)."""
     violations: list[dict[str, Any]] = []
+    defs = _extract_named_range_defs(wb)
+    all_names = {
+        name for name, _ in defs if name and not name.lower().startswith(_DISALLOWED_EXCEL_AUTO_PREFIXES)
+    }
     safe_names: set[str] = set()
-    # 1. Audit every defined name first (no bare names allowed inside refers_to; multi-area refs permitted).
-    for name, refers_to in _extract_named_range_defs(wb):
-        if not is_safe_excel_formula(
-            refers_to, allowed_names=None, require_leading_equals=False, allow_multi_area=True
-        ):
-            violations.append({"kind": "defined_name", "name": name})
+    # 1. Audit every defined name (permitting references to other declared workbook names).
+    for name, refers_to in defs:
+        if name.lower().startswith(_DISALLOWED_EXCEL_AUTO_PREFIXES):
+            violations.append({"kind": "auto_macro_defined_name", "name": name, "reason": "disallowed auto-macro name"})
+            continue
+        reason = explain_unsafe_excel_formula(
+            refers_to, allowed_names=all_names, require_leading_equals=False, allow_multi_area=True
+        )
+        if reason is not None:
+            violations.append({"kind": "defined_name", "name": name, "reason": reason})
         else:
             safe_names.add(name)
     # 2. Audit every formula cell across all sheets.
@@ -1615,9 +2641,10 @@ def _audit_workbook_formulas(wb: duke_sheets.Workbook) -> list[dict[str, Any]]:
         ws = wb.get_sheet(sname)
         for fc in ws.formula_cells:
             f_text = fc.formula if str(fc.formula).startswith("=") else f"={fc.formula}"
-            if not is_safe_excel_formula(f_text, allowed_names=safe_names, require_leading_equals=True):
+            reason = explain_unsafe_excel_formula(f_text, allowed_names=safe_names, require_leading_equals=True)
+            if reason is not None:
                 ref = f"{col_letter(fc.col + 1)}{fc.row + 1}"
-                violations.append({"kind": "cell_formula", "sheet": sname, "cell": ref})
+                violations.append({"kind": "cell_formula", "sheet": sname, "cell": ref, "reason": reason})
     return violations
 
 
@@ -1638,73 +2665,2668 @@ def _is_spreadsheet_ns(uri: str) -> bool:
     return "spreadsheetml" in u or "office/excel" in u
 
 
-def _audit_xlsx_xml_formulas(parts: dict[str, bytes]) -> list[dict[str, Any]]:
-    """Part-name-agnostic & namespace-agnostic XML formula audit across EVERY `*.xml` part in the archive
-    (Transitional AND ISO-Strict SpreadsheetML + Excel extensions): audits `<definedName>` (prefix-blocking
-    all `Auto_Open*`/`Auto_Close*` triggers), `<f>`, `<cfRule>/<formula>`, `<dataValidation>/<formula1|2>`,
-    `<xm:f>`, `<calculatedColumnFormula>`, and `<totalsRowFormula>` (C1, N1, Issue 2, B1)."""
-    violations: list[dict[str, Any]] = []
-    safe_names: set[str] = set()
-    parsed_xml_parts: list[tuple[str, LET._Element]] = []
+def _looks_like_xml_bytes(raw: bytes) -> bool:
+    if not raw:
+        return False
+    if raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff", b"\x00<", b"<\x00")):
+        return True
+    return raw.lstrip()[:1] == b"<"
 
-    for pname, raw in parts.items():
-        if not pname.endswith(".xml") or pname == "[Content_Types].xml" or pname.startswith(("docProps/", "docMetadata/")):
+
+def _clear_stream_element(el: LET._Element) -> None:
+    """Release an `lxml.iterparse` element and all preceding siblings so peak memory stays O(1)."""
+    el.clear()
+    parent = el.getparent()
+    if parent is not None:
+        while el.getprevious() is not None:
+            del parent[0]
+
+
+def _check_audit_abort(deadline: float | None, cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise TimeoutError("export audit cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("export audit timed out")
+
+
+class _BoundedZipStream:
+    """Binary stream wrapper enforcing actual decompressed entry + cumulative archive limits while streaming."""
+
+    def __init__(
+        self,
+        raw_stream: Any,
+        *,
+        max_entry_bytes: int,
+        budget: list[int] | None = None,
+        prefix: bytes = b"",
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        self._raw = raw_stream
+        self._max_entry = max_entry_bytes
+        self._budget = budget
+        self._prefix = prefix
+        self._prefix_pos = 0
+        self.bytes_read = len(prefix)
+        self._deadline = deadline
+        self._cancel = cancel_event
+
+    def read(self, size: int = -1) -> bytes:
+        _check_audit_abort(self._deadline, self._cancel)
+        if self._prefix_pos < len(self._prefix):
+            if size is None or size < 0:
+                head = self._prefix[self._prefix_pos :]
+                self._prefix_pos = len(self._prefix)
+                rest = self._read_raw(-1)
+                return head + rest
+            end = min(len(self._prefix), self._prefix_pos + size)
+            chunk = self._prefix[self._prefix_pos : end]
+            self._prefix_pos = end
+            if len(chunk) < size:
+                chunk += self._read_raw(size - len(chunk))
+            return chunk
+        return self._read_raw(size)
+
+    def _read_raw(self, size: int) -> bytes:
+        _check_audit_abort(self._deadline, self._cancel)
+        if size is None or size < 0:
+            chunks: list[bytes] = []
+            while True:
+                c = self._read_raw(262_144)
+                if not c:
+                    break
+                chunks.append(c)
+            return b"".join(chunks)
+        if size == 0:
+            return b""
+        room = self._max_entry - self.bytes_read
+        if self._budget is not None:
+            room = min(room, self._budget[0])
+        to_read = min(size, max(0, room) + 1)
+        data = self._raw.read(to_read)
+        if not data:
+            return b""
+        self.bytes_read += len(data)
+        if self.bytes_read > self._max_entry:
+            raise ValueError("Office archive entry exceeds size limit")
+        if self._budget is not None:
+            self._budget[0] -= len(data)
+            if self._budget[0] < 0:
+                raise ValueError("Office archive exceeds total decompressed size limit")
+        return data
+
+
+_MAX_XML_TAG_BYTES = 131_072
+_MAX_XML_DECL_BYTES = 8_192
+_XML_DTD_RE = re.compile(rb"<!\s*(?:doctype|entity)\b", re.IGNORECASE)
+_XML_DECL_ENC_RE = re.compile(rb"""\bencoding\s*=\s*["']([^"']{1,40})["']""", re.IGNORECASE)
+_ALLOWED_XML_ENCODINGS = frozenset({"utf-8", "utf8", "ascii", "us-ascii", "utf-16", "utf16", "utf-16le", "utf-16be", "utf-16-le", "utf-16-be"})
+_XML_QUOTE_DELIM_RE = re.compile(rb"""["'>]""")
+_MAX_DISTINCT_XML_TAGS = 2_048
+_MAX_DISTINCT_XML_ATTRS = 4_096
+_MAX_DISTINCT_XML_NS = 256
+_MAX_XML_NS_PREFIX_LEN = 256
+_MAX_XML_NS_URI_LEN = 4_096
+_MAX_XML_NAME_LEN = 1_024
+_MAX_XML_PIS = 10_000
+_MAX_ODF_MANIFEST_DOCTYPE_BYTES = 512
+# L-2: The one DOCTYPE the OASIS/OpenOffice manifest format defines (written by macOS `textutil` and older OpenOffice).
+# No internal subset, no entities, no URL: libxml2 never loads the relative `Manifest.dtd` (`load_dtd=False`).
+_ODF_MANIFEST_DOCTYPE_RE = re.compile(
+    rb"""<!DOCTYPE\s+manifest:manifest\s+PUBLIC\s+"""
+    rb"""(?:"-//OpenOffice\.org//DTD Manifest 1\.0//EN"|'-//OpenOffice\.org//DTD Manifest 1\.0//EN')\s+"""
+    rb"""(?:"Manifest\.dtd"|'Manifest\.dtd')\s*>"""
+)
+
+
+class _SafeXmlGuardStream:
+    """H-2 / H-3 / L-1 / L-3: Pre-lxml streaming byte guard that:
+    1) restricts XML encodings across the FULL `<?xml ...?>` declaration (even after 300+ spaces, L-1),
+    2) rejects `<!DOCTYPE`/`<!ENTITY` declarations (except ONE exact OASIS manifest DOCTYPE when
+       `allow_odf_manifest_doctype` is set for an ODF package's `META-INF/manifest.xml`, L-2),
+    3) enforces quote-aware forward comment/CDATA/PI/tag-length bounds <= 128 KB (blocks `<!-- <![CDATA[ --><c a0=">"...`
+       H-2 bombs while allowing legitimate >128 KB comments/CDATA containing `<`, L-3!),
+    4) caps processing instructions, whose targets libxml2 interns in its per-thread `xmlDict` (H-1),
+    5) tracks `PK\\x05\\x06` for appended-ZIP polyglots and checks timeout/cancel."""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        max_tag_bytes: int = _MAX_XML_TAG_BYTES,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+        allow_odf_manifest_doctype: bool = False,
+    ) -> None:
+        self._inner = inner
+        self._max_tag = max_tag_bytes
+        self._deadline = deadline
+        self._cancel = cancel_event
+        self._checked_enc = False
+        self._enc_buf = bytearray()
+        self._stream_init = False
+        self._init_buf = bytearray()
+        self._utf16_dec: Any = None
+        self._in_tag = False
+        self._in_quote = b""
+        self._in_comment = False
+        self._in_cdata = False
+        self._in_pi = False
+        self._tag_len = 0
+        self._tag_xmlns = 0
+        self._tag_tail = b""
+        self._open_carry = b""
+        self._dtd_carry = b""
+        self._manifest_doctype_ok = allow_odf_manifest_doctype
+        self._pi_count = 0
+        self._tail = ZipTailBuffer()
+        self.saw_eocd = False
+
+    def _decode_for_scan(self, chunk: bytes, *, final: bool = False) -> bytes:
+        """H-1: Detect XML encoding strictly from the first 4 bytes (matching XML 1.0 Appendix F / libxml2
+        `xmlDetectCharEncoding`!), NEVER by counting NULs in 64 bytes (which disagrees with libxml2 on
+        `<?a \\u0100...` UTF-16LE bombs!), and reject NUL bytes in non-UTF-16 streams."""
+        if not self._stream_init:
+            self._init_buf.extend(chunk)
+            if not final and len(self._init_buf) < 4:
+                return b""
+            data = bytes(self._init_buf)
+            self._init_buf.clear()
+            self._stream_init = True
+            h4 = data[:4]
+            if h4 in (
+                b"\x00\x00\xfe\xff",
+                b"\xff\xfe\x00\x00",
+                b"\x00\x00\xff\xfe",
+                b"\xfe\xff\x00\x00",
+                b"\x00\x00\x00<",
+                b"<\x00\x00\x00",
+                b"\x00\x00<\x00",
+                b"\x00<\x00\x00",
+                b"\x4c\x6f\xa7\x94",
+            ):
+                raise ValueError("unsupported XML encoding")
+            if data[:2] == b"\xff\xfe":
+                self._utf16_dec = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
+                chunk = data[2:]
+            elif data[:2] == b"\xfe\xff":
+                self._utf16_dec = codecs.getincrementaldecoder("utf-16-be")(errors="replace")
+                chunk = data[2:]
+            elif (
+                h4 == b"<\x00?\x00"
+                or (len(h4) >= 4 and h4[0] != 0 and h4[1] == 0 and h4[2] != 0 and h4[3] == 0)
+                or (len(h4) >= 2 and h4[0] in b"<\t\r\n " and h4[1] == 0)
+            ):
+                self._utf16_dec = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
+                chunk = data
+            elif (
+                h4 == b"\x00<\x00?"
+                or (len(h4) >= 4 and h4[0] == 0 and h4[1] != 0 and h4[2] == 0 and h4[3] != 0)
+                or (len(h4) >= 2 and h4[0] == 0 and h4[1] in b"<\t\r\n ")
+            ):
+                self._utf16_dec = codecs.getincrementaldecoder("utf-16-be")(errors="replace")
+                chunk = data
+            else:
+                chunk = data
+        if self._utf16_dec is not None:
+            return self._utf16_dec.decode(chunk, final=final).encode("utf-8")
+        if b"\x00" in chunk:
+            raise ValueError("unsupported XML encoding")
+        return chunk
+
+    def _check_xml_encoding(self, raw_chunk: bytes, norm_bytes: bytes) -> None:
+        """L-1: Inspect the full `<?xml ...?>` declaration (up to 8 KB) so 300+ spaces before `encoding="UTF-7"`
+        can NEVER bypass the UTF-8/ASCII/UTF-16 encoding allowlist!"""
+        if self._checked_enc:
+            return
+        if not self._enc_buf and raw_chunk[:4] in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"):
+            raise ValueError("unsupported XML encoding")
+        self._enc_buf.extend(norm_bytes)
+        buf = bytes(self._enc_buf).lstrip(b"\xef\xbb\xbf\xff\xfe \t\r\n")
+        if not buf:
+            if len(self._enc_buf) > _MAX_XML_DECL_BYTES:
+                self._checked_enc = True
+                self._enc_buf.clear()
+            return
+        if not buf.startswith(b"<?xml"):
+            if len(buf) >= 5 or not b"<?xml".startswith(buf):
+                self._checked_enc = True
+                self._enc_buf.clear()
+            return
+        end_pi = buf.find(b"?>")
+        if end_pi == -1:
+            if len(buf) > _MAX_XML_DECL_BYTES:
+                raise ValueError("oversized XML declaration")
+            return
+        decl = buf[:end_pi]
+        m_enc = _XML_DECL_ENC_RE.search(decl)
+        if m_enc is not None:
+            enc_val = m_enc.group(1).decode("ascii", errors="ignore").strip().lower()
+            if enc_val not in _ALLOWED_XML_ENCODINGS:
+                raise ValueError(f"unsupported XML encoding: {enc_val}")
+        self._checked_enc = True
+        self._enc_buf.clear()
+
+    def _check_dtd(self, norm_bytes: bytes) -> None:
+        """Reject DTD markup, consuming at most one exact OASIS manifest DOCTYPE when the caller allowed it (L-2)."""
+        win = self._dtd_carry + norm_bytes
+        m = _XML_DTD_RE.search(win) if b"<!" in win else None
+        if m is not None and self._manifest_doctype_ok:
+            decl = _ODF_MANIFEST_DOCTYPE_RE.match(win, m.start())
+            if decl is not None:
+                self._manifest_doctype_ok = False
+                win = win[decl.end() :]
+                m = _XML_DTD_RE.search(win)
+            else:
+                # The declaration may straddle a read boundary: hold it back until its `>` arrives. Refuse as soon as
+                # it is complete, too long, or opens an internal subset, so no entity can ever be declared.
+                partial = win[m.start() :]
+                if len(partial) <= _MAX_ODF_MANIFEST_DOCTYPE_BYTES and not any(c in partial for c in (b">", b"[")):
+                    self._dtd_carry = partial
+                    return
+        if m is not None:
+            raise ValueError("disallowed XML DOCTYPE or ENTITY declaration")
+        self._dtd_carry = win[-24:]
+
+    def _advance_open_tag(self, buf: bytes, start: int) -> int:
+        """Advance quote-aware open-tag state starting at `start` in `buf`; returns index after closing `>` or len(buf)."""
+        pos = start
+        n = len(buf)
+        while pos < n and self._in_tag:
+            if self._in_quote:
+                qe = buf.find(self._in_quote, pos)
+                if qe == -1:
+                    self._tag_len += n - pos
+                    if self._tag_len > self._max_tag:
+                        raise ValueError("oversized XML tag")
+                    return n
+                self._tag_len += (qe + 1) - pos
+                if self._tag_len > self._max_tag:
+                    raise ValueError("oversized XML tag")
+                self._in_quote = b""
+                self._tag_tail = b""
+                pos = qe + 1
+            else:
+                md = _XML_QUOTE_DELIM_RE.search(buf, pos)
+                if md is None:
+                    seg = buf[pos:n]
+                    self._tag_len += n - pos
+                    if self._tag_len > self._max_tag:
+                        raise ValueError("oversized XML tag")
+                    if b"xmlns" in seg or self._tag_tail:
+                        self._tag_xmlns += (self._tag_tail + seg).count(b"xmlns")
+                        if self._tag_xmlns > _MAX_DISTINCT_XML_NS:
+                            raise ValueError("excessive XML namespace declarations")
+                    self._tag_tail = seg[-4:]
+                    return n
+                end = md.end()
+                seg = buf[pos:end]
+                self._tag_len += end - pos
+                if self._tag_len > self._max_tag:
+                    raise ValueError("oversized XML tag")
+                if b"xmlns" in seg or self._tag_tail:
+                    self._tag_xmlns += (self._tag_tail + seg).count(b"xmlns")
+                    if self._tag_xmlns > _MAX_DISTINCT_XML_NS:
+                        raise ValueError("excessive XML namespace declarations")
+                self._tag_tail = seg[-4:]
+                ch = md.group(0)
+                pos = end
+                if ch == b">":
+                    self._in_tag = False
+                    self._tag_len = 0
+                    self._tag_xmlns = 0
+                    self._tag_tail = b""
+                    return pos
+                self._in_quote = ch
+                self._tag_tail = b""
+        return pos
+
+    def _scan_states(self, norm_bytes: bytes) -> None:
+        """H-2 + L-3 + M-4: Strictly O(N) forward state machine for comments, CDATA, PIs, and tags, caching the
+        next `<!--`, `<![CDATA[`, and `<?` offsets so absent markers are never rescanned quadratically."""
+        buf = self._open_carry + norm_bytes if self._open_carry else norm_bytes
+        self._open_carry = b""
+        n = len(buf)
+        pos = 0
+        next_cm = buf.find(b"<!--", 0)
+        next_cd = buf.find(b"<![CDATA[", 0)
+        next_pi = buf.find(b"<?", 0)
+        while pos < n:
+            if self._in_comment:
+                ec = buf.find(b"-->", pos)
+                if ec == -1:
+                    if buf.endswith(b"--"):
+                        self._open_carry = b"--"
+                    elif buf.endswith(b"-"):
+                        self._open_carry = b"-"
+                    return
+                self._in_comment = False
+                pos = ec + 3
+            elif self._in_cdata:
+                ec = buf.find(b"]]>", pos)
+                if ec == -1:
+                    if buf.endswith(b"]]"):
+                        self._open_carry = b"]]"
+                    elif buf.endswith(b"]"):
+                        self._open_carry = b"]"
+                    return
+                self._in_cdata = False
+                pos = ec + 3
+            elif self._in_pi:
+                ec = buf.find(b"?>", pos)
+                if ec == -1:
+                    self._tag_len += n - pos
+                    if self._tag_len > self._max_tag:
+                        raise ValueError("oversized XML processing instruction")
+                    if buf.endswith(b"?"):
+                        self._open_carry = b"?"
+                    return
+                self._tag_len += (ec + 2) - pos
+                if self._tag_len > self._max_tag:
+                    raise ValueError("oversized XML processing instruction")
+                self._in_pi = False
+                self._tag_len = 0
+                pos = ec + 2
+            elif self._in_tag:
+                pos = self._advance_open_tag(buf, pos)
+                if self._in_tag:
+                    return
+            else:
+                if next_cm != -1 and next_cm < pos:
+                    next_cm = buf.find(b"<!--", pos)
+                if next_cd != -1 and next_cd < pos:
+                    next_cd = buf.find(b"<![CDATA[", pos)
+                if next_pi != -1 and next_pi < pos:
+                    next_pi = buf.find(b"<?", pos)
+                # Fast path: when NO comment/CDATA/PI opener exists in `buf[pos:]`, XML 1.0 forbids `<` inside
+                # attributes, so ONLY the last `<` in `buf[pos:]` can remain open at EOF!
+                if next_cm == -1 and next_cd == -1 and next_pi == -1:
+                    last_lt = buf.rfind(b"<", pos)
+                    if last_lt == -1:
+                        return
+                    tail = buf[last_lt:]
+                    if len(tail) < 9 and (
+                        b"<!--".startswith(tail) or b"<![CDATA[".startswith(tail) or b"<?".startswith(tail)
+                    ):
+                        self._open_carry = tail
+                        return
+                    self._in_tag = True
+                    self._in_quote = b""
+                    self._tag_len = 1
+                    self._tag_xmlns = 0
+                    self._tag_tail = b""
+                    self._advance_open_tag(buf, last_lt + 1)
+                    return
+
+                lt = buf.find(b"<", pos)
+                if lt == -1:
+                    return
+                rem = n - lt
+                if rem < 9:
+                    tail = buf[lt:]
+                    if b"<!--".startswith(tail) or b"<![CDATA[".startswith(tail) or b"<?".startswith(tail):
+                        self._open_carry = tail
+                        return
+                if buf[lt : lt + 4] == b"<!--":
+                    self._in_comment = True
+                    pos = lt + 4
+                elif buf[lt : lt + 9] == b"<![CDATA[":
+                    self._in_cdata = True
+                    pos = lt + 9
+                elif buf[lt : lt + 2] == b"<?":
+                    self._pi_count += 1
+                    if self._pi_count > _MAX_XML_PIS:
+                        raise ValueError("excessive XML processing instructions")
+                    self._in_pi = True
+                    self._tag_len = 2
+                    pos = lt + 2
+                else:
+                    self._in_tag = True
+                    self._in_quote = b""
+                    self._tag_len = 1
+                    self._tag_xmlns = 0
+                    self._tag_tail = b""
+                    pos = self._advance_open_tag(buf, lt + 1)
+
+    def read(self, size: int = -1) -> bytes:
+        _check_audit_abort(self._deadline, self._cancel)
+        req = 65_536 if (size is None or size <= 0) else min(size, 65_536)
+        chunk = self._inner.read(req)
+        if not chunk:
+            if not self._stream_init and self._init_buf:
+                norm_bytes = self._decode_for_scan(b"", final=True)
+                if norm_bytes:
+                    self._check_xml_encoding(norm_bytes, norm_bytes)
+                    self._check_dtd(norm_bytes)
+                    self._scan_states(norm_bytes)
+            return b""
+        if not self.saw_eocd:
+            self._tail.push(chunk)
+            self.saw_eocd = self._tail.has_eocd()
+        norm_bytes = self._decode_for_scan(chunk)
+        if norm_bytes:
+            self._check_xml_encoding(chunk, norm_bytes)
+            self._check_dtd(norm_bytes)
+            self._scan_states(norm_bytes)
+        return chunk
+
+
+def _check_xml_name_len(raw_name: Any) -> None:
+    """H-1: Bound every element/attribute name libxml2 interns, so 49k-character names cannot bloat its `xmlDict`."""
+    if not isinstance(raw_name, str):
+        return
+    if (
+        len(raw_name) > _MAX_XML_NS_URI_LEN + _MAX_XML_NAME_LEN + 2
+        or len(_local_name(raw_name)) > _MAX_XML_NAME_LEN
+    ):
+        raise ValueError("oversized XML name")
+
+
+def _record_xml_ns(
+    ns_pair: tuple[str, str],
+    seen_ns_prefixes: set[str],
+    seen_ns_uris: set[str],
+    *,
+    cap: int = _MAX_DISTINCT_XML_NS,
+) -> None:
+    """H-1: Enforce strict bounds on distinct XML namespace prefixes & URIs so libxml2's per-thread `xmlDict`
+    cannot leak memory permanently across repeated exports on one event loop."""
+    prefix, ns_uri = ns_pair
+    if len(prefix) > _MAX_XML_NS_PREFIX_LEN or len(ns_uri) > _MAX_XML_NS_URI_LEN:
+        raise ValueError("oversized XML namespace declaration")
+    if prefix not in seen_ns_prefixes:
+        seen_ns_prefixes.add(prefix)
+        if len(seen_ns_prefixes) > cap:
+            raise ValueError("excessive distinct XML namespace prefixes")
+    if ns_uri not in seen_ns_uris:
+        seen_ns_uris.add(ns_uri)
+        if len(seen_ns_uris) > cap:
+            raise ValueError("excessive distinct XML namespace URIs")
+
+
+def _parse_content_types_stream(
+    stream: Any,
+    *,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+    seen_ns_prefixes: set[str] | None = None,
+    seen_ns_uris: set[str] | None = None,
+) -> dict[str, Any]:
+    """Stream-parse `[Content_Types].xml` in O(1) RAM (entity- & UTF-16-aware, catching M-1 `.xlsb` bypasses)."""
+    from urllib.parse import unquote
+
+    xml_parts: set[str] = set()
+    xml_exts: set[str] = set()
+    non_xml_parts: set[str] = set()
+    non_xml_exts: set[str] = set()
+    ct_by_part: dict[str, str] = {}
+    ct_by_ext: dict[str, str] = {}
+    bad_cts: list[str] = []
+    has_binary_workbook = False
+    if seen_ns_prefixes is None:
+        seen_ns_prefixes = set()
+    if seen_ns_uris is None:
+        seen_ns_uris = set()
+
+    guarded = _SafeXmlGuardStream(stream, deadline=deadline, cancel_event=cancel_event)
+    ctx = LET.iterparse(
+        guarded,
+        events=("start-ns", "end"),
+        resolve_entities=False,
+        no_network=True,
+        dtd_validation=False,
+        load_dtd=False,
+        huge_tree=False,
+        recover=False,
+        remove_comments=True,
+        remove_pis=True,
+    )
+    ct_seen_tags: set[Any] = set()
+    ct_seen_attrs: set[Any] = set()
+    for ev, el in ctx:
+        if ev == "start-ns":
+            _record_xml_ns(el, seen_ns_prefixes, seen_ns_uris)
             continue
+        if el.tag not in ct_seen_tags:
+            _check_xml_name_len(el.tag)
+            ct_seen_tags.add(el.tag)
+            if len(ct_seen_tags) > 256:
+                raise ValueError("excessive distinct XML tag names in [Content_Types].xml")
+        for ak in el.attrib:
+            if ak not in ct_seen_attrs:
+                _check_xml_name_len(ak)
+                ct_seen_attrs.add(ak)
+                if len(ct_seen_attrs) > 256:
+                    raise ValueError("excessive distinct XML attribute names in [Content_Types].xml")
+        loc = _local_name(el.tag)
+        if loc in ("Override", "Default"):
+            if len(ct_by_part) + len(ct_by_ext) >= _MAX_AUDIT_RELS:
+                raise ValueError("excessive [Content_Types].xml entries")
+            ct_val = (el.get("ContentType") or "").strip().lower()
+            # M-4: `image/svg+xml` is a vector image asset (not SpreadsheetML/WordML/ODF formula XML).
+            is_xml_ct = ct_val.endswith(("+xml", "/xml")) and ct_val != "image/svg+xml"
+            if (
+                "excel.sheet.binary" in ct_val
+                or "ms-excel.sheet.binary" in ct_val
+                or "ms-excel.worksheet" in ct_val
+            ):
+                has_binary_workbook = True
+            if any(
+                bad in ct_val
+                for bad in (
+                    "word.document.macroenabled",
+                    "presentation.macroenabled",
+                    "excel.sheet.macroenabled",
+                    "macrosheet",
+                    "dialogsheet",
+                    "vbaproject",
+                    "activex",
+                    "connections+xml",
+                    "querytable+xml",
+                )
+            ):
+                bad_cts.append(f"ct:{el.get('PartName') or el.get('Extension') or ct_val}")
+            if loc == "Override":
+                pn = unquote(el.get("PartName") or "").lstrip("/").lower()
+                if pn:
+                    ct_by_part[pn] = ct_val
+                    (xml_parts if is_xml_ct else non_xml_parts).add(pn)
+            else:
+                ext = (el.get("Extension") or "").lstrip(".").lower()
+                if ext:
+                    ct_by_ext[ext] = ct_val
+                    (xml_exts if is_xml_ct else non_xml_exts).add(ext)
+        # H-2: Clear EVERY element (including unknown junk elements!) so `[Content_Types].xml` uses O(1) RAM.
+        _clear_stream_element(el)
+    return {
+        "xml_parts": xml_parts,
+        "xml_exts": xml_exts,
+        "non_xml_parts": non_xml_parts,
+        "non_xml_exts": non_xml_exts,
+        "ct_by_part": ct_by_part,
+        "ct_by_ext": ct_by_ext,
+        "bad_cts": bad_cts,
+        "has_binary_workbook": has_binary_workbook,
+    }
+
+
+def _iter_rels_stream(
+    stream: Any,
+    *,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+    seen_ns_prefixes: set[str] | None = None,
+    seen_ns_uris: set[str] | None = None,
+):
+    """Stream-parse an OOXML `.rels` part in O(1) RAM, yielding `(rid, rtype, target, target_mode)`."""
+    if seen_ns_prefixes is None:
+        seen_ns_prefixes = set()
+    if seen_ns_uris is None:
+        seen_ns_uris = set()
+    guarded = _SafeXmlGuardStream(stream, deadline=deadline, cancel_event=cancel_event)
+    ctx = LET.iterparse(
+        guarded,
+        events=("start-ns", "end"),
+        resolve_entities=False,
+        no_network=True,
+        dtd_validation=False,
+        load_dtd=False,
+        huge_tree=False,
+        recover=False,
+        remove_comments=True,
+        remove_pis=True,
+    )
+    rel_seen_tags: set[Any] = set()
+    rel_seen_attrs: set[Any] = set()
+    for ev, el in ctx:
+        if ev == "start-ns":
+            _record_xml_ns(el, seen_ns_prefixes, seen_ns_uris)
+            continue
+        if el.tag not in rel_seen_tags:
+            _check_xml_name_len(el.tag)
+            rel_seen_tags.add(el.tag)
+            if len(rel_seen_tags) > 256:
+                raise ValueError("excessive distinct XML tag names in .rels")
+        for ak in el.attrib:
+            if ak not in rel_seen_attrs:
+                _check_xml_name_len(ak)
+                rel_seen_attrs.add(ak)
+                if len(rel_seen_attrs) > 256:
+                    raise ValueError("excessive distinct XML attribute names in .rels")
+        if _local_name(el.tag) == "Relationship":
+            yield (
+                el.get("Id") or "",
+                el.get("Type") or "",
+                (el.get("Target") or "").strip(),
+                (el.get("TargetMode") or "").lower(),
+            )
+        # H-2: Clear EVERY element (including unknown junk elements!) so `.rels` parsing uses O(1) RAM.
+        _clear_stream_element(el)
+
+
+_SPREADSHEET_REL_SUFFIXES = frozenset(
+    {
+        "officedocument",
+        "worksheet",
+        "workbook",
+        "table",
+        "comments",
+        "comment",
+        "calcchain",
+        "sharedstrings",
+        "styles",
+        "chartsheet",
+    }
+)
+
+
+def _resolve_ooxml_rel_target(owner_part: str | None, raw_target: str) -> str | None:
+    from urllib.parse import unquote
+
+    tgt = unquote(raw_target.split("#", 1)[0].strip()).replace("\\", "/")
+    if not tgt or "://" in tgt or tgt.startswith("mailto:"):
+        return None
+    if tgt.startswith("/"):
+        return posixpath.normpath(tgt.lstrip("/"))
+    base = posixpath.dirname(owner_part) if owner_part else ""
+    return posixpath.normpath(posixpath.join(base, tgt))
+
+
+def _is_allowed_binary_spreadsheet_part(
+    resolved_low: str,
+    ct_info: dict[str, Any],
+    *,
+    allow_binary_spreadsheet_parts: bool,
+) -> bool:
+    """Binary-declared spreadsheet targets may ONLY skip XML parsing when `duke_sheets` actually audited the
+    binary workbook (M-1); otherwise `application/octet-stream` worksheets must parse cleanly as XML."""
+    if not allow_binary_spreadsheet_parts:
+        return False
+    ext = posixpath.splitext(resolved_low)[1].lstrip(".").lower()
+    ct_val = ct_info["ct_by_part"].get(resolved_low) or ct_info["ct_by_ext"].get(ext, "")
+    declared_binary = resolved_low in ct_info["non_xml_parts"] or (
+        ext in ct_info["non_xml_exts"] and resolved_low not in ct_info["xml_parts"]
+    )
+    if not declared_binary:
+        return False
+    return ct_val.startswith("application/vnd.ms-excel.") or ext == "bin"
+
+
+def _xml_declared_parts(
+    parts: dict[str, bytes],
+    *,
+    allow_binary_spreadsheet_parts: bool = False,
+) -> set[str]:
+    """Identify archive parts declared as XML/SpreadsheetML via `[Content_Types].xml` or `.rels` regardless of extension.
+
+    Binary parts like `printerSettings1.bin` and `.odttf` fonts are NOT forced to parse as XML, and binary
+    spreadsheet relationship targets (`.xlsb`) skip XML parsing ONLY when `allow_binary_spreadsheet_parts=True` (M-1).
+    """
+    ct_info: dict[str, Any] = {
+        "xml_parts": set(),
+        "xml_exts": set(),
+        "non_xml_parts": set(),
+        "non_xml_exts": set(),
+        "ct_by_part": {},
+        "ct_by_ext": {},
+        "bad_cts": [],
+        "has_binary_workbook": False,
+    }
+    parts_by_low = {k.lower(): v for k, v in parts.items()}
+    ct_raw = parts_by_low.get("[content_types].xml")
+    if ct_raw:
         try:
-            root = _parse_xml(raw)
-        except Exception:  # noqa: BLE001
-            violations.append({"kind": "malformed_xml", "part": pname})
+            ct_info = _parse_content_types_stream(io.BytesIO(ct_raw))
+        except Exception:  # noqa: BLE001, S110
+            pass
+    xml_parts: set[str] = set(ct_info["xml_parts"])
+    for pname in parts:
+        plow = pname.lower()
+        ext = posixpath.splitext(pname)[1].lstrip(".").lower()
+        if ext and ext in ct_info["xml_exts"] and plow not in ct_info["non_xml_parts"]:
+            xml_parts.add(plow)
+    for rpath, rraw in parts.items():
+        if not rpath.lower().endswith(".rels"):
             continue
-        parsed_xml_parts.append((pname, root))
-        # Pass 1: Audit ALL `<definedName>` elements regardless of part path or namespace!
-        for el in root.iter():
-            if _local_name(el.tag) == "definedName" and _is_spreadsheet_ns(_ns_uri(el.tag)):
+        owner = _owner_part_from_rels_path(rpath)
+        try:
+            for _rid, rtype, tgt, tmode in _iter_rels_stream(io.BytesIO(rraw)):
+                if tmode == "external":
+                    continue
+                rsuffix = rtype.lower().rsplit("/", 1)[-1]
+                if rsuffix not in _SPREADSHEET_REL_SUFFIXES:
+                    continue
+                resolved = _resolve_ooxml_rel_target(owner, tgt)
+                if not resolved:
+                    continue
+                resolved_low = resolved.lower()
+                if _is_allowed_binary_spreadsheet_part(
+                    resolved_low,
+                    ct_info,
+                    allow_binary_spreadsheet_parts=allow_binary_spreadsheet_parts,
+                ) and not _looks_like_xml_bytes(parts_by_low.get(resolved_low, b"")):
+                    continue
+                xml_parts.add(resolved_low)
+        except Exception:  # noqa: BLE001, S110
+            pass
+    return xml_parts
+
+
+_SS_STREAM_TEXT_LOCALS = frozenset(
+    {
+        "definedName",
+        "f",
+        "calculatedColumnFormula",
+        "totalsRowFormula",
+        "formula",
+        "formula1",
+        "formula2",
+    }
+)
+_WML_STREAM_TEXT_LOCALS = frozenset({"instrText", "delInstrText"})
+
+
+_MAX_METADATA_PART_BYTES = 2_000_000
+_MAX_AUDIT_RELS = 10_000
+_MAX_DEFINED_NAMES = 5_000
+_MAX_PIVOT_ITEM_NAMES = 50_000
+_MAX_PIVOT_NAME_LEN = 255  # Excel's own limit for PivotTable field and item captions
+_MAX_DEFERRED_FORMULAS = 2_000
+_MAX_TEXT_EL_CHILDREN = 32
+_MAX_FORMULA_TEXT_LEN = 16_384
+_MAX_WORD_FIELD_NESTING = 64
+_MAX_WORD_FIELD_CHUNKS = 512
+_INTEGRAL_DECIMAL_RE = re.compile(r"-?[0-9]+\.0+")
+_ODS_ENDPOINT_RE = re.compile(
+    r"^(?:\$?('(?:''|[^'])+'|[^\s.\[\]:;,'\"#/\\]+))?\.(\$?[A-Za-z]{1,3}\$?\d+|\$?[A-Za-z]{1,3}|\$?\d+)$"
+)
+_ODS_BRACKET_RE = re.compile(r"\[([^\[\]]{1,200})\]")
+_ODS_ERR_BRACKET_RE = re.compile(r"\[(#(?:REF!|N/A|DIV/0!|VALUE!|NAME\?|NUM!|NULL!|CALC!|SPILL!))\]", re.IGNORECASE)
+_ODS_FUNC_PFX_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?:COM\.MICROSOFT|LEGACY|ORG\.OPENOFFICE|ORG\.LIBREOFFICE)\.(?=[A-Za-z_][A-Za-z0-9_.]*\s*\()",
+    re.IGNORECASE,
+)
+_ODS_SIMPLE_SHEET_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_ODF_DANGEROUS_ELEMENTS = frozenset(
+    {
+        "event-listener",
+        "dde-link",
+        "dde-connection",
+        "dde-connection-decl",
+        "dde-source",
+        "table-source",
+        "cell-range-source",
+        "database-source-sql",
+        "database-source-table",
+        "database-source-query",
+        "object-ole",
+        "applet",
+        "plugin",
+    }
+)
+_ODF_SAFE_COND_FUNCS = frozenset(
+    {
+        "cell-content",
+        "cell-content-is-between",
+        "cell-content-is-not-between",
+        "cell-content-is-in-list",
+        "cell-content-is-not-in-list",
+        "cell-content-is-whole-number",
+        "cell-content-is-decimal-number",
+        "cell-content-is-date",
+        "cell-content-is-time",
+        "cell-content-text-length",
+        "cell-content-text-length-is-between",
+        "cell-content-text-length-is-not-between",
+        "cell-content-text-length-is-equal",
+        "cell-content-text-length-is-not-equal",
+        "cell-content-text-length-is-less-than",
+        "cell-content-text-length-is-greater-than",
+        "cell-content-text-length-is-less-than-or-equal",
+        "cell-content-text-length-is-greater-than-or-equal",
+        "is-true-formula",
+        "formula-is",
+        "between",
+        "not-between",
+        "begins-with",
+        "ends-with",
+        "contains-text",
+        "not-contains-text",
+        "contains-error",
+        "no-error",
+        "is-error",
+        "is-no-error",
+        "top-elements",
+        "bottom-elements",
+        "top-percent",
+        "bottom-percent",
+        "above-average",
+        "below-average",
+        "above-equal-average",
+        "below-equal-average",
+        "duplicate",
+        "unique",
+        "is-duplicate",
+        "is-unique",
+        "is-date",
+        "true",
+        "false",
+    }
+)
+
+
+def _ods_semicolons_and_arrays_to_excel(expr: str) -> str:
+    """M-2 / M-5: Convert OpenFormula `;` separators -> `,` and inline `{...}` array row separators `|` -> `;`
+    outside quotes (NEVER touching `|` outside `{...}` so DDE formulas stay blocked!)."""
+    out: list[str] = []
+    in_q = ""
+    brace_depth = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_q:
+            out.append(ch)
+            if ch == in_q:
+                if i + 1 < n and expr[i + 1] == in_q:
+                    out.append(expr[i + 1])
+                    i += 2
+                    continue
+                in_q = ""
+        elif ch in ('"', "'"):
+            in_q = ch
+            out.append(ch)
+        elif ch == "{":
+            brace_depth += 1
+            out.append(ch)
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            out.append(ch)
+        elif ch == ";":
+            out.append(",")
+        elif ch == "|" and brace_depth > 0:
+            out.append(";")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _normalize_ods_formula(raw_formula: str) -> str:
+    """M-2 / M-5: Normalize OpenFormula (`of:=VLOOKUP([.A1];[$Lookup.A1:.B10];2;0)`, `['My Sheet'.A1:.B5]`,
+    `[$Sheet-1.A1]`, `[$Übersicht.A1]`, `[.A:.A]`, `[#REF!]`, `COM.MICROSOFT.*`, `LEGACY.*`, `{1;2|3;4}`) to Excel
+    formula syntax while preserving external URLs/IRI refs (`://` / `#`) to fail closed."""
+    expr = raw_formula.strip()
+    for pfx in ("of:", "oooc:", "msoxl:"):
+        if expr.lower().startswith(pfx):
+            expr = expr[len(pfx) :].strip()
+            break
+    if not expr.startswith("="):
+        expr = "=" + expr
+
+    def _fmt_sheet(sh: str) -> str:
+        if not sh:
+            return ""
+        if sh.startswith("'") and sh.endswith("'"):
+            return sh
+        return sh if _ODS_SIMPLE_SHEET_RE.match(sh) else f"'{sh}'"
+
+    def _repl_bracket(m: re.Match[str]) -> str:
+        inner = m.group(1).strip()
+        if "://" in inner or "#" in inner:
+            return m.group(0)
+        parts = inner.split(":", 1)
+        m1 = _ODS_ENDPOINT_RE.match(parts[0].strip())
+        if m1 is None:
+            return m.group(0)
+        sh1, ref1 = m1.group(1) or "", m1.group(2)
+        if len(parts) == 1:
+            fsh = _fmt_sheet(sh1)
+            return f"{fsh}!{ref1}" if fsh else ref1
+        m2 = _ODS_ENDPOINT_RE.match(parts[1].strip())
+        if m2 is None:
+            return m.group(0)
+        sh2, ref2 = m2.group(1) or "", m2.group(2)
+        if sh1 and sh2 and sh1 != sh2:
+            return m.group(0)
+        fsh = _fmt_sheet(sh1 or sh2)
+        return f"{fsh}!{ref1}:{ref2}" if fsh else f"{ref1}:{ref2}"
+
+    # Apply error-bracket, ref-bracket, and COM.MICROSOFT./LEGACY. normalization ONLY outside double-quoted strings!
+    out_parts: list[str] = []
+    pos = 0
+    for qm in re.finditer(r'"(?:""|[^"])*"', expr):
+        seg = _ODS_ERR_BRACKET_RE.sub(r"\1", expr[pos : qm.start()])
+        seg = _ODS_BRACKET_RE.sub(_repl_bracket, seg)
+        seg = _ODS_FUNC_PFX_RE.sub("", seg)
+        out_parts.append(seg)
+        out_parts.append(qm.group(0))
+        pos = qm.end()
+    tail = _ODS_ERR_BRACKET_RE.sub(r"\1", expr[pos:])
+    tail = _ODS_BRACKET_RE.sub(_repl_bracket, tail)
+    tail = _ODS_FUNC_PFX_RE.sub("", tail)
+    out_parts.append(tail)
+    return _ods_semicolons_and_arrays_to_excel("".join(out_parts))
+
+
+# H-2: Balanced ODF literals (`"..."` / `'...'` with doubled-quote escapes, `[...]` references that may hold a
+# single-quoted sheet name). Possessive, so an unclosed literal fails after ONE forward scan.
+_ODF_LITERAL_RE = re.compile(
+    r"""
+    "(?:[^"]|"")*+"
+    | '(?:[^']|'')*+'
+    | \[(?:[^'\]]|'(?:[^']|'')*+')*+\]
+    """,
+    re.VERBOSE,
+)
+_ODF_LITERAL_OPEN_RE = re.compile(r"""["'\[]""")
+# H-2: One maximal run of name characters followed by `(`. The lookbehind means only the START of a run can match and
+# the run is possessive, so `a-a-a-...` is walked once instead of once per hyphen (27 s -> microseconds).
+_CALL_RUN = r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]++)\s*+\("
+_CALL_RUN_RE = re.compile(_CALL_RUN)
+_CALL_NAME_START_RE = re.compile(r"\b[A-Za-z_]")
+_ODF_CALL_SCAN_RE = re.compile(_CALL_RUN + r"""|["'\[()]""")
+
+
+def _iter_call_names(text: str) -> Iterator[str]:
+    """H-2: Yield every called name in O(N). A run may start with an operator or number (`1-WEBSERVICE(`), so the name
+    is the part from its first letter that starts a word; dropping such runs would hide the call."""
+    for m in _CALL_RUN_RE.finditer(text):
+        start = _CALL_NAME_START_RE.search(m.group(1))
+        if start is not None:
+            yield m.group(1)[start.start() :]
+
+
+def _extract_balanced_call_bodies(text: str, func_names: tuple[str, ...]) -> list[str] | None:
+    """H-2: Extract outermost balanced `(...)` bodies of `is-true-formula(...)` / `formula-is(...)` in one O(N) pass.
+
+    Quoted strings and `[...]` references are skipped, and the cursor never moves back, so neither thousands of
+    unclosed calls nor deep nesting re-scan anything. Returns `None` when a call or literal is unclosed."""
+    bodies: list[str] = []
+    pos = 0
+    depth = 0
+    body_start = 0
+    while (m := _ODF_CALL_SCAN_RE.search(text, pos)) is not None:
+        pos = m.end()
+        run = m.group(1)
+        if run is not None:
+            if depth:
+                depth += 1
+                continue
+            low = run.lower()
+            if any(low == f or (low.endswith(f) and low[-len(f) - 1] in ".-") for f in func_names):
+                depth = 1
+                body_start = pos
+            continue
+        ch = text[m.start()]
+        if ch == "(":
+            depth += 1 if depth else 0
+        elif ch == ")":
+            if depth == 1:
+                bodies.append(text[body_start : m.start()])
+            depth -= 1 if depth else 0
+        else:
+            lit = _ODF_LITERAL_RE.match(text, m.start())
+            if lit is None:
+                return None
+            pos = lit.end()
+    return None if depth else bodies
+
+
+def _mask_odf_double_quoted(text: str) -> str | None:
+    """M-7 + L-6: Replace ONLY real double-quoted string literals while respecting BOTH single-quoted sheet names
+    (`'a"b'`) AND ODF `[...]` bracketed cell references (`[a"b.A1]`). Returns `None` when a literal is unclosed (H-2).
+
+    Blocks `of:cell-content()=['a"b'.A1]&WEBSERVICE([.B1]&"")` AND `cell-content()=[a"b.A1]&WEBSERVICE([.B1]&"")`!
+    """
+    out: list[str] = []
+    pos = 0
+    while (m := _ODF_LITERAL_OPEN_RE.search(text, pos)) is not None:
+        lit = _ODF_LITERAL_RE.match(text, m.start())
+        if lit is None:
+            return None
+        out.append(text[pos : m.start()])
+        out.append('""' if m.group(0) == '"' else lit.group(0))
+        pos = lit.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
+_SAFE_ODF_PRESENTATION_ACTIONS = frozenset(
+    {
+        "none",
+        "previous-page",
+        "next-page",
+        "first-page",
+        "last-page",
+        "last-visited-page",
+        "hide",
+        "show",
+        "stop",
+        "fade-out",
+    }
+)
+_SAFE_OOOW_FUNCS_AND_VARS = frozenset(
+    {
+        "sum", "round", "phd", "sqrt", "pow", "or", "xor", "and", "not", "eq", "neq", "leq", "geq", "l", "g",
+        "mean", "min", "max", "sin", "cos", "tan", "asin", "acos", "atan", "abs", "sign", "count", "product", "if",
+        "pi", "e", "true", "false", "page", "char", "word", "para", "graf", "tables", "ole",
+        "figure", "illustration", "table", "text", "drawing",
+    }
+)
+_OOOW_CELL_REF_RE = re.compile(r"<(?:[A-Za-z0-9_.-]+\.)?[A-Za-z]{1,3}\d+(?::(?:[A-Za-z0-9_.-]+\.)?[A-Za-z]{1,3}\d+)?>")
+_SMIL_ANIM_FUNCS = frozenset(
+    {"abs", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "exp", "log", "min", "max", "if", "rand", "pi", "e"}
+)
+
+
+def _audit_ooow_formula(raw_formula: str, *, seq_name: str = "") -> str | None:
+    """M-5 + L-4: Validate LibreOffice Writer `ooow:` formulas (figure captions `<text:sequence text:formula="ooow:Figure+1">`,
+    Writer table formulas `ooow:<A1>+<B1>`, and Writer variables/string fields `ooow:price*qty`, `ooow:"Acme"`) while
+    blocking URLs, DDE, unclosed quotes, and non-Writer function calls."""
+    expr = raw_formula.strip()
+    if expr.lower().startswith("ooow:"):
+        expr = expr[5:].strip()
+    if expr.startswith("="):
+        expr = expr[1:].strip()
+    if not expr:
+        return None
+    if len(expr) > _MAX_FORMULA_TEXT_LEN:
+        return "disallowed Writer formula content"
+    # L-4: Strip balanced double-quoted string literals (`ooow:"Acme"`); reject unclosed quotes!
+    in_dq = False
+    unquoted_chars: list[str] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == '"':
+            if in_dq and i + 1 < n and expr[i + 1] == '"':
+                i += 2
+                continue
+            in_dq = not in_dq
+            unquoted_chars.append(" ")
+        elif not in_dq:
+            unquoted_chars.append(ch)
+        i += 1
+    if in_dq:
+        return "unclosed string literal in Writer formula"
+    unquoted = "".join(unquoted_chars)
+    # L-4: A URL or pipe inside a string literal is plain text; outside one it can be a link or DDE reference.
+    if "#" in unquoted or "://" in unquoted or "|" in unquoted:
+        return "disallowed Writer formula content"
+    stripped = _OOOW_CELL_REF_RE.sub(" 1 ", unquoted)
+    for fname in _iter_call_names(stripped):
+        if fname.lower() not in _SAFE_OOOW_FUNCS_AND_VARS:
+            return f"disallowed function in Writer formula: {fname}"
+    return None
+
+
+def _audit_smil_anim_formula(raw_formula: str) -> str | None:
+    """M-5: Validate Impress SMIL `anim:formula` geometry/easing expressions (`width*sin(2.5*pi*$)`)."""
+    expr = raw_formula.strip()
+    if not expr:
+        return None
+    if len(expr) > _MAX_FORMULA_TEXT_LEN or "://" in expr or "|" in expr or "#" in expr:
+        return "disallowed animation formula content"
+    for fname in _iter_call_names(expr):
+        if fname.lower() not in _SMIL_ANIM_FUNCS:
+            return f"disallowed function in animation formula: {fname}"
+    return None
+
+
+# Any run of whitespace, complete comments, and complete PIs, consumed in one C-level pass.
+_XML_MISC_RE = re.compile(
+    r"(?:[\ufeff \t\r\n]++|<!--(?:[^-]++|-(?!->))*+-->|<\?(?:[^?]++|\?(?!>))*+\?>)*+"
+)
+_FLAT_ODF_MARKERS = ("urn:oasis:names:tc:opendocument", "application/vnd.oasis.opendocument")
+_XML_QUOTED = r""""[^"]*+"|'[^']*+'"""
+# Quote- and subset-aware DOCTYPE; every alternative is possessive and disjoint, so a miss costs one forward scan.
+_XML_DOCTYPE_RE = re.compile(
+    rf"""<!DOCTYPE(?:[^"'\[>]++|{_XML_QUOTED})*+"""
+    rf"""(?:\[(?:[^"'\]<]++|{_XML_QUOTED}|<!--(?:[^-]++|-(?!->))*+-->|<\?(?:[^?]++|\?(?!>))*+\?>|<(?!!--|\?))*+\]\s*+)?+>""",
+    re.IGNORECASE,
+)
+_XML_START_TAG_RE = re.compile(rf"""<(?:[^"'>]++|{_XML_QUOTED})*+>""")
+_XML_ROOT_NAME_RE = re.compile(r"<(?:[^\s/>:]*:)?([^\s/>:]*)")
+_LEADING_ZERO_CHARREF_RE = re.compile(r"&#([xX]?)0+(?=[0-9A-Fa-f])")
+_XML_ENTITY_REF_RE = re.compile(r"&(?!amp;|lt;|gt;|quot;|apos;|#)[^\s;&]+;")
+
+
+class FlatOdfDetector:
+    """L-5: Incremental flat OpenDocument detector: O(N) time, O(1) RAM, any chunking.
+
+    Skips whitespace, comments, PIs, and a DOCTYPE of ANY length, then decides from the root start tag alone.
+    `feed` returns `True`/`False` once decided and `None` while still inside the prolog."""
+
+    __slots__ = ("_buf", "_dec", "_has_subset_decl", "_head", "_mode", "result")
+
+    def __init__(self) -> None:
+        self.result: bool | None = None
+        self._head: bytes | None = b""
+        self._dec: Any = None
+        self._buf = ""
+        self._mode = "prolog"
+        self._has_subset_decl = False
+
+    def _start_decoder(self, head: bytes) -> bytes:
+        enc = "latin-1"  # ASCII-compatible encodings: every byte the detector looks at is ASCII.
+        if head.startswith(b"\xef\xbb\xbf"):
+            head = head[3:]
+        elif head[:2] == b"\xff\xfe" or (len(head) >= 2 and head[0] in b"<\t\r\n " and head[1] == 0):
+            enc = "utf-16-le"
+        elif head[:2] == b"\xfe\xff" or (len(head) >= 2 and head[0] == 0 and head[1] in b"<\t\r\n "):
+            enc = "utf-16-be"
+        self._dec = codecs.getincrementaldecoder(enc)(errors="replace")
+        return head
+
+    def feed(self, chunk: bytes) -> bool | None:
+        if self.result is not None or not chunk:
+            return self.result
+        if self._head is not None:
+            chunk = self._head + chunk
+            if len(chunk) < 4:
+                self._head = chunk
+                return None
+            self._head = None
+            chunk = self._start_decoder(chunk)
+        self._buf += self._dec.decode(chunk)
+        self.result = self._advance(final=False)
+        return self.result
+
+    def finish(self) -> bool:
+        """Decide at end of input (a truncated root tag is still inspected)."""
+        if self.result is None:
+            if self._head:
+                self._buf += self._start_decoder(self._head).decode("latin-1")
+                self._head = None
+            self.result = bool(self._advance(final=True))
+        return self.result
+
+    def _advance(self, *, final: bool) -> bool | None:
+        while True:
+            if self._mode in ("comment", "pi"):
+                closer = "-->" if self._mode == "comment" else "?>"
+                end = self._buf.find(closer)
+                if end == -1:
+                    self._buf = self._buf[1 - len(closer) :]
+                    return None
+                self._buf = self._buf[end + len(closer) :]
+                self._mode = "prolog"
+            misc = _XML_MISC_RE.match(self._buf)
+            buf = self._buf = self._buf[misc.end() if misc else 0 :]
+            if not buf:
+                return None
+            if buf[0] != "<":
+                return False
+            if not final and len(buf) < 9 and (len(buf) < 2 or buf[1] == "!"):
+                return None
+            if buf.startswith("<!--"):
+                self._buf = buf[4:]
+                self._mode = "comment"
+            elif buf.startswith("<?"):
+                self._buf = buf[2:]
+                self._mode = "pi"
+            elif buf[:9].lower() == "<!doctype":
+                decl = _XML_DOCTYPE_RE.match(buf)
+                if decl is None:
+                    # A DOCTYPE the XML guard would refuse as oversized goes to that audit (fail closed).
+                    return True if len(buf) > _MAX_XML_TAG_BYTES else None
+                text = decl.group(0)
+                if any(mark in text.lower() for mark in _FLAT_ODF_MARKERS):
+                    return True
+                self._has_subset_decl = self._has_subset_decl or "<!ENTITY" in text or "<!ATTLIST" in text
+                self._buf = buf[decl.end() :]
+            elif buf[1:2].isalpha() or buf[1:2] in ("_", ":") or buf[1:2] > "\x7f":
+                return self._decide_root(buf, final=final)
+            else:
+                return False
+
+    def _decide_root(self, buf: str, *, final: bool) -> bool | None:
+        m = _XML_START_TAG_RE.match(buf)
+        if m is None and not final and len(buf) <= _MAX_XML_TAG_BYTES:
+            return None
+        tag = m.group(0) if m is not None else buf
+        # Character references are legal in attribute values, so `urn:oasi&#115;:...` must not hide the namespace.
+        plain = html_mod.unescape(_LEADING_ZERO_CHARREF_RE.sub(r"&#\1", tag)) if "&#" in tag else tag
+        if any(mark in plain.lower() for mark in _FLAT_ODF_MARKERS):
+            return True
+        # ODF roots are named `document`. Fail closed when the namespace may sit past the tag-size cap or come from
+        # a DTD entity/attribute default (the audit refuses both).
+        name = _XML_ROOT_NAME_RE.match(tag)
+        if name is None or name.group(1).lower() != "document":
+            return False
+        return m is None or self._has_subset_decl or _XML_ENTITY_REF_RE.search(tag) is not None
+
+
+def looks_like_flat_odf_bytes(raw: bytes) -> bool:
+    """M-4 + L-3 + L-5: Detect flat OpenDocument XML (`.fods`, `.fodt`, `.fodp`, `.fodg`, or renamed `.xml`) in UTF-8 or
+    UTF-16 behind a prolog of any length. Pass the FULL payload: ordinary files are decided within the first 4 KB."""
+    det = FlatOdfDetector()
+    pos, step = 0, 4_096
+    while pos < len(raw):
+        if det.feed(raw[pos : pos + step]) is not None:
+            break
+        pos, step = pos + step, 262_144
+    return det.finish()
+
+
+def stream_looks_like_flat_odf(
+    head: bytes,
+    stream: Any,
+    *,
+    on_chunk: Callable[[bytes], None] | None = None,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> bool:
+    """L-5: Streaming counterpart of `looks_like_flat_odf_bytes`: `head` is what the caller already read from `stream`.
+
+    Reads only as far as needed to reach the root tag and hands every extra chunk to `on_chunk`, so callers can keep
+    their size budget, tail window, or a replay copy exact."""
+    det = FlatOdfDetector()
+    det.feed(head)
+    while det.result is None:
+        _check_audit_abort(deadline, cancel_event)
+        chunk = stream.read(65_536)
+        if not chunk:
+            break
+        if on_chunk is not None:
+            on_chunk(chunk)
+        det.feed(chunk)
+    return det.finish()
+
+
+def _audit_ods_condition(
+    raw_cond: str,
+    *,
+    safe_names_lower: set[str],
+    deferred_out: list[str] | None = None,
+) -> str | None:
+    """M-1 + M-5 + M-7 + L-1: Audit ODF `table:condition`, `style:condition`, and `calcext:condition/@calcext:value`
+    using quote-aware tokenization (preserving `'a"b'` sheet names so `WEBSERVICE` can never hide behind a quote!).
+    When `deferred_out` is provided, unknown-identifier results from `is-true-formula`/`formula-is` bodies are
+    collected for post-pass validation after LibreOffice's post-table `<table:named-range>` definitions are read."""
+    if len(raw_cond) > _MAX_FORMULA_TEXT_LEN:
+        return "oversized ODF condition"
+    cond = raw_cond.strip()
+    for pfx in ("of:", "oooc:", "msoxl:"):
+        if cond.lower().startswith(pfx):
+            cond = cond[len(pfx) :].strip()
+            break
+    if not cond:
+        return None
+    unquoted = _mask_odf_double_quoted(cond)
+    if unquoted is None:
+        return "unclosed quote or reference in ODF condition"
+    if "://" in unquoted or "|" in unquoted or "#" in unquoted:
+        return "disallowed external or DDE reference in ODF condition"
+    bodies = _extract_balanced_call_bodies(cond, ("is-true-formula", "formula-is"))
+    if bodies is None:
+        return "unclosed call in ODF condition"
+    for body in bodies:
+        norm_body = _normalize_ods_formula(body)
+        res = explain_unsafe_excel_formula(
+            norm_body,
+            allowed_names_lower=safe_names_lower,
+            require_leading_equals=True,
+        )
+        if res is not None:
+            if deferred_out is not None and res.startswith(("unknown identifier", "unexpected col reference")):
+                deferred_out.append(norm_body)
+            else:
+                return res
+    for fname in _iter_call_names(unquoted):
+        if fname.lower() in _ODF_SAFE_COND_FUNCS:
+            continue
+        clean_fn = _ODS_FUNC_PFX_RE.sub("", fname + "(")[:-1].upper()
+        if clean_fn not in _SAFE_EXCEL_FUNCTION_NAMES:
+            return f"disallowed function in ODF condition: {fname}"
+    return None
+
+
+class _NameUnion:
+    """M-1: Live, read-only union of name sets, so testing one pivot formula never copies 50,000 item names."""
+
+    __slots__ = ("_sets",)
+
+    def __init__(self, *sets: set[str]) -> None:
+        self._sets = sets
+
+    def __contains__(self, name: object) -> bool:
+        return any(name in s for s in self._sets)
+
+
+def _add_pivot_name(names: set[str], raw_name: str, *, cap: int, numeric: bool = False) -> None:
+    """M-1: Record a PivotTable field/item caption as Excel can write it in a formula: exactly as stored (`'Revenue '`),
+    trimmed, and for numeric items without a redundant `.0` (`2024.0` -> `2024`)."""
+    stripped = raw_name.strip()
+    if not stripped or len(raw_name) > _MAX_PIVOT_NAME_LEN:
+        return
+    if stripped.lower().startswith(_DISALLOWED_EXCEL_AUTO_PREFIXES):
+        return
+    variants = [raw_name.lower(), stripped.lower()]
+    if numeric and _INTEGRAL_DECIMAL_RE.fullmatch(stripped):
+        variants.append(stripped.split(".", 1)[0])
+    for variant in variants:
+        if len(names) < cap:
+            names.add(variant)
+
+
+class _FirstViolationError(Exception):
+    """Internal fast-abort sentinel so streaming audits stop at the first definite violation in O(1) RAM (H-2)."""
+
+
+def _stream_audit_xml_part(
+    pname: str,
+    stream: Any,
+    *,
+    defined_entries: list[tuple[str, str, str]],
+    declared_names: set[str],
+    safe_names: set[str],
+    deferred_formulas: list[tuple[str, str | None, str, str]],
+    violations: list[dict[str, Any]],
+    check_word_fields: bool = False,
+    stop_on_violation: bool = False,
+    seen_deferred: set[tuple[str, str]] | None = None,
+    declared_names_lower: set[str] | None = None,
+    safe_names_lower: set[str] | None = None,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+    check_ods_formulas: bool = False,
+    seen_tags: set[Any] | None = None,
+    seen_attrs: set[Any] | None = None,
+    seen_ns_prefixes: set[str] | None = None,
+    seen_ns_uris: set[str] | None = None,
+    pivot_field_names_lower: set[str] | None = None,
+    pivot_item_names_lower: set[str] | None = None,
+    allow_odf_manifest_doctype: bool = False,
+) -> _SafeXmlGuardStream:
+    """Single-pass, strict O(1)-memory streaming XML auditor (`lxml.iterparse` with immediate element clearing)
+    for SpreadsheetML formulas/links, OpenDocument `.ods` formulas/active content, AND WordML DDE/INCLUDE/nested fields (H-1..H-3, M-1..M-3, L-3)."""
+    ancestors: list[tuple[str, str, str | None]] = []
+    in_text_el_depth = 0
+    text_el_children = 0
+    odf_script_depth = 0
+    odf_script_has_content = False
+    word_ins_depth = 0
+    word_del_depth = 0
+    word_p_stacks: list[list[list[Any]]] = []
+    if seen_deferred is None:
+        seen_deferred = set()
+    if declared_names_lower is None:
+        declared_names_lower = {n.lower() for n in declared_names}
+    if safe_names_lower is None:
+        safe_names_lower = {n.lower() for n in safe_names}
+    if seen_tags is None:
+        seen_tags = set()
+    if seen_attrs is None:
+        seen_attrs = set()
+    if seen_ns_prefixes is None:
+        seen_ns_prefixes = set()
+    if seen_ns_uris is None:
+        seen_ns_uris = set()
+    if pivot_field_names_lower is None:
+        pivot_field_names_lower = set()
+    if pivot_item_names_lower is None:
+        pivot_item_names_lower = set()
+    pivot_allowed = _NameUnion(safe_names_lower, pivot_field_names_lower, pivot_item_names_lower)
+    formula_attr_keys: set[Any] = {ak for ak in seen_attrs if _local_name(ak) == "formula"}
+
+    def _record_violation(v: dict[str, Any]) -> None:
+        violations.append(v)
+        if stop_on_violation:
+            raise _FirstViolationError
+
+    guarded = stream if isinstance(stream, _SafeXmlGuardStream) else _SafeXmlGuardStream(
+        stream,
+        deadline=deadline,
+        cancel_event=cancel_event,
+        allow_odf_manifest_doctype=allow_odf_manifest_doctype,
+    )
+    ctx = LET.iterparse(
+        guarded,
+        events=("start-ns", "start", "end"),
+        resolve_entities=False,
+        no_network=True,
+        dtd_validation=False,
+        load_dtd=False,
+        huge_tree=False,
+        recover=False,
+        remove_comments=True,
+        remove_pis=True,
+    )
+    el_count = 0
+    tag_cache: dict[Any, tuple[str, str, bool, bool, bool]] = {}
+    for ev, el in ctx:
+        if ev == "start-ns":
+            _record_xml_ns(el, seen_ns_prefixes, seen_ns_uris)
+            continue
+        el_count += 1
+        if (el_count & 1023) == 0:
+            _check_audit_abort(deadline, cancel_event)
+        raw_tag = el.tag
+        cached = tag_cache.get(raw_tag)
+        if cached is None:
+            # M-3: Cap distinct interned XML tag names across the archive so lxml's per-thread xmlDict stays bounded!
+            if raw_tag not in seen_tags:
+                _check_xml_name_len(raw_tag)
+                seen_tags.add(raw_tag)
+                if len(seen_tags) > _MAX_DISTINCT_XML_TAGS:
+                    raise ValueError("excessive distinct XML tag names")
+            loc = _local_name(raw_tag)
+            uri = _ns_uri(raw_tag)
+            ulow = uri.lower()
+            is_odf_ns = (
+                "opendocument" in ulow
+                or "calc/ext" in ulow
+                or "calcext" in ulow
+                or "openoffice" in ulow
+                or "libreoffice" in ulow
+            )
+            cached = (loc, uri, _is_spreadsheet_ns(uri), "wordprocessingml" in ulow, is_odf_ns)
+            if len(tag_cache) < 256:
+                tag_cache[raw_tag] = cached
+        loc, uri, is_ss, is_wml, is_odf = cached
+        if ev == "start":
+            # M-3: Cap distinct interned XML attribute names across the archive too (and record `formula` attr keys ONCE!).
+            for ak in el.attrib:
+                if ak not in seen_attrs:
+                    _check_xml_name_len(ak)
+                    seen_attrs.add(ak)
+                    if len(seen_attrs) > _MAX_DISTINCT_XML_ATTRS:
+                        raise ValueError("excessive distinct XML attribute names")
+                    if _local_name(ak) == "formula":
+                        formula_attr_keys.add(ak)
+            if check_ods_formulas and odf_script_depth > 0 and not is_odf:
+                # M-4: Catch non-ODF-namespaced children inside `<office:script>` (e.g. embedded Basic/Python modules).
+                odf_script_has_content = True
+            if check_ods_formulas and is_odf:
+                # M-5: Track `<office:script>` depth so empty LibreOffice stubs (`<ooo:libraries/>` /
+                # `<ooo:library-embedded ooo:name="Standard"/>` with zero modules/code/hrefs) pass in O(1) RAM,
+                # while any real script module, source code, text, or linked library is blocked!
+                if loc == "script":
+                    odf_script_depth += 1
+                    if odf_script_depth == 1:
+                        odf_script_has_content = any(
+                            _local_name(ak) in ("href", "src") and av.strip() for ak, av in el.attrib.items()
+                        )
+                    else:
+                        odf_script_has_content = True
+                elif odf_script_depth > 0 and (
+                    loc not in ("libraries", "library-embedded")
+                    or any(_local_name(ak) in ("href", "src") and av.strip() for ak, av in el.attrib.items())
+                ):
+                    odf_script_has_content = True
+                # L-2 / L-3 / L-4 / M-5: Reject ODF macros/event-listeners/DDE/external table-source/OLE elements, while
+                # permitting benign Impress slide navigation (`next-page`, `last-visited-page`, and internal `#Slide` show links)!
+                if loc in _ODF_DANGEROUS_ELEMENTS:
+                    allow_pres_nav = False
+                    if loc == "event-listener" and "presentation" in uri.lower():
+                        act_vals: list[str] = []
+                        href_vals: list[str] = []
+                        has_dangerous_attr = False
+                        for ak, av in el.attrib.items():
+                            al = _local_name(ak)
+                            av_s = (av or "").strip()
+                            if al == "action" and av_s:
+                                act_vals.append(av_s.lower())
+                            elif al == "href" and av_s:
+                                href_vals.append(av_s)
+                            elif al in ("macro-name", "language", "src") and av_s:
+                                has_dangerous_attr = True
+                        acts_safe = bool(act_vals) and all(a in _SAFE_ODF_PRESENTATION_ACTIONS for a in act_vals)
+                        hrefs_safe = not href_vals or (
+                            all(a in ("show", "none") for a in act_vals)
+                            and all(
+                                hv.startswith("#")
+                                and len(hv) > 1
+                                and not any(ord(c) < 32 for c in hv)
+                                and not any(
+                                    bad in hv.lower()
+                                    for bad in ("://", "file:", "javascript:", "vnd.sun.star", "\\")
+                                )
+                                for hv in href_vals
+                            )
+                        )
+                        if not has_dangerous_attr and acts_safe and hrefs_safe:
+                            allow_pres_nav = True
+                    if not allow_pres_nav:
+                        _record_violation({"kind": f"odf_{loc}", "part": pname, "reason": f"disallowed ODF active element: {loc}"})
+                # M-3 / M-5: Capture LibreOffice post-table `table:named-range` & enforce `_MAX_DEFINED_NAMES`!
+                if loc == "named-range":
+                    if len(defined_entries) >= _MAX_DEFINED_NAMES or len(declared_names) >= _MAX_DEFINED_NAMES:
+                        _record_violation({"kind": "ods_named_range", "part": pname, "reason": "excessive ODF named ranges"})
+                    nname = ""
+                    nranges: list[str] = []
+                    for nk, nv in el.attrib.items():
+                        nloc = _local_name(nk)
+                        n_uri = _ns_uri(nk).lower()
+                        if nloc == "name" and nv and (not nname or "opendocument" in n_uri):
+                            nname = nv.strip()
+                        elif nloc == "cell-range-address" and nv:
+                            nranges.append(nv.strip())
+                    for nrange in nranges:
+                        if "://" in nrange or "#" in nrange or "|" in nrange:
+                            _record_violation({"kind": "ods_named_range", "name": nname, "part": pname, "reason": "disallowed external ODF named range"})
+                        elif nname:
+                            norm_r = _normalize_ods_formula(f"=[{nrange}]" if not nrange.startswith("[") else f"={nrange}")
+                            declared_names.add(nname)
+                            declared_names_lower.add(nname.lower())
+                            defined_entries.append((pname, nname, norm_r.removeprefix("=")))
+                # M-6 + M-1: Audit ODF `calcext:color-scale-entry`, `calcext:formatting-entry`, etc. across ALL
+                # `type` & `value` attributes so a trailing decoy `x:type="number"` or `x:value="1"` can never bypass!
+                odf_types: list[str] = []
+                odf_vals: list[str] = []
+                el_odf_name = ""
+                for ak, av in el.attrib.items():
+                    if not av:
+                        continue
+                    aloc = _local_name(ak)
+                    a_uri = _ns_uri(ak).lower()
+                    if aloc == "type":
+                        odf_types.append(av.strip().lower())
+                    elif aloc == "value":
+                        odf_vals.append(av.strip())
+                    elif aloc == "name" and (not el_odf_name or "opendocument" in a_uri or "calcext" in a_uri):
+                        el_odf_name = av.strip()
+                is_cf_entry_loc = loc in ("color-scale-entry", "formatting-entry", "data-bar", "icon-set-entry")
+                has_formula_type = any(t == "formula" for t in odf_types)
+                if odf_vals and (has_formula_type or is_cf_entry_loc):
+                    for el_odf_val in odf_vals:
+                        if not has_formula_type and (
+                            _PLAIN_NUMBER_RE.fullmatch(el_odf_val)
+                            or el_odf_val.lower() in ("min", "max", "auto-min", "auto-max", "none", "axis", "middle")
+                        ):
+                            continue
+                        ods_expr = _normalize_ods_formula(el_odf_val)
+                        reason = explain_unsafe_excel_formula(
+                            ods_expr, allowed_names_lower=safe_names_lower, require_leading_equals=True
+                        )
+                        if reason is not None:
+                            if reason.startswith(("unknown identifier", "unexpected col reference")):
+                                dkey = ("ods_formula", ods_expr)
+                                if dkey not in seen_deferred:
+                                    if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
+                                        _record_violation({"kind": "ods_formula", "part": pname, "reason": "too many unresolved formula references"})
+                                    seen_deferred.add(dkey)
+                                    deferred_formulas.append(("ods_formula", None, pname, ods_expr.removeprefix("=")))
+                            else:
+                                _record_violation({"kind": "ods_formula", "part": pname, "reason": reason})
+                in_odf_spreadsheet = any(a_loc == "spreadsheet" for a_loc, _, _ in ancestors)
+                for ak, av in el.attrib.items():
+                    if not av:
+                        continue
+                    aloc = _local_name(ak)
+                    a_uri = _ns_uri(ak).lower()
+                    if aloc == "formula":
+                        # M-5 + L-4: Allow `draw:formula` vector shape geometry, validated SMIL `anim:formula`, and
+                        # validated Writer `ooow:` / `<text:sequence>` formulas (outside `<office:spreadsheet>`),
+                        # while strictly auditing all Calc formulas!
+                        if "drawing" in a_uri or (not a_uri and "drawing" in uri.lower()):
+                            continue
+                        if "animation" in a_uri or (not a_uri and "animation" in uri.lower()):
+                            areason = _audit_smil_anim_formula(av)
+                            if areason is not None:
+                                _record_violation({"kind": "odf_anim_formula", "part": pname, "reason": areason})
+                            continue
+                        if (not in_odf_spreadsheet) and (av.strip().lower().startswith("ooow:") or loc == "sequence"):
+                            wreason = _audit_ooow_formula(av, seq_name=el_odf_name)
+                            if wreason is not None:
+                                _record_violation({"kind": "odf_writer_formula", "part": pname, "reason": wreason})
+                            continue
+                        ods_expr = _normalize_ods_formula(av)
+                        reason = explain_unsafe_excel_formula(
+                            ods_expr, allowed_names_lower=safe_names_lower, require_leading_equals=True
+                        )
+                        if reason is not None:
+                            if reason.startswith(("unknown identifier", "unexpected col reference")):
+                                dkey = ("ods_formula", ods_expr)
+                                if dkey not in seen_deferred:
+                                    if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
+                                        _record_violation({"kind": "ods_formula", "part": pname, "reason": "too many unresolved formula references"})
+                                    seen_deferred.add(dkey)
+                                    deferred_formulas.append(("ods_formula", None, pname, ods_expr.removeprefix("=")))
+                            else:
+                                _record_violation({"kind": "ods_formula", "part": pname, "reason": reason})
+                    elif aloc == "expression" and loc == "named-expression":
+                        if len(defined_entries) >= _MAX_DEFINED_NAMES or len(declared_names) >= _MAX_DEFINED_NAMES:
+                            _record_violation({"kind": "ods_named_expression", "part": pname, "reason": "excessive ODF named expressions"})
+                        ods_expr = _normalize_ods_formula(av)
+                        nname = el_odf_name
+                        if nname:
+                            declared_names.add(nname)
+                            declared_names_lower.add(nname.lower())
+                        defined_entries.append((pname, nname, ods_expr.removeprefix("=")))
+                        reason = explain_unsafe_excel_formula(
+                            ods_expr, allowed_names_lower=declared_names_lower, require_leading_equals=True, allow_multi_area=True
+                        )
+                        if reason is not None and not reason.startswith(("unknown identifier", "unexpected col reference")):
+                            _record_violation({"kind": "ods_named_expression", "name": nname, "part": pname, "reason": reason})
+                        elif reason is None and nname:
+                            safe_names.add(nname)
+                            safe_names_lower.add(nname.lower())
+                    elif (aloc == "condition" and loc in ("content-validation", "map")) or (
+                        aloc == "value" and loc == "condition"
+                    ):
+                        # M-1: Audit `table:condition`, `style:condition`, AND `calcext:condition/@calcext:value`,
+                        # deferring unknown-identifier references until post-table `<table:named-range>` entries load!
+                        cond_deferred: list[str] = []
+                        creason = _audit_ods_condition(
+                            av, safe_names_lower=safe_names_lower, deferred_out=cond_deferred
+                        )
+                        if creason is not None:
+                            _record_violation({"kind": "ods_condition", "part": pname, "reason": creason})
+                        else:
+                            for norm_body in cond_deferred:
+                                dkey = ("ods_condition", norm_body)
+                                if dkey not in seen_deferred:
+                                    if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
+                                        _record_violation({
+                                            "kind": "ods_condition",
+                                            "part": pname,
+                                            "reason": "too many unresolved formula references",
+                                        })
+                                        break
+                                    seen_deferred.add(dkey)
+                                    deferred_formulas.append(("ods_condition", None, pname, norm_body.removeprefix("=")))
+                    elif aloc in ("href", "image-data"):
+                        av_low = av.strip().lower()
+                        if loc == "a" and aloc == "href":
+                            if not _is_safe_external_hyperlink(av):
+                                _record_violation({"kind": "ods_hyperlink", "part": pname, "reason": "disallowed ODF hyperlink"})
+                        elif "://" in av_low or av_low.startswith(
+                            ("file:", "vnd.sun.star", "javascript:", "data:", "//", "\\\\", "smb:", "ftp:", "http:", "https:", "../")
+                        ) or "/../" in av_low:
+                            _record_violation({"kind": "ods_external_href", "part": pname, "reason": "disallowed external ODF href"})
+            # M-2 + M-3 + M-6: Audit SpreadsheetML attribute-held formulas: EVERY non-numeric `<cfvo val="..."/>`
+            # (regardless of `type="num"`/`"percent"`/`"formula"`!), plus pivot `<cacheField>`, `<calculatedItem>`,
+            # `<calculatedMember>` (collecting field names AND `<sharedItems><s v="..."/>` item names!).
+            if is_ss:
+                parent_loc_s = ancestors[-1][0] if ancestors else ""
+                # M-1: Field and item names are capped independently so thousands of items in one field can never
+                # crowd out the names of later fields.
+                if loc in ("cacheField", "pivotField", "calculatedMember"):
+                    _add_pivot_name(pivot_field_names_lower, el.get("name") or "", cap=_MAX_DEFINED_NAMES)
+                elif loc in ("s", "n", "d") and parent_loc_s in ("sharedItems", "groupItems"):
+                    _add_pivot_name(
+                        pivot_item_names_lower, el.get("v") or "", cap=_MAX_PIVOT_ITEM_NAMES, numeric=loc == "n"
+                    )
+                elif loc == "item" and parent_loc_s == "items":
+                    _add_pivot_name(pivot_item_names_lower, el.get("n") or "", cap=_MAX_PIVOT_ITEM_NAMES)
+                if loc == "cfvo":
+                    for ak, av in el.attrib.items():
+                        if not av or _local_name(ak) != "val":
+                            continue
+                        cfvo_expr = av.strip()
+                        if not cfvo_expr or _PLAIN_NUMBER_RE.fullmatch(cfvo_expr):
+                            continue
+                        if len(cfvo_expr) > _MAX_FORMULA_TEXT_LEN:
+                            _record_violation({"kind": "conditional_formatting_formula", "part": pname, "reason": "oversized formula"})
+                        else:
+                            reason = explain_unsafe_excel_formula(
+                                cfvo_expr, allowed_names_lower=safe_names_lower, require_leading_equals=False
+                            )
+                            if reason is not None:
+                                if reason.startswith(("unknown identifier", "unexpected col reference")):
+                                    dkey = ("conditional_formatting_formula", cfvo_expr)
+                                    if dkey not in seen_deferred:
+                                        if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
+                                            _record_violation({"kind": "conditional_formatting_formula", "part": pname, "reason": "too many unresolved formula references"})
+                                        seen_deferred.add(dkey)
+                                        deferred_formulas.append(("conditional_formatting_formula", None, pname, cfvo_expr))
+                                else:
+                                    _record_violation({"kind": "conditional_formatting_formula", "part": pname, "reason": reason})
+                if formula_attr_keys:
+                    for fk in formula_attr_keys:
+                        av = el.attrib.get(fk)
+                        if av and av.strip():
+                            attr_expr = av.strip()
+                            if len(attr_expr) > _MAX_FORMULA_TEXT_LEN:
+                                _record_violation({"kind": f"xml_{loc}_formula", "part": pname, "reason": "oversized formula"})
+                            else:
+                                is_piv_loc = loc in ("cacheField", "calculatedItem", "calculatedMember")
+                                reason = explain_unsafe_excel_formula(
+                                    attr_expr,
+                                    allowed_names_lower=pivot_allowed if is_piv_loc else safe_names_lower,
+                                    require_leading_equals=False,
+                                    allow_pivot_quoted_names=is_piv_loc,
+                                )
+                                if reason is not None:
+                                    if reason.startswith(("unknown identifier", "unexpected col reference")):
+                                        vkind_p = f"pivot_{loc}_formula" if is_piv_loc else f"xml_{loc}_formula"
+                                        dkey = (vkind_p, attr_expr)
+                                        if dkey not in seen_deferred:
+                                            if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
+                                                _record_violation({"kind": vkind_p, "part": pname, "reason": "too many unresolved formula references"})
+                                            seen_deferred.add(dkey)
+                                            deferred_formulas.append((vkind_p, None, pname, attr_expr))
+                                    else:
+                                        _record_violation({"kind": f"xml_{loc}_formula", "part": pname, "reason": reason})
+            cell_r = el.get("r") if loc == "c" else None
+            ancestors.append((loc, uri, cell_r))
+            if in_text_el_depth > 0:
+                text_el_children += 1
+                if text_el_children > _MAX_TEXT_EL_CHILDREN:
+                    _record_violation({
+                        "kind": "oversized_formula_xml",
+                        "part": pname,
+                        "reason": "excessive nested elements inside formula/instruction tag",
+                    })
+            # M-6: Restrict text-element child tracking by namespace so Office Math `<m:f>` fractions pass!
+            is_stream_text_el = (is_ss and loc in _SS_STREAM_TEXT_LOCALS) or (
+                check_word_fields and is_wml and loc in _WML_STREAM_TEXT_LOCALS
+            )
+            if is_stream_text_el:
+                if in_text_el_depth == 0:
+                    text_el_children = 0
+                in_text_el_depth += 1
+            if check_word_fields and is_wml:
+                if loc == "p":
+                    word_p_stacks.append([])
+                elif loc in ("ins", "moveTo"):
+                    word_ins_depth += 1
+                elif loc in ("del", "moveFrom"):
+                    word_del_depth += 1
+                elif loc == "fldSimple":
+                    for ak, av in el.attrib.items():
+                        if _local_name(ak) == "instr" and _is_dangerous_word_field(av or ""):
+                            _record_violation({"kind": "word_field", "part": pname, "reason": "disallowed Word field"})
+                elif loc == "fldChar" and word_p_stacks:
+                    stack = word_p_stacks[-1]
+                    ftype = ""
+                    for ak, av in el.attrib.items():
+                        if _local_name(ak) == "fldCharType":
+                            a_uri_w = _ns_uri(ak).lower()
+                            if not ftype or "wordprocessingml" in a_uri_w:
+                                ftype = av or ""
+                    if ftype == "begin":
+                        if stack and not stack[-1][3]:
+                            stack[-1][4] = True
+                        if len(stack) >= _MAX_WORD_FIELD_NESTING:
+                            _record_violation({"kind": "word_field", "part": pname, "reason": "excessive nested Word fields"})
+                        stack.append([[], [], [], False, False, 0, 0])
+                    elif ftype == "separate" and stack:
+                        if word_del_depth == 0 and word_ins_depth == 0:
+                            stack[-1][3] = True
+                    elif ftype == "end" and stack:
+                        acc_p, rej_p, all_p, _sep, nested_in_instr, _len, _cnt = stack.pop()
+                        if (
+                            nested_in_instr
+                            or _is_dangerous_word_field("".join(acc_p))
+                            or _is_dangerous_word_field("".join(rej_p))
+                            or _is_dangerous_word_field("".join(all_p))
+                        ):
+                            _record_violation({"kind": "word_field", "part": pname, "reason": "disallowed Word field"})
+            continue
+
+        # ev == "end"
+        if ancestors:
+            ancestors.pop()
+        parent_loc, _parent_uri, parent_r = ancestors[-1] if ancestors else ("", "", None)
+
+        if is_ss:
+            if loc == "definedName":
                 name = str(el.get("name") or "")
                 if name.lower().startswith(_DISALLOWED_EXCEL_AUTO_PREFIXES):
-                    violations.append({"kind": "auto_macro_defined_name", "name": name, "part": pname})
-                    continue
-                expr = (el.text or "").strip()
-                if not expr:
-                    continue
-                if not is_safe_excel_formula(
-                    expr, allowed_names=None, require_leading_equals=False, allow_multi_area=True
-                ):
-                    violations.append({"kind": "xml_defined_name", "name": name, "part": pname})
-                elif name:
-                    safe_names.add(name)
+                    _record_violation({
+                        "kind": "auto_macro_defined_name",
+                        "name": name,
+                        "part": pname,
+                        "reason": "disallowed auto-macro name",
+                    })
+                else:
+                    if len(defined_entries) >= _MAX_DEFINED_NAMES:
+                        _record_violation({"kind": "xml_defined_name", "name": name, "part": pname, "reason": "excessive defined names"})
+                    if name:
+                        declared_names.add(name)
+                        declared_names_lower.add(name.lower())
+                    expr = "".join(el.itertext()).strip()
+                    if len(expr) > _MAX_FORMULA_TEXT_LEN:
+                        _record_violation({"kind": "xml_defined_name", "name": name, "part": pname, "reason": "oversized formula"})
+                    elif expr:
+                        defined_entries.append((pname, name, expr))
+                        if explain_unsafe_excel_formula(
+                            expr, allowed_names_lower=declared_names_lower, require_leading_equals=False, allow_multi_area=True
+                        ) is None and name:
+                            safe_names.add(name)
+                            safe_names_lower.add(name.lower())
+            elif loc in ("ddeLink", "oleLink"):
+                _record_violation({"kind": f"xml_{loc}", "part": pname, "reason": f"disallowed {loc}"})
+            elif loc in ("f", "calculatedColumnFormula", "totalsRowFormula") or (
+                loc == "formula" and parent_loc == "cfRule"
+            ) or (loc in ("formula1", "formula2") and parent_loc == "dataValidation"):
+                expr = "".join(el.itertext()).strip()
+                if len(expr) > _MAX_FORMULA_TEXT_LEN:
+                    _record_violation({"kind": f"xml_{loc}", "part": pname, "reason": "oversized formula"})
+                elif expr:
+                    if loc == "formula":
+                        vkind = "conditional_formatting_formula"
+                    elif loc in ("formula1", "formula2"):
+                        vkind = "data_validation_formula"
+                    else:
+                        vkind = f"xml_{loc}"
+                    cell_ref = parent_r if (loc in ("f", "calculatedColumnFormula", "totalsRowFormula") and parent_loc == "c") else None
+                    reason = explain_unsafe_excel_formula(expr, allowed_names_lower=safe_names_lower, require_leading_equals=False)
+                    if reason is not None:
+                        if reason.startswith(("unknown identifier", "unexpected col reference")):
+                            dkey = (vkind, expr)
+                            if dkey not in seen_deferred:
+                                if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
+                                    _record_violation({
+                                        "kind": vkind,
+                                        "part": pname,
+                                        "reason": "too many unresolved formula references",
+                                    })
+                                seen_deferred.add(dkey)
+                                deferred_formulas.append((vkind, cell_ref, pname, expr))
+                        else:
+                            v: dict[str, Any] = {"kind": vkind, "part": pname, "reason": reason}
+                            if cell_ref:
+                                v["cell"] = cell_ref
+                            _record_violation(v)
 
-    # Pass 2: Audit ALL SpreadsheetML / Excel-extension formula & DDE/OLE link elements across EVERY XML part!
-    for pname, root in parsed_xml_parts:
-        for el in root.iter():
-            uri = _ns_uri(el.tag)
-            if not _is_spreadsheet_ns(uri):
-                continue
-            loc = _local_name(el.tag)
-            if loc in ("ddeLink", "oleLink"):
-                violations.append({"kind": f"xml_{loc}", "part": pname})
-            elif loc in ("f", "calculatedColumnFormula", "totalsRowFormula"):
-                expr = (el.text or "").strip()
-                if expr and not is_safe_excel_formula(
-                    expr, allowed_names=safe_names, require_leading_equals=False
-                ):
-                    violations.append({"kind": f"xml_{loc}", "part": pname})
-            elif loc == "formula":
-                parent = el.getparent()
-                if parent is not None and _local_name(parent.tag) == "cfRule":
-                    expr = (el.text or "").strip()
-                    if expr and not is_safe_excel_formula(
-                        expr, allowed_names=safe_names, require_leading_equals=False
+        if check_word_fields and is_wml:
+            if loc in ("instrText", "delInstrText"):
+                txt = "".join(el.itertext())
+                if len(txt) > _MAX_FORMULA_TEXT_LEN:
+                    _record_violation({"kind": "word_field", "part": pname, "reason": "oversized Word field"})
+                if word_p_stacks and word_p_stacks[-1]:
+                    top = word_p_stacks[-1][-1]
+                    top[5] += len(txt)
+                    top[6] += 1
+                    if top[5] > _MAX_FORMULA_TEXT_LEN or top[6] > _MAX_WORD_FIELD_CHUNKS:
+                        _record_violation({"kind": "word_field", "part": pname, "reason": "oversized Word field"})
+                    if txt:
+                        top[2].append(txt)
+                        if loc != "delInstrText" and word_del_depth == 0:
+                            top[0].append(txt)
+                        if word_ins_depth == 0:
+                            top[1].append(txt)
+                elif _is_dangerous_word_field(txt):
+                    _record_violation({"kind": "word_field", "part": pname, "reason": "disallowed Word field"})
+            elif loc in ("ins", "moveTo") and word_ins_depth > 0:
+                word_ins_depth -= 1
+            elif loc in ("del", "moveFrom") and word_del_depth > 0:
+                word_del_depth -= 1
+            elif loc == "p" and word_p_stacks:
+                stack = word_p_stacks.pop()
+                for acc_p, rej_p, all_p, _sep, nested_in_instr, _len, _cnt in stack:
+                    if (
+                        nested_in_instr
+                        or _is_dangerous_word_field("".join(acc_p))
+                        or _is_dangerous_word_field("".join(rej_p))
+                        or _is_dangerous_word_field("".join(all_p))
                     ):
-                        violations.append({"kind": "conditional_formatting_formula", "part": pname})
-            elif loc in ("formula1", "formula2"):
-                parent = el.getparent()
-                if parent is not None and _local_name(parent.tag) == "dataValidation":
-                    expr = (el.text or "").strip()
-                    if expr and not is_safe_excel_formula(
-                        expr, allowed_names=safe_names, require_leading_equals=False
-                    ):
-                        violations.append({"kind": "data_validation_formula", "part": pname})
+                        _record_violation({"kind": "word_field", "part": pname, "reason": "disallowed Word field"})
+
+        if check_ods_formulas and is_odf and odf_script_depth > 0:
+            if (el.text and el.text.strip()) or (loc != "script" and el.tail and el.tail.strip()):
+                odf_script_has_content = True
+            if loc == "script":
+                odf_script_depth -= 1
+                if odf_script_depth == 0 and odf_script_has_content:
+                    _record_violation({"kind": "odf_script", "part": pname, "reason": "disallowed ODF active element: script"})
+
+        is_stream_text_el = (is_ss and loc in _SS_STREAM_TEXT_LOCALS) or (
+            check_word_fields and is_wml and loc in _WML_STREAM_TEXT_LOCALS
+        )
+        if is_stream_text_el and in_text_el_depth > 0:
+            in_text_el_depth -= 1
+            if in_text_el_depth == 0:
+                text_el_children = 0
+        if in_text_el_depth == 0:
+            _clear_stream_element(el)
+    return guarded
+
+
+def _finalize_xml_formula_audit(
+    defined_entries: list[tuple[str, str, str]],
+    declared_names: set[str],
+    safe_names: set[str],
+    deferred_formulas: list[tuple[str, str | None, str, str]],
+    violations: list[dict[str, Any]],
+    *,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+    pivot_field_names_lower: set[str] | None = None,
+    pivot_item_names_lower: set[str] | None = None,
+) -> None:
+    """Validate all `<definedName>` entries against the full declared-name set, then recheck deferred formulas."""
+    declared_lower = {n.lower() for n in declared_names}
+    final_safe: set[str] = set()
+    final_safe_lower: set[str] = set()
+    for idx, (pname, name, expr) in enumerate(defined_entries):
+        if (idx & 255) == 0:
+            _check_audit_abort(deadline, cancel_event)
+        reason = explain_unsafe_excel_formula(
+            expr, allowed_names_lower=declared_lower, require_leading_equals=False, allow_multi_area=True
+        )
+        if reason is not None:
+            violations.append({"kind": "xml_defined_name", "name": name, "part": pname, "reason": reason})
+        elif name:
+            final_safe.add(name)
+            final_safe_lower.add(name.lower())
+    safe_names.clear()
+    safe_names.update(final_safe)
+    piv_allowed = _NameUnion(final_safe_lower, pivot_field_names_lower or set(), pivot_item_names_lower or set())
+    for idx, (vkind, cell_ref, pname, expr) in enumerate(deferred_formulas):
+        if (idx & 255) == 0:
+            _check_audit_abort(deadline, cancel_event)
+        is_piv = vkind.startswith("pivot_")
+        eff = piv_allowed if is_piv else final_safe_lower
+        reason = explain_unsafe_excel_formula(
+            expr,
+            allowed_names_lower=eff,
+            require_leading_equals=False,
+            allow_pivot_quoted_names=is_piv,
+        )
+        if reason is not None:
+            v: dict[str, Any] = {"kind": vkind, "part": pname, "reason": reason}
+            if cell_ref:
+                v["cell"] = cell_ref
+            violations.append(v)
+
+
+def _audit_xlsx_xml_formulas(
+    parts: dict[str, bytes],
+    *,
+    allow_binary_spreadsheet_parts: bool = False,
+) -> list[dict[str, Any]]:
+    """Streaming, extension-agnostic, folder-agnostic, comment-safe & namespace-agnostic XML formula audit across
+    EVERY XML-like part in the archive (`*.XML`, `*.dat`, extensionless parts, `docProps/*`, `*.rels`)."""
+    violations: list[dict[str, Any]] = []
+    declared_xml = _xml_declared_parts(parts, allow_binary_spreadsheet_parts=allow_binary_spreadsheet_parts)
+    defined_entries: list[tuple[str, str, str]] = []
+    declared_names: set[str] = set()
+    safe_names: set[str] = set()
+    deferred_formulas: list[tuple[str, str | None, str, str]] = []
+    pivot_field_names_lower: set[str] = set()
+    pivot_item_names_lower: set[str] = set()
+
+    # Process workbook parts first so `<definedName>` entries populate `safe_names` before worksheet formulas.
+    ordered_items = sorted(
+        parts.items(),
+        key=lambda kv: (0 if "workbook" in kv[0].lower() else (1 if "worksheet" not in kv[0].lower() else 2), kv[0]),
+    )
+    for pname, raw in ordered_items:
+        plow = pname.lower()
+        if plow == "[content_types].xml":
+            continue
+        must_be_xml = plow.endswith((".xml", ".rels")) or plow in declared_xml
+        if not must_be_xml and not _looks_like_xml_bytes(raw):
+            continue
+        try:
+            _stream_audit_xml_part(
+                pname,
+                io.BytesIO(raw),
+                defined_entries=defined_entries,
+                declared_names=declared_names,
+                safe_names=safe_names,
+                deferred_formulas=deferred_formulas,
+                violations=violations,
+                check_word_fields=False,
+                pivot_field_names_lower=pivot_field_names_lower,
+                pivot_item_names_lower=pivot_item_names_lower,
+            )
+        except Exception:  # noqa: BLE001
+            if must_be_xml:
+                violations.append({"kind": "malformed_xml", "part": pname, "reason": "malformed XML"})
+    _finalize_xml_formula_audit(
+        defined_entries,
+        declared_names,
+        safe_names,
+        deferred_formulas,
+        violations,
+        pivot_field_names_lower=pivot_field_names_lower,
+        pivot_item_names_lower=pivot_item_names_lower,
+    )
     return violations
+
+
+_NESTED_OOXML_EXTS = frozenset({
+    ".xlsx", ".xlsm", ".xltx", ".xltm", ".xlsb", ".xls",
+    ".ods", ".odt", ".odp", ".odg", ".fods", ".fodt", ".fodp", ".fodg",
+    ".docx", ".docm", ".pptx", ".pptm",
+})
+_NESTED_ARCHIVE_EXTS = frozenset({".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz"})
+
+
+def is_tar_header_bytes(head: bytes) -> bool:
+    """L-1: Match Python's `tarfile` header parser identically (ustar, v7, `0o...`, `+...`, base-256, NUL-padded)."""
+    if len(head) < 512:
+        return False
+    hdr = head[:512]
+    if not any(hdr):
+        return False
+    if hdr[257:262] == b"ustar":
+        return True
+    try:
+        tarfile.TarInfo.frombuf(hdr, encoding="utf-8", errors="surrogateescape")
+        return True
+    except (tarfile.HeaderError, ValueError, OSError):
+        return False
+
+
+def _looks_like_nested_archive(head: bytes, tail: bytes) -> bool:
+    if head[:4] == b"PK\x03\x04":
+        return True
+    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return True
+    if head[:2] == b"\x1f\x8b" or head[:3] == b"BZh" or head[:6] == b"\xfd7zXZ\x00":
+        return True
+    if is_tar_header_bytes(head):
+        return True
+    return b"PK\x05\x06" in tail
+
+
+def audit_ooxml_zip_stream(
+    raw: bytes,
+    *,
+    expect_ooxml: bool,
+    max_input_bytes: int = 100_000_000,
+    max_entries: int = 10_000,
+    max_entry_bytes: int = 60_000_000,
+    max_total_bytes: int = 120_000_000,
+    max_ratio: int = 500,
+    on_nested: Any | None = None,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str | None:
+    """Memory-bounded, streaming OOXML + general-ZIP export auditor (H-1, M-1, M-6, Lows).
+
+    Never materializes large XML worksheets into Python `bytes` or full DOMs:
+    - Streams `[Content_Types].xml`, `*.rels`, Excel formulas, and Word fields via `lxml.iterparse` in O(1) RAM.
+    - Detects binary `.xlsb` workbooks from parsed `[Content_Types].xml` AND `.rels` targets (catches `b&#105;nary`,
+      UTF-16, and renamed `xl/wb.bin`), and ONLY allows binary spreadsheet parts to skip XML parsing when the
+      `duke_sheets` binary audit actually ran and succeeded (M-1).
+    - Allows ordinary non-OOXML ZIPs with case-differing names (`README.md` + `readme.md`), while rejecting
+      case-insensitive duplicates in OOXML packages.
+    - Allows clean native PowerPoint AND Word chart `.xlsx` embeddings (including `%20`-encoded targets) and
+      recursively audits EVERY nested archive/Office file anywhere in the ZIP (including `xl/media/` and ZIPs
+      containing decoy paths like `ppt/notes.txt`).
+    """
+    try:
+        validate_office_input_bounds(
+            raw,
+            max_input_bytes=max_input_bytes,
+            max_entries=max_entries,
+            max_entry_bytes=max_entry_bytes,
+            max_total_bytes=max_total_bytes,
+            max_ratio=max_ratio,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return f"workbook export blocked: unreadable or unsafe archive ({exc})"
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            infos = zf.infolist()
+            exact_seen: set[str] = set()
+            lower_seen: set[str] = set()
+            has_ci_dupe: str | None = None
+            info_by_low: dict[str, zipfile.ZipInfo] = {}
+            for info in infos:
+                if info.filename in exact_seen:
+                    return f"workbook export blocked: unreadable or unsafe archive (duplicate entry: {info.filename})"
+                exact_seen.add(info.filename)
+                low = info.filename.lower()
+                if low in lower_seen and has_ci_dupe is None:
+                    has_ci_dupe = info.filename
+                lower_seen.add(low)
+                info_by_low[low] = info
+
+            looks_ooxml = "[content_types].xml" in info_by_low or any(
+                p in ("xl/workbook.xml", "xl/workbook.bin", "word/document.xml", "ppt/presentation.xml")
+                or (p.startswith(("xl/", "word/", "ppt/", "_rels/")) and p.endswith((".xml", ".rels")))
+                for p in info_by_low
+            )
+            looks_odf = "meta-inf/manifest.xml" in info_by_low or (
+                "mimetype" in info_by_low and "content.xml" in info_by_low
+            )
+
+            if not looks_ooxml and not looks_odf:
+                if expect_ooxml:
+                    return "workbook export blocked: missing OOXML package structure"
+                # Ordinary ZIP bundle (e.g. `README.md` + `readme.md` allowed): recursively audit any nested archive/Office entry.
+                budget = [max_total_bytes]
+                for info in infos:
+                    _check_audit_abort(deadline, cancel_event)
+                    if info.is_dir():
+                        continue
+                    ext = posixpath.splitext(info.filename.rstrip(". "))[1].lower()
+                    nested_expect = ext in _NESTED_OOXML_EXTS
+                    is_known_nested = nested_expect or ext in _NESTED_ARCHIVE_EXTS
+                    with zf.open(info, "r") as mf:
+                        bs = _BoundedZipStream(
+                            mf, max_entry_bytes=max_entry_bytes, budget=budget, deadline=deadline, cancel_event=cancel_event
+                        )
+                        head = bs.read(512)
+                        zip_tail = ZipTailBuffer(head)
+                        # L-5: Skip a prolog of any length; the entry is re-opened below, so nothing is retained.
+                        is_nested_fodf = not is_known_nested and stream_looks_like_flat_odf(
+                            head, bs, on_chunk=zip_tail.push, deadline=deadline, cancel_event=cancel_event
+                        )
+                        if is_nested_fodf:
+                            nested_expect = True
+                        may_be_nested = is_known_nested or is_nested_fodf or _looks_like_nested_archive(head, head)
+                        if not may_be_nested:
+                            while True:
+                                chunk = bs.read(262_144)
+                                if not chunk:
+                                    break
+                                zip_tail.push(chunk)
+                            may_be_nested = zip_tail.has_eocd()
+                        if may_be_nested and on_nested is not None:
+                            with zf.open(info, "r") as mf2:
+                                nested_raw = _BoundedZipStream(
+                                    mf2, max_entry_bytes=max_entry_bytes, deadline=deadline, cancel_event=cancel_event
+                                ).read(-1)
+                            extra = max(0, len(nested_raw) - bs.bytes_read)
+                            budget[0] -= extra
+                            if budget[0] < 0:
+                                raise ValueError("Office archive exceeds total decompressed size limit")
+                            err = on_nested(info.filename, nested_raw, nested_expect)
+                            if err:
+                                return err
+                return None
+
+            # OOXML / ODF package: enforce case-insensitive OPC uniqueness.
+            if has_ci_dupe is not None:
+                return f"workbook export blocked: unreadable or unsafe archive (duplicate entry: {has_ci_dupe})"
+            # L-4: Block ODF macros/scripts (`Basic/`, `Scripts/`, `Dialogs/`).
+            if looks_odf:
+                for low, info in info_by_low.items():
+                    if low.startswith(("basic/", "scripts/", "dialogs/")):
+                        return f"Office export blocked: disallowed active content ({info.filename})"
+
+            # 1. Stream-parse `[Content_Types].xml` (strict 2 MB metadata cap, H-2, H-1 shared XML namespace caps)
+            seen_ns_prefixes: set[str] = set()
+            seen_ns_uris: set[str] = set()
+            ct_info: dict[str, Any] = {
+                "xml_parts": set(),
+                "xml_exts": set(),
+                "non_xml_parts": set(),
+                "non_xml_exts": set(),
+                "ct_by_part": {},
+                "ct_by_ext": {},
+                "bad_cts": [],
+                "has_binary_workbook": False,
+            }
+            if "[content_types].xml" in info_by_low:
+                try:
+                    with zf.open(info_by_low["[content_types].xml"], "r") as ctf:
+                        ct_info = _parse_content_types_stream(
+                            _BoundedZipStream(
+                                ctf,
+                                max_entry_bytes=min(max_entry_bytes, _MAX_METADATA_PART_BYTES),
+                                deadline=deadline,
+                                cancel_event=cancel_event,
+                            ),
+                            deadline=deadline,
+                            cancel_event=cancel_event,
+                            seen_ns_prefixes=seen_ns_prefixes,
+                            seen_ns_uris=seen_ns_uris,
+                        )
+                except TimeoutError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    return f"Office export blocked: malformed OOXML package ({exc})"
+                if ct_info["bad_cts"]:
+                    return (
+                        "Office export blocked: disallowed active content or external relationships "
+                        f"({', '.join(ct_info['bad_cts'][:4])})"
+                    )
+
+            # 2. Stream-parse all `.rels` parts (2 MB cap per .rels, 10k total rels cap, H-2).
+            has_ppt_main = "ppt/presentation.xml" in info_by_low
+            has_word_main = "word/document.xml" in info_by_low
+            chart_pkg_targets: set[str] = set()
+            non_chart_emb_targets: set[str] = set()
+            rels_records: list[tuple[str, str | None, str, str, str, str]] = []
+            spreadsheet_rel_targets: set[str] = set()
+            non_image_rel_targets: set[str] = set()
+            has_binary_workbook = "xl/workbook.bin" in info_by_low or bool(ct_info["has_binary_workbook"])
+
+            for low, info in info_by_low.items():
+                if not low.endswith(".rels"):
+                    continue
+                owner = _owner_part_from_rels_path(info.filename)
+                try:
+                    with zf.open(info, "r") as rf:
+                        for rid, rtype, target, tmode in _iter_rels_stream(
+                            _BoundedZipStream(
+                                rf,
+                                max_entry_bytes=min(max_entry_bytes, _MAX_METADATA_PART_BYTES),
+                                deadline=deadline,
+                                cancel_event=cancel_event,
+                            ),
+                            deadline=deadline,
+                            cancel_event=cancel_event,
+                            seen_ns_prefixes=seen_ns_prefixes,
+                            seen_ns_uris=seen_ns_uris,
+                        ):
+                            if len(rels_records) >= _MAX_AUDIT_RELS:
+                                return "Office export blocked: malformed OOXML package (excessive relationships)"
+                            rels_records.append((info.filename, owner, rid, rtype, target, tmode))
+                            if tmode == "external":
+                                continue
+                            res = _resolve_ooxml_rel_target(owner, target)
+                            if not res:
+                                continue
+                            res_low = res.lower()
+                            rsuffix = rtype.lower().rsplit("/", 1)[-1]
+                            is_ppt_chart = (
+                                has_ppt_main
+                                and low.startswith("ppt/charts/_rels/")
+                                and rsuffix == "package"
+                                and res_low.startswith("ppt/embeddings/")
+                                and res_low.endswith(".xlsx")
+                            )
+                            is_word_chart = (
+                                has_word_main
+                                and low.startswith("word/charts/_rels/")
+                                and rsuffix == "package"
+                                and res_low.startswith("word/embeddings/")
+                                and res_low.endswith(".xlsx")
+                            )
+                            if is_ppt_chart or is_word_chart:
+                                chart_pkg_targets.add(res_low)
+                            elif "/embeddings/" in res_low or res_low.startswith(("ppt/embeddings/", "word/embeddings/")):
+                                non_chart_emb_targets.add(res_low)
+                            if rsuffix in _SPREADSHEET_REL_SUFFIXES:
+                                spreadsheet_rel_targets.add(res_low)
+                            if rsuffix != "image":
+                                non_image_rel_targets.add(res_low)
+                            if rsuffix in ("officedocument", "workbook"):
+                                tgt_ext = posixpath.splitext(res_low)[1].lstrip(".").lower()
+                                is_non_xml_wb = (
+                                    tgt_ext == "bin"
+                                    or res_low in ct_info["non_xml_parts"]
+                                    or (tgt_ext in ct_info["non_xml_exts"] and res_low not in ct_info["xml_parts"])
+                                )
+                                if is_non_xml_wb:
+                                    has_binary_workbook = True
+                except TimeoutError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    return f"Office export blocked: malformed OOXML package ({exc})"
+
+            allowed_chart_xlsx = chart_pkg_targets - non_chart_emb_targets
+
+            # 3. Reject dangerous parts & relationships (exact parity with `_sanitize_ooxml_parts`, zero sheet reads!).
+            dangerous_part_prefixes = (
+                "word/activex/",
+                "ppt/activex/",
+                "xl/activex/",
+                "word/embeddings/",
+                "ppt/embeddings/",
+                "xl/embeddings/",
+                "xl/externallinks/",
+                "xl/macrosheets/",
+                "xl/dialogsheets/",
+                "xl/querytables/",
+                "customui/",
+            )
+            dangerous_exact = {
+                "word/vbaproject.bin",
+                "word/vbadata.xml",
+                "ppt/vbaproject.bin",
+                "xl/vbaproject.bin",
+                "xl/connections.xml",
+            }
+            for low, info in info_by_low.items():
+                if low in allowed_chart_xlsx:
+                    continue
+                if (
+                    low in dangerous_exact
+                    or (low.endswith(".bin") and "vba" in low)
+                    or any(low.startswith(p) for p in dangerous_part_prefixes)
+                    or any(
+                        seg in low
+                        for seg in (
+                            "/activex/",
+                            "/embeddings/",
+                            "/externallinks/",
+                            "/macrosheets/",
+                            "/dialogsheets/",
+                            "/querytables/",
+                            "/customui/",
+                            "afchunk",
+                        )
+                    )
+                ):
+                    return (
+                        "Office export blocked: disallowed active content or external relationships "
+                        f"({info.filename})"
+                    )
+
+            for rpath, owner, rid, rtype, target, tmode in rels_records:
+                rlow = rtype.lower()
+                rsuffix = rlow.rsplit("/", 1)[-1]
+                tlow = target.lower()
+                resolved_target = _resolve_ooxml_rel_target(owner, target) if tmode != "external" else None
+                if (
+                    resolved_target
+                    and resolved_target.lower() in allowed_chart_xlsx
+                    and rsuffix == "package"
+                    and (
+                        (rpath.lower().startswith("ppt/charts/_rels/") and resolved_target.lower().startswith("ppt/embeddings/"))
+                        or (rpath.lower().startswith("word/charts/_rels/") and resolved_target.lower().startswith("word/embeddings/"))
+                    )
+                ):
+                    continue
+                bad_external_hyperlink = (
+                    tmode == "external" and rsuffix == "hyperlink" and not _is_safe_external_hyperlink(target)
+                )
+                if (
+                    rsuffix in _DANGEROUS_REL_SUFFIXES
+                    or "vbaproject" in rlow
+                    or "activex" in rlow
+                    or "macrosheet" in rlow
+                    or "dialogsheet" in rlow
+                    or "ui/extensibility" in rlow
+                    or "customui" in rlow
+                    or (tmode == "external" and rsuffix != "hyperlink")
+                    or bad_external_hyperlink
+                    or any(
+                        seg in tlow
+                        for seg in (
+                            "vbaproject.bin",
+                            "activex/",
+                            "embeddings/",
+                            "externallinks/",
+                            "macrosheets/",
+                            "dialogsheets/",
+                            "connections.xml",
+                            "querytables/",
+                            "customui/",
+                            "afchunk",
+                        )
+                    )
+                ):
+                    return (
+                        "Office export blocked: disallowed active content or external relationships "
+                        f"({rpath}:{rid})"
+                    )
+
+            # 4. H-3: Refuse binary Excel (`.xlsb` / BIFF12) exports outright — BIFF12 shared/array formulas
+            #    (`BrtShrFmla`/`BrtArrFmla`) and non-canonical sheet targets cannot be audited soundly via duke_sheets.
+            if has_binary_workbook:
+                return (
+                    "workbook export blocked: binary Excel (.xlsb) exports are not supported; "
+                    "save and export as .xlsx instead"
+                )
+
+            # 5. Compute `declared_xml` (L-3: match both literal and percent-decoded ZIP entry names, and require
+            #    every spreadsheet relationship target to exist in the archive!).
+            from urllib.parse import unquote
+
+            unquoted_to_lows: dict[str, list[str]] = {}
+            for low in info_by_low:
+                unquoted_to_lows.setdefault(unquote(low), []).append(low)
+            declared_xml: set[str] = set()
+            for ct_p in ct_info["xml_parts"]:
+                declared_xml.add(ct_p)
+                for m_low in unquoted_to_lows.get(ct_p, ()):
+                    declared_xml.add(m_low)
+            for low in info_by_low:
+                ext = posixpath.splitext(low)[1].lstrip(".").lower()
+                if ext and ext in ct_info["xml_exts"] and low not in ct_info["non_xml_parts"]:
+                    declared_xml.add(low)
+            spreadsheet_rel_matched: set[str] = set()
+            for res_low in spreadsheet_rel_targets:
+                matched_lows = [res_low] if res_low in info_by_low else unquoted_to_lows.get(res_low, [])
+                if not matched_lows:
+                    return f"Office export blocked: worksheet relationship target missing from archive ({res_low})"
+                declared_xml.update(matched_lows)
+                spreadsheet_rel_matched.update(matched_lows)
+            # L-2: Track ALL non-image OOXML relationship targets (headers, footers, slides, worksheets, etc.) so
+            # `word/header1.svg` with a `DDEAUTO` field is ALWAYS XML-audited and never treated as vector media!
+            non_image_rel_matched: set[str] = set(spreadsheet_rel_matched)
+            for res_low in non_image_rel_targets:
+                matched_lows = [res_low] if res_low in info_by_low else unquoted_to_lows.get(res_low, [])
+                non_image_rel_matched.update(matched_lows)
+
+            # 6. Single-pass O(1)-memory streaming audit across EVERY entry (Excel/ODS formulas + Word fields + nested archives!).
+            violations: list[dict[str, Any]] = []
+            defined_entries: list[tuple[str, str, str]] = []
+            declared_names: set[str] = set()
+            declared_names_lower: set[str] = set()
+            safe_names: set[str] = set()
+            safe_names_lower: set[str] = set()
+            deferred_formulas: list[tuple[str, str | None, str, str]] = []
+            seen_deferred: set[tuple[str, str]] = set()
+            seen_tags: set[Any] = set()
+            seen_attrs: set[Any] = set()
+            pivot_field_names_lower: set[str] = set()
+            pivot_item_names_lower: set[str] = set()
+            budget = [max_total_bytes]
+
+            ordered_infos = sorted(
+                infos,
+                key=lambda i: (
+                    0 if "workbook" in i.filename.lower() else (1 if "worksheet" not in i.filename.lower() else 2),
+                    i.filename,
+                ),
+            )
+            for info in ordered_infos:
+                _check_audit_abort(deadline, cancel_event)
+                if info.is_dir():
+                    continue
+                pname = info.filename
+                plow = pname.lower()
+                if plow == "[content_types].xml":
+                    continue
+                ext = posixpath.splitext(pname.rstrip(". "))[1].lower()
+                nested_expect = ext in _NESTED_OOXML_EXTS or plow in allowed_chart_xlsx
+                is_known_nested = nested_expect or ext in _NESTED_ARCHIVE_EXTS
+                # H-1 + M-4: Vector SVG media assets (`image/svg+xml` NOT referenced as a spreadsheet/worksheet
+                # relationship target — checking BOTH literal `spreadsheet_rel_matched` AND percent-decoded
+                # `spreadsheet_rel_targets`!) skip lxml formula parsing while keeping DLP + nested-archive checks.
+                part_ct = (
+                    ct_info["ct_by_part"].get(plow)
+                    or ct_info["ct_by_part"].get(unquote(plow))
+                    or ct_info["ct_by_ext"].get("svg")
+                )
+                is_svg_media = (
+                    ext == ".svg"
+                    and plow not in non_image_rel_matched
+                    and unquote(plow) not in non_image_rel_targets
+                    and (part_ct == "image/svg+xml" or (looks_odf and plow.startswith("pictures/")))
+                )
+                # M-5: LibreOffice writes a zero-byte `Configurations2/accelerator/current.xml` in `.ods` packages.
+                is_empty_odf_cfg = looks_odf and plow.startswith("configurations2/") and info.file_size == 0
+                must_be_xml = (not is_svg_media) and (not is_empty_odf_cfg) and (plow.endswith((".xml", ".rels")) or plow in declared_xml)
+                # M-2: Check WordML fields in EVERY XML part (including `docProps/*` — skip by namespace, not folder!).
+                check_word = True
+
+                with zf.open(info, "r") as mf:
+                    bs = _BoundedZipStream(
+                        mf, max_entry_bytes=max_entry_bytes, budget=budget, deadline=deadline, cancel_event=cancel_event
+                    )
+                    head = bs.read(512)
+                    # L-3: Skip up to 64 KB of leading ASCII/UTF-16/BOM whitespace so leading spaces can't hide `<worksheet>`!
+                    while head and not head.strip(b"\x00 \t\r\n\xef\xbb\xbf\xff\xfe") and len(head) < 65_536:
+                        more = bs.read(4_096)
+                        if not more:
+                            break
+                        head += more
+                    looks_xml = (not is_svg_media) and _looks_like_xml_bytes(head)
+                    if looks_xml and len(head) < 8_192:
+                        more_xml = bs.read(8_192 - len(head))
+                        if more_xml:
+                            head += more_xml
+                    fell_through_to_nested = False
+                    if must_be_xml or (looks_xml and not is_known_nested):
+                        xml_stream = _BoundedZipStream(
+                            mf,
+                            max_entry_bytes=max_entry_bytes,
+                            budget=budget,
+                            prefix=head,
+                            deadline=deadline,
+                            cancel_event=cancel_event,
+                        )
+                        try:
+                            guard_s = _stream_audit_xml_part(
+                                pname,
+                                xml_stream,
+                                defined_entries=defined_entries,
+                                declared_names=declared_names,
+                                safe_names=safe_names,
+                                deferred_formulas=deferred_formulas,
+                                violations=violations,
+                                check_word_fields=check_word,
+                                stop_on_violation=True,
+                                seen_deferred=seen_deferred,
+                                declared_names_lower=declared_names_lower,
+                                safe_names_lower=safe_names_lower,
+                                deadline=deadline,
+                                cancel_event=cancel_event,
+                                # L-3: Always audit ODF-namespaced elements encountered in any XML part (even after
+                                # arbitrarily long XML comments before `<office:document>`!).
+                                check_ods_formulas=True,
+                                seen_tags=seen_tags,
+                                seen_attrs=seen_attrs,
+                                seen_ns_prefixes=seen_ns_prefixes,
+                                seen_ns_uris=seen_ns_uris,
+                                pivot_field_names_lower=pivot_field_names_lower,
+                                pivot_item_names_lower=pivot_item_names_lower,
+                                # L-2: Only an ODF package's own manifest may carry the OASIS manifest DOCTYPE.
+                                allow_odf_manifest_doctype=looks_odf and plow == "meta-inf/manifest.xml",
+                            )
+                            if guard_s.saw_eocd:
+                                fell_through_to_nested = True
+                        except _FirstViolationError:
+                            break
+                        except (ValueError, TimeoutError):
+                            raise
+                        except Exception:  # noqa: BLE001
+                            if must_be_xml:
+                                violations.append({"kind": "malformed_xml", "part": pname, "reason": "malformed XML"})
+                                break
+                            # L-2: XML-looking non-XML entry (`<a/>` + appended ZIP at `xl/media/x.dat`) falls through to nested check!
+                            fell_through_to_nested = True
+                        if not fell_through_to_nested:
+                            continue
+
+                    # Non-XML entry (or XML-looking entry with trailing/appended ZIP bytes, L-2):
+                    # enforce actual decompressed size AND detect nested ZIP/tar/gz/bz2/xz/OOXML!
+                    if fell_through_to_nested:
+                        with zf.open(info, "r") as mf_chk:
+                            bs2 = _BoundedZipStream(
+                                mf_chk, max_entry_bytes=max_entry_bytes, deadline=deadline, cancel_event=cancel_event
+                            )
+                            zip_tail = ZipTailBuffer()
+                            while True:
+                                chunk = bs2.read(262_144)
+                                if not chunk:
+                                    break
+                                zip_tail.push(chunk)
+                            may_be_nested = (
+                                is_known_nested or zip_tail.has_eocd() or _looks_like_nested_archive(head, head)
+                            )
+                    else:
+                        may_be_nested = is_known_nested or _looks_like_nested_archive(head, head)
+                        if not may_be_nested:
+                            zip_tail = ZipTailBuffer(head)
+                            while True:
+                                chunk = bs.read(262_144)
+                                if not chunk:
+                                    break
+                                zip_tail.push(chunk)
+                            may_be_nested = zip_tail.has_eocd()
+                    if may_be_nested and on_nested is not None:
+                        with zf.open(info, "r") as mf2:
+                            nested_raw = _BoundedZipStream(
+                                mf2, max_entry_bytes=max_entry_bytes, deadline=deadline, cancel_event=cancel_event
+                            ).read(-1)
+                        extra = max(0, len(nested_raw) - bs.bytes_read)
+                        budget[0] -= extra
+                        if budget[0] < 0:
+                            raise ValueError("Office archive exceeds total decompressed size limit")
+                        err = on_nested(pname, nested_raw, nested_expect)
+                        if err:
+                            return err
+
+            _finalize_xml_formula_audit(
+                defined_entries,
+                declared_names,
+                safe_names,
+                deferred_formulas,
+                violations,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                pivot_field_names_lower=pivot_field_names_lower,
+                pivot_item_names_lower=pivot_item_names_lower,
+            )
+            if violations:
+                first = violations[0]
+                if first.get("kind") == "word_field":
+                    return f"Office export blocked: disallowed active content or external relationships ({first.get('part')}:fields)"
+                loc = first.get("part") or first.get("sheet") or "workbook"
+                if first.get("cell"):
+                    loc = f"{loc}!{first['cell']}"
+                elif first.get("name"):
+                    loc = f"{loc} definedName={first['name']}"
+                detail = first.get("reason") or first.get("kind") or "disallowed formula"
+                return f"workbook export blocked: disallowed Excel formula at {loc} ({detail})"
+            return None
+    except TimeoutError as exc:
+        return f"workbook export blocked: {exc}"
+    except ValueError as exc:
+        return f"workbook export blocked: unreadable or unsafe archive ({exc})"
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError) as exc:
+        return f"workbook export blocked: unreadable or unsafe archive ({exc})"
+
+
+def audit_odf_flat_xml(
+    data: bytes,
+    *,
+    name: str = "document.fods",
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str | None:
+    """L-2: Stream-audit flat OpenDocument XML files (`.fods`, `.fodt`, `.fodp`) for disallowed formulas & active content."""
+    violations: list[dict[str, Any]] = []
+    defined_entries: list[tuple[str, str, str]] = []
+    declared_names: set[str] = set()
+    safe_names: set[str] = set()
+    deferred_formulas: list[tuple[str, str | None, str, str]] = []
+    try:
+        try:
+            _stream_audit_xml_part(
+                name,
+                io.BytesIO(data),
+                defined_entries=defined_entries,
+                declared_names=declared_names,
+                safe_names=safe_names,
+                deferred_formulas=deferred_formulas,
+                violations=violations,
+                check_word_fields=False,
+                stop_on_violation=True,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                check_ods_formulas=True,
+            )
+        except _FirstViolationError:
+            pass
+        _finalize_xml_formula_audit(
+            defined_entries,
+            declared_names,
+            safe_names,
+            deferred_formulas,
+            violations,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+        if violations:
+            first = violations[0]
+            detail = first.get("reason") or first.get("kind") or "disallowed formula"
+            return f"workbook export blocked: disallowed ODF formula/active content in {name} ({detail})"
+        return None
+    except TimeoutError as exc:
+        return f"workbook export blocked: {exc}"
+    except Exception as exc:  # noqa: BLE001
+        return f"workbook export blocked: unreadable or unsafe flat ODF XML ({exc})"
 
 
 def verify_office_output_invariants(

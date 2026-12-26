@@ -15,6 +15,7 @@ import asyncio
 import base64
 import bz2
 import contextlib
+import contextvars
 import hashlib
 import html
 import io
@@ -25,10 +26,12 @@ import os
 import posixpath
 import re
 import tarfile
+import threading
 import time
 import uuid
 import zipfile
 import zlib
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -62,7 +65,17 @@ from .office import (
     MAX_ARCHIVE_TOTAL_BYTES,
     MAX_INSPECT_JSON_BYTES,
     MAX_OFFICE_INPUT_BYTES,
+    ZipTailBuffer,
+    audit_odf_flat_xml,
+    audit_ooxml_zip_stream,
+    has_aligned_zip_eocd,
+    is_tar_header_bytes,
+    iter_verified_zip_chunks,
+    looks_like_flat_odf_bytes,
+    stream_looks_like_flat_odf,
     validate_office_input_bounds,
+    validate_zip_pre_open,
+    validate_zip_strict_layout,
     verify_office_output_invariants,
 )
 from .office_worker import OfficeWorkerError, disable_process_dumpable, run_office_in_executor
@@ -133,122 +146,1456 @@ _XML_ENC_RE = re.compile(rb'encoding\s*=\s*["\']([A-Za-z0-9._-]+)["\']', re.IGNO
 MAX_ZIP_SCAN_DEPTH = 4
 _SCAN_CHUNK_BYTES = 262_144
 _SCAN_OVERLAP_BYTES = 4_096
+_EXPORT_MAX_ENTRIES = 10_000
+_EXPORT_MAX_ENTRY_BYTES = 60_000_000
+_EXPORT_MAX_TOTAL_BYTES = 120_000_000
+_EXPORT_MAX_NESTED_BYTES = 20_000_000
+_EXPORT_MAX_RATIO = 500
+_EXPORT_AUDIT_TIMEOUT_SECONDS = 25.0
+_MAX_TAR_META_GAP = 131_072
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_DISALLOWED_BINARY_EXCEL_EXTS = frozenset({".xlsb", ".xls", ".xlt", ".xla"})
+_OOXML_EXPORT_EXTS = frozenset({
+    ".xlsx", ".xlsm", ".xltx", ".xltm", ".xlsb",
+    ".ods", ".odt", ".odp", ".odg", ".fods", ".fodt", ".fodp", ".fodg",
+    ".docx", ".docm", ".pptx", ".pptm",
+})
+_ARCHIVE_EXPORT_EXTS = frozenset({".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz"})
+
+
+def _check_server_abort(deadline: float | None, cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise TimeoutError("export audit cancelled")
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("export audit timed out")
+
+
+# Bounds how many lxml worker threads parse at once, matching the default executor `asyncio.to_thread` would have used.
+_FRESH_THREAD_SLOTS = threading.BoundedSemaphore(min(32, (os.cpu_count() or 1) + 4))
+
+
+async def _run_in_fresh_thread[T](fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    """H-1: Run `fn` in its own short-lived daemon thread instead of a pooled `asyncio.to_thread` worker.
+
+    libxml2 interns every tag, attribute, PI target, and short whitespace run in a per-thread `xmlDict` that is only
+    freed when the OS thread exits, so a pooled worker grows with every hostile file it ever parsed. This returns once
+    the thread has exited, so callers that release a semaphore afterwards never overlap a thread still holding memory."""
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[T] = loop.create_future()
+    ctx = contextvars.copy_context()
+
+    def _resolve(result: Any, exc: BaseException | None) -> None:
+        if fut.done():
+            return
+        if exc is None:
+            fut.set_result(result)
+        elif isinstance(exc, StopIteration):  # A Future refuses StopIteration and would never resolve.
+            fut.set_exception(RuntimeError("worker raised StopIteration"))
+        else:
+            fut.set_exception(exc)
+
+    def _worker() -> None:
+        result: Any = None
+        error: BaseException | None = None
+        try:
+            with _FRESH_THREAD_SLOTS:
+                result = ctx.run(fn, *args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - delivered to the awaiting coroutine
+            error = exc
+        try:
+            # RuntimeError: the event loop closed while the worker ran, so nobody is waiting any more.
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_resolve, result, error)
+        finally:
+            del result, error
+
+    thread = threading.Thread(target=_worker, name="sandbox-audit", daemon=True)
+    thread.start()
+    try:
+        await asyncio.wait((fut,))
+    except asyncio.CancelledError:
+        fut.cancel()
+        raise
+    # Only interpreter teardown of the thread is left, so this normally ends within a millisecond.
+    for _ in range(200):
+        if not thread.is_alive():
+            break
+        await asyncio.sleep(0.001)
+    return fut.result()
 
 
 def _is_zip_bytes(data: bytes) -> bool:
-    """Detect ZIP/OOXML archives even with prepended garbage bytes (SFX/prefix bypass, N3)."""
+    """Detect ZIP/OOXML archives even with prepended garbage bytes (SFX/prefix bypass, N3) or NUL padding that pushes
+    the EOCD past the 65,557 bytes `zipfile.is_zipfile` searches (L-3)."""
     if len(data) < 22:
         return False
-    return data[:4] == b"PK\x03\x04" or zipfile.is_zipfile(io.BytesIO(data))
+    return data[:4] == b"PK\x03\x04" or zipfile.is_zipfile(io.BytesIO(data)) or has_aligned_zip_eocd(data)
 
 
-def _scan_text_stream_xml_stripped(text_chunks_iter, *, extra_regex: str = "") -> str | None:
-    """Stream-scan non-overlapping decoded chunks across THREE views using carry-only overlap:
-    1. Raw / HTML-entity-decoded stream
-    2. Classic simple non-quote `<...>` tag stripper (prevents regression on prose like `EBITDA < 5 isn't met`)
-    3. Quote- & comment-aware tag stripper (catches keys split across `<b title=">">` and `<!-- > -->`, L16)."""
-    simple_in_tag = False
-    simple_carry = ""
-    in_tag = False
-    in_comment = False
-    in_quote = ""
-    raw_carry = ""
-    tag_carry = ""
-    for text_chunk in text_chunks_iter:
-        if not text_chunk:
-            continue
-        # 1. Scan raw/entity-decoded stream with carry-only overlap
-        raw_window = raw_carry + text_chunk
-        scan_raw = html.unescape(raw_window) if "&" in raw_window else raw_window
-        blocked = _scan_export(scan_raw.encode("utf-8", errors="ignore"), extra_regex=extra_regex)
-        if blocked:
-            return blocked
-        raw_carry = text_chunk[-_SCAN_OVERLAP_BYTES:]
-
-        # 2. Classic non-quote tag stripper (strictly preserves HEAD behavior on ordinary '<' + apostrophes)
-        s_parts: list[str] = []
-        s_pos = 0
-        n = len(text_chunk)
-        while s_pos < n:
-            if simple_in_tag:
-                gt = text_chunk.find(">", s_pos)
-                if gt == -1:
-                    s_pos = n
-                else:
-                    simple_in_tag = False
-                    s_pos = gt + 1
-            else:
-                lt = text_chunk.find("<", s_pos)
-                if lt == -1:
-                    s_parts.append(text_chunk[s_pos:])
-                    s_pos = n
-                else:
-                    if lt > s_pos:
-                        s_parts.append(text_chunk[s_pos:lt])
-                    simple_in_tag = True
-                    s_pos = lt + 1
-        if s_parts:
-            s_plain = simple_carry + "".join(s_parts)
-            s_unesc = html.unescape(s_plain) if "&" in s_plain else s_plain
-            blocked = _scan_export(s_unesc.encode("utf-8", errors="ignore"), extra_regex=extra_regex)
-            if blocked:
-                return blocked
-            simple_carry = s_plain[-_SCAN_OVERLAP_BYTES:]
-
-        # 3. Quote- & comment-aware tag stripper (only enters tag mode on valid tag/comment openers!)
-        out_parts: list[str] = []
-        pos = 0
-        while pos < n:
-            if in_comment:
-                end_c = text_chunk.find("-->", pos)
-                if end_c == -1:
-                    pos = n
-                else:
-                    in_comment = False
-                    pos = end_c + 3
-            elif in_tag:
-                ch = text_chunk[pos]
-                if in_quote:
-                    if ch == in_quote:
-                        in_quote = ""
-                    pos += 1
-                elif ch in ('"', "'"):
-                    in_quote = ch
-                    pos += 1
-                elif ch == ">":
-                    in_tag = False
-                    pos += 1
-                else:
-                    pos += 1
-            else:
-                lt = text_chunk.find("<", pos)
-                if lt == -1:
-                    out_parts.append(text_chunk[pos:])
-                    pos = n
-                else:
-                    if lt > pos:
-                        out_parts.append(text_chunk[pos:lt])
-                    if text_chunk.startswith("<!--", lt):
-                        in_comment = True
-                        pos = lt + 4
-                    elif lt + 1 < n and (text_chunk[lt + 1].isalpha() or text_chunk[lt + 1] in ("/", "?", "!")):
-                        in_tag = True
-                        in_quote = ""
-                        pos = lt + 1
-                    else:
-                        out_parts.append("<")
-                        pos = lt + 1
-        if out_parts:
-            plain = tag_carry + "".join(out_parts)
-            unesc = html.unescape(plain) if "&" in plain else plain
-            blocked = _scan_export(unesc.encode("utf-8", errors="ignore"), extra_regex=extra_regex)
-            if blocked:
-                return blocked
-            tag_carry = plain[-_SCAN_OVERLAP_BYTES:]
+def _compressed_kind(data: bytes) -> Literal["gzip", "bz2", "xz"] | None:
+    if data[:2] == b"\x1f\x8b":
+        return "gzip"
+    if data[:3] == b"BZh":
+        return "bz2"
+    if data[:6] == b"\xfd7zXZ\x00":
+        return "xz"
     return None
 
 
-def _iter_decoded_chunks(data: bytes, encoding: str, *, byte_offset: int = 0):
+def _is_tar_bytes(data: bytes) -> bool:
+    """L-1: Match Python's `tarfile` header parser identically (ustar, v7, `0o...`, `+...`, base-256, NUL-padded)."""
+    return is_tar_header_bytes(data)
+
+
+def _is_compressed_or_tar_bytes(data: bytes) -> bool:
+    return _compressed_kind(data) is not None or _is_tar_bytes(data)
+
+
+class _TarDlpAbort(Exception):
+    """Internal sentinel raised by `_PrefixStream` when streaming DLP catches a credential in tar bytes."""
+
+
+class _TarHeaderGuardAbort(Exception):
+    """H-1 / H-4: Raised before `tarfile` consumes an oversized PAX header, sparse member, or bad member type."""
+
+
+def _parse_pax_records(
+    payload: bytes, *, is_global: bool, max_entry_bytes: int
+) -> tuple[str | None, int | None]:
+    """H-3 + M-2 + M-4: Strictly parse PAX extended header records by declared record length (NEVER regexing inside
+    `comment=` values!). Rejects malformed records, sparse keys, global `size`, duplicate `size`, and non-decimal `size`."""
+    pos = 0
+    n = len(payload)
+    seen_size: int | None = None
+    while pos < n:
+        sp = payload.find(b" ", pos)
+        if sp <= pos:
+            return "unreadable PAX tar metadata", None
+        len_bytes = payload[pos:sp]
+        # L-3: Bound digit length BEFORE calling `int()` so 5,000-digit PAX lengths never raise ValueError!
+        if len(len_bytes) > 12 or not len_bytes.isdigit():
+            return "unreadable PAX tar metadata", None
+        rec_len = int(len_bytes)
+        if rec_len < 5 or pos + rec_len > n:
+            return "unreadable PAX tar metadata", None
+        rec = payload[pos : pos + rec_len]
+        if not rec.endswith(b"\n"):
+            return "unreadable PAX tar metadata", None
+        body = rec[sp - pos + 1 : -1]
+        eq = body.find(b"=")
+        if eq <= 0:
+            return "unreadable PAX tar metadata", None
+        key = body[:eq].decode("utf-8", errors="replace")
+        val = body[eq + 1 :]
+        klow = key.lower()
+        if klow.startswith("gnu.sparse"):
+            return "archive contains unsupported sparse tar member", None
+        if key == "size":
+            if is_global:
+                return "archive contains disallowed global PAX size override", None
+            if seen_size is not None:
+                return "archive contains duplicate PAX size override", None
+            if len(val) > 20 or not val.isdigit():
+                return "archive contains invalid PAX size override", None
+            ov = int(val)
+            if ov > max_entry_bytes:
+                return "archive exceeds decompressed size limit", None
+            seen_size = ov
+        pos += rec_len
+    return None, seen_size
+
+
+def _precheck_tar_bytes(
+    raw: bytes,
+    *,
+    max_entries: int,
+    max_entry_bytes: int,
+    strict_polyglot: bool = True,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str | None:
+    """H-1 / H-3 / H-4 / M-2: O(headers) length-exact pre-scan of seekable tar bytes BEFORE `tarfile.open`."""
+    n = len(raw)
+    pos = 0
+    hdr_count = 0
+    max_hdrs = max_entries * 3
+    pending_pax_size: int | None = None
+    while pos + 512 <= n:
+        _check_server_abort(deadline, cancel_event)
+        hdr = raw[pos : pos + 512]
+        if not any(hdr):
+            if strict_polyglot and raw[pos:].lstrip(b"\x00"):
+                return "trailing data after tar archive"
+            return None
+        hdr_count += 1
+        if hdr_count > max_hdrs:
+            return "archive contains too many entries"
+        try:
+            ti = tarfile.TarInfo.frombuf(hdr, encoding="utf-8", errors="surrogateescape")
+        except (tarfile.HeaderError, ValueError, OSError):
+            return "unreadable tar archive"
+        size = ti.size
+        if ti.type in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
+            if size < 0 or size > 65_536:
+                return "archive contains oversized tar metadata header"
+            if pos + 512 + size > n:
+                return "unreadable tar archive"
+            payload = raw[pos + 512 : pos + 512 + size]
+            if ti.type in (tarfile.XHDTYPE, tarfile.XGLTYPE):
+                err, ov = _parse_pax_records(
+                    payload, is_global=(ti.type == tarfile.XGLTYPE), max_entry_bytes=max_entry_bytes
+                )
+                if err:
+                    return err
+                if ov is not None and ti.type == tarfile.XHDTYPE:
+                    if pending_pax_size is not None:
+                        return "archive contains duplicate PAX size override"
+                    pending_pax_size = ov
+        elif ti.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+            eff_size = pending_pax_size if pending_pax_size is not None else size
+            pending_pax_size = None
+            if ti.type == tarfile.DIRTYPE and eff_size != 0:
+                return "archive contains non-empty directory member"
+            if eff_size < 0 or eff_size > max_entry_bytes:
+                return "archive exceeds decompressed size limit"
+            size = eff_size
+        elif ti.type in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+            return "archive contains unsupported link member"
+        else:
+            return "archive contains unsupported tar member type"
+        pos += 512 + ((size + 511) // 512) * 512
+    return None
+
+
+class _PrefixStream:
+    """Prepend an already-peeked byte prefix back onto a non-seekable stream while tracking byte offset,
+    a 128 KB rolling tail, optional streaming DLP, AND an optional O(1)-RAM raw 512-byte tar header guard
+    that blocks 4.5M-record PAX bombs and PAX-sparse members BEFORE `tarfile` allocates anything (H-1, H-4)."""
+
+    def __init__(
+        self,
+        prefix: bytes,
+        inner: Any,
+        *,
+        keep_tail: int = _MAX_TAR_META_GAP,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+        dlp_extra_regex: str | None = None,
+        tar_guard_max_entries: int | None = None,
+        tar_guard_max_entry_bytes: int = _EXPORT_MAX_ENTRY_BYTES,
+        tar_guard_strict_polyglot: bool = True,
+    ) -> None:
+        self._prefix = prefix
+        self._pos = 0
+        self._inner = inner
+        self.total_read = 0
+        self._keep_tail = keep_tail
+        self._tail = bytearray()
+        self._deadline = deadline
+        self._cancel = cancel_event
+        self._dlp_enabled = dlp_extra_regex is not None
+        self._dlp_extra = dlp_extra_regex or ""
+        self._dlp_raw_carry = b""
+        self._dlp_scanners: list[_IncrementalTextScanner] = []
+        self._dlp_utf8_added = False
+        self._dlp_nul_added = False
+        self.dlp_blocked: str | None = None
+        # H-1 / H-4: Raw 512-byte tar block guard state
+        self._tg_enabled = tar_guard_max_entries is not None
+        self._tg_max_hdrs = (tar_guard_max_entries or 0) * 3
+        self._tg_max_entry = tar_guard_max_entry_bytes
+        self._tg_strict = tar_guard_strict_polyglot
+        self._tg_offset = 0
+        self._tg_next_hdr = 0
+        self._tg_hdr_count = 0
+        self._tg_hdr_buf = bytearray()
+        self._tg_pax_rem = 0
+        self._tg_pax_buf = bytearray()
+        self._tg_pax_is_xhd = False
+        self._tg_pending_pax_size: int | None = None
+        self._tg_eof_zero = False
+
+    def _guard_tar_chunk(self, data: bytes) -> None:
+        if not self._tg_enabled or not data:
+            return
+        pos = 0
+        n = len(data)
+        while pos < n:
+            if self._tg_eof_zero:
+                if self._tg_strict and data[pos:].lstrip(b"\x00"):
+                    raise _TarHeaderGuardAbort("trailing data after tar archive")
+                self._tg_offset += n - pos
+                return
+            if self._tg_pax_rem > 0:
+                take = min(n - pos, self._tg_pax_rem)
+                self._tg_pax_buf.extend(data[pos : pos + take])
+                pos += take
+                self._tg_offset += take
+                self._tg_pax_rem -= take
+                if self._tg_pax_rem == 0:
+                    payload = bytes(self._tg_pax_buf)
+                    self._tg_pax_buf.clear()
+                    err, ov = _parse_pax_records(
+                        payload,
+                        is_global=(not self._tg_pax_is_xhd),
+                        max_entry_bytes=self._tg_max_entry,
+                    )
+                    if err:
+                        raise _TarHeaderGuardAbort(err)
+                    if ov is not None and self._tg_pax_is_xhd:
+                        if self._tg_pending_pax_size is not None:
+                            raise _TarHeaderGuardAbort("archive contains duplicate PAX size override")
+                        self._tg_pending_pax_size = ov
+                continue
+            if self._tg_offset < self._tg_next_hdr:
+                skip = min(n - pos, self._tg_next_hdr - self._tg_offset)
+                pos += skip
+                self._tg_offset += skip
+                continue
+            need = 512 - len(self._tg_hdr_buf)
+            take = min(n - pos, need)
+            self._tg_hdr_buf.extend(data[pos : pos + take])
+            pos += take
+            self._tg_offset += take
+            if len(self._tg_hdr_buf) == 512:
+                hdr = bytes(self._tg_hdr_buf)
+                self._tg_hdr_buf.clear()
+                if not any(hdr):
+                    self._tg_eof_zero = True
+                    continue
+                self._tg_hdr_count += 1
+                if self._tg_hdr_count > self._tg_max_hdrs:
+                    raise _TarHeaderGuardAbort("archive contains too many entries")
+                try:
+                    ti = tarfile.TarInfo.frombuf(hdr, encoding="utf-8", errors="surrogateescape")
+                except (tarfile.HeaderError, ValueError, OSError) as exc:
+                    raise _TarHeaderGuardAbort("unreadable tar archive") from exc
+                size = ti.size
+                if ti.type in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
+                    if size < 0 or size > 65_536:
+                        raise _TarHeaderGuardAbort("archive contains oversized tar metadata header")
+                    if ti.type in (tarfile.XHDTYPE, tarfile.XGLTYPE):
+                        self._tg_pax_rem = size
+                        self._tg_pax_is_xhd = ti.type == tarfile.XHDTYPE
+                        self._tg_pax_buf.clear()
+                elif ti.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+                    eff_size = self._tg_pending_pax_size if self._tg_pending_pax_size is not None else size
+                    self._tg_pending_pax_size = None
+                    if ti.type == tarfile.DIRTYPE and eff_size != 0:
+                        raise _TarHeaderGuardAbort("archive contains non-empty directory member")
+                    if eff_size < 0 or eff_size > self._tg_max_entry:
+                        raise _TarHeaderGuardAbort("archive exceeds decompressed size limit")
+                    size = eff_size
+                elif ti.type in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+                    raise _TarHeaderGuardAbort("archive contains unsupported link member")
+                else:
+                    raise _TarHeaderGuardAbort("archive contains unsupported tar member type")
+                self._tg_next_hdr = self._tg_offset + ((size + 511) // 512) * 512
+
+    def _scan_dlp_chunk(self, data: bytes) -> None:
+        if not self._dlp_enabled or not data:
+            return
+        blocked = _scan_export(self._dlp_raw_carry + data, extra_regex=self._dlp_extra)
+        if blocked:
+            self.dlp_blocked = blocked
+            raise _TarDlpAbort(blocked)
+        prev_carry = self._dlp_raw_carry
+        self._dlp_raw_carry = data[-_SCAN_OVERLAP_BYTES:]
+        new_sc: list[_IncrementalTextScanner] = []
+        if not self._dlp_utf8_added and (b"&" in data or b"<" in data):
+            self._dlp_utf8_added = True
+            new_sc.append(_IncrementalTextScanner("utf-8", extra_regex=self._dlp_extra))
+        if not self._dlp_nul_added and b"\x00" in data:
+            self._dlp_nul_added = True
+            for off in (0, 1):
+                for enc in ("utf-16-le", "utf-16-be"):
+                    new_sc.append(_IncrementalTextScanner(enc, extra_regex=self._dlp_extra, byte_offset=off))
+        for nsc in new_sc:
+            if prev_carry:
+                b2 = nsc.feed(prev_carry)
+                if b2:
+                    self.dlp_blocked = b2
+                    raise _TarDlpAbort(b2)
+            self._dlp_scanners.append(nsc)
+        for sc in self._dlp_scanners:
+            b3 = sc.feed(data)
+            if b3:
+                self.dlp_blocked = b3
+                raise _TarDlpAbort(b3)
+
+    def _record(self, data: bytes) -> bytes:
+        if data:
+            self._guard_tar_chunk(data)
+            self._scan_dlp_chunk(data)
+            self.total_read += len(data)
+            if self._keep_tail > 0:
+                if len(data) >= self._keep_tail:
+                    self._tail = bytearray(data[-self._keep_tail :])
+                else:
+                    self._tail.extend(data)
+                    if len(self._tail) > self._keep_tail:
+                        del self._tail[: len(self._tail) - self._keep_tail]
+        return data
+
+    def tail_from(self, offset: int) -> bytes:
+        """Return any bytes already delivered past `offset` (e.g. buffered inside `tarfile._Stream`)."""
+        if offset >= self.total_read:
+            return b""
+        tail_start = self.total_read - len(self._tail)
+        if offset < tail_start:
+            return bytes(self._tail)
+        return bytes(self._tail[offset - tail_start :])
+
+    def slice_range(self, start: int, end: int) -> bytes | None:
+        """Return exact bytes `[start:end]` from the rolling tail, or `None` if the span exceeded `keep_tail`."""
+        if end <= start:
+            return b""
+        end = min(end, self.total_read)
+        tail_start = self.total_read - len(self._tail)
+        if start < tail_start:
+            return None
+        return bytes(self._tail[start - tail_start : end - tail_start])
+
+    def read(self, size: int = -1) -> bytes:
+        _check_server_abort(self._deadline, self._cancel)
+        if self._pos < len(self._prefix):
+            if size is None or size < 0:
+                head = self._prefix[self._pos :]
+                self._pos = len(self._prefix)
+                return self._record(head + self._inner.read(-1))
+            end = min(len(self._prefix), self._pos + size)
+            chunk = self._prefix[self._pos : end]
+            self._pos = end
+            if len(chunk) < size:
+                chunk += self._inner.read(size - len(chunk))
+            return self._record(chunk)
+        return self._record(self._inner.read(size))
+
+
+def _read_bounded_single_copy(
+    head: bytes,
+    stream: Any,
+    *,
+    cap: int,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> bytes | None:
+    """M-3: Read `head` + `stream` into ONE bytearray (never allocating both `rest` and `head + rest`)."""
+    if len(head) > cap:
+        return None
+    buf = bytearray(head)
+    while True:
+        _check_server_abort(deadline, cancel_event)
+        rem = cap - len(buf)
+        chunk = stream.read(min(262_144, rem + 1))
+        if not chunk:
+            break
+        if len(buf) + len(chunk) > cap:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _validate_tar_member_and_meta(
+    member: tarfile.TarInfo,
+    meta_bytes: bytes | None,
+    *,
+    prefix: str,
+    dlp_extra_regex: str | None = None,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str | None:
+    """H-1: Enforce strict tar member-type allowlist (regular files & directories ONLY, NO PAX-sparse members!),
+    cap PAX/longname metadata, reject hidden ZIP payloads in tar metadata/padding, and run DLP on metadata."""
+    if member.type in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+        return f"{prefix}: archive contains unsupported link member"
+    if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+        return f"{prefix}: archive contains unsupported tar member type"
+    if member.sparse is not None or any(
+        str(k).upper().startswith("GNU.SPARSE") for k in (member.pax_headers or ())
+    ):
+        return f"{prefix}: archive contains unsupported sparse tar member"
+    if len(member.name) > 4_096 or "\x00" in member.name:
+        return f"{prefix}: archive contains unsafe tar member name"
+    pax_size = sum(len(str(k)) + len(str(v)) for k, v in (member.pax_headers or {}).items())
+    if pax_size > 65_536:
+        return f"{prefix}: archive contains oversized PAX metadata"
+    if meta_bytes is None:
+        return f"{prefix}: archive contains oversized tar metadata or padding"
+    if b"PK\x05\x06" in meta_bytes or b"PK\x03\x04" in meta_bytes:
+        return f"{prefix}: archive contains hidden ZIP payload in tar metadata"
+    if dlp_extra_regex is not None:
+        blocked = _scan_export_normalized(
+            meta_bytes, extra_regex=dlp_extra_regex, deadline=deadline, cancel_event=cancel_event
+        )
+        if blocked:
+            return blocked
+        meta_txt = "\n".join(
+            [
+                member.name,
+                member.uname or "",
+                member.gname or "",
+                member.linkname or "",
+                *(f"{k}={v}" for k, v in (member.pax_headers or {}).items()),
+            ]
+        )
+        blocked2 = _scan_export_normalized(
+            meta_txt.encode("utf-8", errors="ignore"),
+            extra_regex=dlp_extra_regex,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+        if blocked2:
+            return blocked2
+    return None
+
+
+class _BoundedDecompressStream:
+    """Streaming gzip/bz2/xz decompressor enforcing `max_bytes`, `max_ratio`, concatenated streams, and
+    rejecting (or exposing for DLP when `strict_polyglot=False`, L-4) trailing polyglot bytes (H-1, M-3)."""
+
+    def __init__(
+        self,
+        data: bytes,
+        kind: Literal["gzip", "bz2", "xz"],
+        *,
+        max_bytes: int,
+        max_ratio: int,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+        strict_polyglot: bool = True,
+    ) -> None:
+        self._data = data
+        self._kind = kind
+        self._max_bytes = max_bytes
+        self._max_ratio = max_ratio
+        self._deadline = deadline
+        self._cancel = cancel_event
+        self._strict_polyglot = strict_polyglot
+        self._pos = 0
+        self._pending = b""
+        self._dec: Any = None
+        self._out_buf = bytearray()
+        self.total_out = 0
+        self.eof = False
+        self.trailing_offset: int | None = None
+        self._open_next()
+
+    def _new_dec(self) -> Any:
+        if self._kind == "gzip":
+            return zlib.decompressobj(16 + zlib.MAX_WBITS)
+        if self._kind == "bz2":
+            return bz2.BZ2Decompressor()
+        return lzma.LZMADecompressor()
+
+    def _next_input_bytes(self) -> bytes:
+        if self._pending:
+            out = self._pending
+            self._pending = b""
+            return out
+        if self._pos >= len(self._data):
+            return b""
+        chunk = self._data[self._pos : self._pos + 65_536]
+        self._pos += len(chunk)
+        return chunk
+
+    def _open_next(self) -> None:
+        # Advance past NUL padding between concatenated streams; refuse non-zero trailing data when strict_polyglot!
+        while True:
+            if not self._pending:
+                if self._pos >= len(self._data):
+                    self.eof = True
+                    self._dec = None
+                    return
+                self._pending = self._data[self._pos : self._pos + 65_536]
+                self._pos += len(self._pending)
+            stripped = self._pending.lstrip(b"\x00")
+            if stripped:
+                self._pending = stripped
+                break
+            self._pending = b""
+        magic = _STREAM_MAGIC[self._kind]
+        while len(self._pending) < len(magic) and self._pos < len(self._data):
+            nxt = self._data[self._pos : self._pos + 65_536]
+            self._pos += len(nxt)
+            self._pending += nxt
+        if not self._pending.startswith(magic):
+            if self._strict_polyglot:
+                raise ValueError("trailing data after compressed stream")
+            # L-4: Non-strict mode (`snapshot`): stop decompressing and expose trailing slice for DLP scanning.
+            self.trailing_offset = max(0, self._pos - len(self._pending))
+            self.eof = True
+            self._dec = None
+            return
+        self._dec = self._new_dec()
+
+    def _pump(self, want: int) -> None:
+        while not self.eof and len(self._out_buf) < want:
+            _check_server_abort(self._deadline, self._cancel)
+            if self._dec is None:
+                self._open_next()
+                if self.eof:
+                    break
+            room = self._max_bytes - self.total_out + 1
+            step = min(max(want - len(self._out_buf), 65_536), room)
+            try:
+                if self._kind == "gzip":
+                    if self._dec.unconsumed_tail:
+                        produced = self._dec.decompress(self._dec.unconsumed_tail, step)
+                    else:
+                        inp = self._next_input_bytes()
+                        if not inp:
+                            if not self._dec.eof:
+                                raise ValueError("truncated compressed stream")
+                            produced = b""
+                        else:
+                            produced = self._dec.decompress(inp, step)
+                elif self._kind == "bz2":
+                    if self._dec.needs_input:
+                        inp = self._next_input_bytes()
+                        if not inp:
+                            raise ValueError("truncated compressed stream")
+                        produced = self._dec.decompress(inp, max_length=step)
+                    else:
+                        produced = self._dec.decompress(b"", max_length=step)
+                else:
+                    if self._dec.needs_input:
+                        inp = self._next_input_bytes()
+                        if not inp:
+                            raise ValueError("truncated compressed stream")
+                        produced = self._dec.decompress(inp, max_length=step)
+                    else:
+                        produced = self._dec.decompress(b"", max_length=step)
+            except (zlib.error, OSError, EOFError, lzma.LZMAError) as exc:
+                raise ValueError("corrupt compressed stream") from exc
+
+            if produced:
+                self.total_out += len(produced)
+                if self.total_out > self._max_bytes:
+                    raise ValueError("deliverable exceeds decompressed size limit")
+                if self.total_out > 1_000_000 and len(self._data) > 0 and (self.total_out / len(self._data)) > self._max_ratio:
+                    raise ValueError("deliverable archive exceeds compression ratio limit")
+                self._out_buf.extend(produced)
+
+            if self._dec.eof:
+                unused = self._dec.unused_data
+                self._pending = unused + self._pending
+                self._dec = None
+                self._open_next()
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunks: list[bytes] = []
+            while True:
+                c = self.read(262_144)
+                if not c:
+                    break
+                chunks.append(c)
+            return b"".join(chunks)
+        if size == 0:
+            return b""
+        if len(self._out_buf) < size and not self.eof:
+            self._pump(size)
+        out = bytes(self._out_buf[:size])
+        del self._out_buf[: len(out)]
+        return out
+
+
+# H-2: Strictly O(N) C-level tag regexes: no atom after `<` can match `<`, so every `<` partitions the string into
+# disjoint spans with zero backtracking on ANY input (`"<a"*262144`, `"<a\""*131072`, `"<!--"*131072`, 20 MB XML).
+_FAST_SIMPLE_TAG_RE = re.compile(r"<[^<>]*>")
+_FAST_QTAG_RE = re.compile(r"""<[A-Za-z/?!][^<>'"]*(?:(?:"[^"<]*"|'[^'<]*')[^<>'"]*)*>""")
+
+# L-1: XML and HTML5 disagree about where markup ends, and an exported file may be read as either, so each grammar gets
+# its own tokenizer. Both consume the ORIGINAL text exactly once, left to right: re-scanning stripped output would join
+# unrelated characters into new "tags" (`<<b></b>a KEY >`). Each regex is `closed token | (?P<open>unclosed token)`;
+# the second branch swallows everything to the end, so no `<` is ever retried and both stay O(N) on any input.
+_XML_MARKUP_RE = re.compile(
+    r"""
+    <(?:
+        !--(?:[^-]++|-(?!->))*+-->
+      | \?(?:[^?]++|\?(?!>))*+\?>
+      | (?!!--|\?)[A-Za-z_:/!\x80-\U0010ffff](?:[^"'>]++|"[^"]*+"|'[^']*+')*+>
+    )
+    | (?P<open><[A-Za-z_:/!?\x80-\U0010ffff].*+)
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+_HWS = r"\t\n\f\r\x20"
+# One attribute: a quote only opens a value right after `=` (`</b " >` and `<b a=x">` hold no quoted value). The final
+# lookahead makes a value that is still open at the end of the text fail here instead of being misread as a name.
+_HTML_ATTR = (
+    rf"""[^{_HWS}/>][^{_HWS}/>=]*+"""
+    rf"""(?:[{_HWS}]*+=[{_HWS}]*+(?:"[^"]*+"|'[^']*+'|[^{_HWS}>"'][^{_HWS}>]*+|(?=>))|(?![{_HWS}]*+=))"""
+)
+_HTML_TAG_BODY = rf"""/?[A-Za-z][^{_HWS}/>]*+(?:[{_HWS}/]++|{_HTML_ATTR})*+"""
+_HTML_MARKUP_RE = re.compile(
+    # Comments also end at `<!-->`, `<!--->`, and `--!>`; `<?...`, `<!x...`, and `</ ...` end at the first `>`.
+    rf"""<(?:!--(?:-?>|(?:[^-]++|-(?!-!?>))*+--!?>)|(?!!--)[!?][^>]*+>|/(?![A-Za-z])[^>]*+>|{_HTML_TAG_BODY}>)"""
+    r"""|(?P<open><[A-Za-z/!?].*+)""",
+    re.DOTALL,
+)
+_HTML_OPEN_TAG_RE = re.compile(
+    rf"""<(?P<name>/?[A-Za-z][^{_HWS}/>]*+)(?:[{_HWS}/]++|(?P<attr>{_HTML_ATTR}))*+(?P<rest>.*+)""", re.DOTALL
+)
+_HTML_ATTR_VALUE_RE = re.compile(rf"""[^{_HWS}/>][^{_HWS}/>=]*+[{_HWS}]*+=[{_HWS}]*+(["']?)""")
+_XML_OPEN_QUOTE_RE = re.compile(r"""<(?:[^"'>]++|"[^"]*+"|'[^']*+')*+(["']?)""")
+# L-1: Stateless view: a closed comment or a complete quote-aware tag anywhere, whatever came before it, so no unclosed
+# or malformed prefix can put the tokenizers above into a state that hides a later split.
+_CLOSED_COMMENT = r"<!--(?:-?>|(?:[^-]++|-(?!-!?>))*+--!?>)"
+_STATELESS_MARKUP_RE = re.compile(_CLOSED_COMMENT + "|" + _FAST_QTAG_RE.pattern)
+# Tokens every grammar above ends at the same `>`. When removing them leaves no `<`, all three views are identical, so
+# ordinary documents need one pass instead of three.
+_AGREED_MARKUP_RE = re.compile(
+    rf"""<(?:/?[A-Za-z][^{_HWS}/<>"'=]*+(?:[{_HWS}]++[^{_HWS}/<>"'=]++=(?:"[^"<]*+"|'[^'<]*+'))*+[{_HWS}]*+/?+>"""
+    r"""|!--[^-<>"']*+(?:-[^-<>"']++)*+-->"""
+    r"""|\?[^<>"'?]*+(?:(?:"[^"<>]*+"|'[^'<>]*+')[^<>"'?]*+)*+\?>)"""
+)
+_END_MARK = "\x00"  # opens no token in any grammar; missing afterwards means an unclosed token swallowed the end
+_MAX_OPEN_TOKEN_CARRY = 1_024
+
+
+def _compress_open_xml(token: str) -> str:
+    """Replace a long unclosed XML token with a short one that leaves the tokenizer in the same state."""
+    if token.startswith("<!--"):
+        return "<!--x" + token[-2:]
+    if token.startswith("<?"):
+        return "<?x" + token[-1:]
+    m = _XML_OPEN_QUOTE_RE.match(token)
+    return "<a " + (m.group(1) if m else "")
+
+
+def _compress_open_html(token: str) -> str:
+    """Replace a long unclosed HTML token with a short one that leaves the tokenizer in the same state."""
+    if token.startswith("<!--"):
+        return "<!--x" + token[-3:]
+    m = _HTML_OPEN_TAG_RE.match(token)
+    if m is None:
+        return "<?x"  # `<!`, `<?`, `</ `: ends at the next `>`
+    if m.group("rest"):  # attribute whose value has not started or whose quote is still open
+        val = _HTML_ATTR_VALUE_RE.match(m.group("rest"))
+        return "<a a=" + (val.group(1) if val else "")
+    attr = m.group("attr")
+    if attr is None:
+        return "<a" if m.end("name") == len(token) else "<a "
+    trailing = token[m.end("attr") :]
+    val = _HTML_ATTR_VALUE_RE.match(attr)
+    if val is None:  # a name that may still get its `=`
+        return "<a a" if not trailing else ("<a " if "/" in trailing else "<a a ")
+    return "<a a=x" if not trailing and not val.group(1) else "<a "
+
+
+def _strip_markup(pattern: re.Pattern[str], carried: str, chunk: str) -> tuple[str, str]:
+    """Remove every token `pattern` matches in ONE pass; return `(text, unclosed trailing token)`.
+
+    `carried` is the unclosed token the previous chunk ended with."""
+    text = carried + chunk
+    if "<" not in text:
+        return text, ""
+    if carried and (first := pattern.match(text)) is not None and first.group("open") is not None:
+        return "", text  # still the same token: a huge attribute or comment spans this whole chunk
+    out = pattern.sub("", text + _END_MARK)
+    if out.endswith(_END_MARK):
+        return out[:-1], ""
+    # The unclosed token is always the last match, so its length is what a second pass that keeps it adds back.
+    open_len = len(pattern.sub(r"\g<open>", text)) - len(out)
+    return out, text[len(text) - open_len :]
+
+
+_PADDED_HEX_CHARREF_RE = re.compile(r"&#([xX])0+([0-9A-Fa-f]{1,7})(;?)")
+_PADDED_DEC_CHARREF_RE = re.compile(r"&#0+([0-9]{1,7})(;?)")
+_LONG_CHARREF_RE = re.compile(r"&#(?:[xX]0*[1-9A-Fa-f][0-9A-Fa-f]{7,}|0*[1-9][0-9]{7,});?")
+_TRAILING_PADDED_CHARREF_RE = re.compile(r"^&#([xX]?)0+([0-9A-Fa-f]{0,16})$")
+_TRAILING_PARTIAL_ENTITY_RE = re.compile(r"^&(?:#(?:[xX][0-9A-Fa-f]{0,16}|[0-9]{0,16})?|[A-Za-z][A-Za-z0-9]{0,31})?$")
+_CDATA_DELIM_RE = re.compile(r"<!\[CDATA\[|\]\]>")
+_BOUNDARY_PREFIXES = ("<![CDATA[", "<!--", "-->", "]]>", "<?", "?>")
+
+
+def _safe_html_unescape(text: str) -> str:
+    """L-4 + M-2: Normalize zero-padded numeric charrefs (`&#x0000000041;` -> `&#x41;`, `&#000000065;` -> `&#65;`)
+    so credentials encoded with leading zeros are ALWAYS decoded & caught, while dropping truly out-of-range
+    (>= 8 significant digits, > 0x10FFFF) charrefs before `html.unescape` to prevent 4300-digit `ValueError`."""
+    if "&" not in text:
+        return text
+    if "&#" in text:
+        text = _LONG_CHARREF_RE.sub("", text)
+        text = _PADDED_HEX_CHARREF_RE.sub(r"&#\1\2\3", text)
+        text = _PADDED_DEC_CHARREF_RE.sub(r"&#\1\2", text)
+    try:
+        return html.unescape(text)
+    except ValueError:
+        return text
+
+
+def _split_entity_carry(text: str) -> tuple[str, str]:
+    """L-2: Hold back any trailing incomplete HTML entity or arbitrarily zero-padded numeric charref (`&#000...065`)
+    in O(1) memory (collapsing excessive leading zeros to a single `0`) so chunk boundaries never split a charref!"""
+    if not text or "&" not in text:
+        return text, ""
+    amp = text.rfind("&")
+    if amp == -1:
+        return text, ""
+    tail = text[amp:]
+    if ";" in tail or "<" in tail or ">" in tail or " " in tail or "\n" in tail:
+        return text, ""
+    if tail.startswith("&#"):
+        mp = _TRAILING_PADDED_CHARREF_RE.match(tail)
+        if mp is not None:
+            return text[:amp], f"&#{mp.group(1)}0{mp.group(2)}"
+    if len(tail) <= 33 and _TRAILING_PARTIAL_ENTITY_RE.match(tail) is not None:
+        return text[:amp], tail
+    return text, ""
+
+
+def _split_boundary_carry(text: str) -> tuple[str, str]:
+    """M-3 + L-2: Hold back trailing partial markup tokens (`<`, `<!--`, `-->`, `<![CDATA[`, `]]>`, `<?`, `?>`)
+    OR incomplete entities/zero-padded charrefs so 256 KB chunk boundaries never split tokens or charrefs!"""
+    n = len(text)
+    if n == 0:
+        return "", ""
+    max_hold = min(8, n)
+    for k in range(max_hold, 0, -1):
+        suf = text[n - k :]
+        for tok in _BOUNDARY_PREFIXES:
+            if k < len(tok) and tok.startswith(suf):
+                return text[: n - k], suf
+    if text.endswith("<"):
+        return text[:-1], "<"
+    return _split_entity_carry(text)
+
+
+class _IncrementalTextScanner:
+    """H-2 + M-3 + L-2 + L-4: Strictly linear O(N) hybrid C-regex + `find` incremental raw + entity + XML/HTML-tag scanner."""
+
+    def __init__(self, encoding: str, *, extra_regex: str = "", byte_offset: int = 0) -> None:
+        self._enc = encoding
+        self._extra = extra_regex
+        self._skip = byte_offset
+        self._align = 4 if encoding.lower().startswith("utf-32") else (2 if encoding.lower().startswith("utf-16") else 1)
+        self._leftover = b""
+        self._boundary_carry = ""
+        self._simple_in_tag = False
+        self._xml_open = ""
+        self._html_open = ""
+        # Per view: (last `_SCAN_OVERLAP_BYTES` characters already scanned, trailing incomplete entity).
+        self._views: list[tuple[str, str]] = [("", "")] * 5
+
+    def _strip_simple_linear(self, text_chunk: str) -> str:
+        work = text_chunk
+        if self._simple_in_tag:
+            gt = work.find(">")
+            if gt == -1:
+                return ""
+            self._simple_in_tag = False
+            work = work[gt + 1 :]
+        if "<" not in work:
+            return work
+        last_gt = work.rfind(">")
+        if last_gt == -1:
+            lt = work.find("<")
+            self._simple_in_tag = True
+            return work[:lt]
+        head = _FAST_SIMPLE_TAG_RE.sub("", work[: last_gt + 1])
+        tail = work[last_gt + 1 :]
+        lt_tail = tail.find("<")
+        if lt_tail != -1:
+            self._simple_in_tag = True
+            tail = tail[:lt_tail]
+        return head + tail
+
+    def _strip_xml(self, text_chunk: str) -> str:
+        out, token = _strip_markup(_XML_MARKUP_RE, self._xml_open, text_chunk)
+        self._xml_open = token if len(token) <= _MAX_OPEN_TOKEN_CARRY else _compress_open_xml(token)
+        return out
+
+    def _strip_html(self, text_chunk: str) -> str:
+        out, token = _strip_markup(_HTML_MARKUP_RE, self._html_open, text_chunk)
+        self._html_open = token if len(token) <= _MAX_OPEN_TOKEN_CARRY else _compress_open_html(token)
+        return out
+
+    @staticmethod
+    def _strip_stateless(text: str) -> str:
+        # A `<!--` with no closer behind it would be scanned to the end once per occurrence, so from the first such
+        # opener on only tags are matched. No tag here spans a `<`, so the cut never splits one.
+        last_close = max(text.rfind("-->"), text.rfind("--!>"))
+        cut = text.find("<!--", last_close + 1)
+        if cut == -1:
+            return _STATELESS_MARKUP_RE.sub("", text)
+        return _STATELESS_MARKUP_RE.sub("", text[:cut]) + _FAST_QTAG_RE.sub("", text[cut:])
+
+    def _strip_quote_aware(self, plain: str, as_written: str) -> tuple[str, str, str]:
+        """Return the stateless, XML, and HTML5 renderings of one chunk."""
+        if not self._xml_open and not self._html_open and plain is as_written:
+            first_lt = plain.find("<")
+            if first_lt == -1:
+                return plain, plain, plain
+            if _AGREED_MARKUP_RE.match(plain, first_lt) is not None:
+                agreed = _AGREED_MARKUP_RE.sub("", plain)
+                if "<" not in agreed:
+                    return agreed, agreed, agreed
+        return self._strip_stateless(plain), self._strip_xml(plain), self._strip_html(as_written)
+
+    def feed_text(self, text_chunk: str, *, final: bool = False) -> str | None:
+        if self._boundary_carry:
+            text_chunk = self._boundary_carry + text_chunk
+            self._boundary_carry = ""
+        if not final:
+            text_chunk, self._boundary_carry = _split_boundary_carry(text_chunk)
+            # Keep a tag cut by the chunk boundary whole. Only the last `<` can open one that is still incomplete.
+            last_lt = text_chunk.rfind("<")
+            if (
+                last_lt != -1
+                and len(text_chunk) - last_lt <= _SCAN_OVERLAP_BYTES
+                and not _STATELESS_MARKUP_RE.match(text_chunk, last_lt)
+            ):
+                self._boundary_carry = text_chunk[last_lt:] + self._boundary_carry
+                text_chunk = text_chunk[:last_lt]
+            if not text_chunk:
+                return None
+
+        # M-3: Unwrap `<![CDATA[` / `]]>` markers so credentials split across CDATA boundaries concatenate cleanly!
+        # HTML has no CDATA sections (`<![CDATA[>` is a bogus comment), so its tokenizer sees the text as written.
+        plain = text_chunk
+        if "<![CDATA[" in text_chunk or "]]>" in text_chunk:
+            plain = _CDATA_DELIM_RE.sub("", text_chunk)
+
+        # Views: as written, every `<...>` removed, stateless quote-aware, XML grammar, HTML5 grammar.
+        rendered = (
+            plain,
+            self._strip_simple_linear(plain),
+            *self._strip_quote_aware(plain, text_chunk),
+        )
+        # Well-formed documents render identically in most views, so each distinct (carry, text) is scanned only once.
+        done: list[tuple[tuple[str, str], str, tuple[str, str]]] = []
+        for i, text in enumerate(rendered):
+            state = self._views[i]
+            seen = next((d for d in done if d[0] == state and d[1] == text), None)
+            if seen is not None:
+                self._views[i] = seen[2]
+                continue
+            carry, entity = state
+            body, entity = (entity + text, "") if final else _split_entity_carry(entity + text)
+            if body:
+                # L-2: Unescape first, then carry DECODED text, so 450-digit padded charrefs straddling 256 KB chunk
+                # boundaries retain the full decoded window!
+                window = carry + _safe_html_unescape(body)
+                blocked = _scan_export(window.encode("utf-8", errors="ignore"), extra_regex=self._extra)
+                if blocked:
+                    return blocked
+                carry = window[-_SCAN_OVERLAP_BYTES:]
+            self._views[i] = (carry, entity)
+            done.append((state, text, self._views[i]))
+        return None
+
+    def finish(self) -> str | None:
+        """Scan whatever is still held back at the end of the input (partial markup, entities, the last tag)."""
+        if self._boundary_carry or any(entity for _, entity in self._views):
+            return self.feed_text("", final=True)
+        return None
+
+    def feed(self, raw_chunk: bytes) -> str | None:
+        if not raw_chunk:
+            return None
+        if self._skip:
+            if len(raw_chunk) <= self._skip:
+                self._skip -= len(raw_chunk)
+                return None
+            raw_chunk = raw_chunk[self._skip :]
+            self._skip = 0
+        buf = self._leftover + raw_chunk
+        if self._align > 1:
+            rem = len(buf) % self._align
+            if rem:
+                self._leftover = buf[-rem:]
+                buf = buf[:-rem]
+            else:
+                self._leftover = b""
+        if not buf:
+            return None
+        return self.feed_text(buf.decode(self._enc, errors="ignore"))
+
+
+_UNSAFE_XML_CODECS = frozenset({
+    "undefined", "idna", "punycode", "unicode_escape", "unicode-escape", "raw_unicode_escape", "raw-unicode-escape",
+    "hex", "hex_codec", "base64", "base64_codec", "bz2", "bz2_codec", "zlib", "zlib_codec",
+    "uu", "uu_codec", "quopri", "quopri_codec", "rot_13", "rot13",
+})
+
+
+def _is_safe_text_encoding(enc_name: str) -> bool:
+    """L-3: Validate an untrusted XML `encoding="..."` attribute before decoding so `undefined`, `idna`, `punycode`,
+    and bytes-to-bytes codecs (`hex`) never raise `UnicodeError` or stall."""
+    import codecs
+
+    low = enc_name.strip().lower().replace("-", "_")
+    if not low or low in _UNSAFE_XML_CODECS or enc_name.strip().lower() in _UNSAFE_XML_CODECS:
+        return False
+    try:
+        ci = codecs.lookup(enc_name)
+        if not getattr(ci, "_is_text_encoding", True):
+            return False
+        b"a".decode(enc_name, errors="ignore")
+    except (LookupError, UnicodeError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _scan_stream_normalized(
+    stream: Any,
+    *,
+    cap: int,
+    extra_regex: str = "",
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str | None, int, bool]:
+    """Single-pass O(1)-RAM DLP scan of a binary stream (e.g. 58 MB `.csv.gz` or tar CSV member, M-3, L-3, L-4).
+
+    Returns `(blocked_msg, bytes_read, saw_zip_eocd)` without materializing the stream in RAM.
+    """
+    read_total = 0
+    raw_carry = b""
+    tail_buf = ZipTailBuffer()
+    scanners: list[_IncrementalTextScanner] = []
+    init_done = False
+    has_wide_bom = False
+    utf8_added = False
+    nul_added = False
+    while True:
+        _check_server_abort(deadline, cancel_event)
+        room = cap - read_total
+        chunk = stream.read(min(_SCAN_CHUNK_BYTES, max(0, room) + 1))
+        if not chunk:
+            break
+        read_total += len(chunk)
+        if read_total > cap:
+            return "export refused: deliverable exceeds decompressed size limit", read_total, False
+        blocked = _scan_export(raw_carry + chunk, extra_regex=extra_regex)
+        if blocked:
+            return blocked, read_total, False
+        prev_raw_carry = raw_carry
+        raw_carry = chunk[-_SCAN_OVERLAP_BYTES:]
+        tail_buf.push(chunk)
+
+        if not init_done:
+            init_done = True
+            # L-4: Check 4-byte UTF-32 BOM BEFORE 2-byte UTF-16 BOM!
+            if chunk[:4] in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"):
+                has_wide_bom = True
+                enc = "utf-32-le" if chunk[:4] == b"\xff\xfe\x00\x00" else "utf-32-be"
+                scanners.append(_IncrementalTextScanner(enc, extra_regex=extra_regex, byte_offset=4))
+            elif chunk[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                has_wide_bom = True
+                enc = "utf-16-le" if chunk[:2] == b"\xff\xfe" else "utf-16-be"
+                scanners.append(_IncrementalTextScanner(enc, extra_regex=extra_regex, byte_offset=2))
+            else:
+                m_enc = _XML_ENC_RE.search(chunk[:256])
+                if m_enc:
+                    enc_name = m_enc.group(1).decode("ascii", errors="ignore")
+                    if enc_name and enc_name.lower() not in ("utf-8", "utf8", "ascii") and _is_safe_text_encoding(enc_name):
+                        scanners.append(_IncrementalTextScanner(enc_name, extra_regex=extra_regex))
+        new_scanners: list[_IncrementalTextScanner] = []
+        # L-1 (v7): ALWAYS attach UTF-8 entity/tag scanner when '&'/'<' appear unless an actual UTF-16/UTF-32 BOM
+        # was present (so declaring `encoding="utf-16"` or `encoding="cp037"` on UTF-8 bytes STILL scans UTF-8 entities!).
+        if not utf8_added and not has_wide_bom and (b"&" in chunk or b"<" in chunk):
+            utf8_added = True
+            new_scanners.append(_IncrementalTextScanner("utf-8", extra_regex=extra_regex))
+        if not nul_added and b"\x00" in chunk and not any(s._enc.startswith("utf-32") for s in scanners):
+            nul_added = True
+            for off in (0, 1):
+                for enc in ("utf-16-le", "utf-16-be"):
+                    new_scanners.append(_IncrementalTextScanner(enc, extra_regex=extra_regex, byte_offset=off))
+        for nsc in new_scanners:
+            if prev_raw_carry:
+                blocked = nsc.feed(prev_raw_carry)
+                if blocked:
+                    return blocked, read_total, False
+            scanners.append(nsc)
+        for sc in scanners:
+            blocked = sc.feed(chunk)
+            if blocked:
+                return blocked, read_total, False
+    for sc in scanners:
+        blocked = sc.finish()
+        if blocked:
+            return blocked, read_total, False
+    return None, read_total, tail_buf.has_eocd()
+
+
+def _audit_tar_stream(
+    tf: tarfile.TarFile,
+    *,
+    depth: int,
+    pstream: _PrefixStream | None = None,
+    seekable_bytes: bytes | None = None,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str | None, int]:
+    """Audit every member of a seekable or streaming tar archive in O(1) RAM (H-1, M-1, M-3, L-4).
+
+    Returns `(error_or_None, end_meta_cursor)` so callers can also validate final padding + trailing bytes.
+    """
+    if depth > MAX_ZIP_SCAN_DEPTH:
+        return "workbook export blocked: nested archive depth exceeds limit", 0
+    budget_entries = _EXPORT_MAX_ENTRIES
+    budget_bytes = _EXPORT_MAX_TOTAL_BYTES
+    meta_cursor = 0
+    for member in tf:
+        _check_server_abort(deadline, cancel_event)
+        budget_entries -= 1
+        if budget_entries < 0:
+            return "workbook export blocked: archive contains too many entries", meta_cursor
+        if seekable_bytes is not None:
+            meta_bytes: bytes | None = (
+                None if (member.offset_data - meta_cursor) > _MAX_TAR_META_GAP else seekable_bytes[meta_cursor : member.offset_data]
+            )
+        elif pstream is not None:
+            meta_bytes = pstream.slice_range(meta_cursor, member.offset_data)
+        else:
+            meta_bytes = b""
+        meta_err = _validate_tar_member_and_meta(member, meta_bytes, prefix="workbook export blocked")
+        if meta_err:
+            return meta_err, meta_cursor
+        meta_cursor = member.offset_data + (member.size if member.isfile() else 0)
+        if not member.isfile():
+            continue
+        cap = min(_EXPORT_MAX_ENTRY_BYTES, budget_bytes)
+        if cap < 0:
+            return "workbook export blocked: archive exceeds decompressed size limit", meta_cursor
+        mf = tf.extractfile(member)
+        if mf is None:
+            continue
+        ext = posixpath.splitext(member.name.rstrip(". "))[1].lower()
+        if ext in _DISALLOWED_BINARY_EXCEL_EXTS:
+            return (
+                (
+                    f"workbook export blocked: binary Excel ({ext}) exports are not supported; "
+                    "save and export as .xlsx instead"
+                ),
+                meta_cursor,
+            )
+        m_expect = ext in _OOXML_EXPORT_EXTS
+        is_known = m_expect or ext in _ARCHIVE_EXPORT_EXTS
+        head = mf.read(512)
+        if len(head) > cap:
+            return "workbook export blocked: archive exceeds decompressed size limit", meta_cursor
+        budget_bytes -= len(head)
+        # M-3: Stream nested uncompressed `.tar` members directly in O(1) RAM without materializing 57 MB!
+        if _is_tar_bytes(head) and not m_expect:
+            nested_ps = _PrefixStream(
+                head,
+                mf,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                tar_guard_max_entries=_EXPORT_MAX_ENTRIES,
+                tar_guard_max_entry_bytes=_EXPORT_MAX_ENTRY_BYTES,
+            )
+            try:
+                with tarfile.open(fileobj=nested_ps, mode="r|") as ntf:
+                    err, n_end = _audit_tar_stream(
+                        ntf,
+                        depth=depth + 1,
+                        pstream=nested_ps,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                    )
+                    if err:
+                        return err, meta_cursor
+                    ntf_end = ntf.offset
+            except _TarHeaderGuardAbort as exc:
+                return f"workbook export blocked: {exc}", meta_cursor
+            except TimeoutError:
+                raise
+            except (tarfile.TarError, EOFError, OSError):
+                return "workbook export blocked: unreadable tar archive", meta_cursor
+            tail_n = nested_ps.tail_from(n_end)
+            if b"PK\x05\x06" in tail_n or b"PK\x03\x04" in tail_n:
+                return "workbook export blocked: archive contains hidden ZIP payload in tar metadata", meta_cursor
+            if nested_ps.tail_from(ntf_end).lstrip(b"\x00"):
+                return "workbook export blocked: trailing data after tar archive", meta_cursor
+            while True:
+                rem = nested_ps.read(262_144)
+                if not rem:
+                    break
+                if rem.lstrip(b"\x00"):
+                    return "workbook export blocked: trailing data after tar archive", meta_cursor
+            budget_bytes -= max(0, nested_ps.total_read - len(head))
+            if budget_bytes < 0:
+                return "workbook export blocked: archive exceeds decompressed size limit", meta_cursor
+            continue
+        # L-5: Skip a prolog of any length. A tar member may come from a forward-only stream, so what was skipped is
+        # kept for the audit below, bounded by the same cap as every nested member.
+        skipped = bytearray()
+        skip_cap = min(_EXPORT_MAX_NESTED_BYTES, cap) - len(head)
+
+        def _keep(chunk: bytes, buf: bytearray = skipped, limit: int = skip_cap) -> None:
+            buf.extend(chunk)
+            if len(buf) > limit:
+                raise ValueError("nested archive member exceeds size limit")
+
+        try:
+            is_fodf = not is_known and stream_looks_like_flat_odf(
+                head, mf, on_chunk=_keep, deadline=deadline, cancel_event=cancel_event
+            )
+        except ValueError as exc:
+            return f"workbook export blocked: {exc}", meta_cursor
+        if skipped:
+            budget_bytes -= len(skipped)
+            head += bytes(skipped)
+            skipped.clear()
+        may_be_nested = is_known or is_fodf or head[:4] == b"PK\x03\x04" or _compressed_kind(head) is not None or head.startswith(_OLE2_MAGIC)
+        if may_be_nested:
+            # M-3: Single-copy read capped at `_EXPORT_MAX_NESTED_BYTES` so nested archives stay well under 512Mi!
+            nested_cap = min(_EXPORT_MAX_NESTED_BYTES, cap)
+            nested_bytes = _read_bounded_single_copy(
+                head, mf, cap=nested_cap, deadline=deadline, cancel_event=cancel_event
+            )
+            if nested_bytes is None:
+                return "workbook export blocked: nested archive member exceeds size limit", meta_cursor
+            budget_bytes -= max(0, len(nested_bytes) - len(head))
+            err = _audit_exported_archive(
+                nested_bytes,
+                m_expect,
+                expect_tar=(ext in (".tar", ".tgz")),
+                depth=depth + 1,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+            del nested_bytes
+            if err:
+                return err, meta_cursor
+        else:
+            tail = ZipTailBuffer(head)
+            read_so_far = len(head)
+            while True:
+                _check_server_abort(deadline, cancel_event)
+                chunk = mf.read(262_144)
+                if not chunk:
+                    break
+                read_so_far += len(chunk)
+                budget_bytes -= len(chunk)
+                if read_so_far > _EXPORT_MAX_ENTRY_BYTES or budget_bytes < 0:
+                    return "workbook export blocked: archive exceeds decompressed size limit", meta_cursor
+                tail.push(chunk)
+            if tail.has_eocd():
+                if seekable_bytes is not None and read_so_far <= _EXPORT_MAX_NESTED_BYTES:
+                    mf2 = tf.extractfile(member)
+                    if mf2 is not None:
+                        err = _audit_exported_archive(
+                            mf2.read(_EXPORT_MAX_NESTED_BYTES),
+                            False,
+                            depth=depth + 1,
+                            deadline=deadline,
+                            cancel_event=cancel_event,
+                        )
+                        if err:
+                            return err, meta_cursor
+                else:
+                    return "workbook export blocked: archive member contains hidden ZIP payload", meta_cursor
+    return None, meta_cursor
+
+
+def _audit_exported_archive(
+    raw: bytes,
+    expect_ooxml: bool,
+    *,
+    expect_tar: bool = False,
+    depth: int = 0,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str | None:
+    """Universal, O(1)-RAM streaming recursive export auditor covering OOXML, ODF (`.ods`), general ZIPs, `.tar`
+    (ustar & v7), `.gz`, `.bz2`, `.xz`, rejecting legacy `.xls`/`.xlsb` and polyglot bytes (H-1, H-2, M-1, M-3, L-4)."""
+    _check_server_abort(deadline, cancel_event)
+    if depth > MAX_ZIP_SCAN_DEPTH:
+        return "workbook export blocked: nested archive depth exceeds limit"
+    if raw.startswith(_OLE2_MAGIC):
+        return (
+            "workbook export blocked: legacy binary Office (.xls/.doc/.ppt) exports are not supported; "
+            "save and export as .xlsx/.docx/.pptx instead"
+        )
+
+    comp_kind = _compressed_kind(raw)
+    if comp_kind is not None:
+        try:
+            dstream = _BoundedDecompressStream(
+                raw,
+                comp_kind,
+                max_bytes=_EXPORT_MAX_ENTRY_BYTES,
+                max_ratio=_EXPORT_MAX_RATIO,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+            head = dstream.read(512)
+            if _is_tar_bytes(head):
+                if expect_ooxml:
+                    return "workbook export blocked: file is not a valid OOXML package"
+                pstream = _PrefixStream(
+                    head,
+                    dstream,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                    tar_guard_max_entries=_EXPORT_MAX_ENTRIES,
+                    tar_guard_max_entry_bytes=_EXPORT_MAX_ENTRY_BYTES,
+                )
+                try:
+                    with tarfile.open(fileobj=pstream, mode="r|") as tf:
+                        err, end_cursor = _audit_tar_stream(
+                            tf, depth=depth, pstream=pstream, deadline=deadline, cancel_event=cancel_event
+                        )
+                        if err:
+                            return err
+                        tar_end_offset = tf.offset
+                except _TarHeaderGuardAbort as exc:
+                    return f"workbook export blocked: {exc}"
+                except TimeoutError:
+                    raise
+                except (tarfile.TarError, EOFError, OSError):
+                    return "workbook export blocked: unreadable tar archive"
+                pad_tail = pstream.tail_from(end_cursor)
+                if b"PK\x05\x06" in pad_tail or b"PK\x03\x04" in pad_tail:
+                    return "workbook export blocked: archive contains hidden ZIP payload in tar metadata"
+                if pstream.tail_from(tar_end_offset).lstrip(b"\x00"):
+                    return "workbook export blocked: trailing data after tar archive"
+                while True:
+                    rem = pstream.read(262_144)
+                    if not rem:
+                        break
+                    if rem.lstrip(b"\x00"):
+                        return "workbook export blocked: trailing data after tar archive"
+                return None
+            if expect_tar:
+                return "workbook export blocked: unreadable tar archive"
+            # L-5: Skip a prolog of any length, then decompress again from the start for the audit (nothing retained).
+            tail = ZipTailBuffer(head)
+            is_fodf = not expect_ooxml and stream_looks_like_flat_odf(
+                head, dstream, on_chunk=tail.push, deadline=deadline, cancel_event=cancel_event
+            )
+            if is_fodf:
+                head = b""
+                dstream = _BoundedDecompressStream(
+                    raw,
+                    comp_kind,
+                    max_bytes=_EXPORT_MAX_ENTRY_BYTES,
+                    max_ratio=_EXPORT_MAX_RATIO,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+            if expect_ooxml or is_fodf or head[:4] == b"PK\x03\x04" or _compressed_kind(head) is not None or head.startswith(_OLE2_MAGIC):
+                nested_bytes = _read_bounded_single_copy(
+                    head,
+                    dstream,
+                    cap=_EXPORT_MAX_NESTED_BYTES if depth >= 1 else _EXPORT_MAX_ENTRY_BYTES,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+                if nested_bytes is None:
+                    return "workbook export blocked: compressed archive exceeds size limit"
+                return _audit_exported_archive(
+                    nested_bytes, expect_ooxml or is_fodf, depth=depth + 1, deadline=deadline, cancel_event=cancel_event
+                )
+            while True:
+                chunk = dstream.read(262_144)
+                if not chunk:
+                    break
+                tail.push(chunk)
+            if tail.has_eocd():
+                return "workbook export blocked: compressed file contains hidden ZIP payload"
+            return None
+        except TimeoutError as exc:
+            return f"workbook export blocked: {exc}"
+        except ValueError as exc:
+            return f"workbook export blocked: unreadable or oversized compressed archive ({exc})"
+
+    if _is_tar_bytes(raw):
+        if expect_ooxml:
+            return "workbook export blocked: file is not a valid OOXML package"
+        pre_err = _precheck_tar_bytes(
+            raw,
+            max_entries=_EXPORT_MAX_ENTRIES,
+            max_entry_bytes=_EXPORT_MAX_ENTRY_BYTES,
+            strict_polyglot=True,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+        if pre_err:
+            return f"workbook export blocked: {pre_err}"
+        try:
+            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+                err, end_cursor = _audit_tar_stream(
+                    tf, depth=depth, seekable_bytes=raw, deadline=deadline, cancel_event=cancel_event
+                )
+                if err:
+                    return err
+                if b"PK\x05\x06" in raw[end_cursor:] or b"PK\x03\x04" in raw[end_cursor:]:
+                    return "workbook export blocked: archive contains hidden ZIP payload in tar metadata"
+                if raw[tf.offset :].lstrip(b"\x00"):
+                    return "workbook export blocked: trailing data after tar archive"
+        except TimeoutError as exc:
+            return f"workbook export blocked: {exc}"
+        except (tarfile.TarError, EOFError, OSError):
+            return "workbook export blocked: unreadable tar archive"
+        return None
+
+    if expect_tar:
+        return "workbook export blocked: unreadable tar archive"
+
+    if _is_zip_bytes(raw):
+        return audit_ooxml_zip_stream(
+            raw,
+            expect_ooxml=expect_ooxml,
+            max_input_bytes=100_000_000,
+            max_entries=_EXPORT_MAX_ENTRIES,
+            max_entry_bytes=_EXPORT_MAX_ENTRY_BYTES,
+            max_total_bytes=_EXPORT_MAX_TOTAL_BYTES,
+            max_ratio=_EXPORT_MAX_RATIO,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            on_nested=lambda name, nested_raw, nested_expect: (
+                f"workbook export blocked: binary Excel ({posixpath.splitext(name.rstrip('. '))[1].lower()}) exports are not supported; save and export as .xlsx instead"
+                if posixpath.splitext(name.rstrip(". "))[1].lower() in _DISALLOWED_BINARY_EXCEL_EXTS
+                else _audit_exported_archive(
+                    nested_raw,
+                    nested_expect,
+                    expect_tar=(posixpath.splitext(name.rstrip(". "))[1].lower() in (".tar", ".tgz")),
+                    depth=depth + 1,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+            ),
+        )
+
+    # L-2 + M-4 + L-3: Audit flat OpenDocument XML (`.fods`, `.fodt`, `.fodp`, `.fodg`, or renamed `.xml`) directly!
+    if looks_like_flat_odf_bytes(raw):
+        return audit_odf_flat_xml(raw, deadline=deadline, cancel_event=cancel_event)
+
+    return "workbook export blocked: file is not a valid OOXML package" if expect_ooxml else None
+
+
+def _scan_text_stream_xml_stripped(
+    text_chunks_iter,
+    *,
+    extra_regex: str = "",
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str | None:
+    """Stream-scan non-overlapping decoded chunks across raw/entity, simple-tag, and quote/comment-aware views in O(N)."""
+    scanner = _IncrementalTextScanner("utf-8", extra_regex=extra_regex)
+    for text_chunk in text_chunks_iter:
+        _check_server_abort(deadline, cancel_event)
+        blocked = scanner.feed_text(text_chunk)
+        if blocked:
+            return blocked
+    return scanner.finish()
+
+
+def _iter_decoded_chunks(
+    data: bytes,
+    encoding: str,
+    *,
+    byte_offset: int = 0,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+):
     """Yield strictly NON-OVERLAPPING decoded chunks (chunk-boundary stitching is handled by `carry` alone!)."""
     step = _SCAN_CHUNK_BYTES
     n = len(data)
@@ -257,6 +1604,7 @@ def _iter_decoded_chunks(data: bytes, encoding: str, *, byte_offset: int = 0):
     is_utf32 = encoding.lower().startswith("utf-32")
     align = 4 if is_utf32 else (2 if is_utf16 else 1)
     while pos < n:
+        _check_server_abort(deadline, cancel_event)
         end = min(n, pos + step)
         if align > 1 and end < n:
             end -= (end - byte_offset) % align
@@ -272,41 +1620,66 @@ def _iter_decoded_chunks(data: bytes, encoding: str, *, byte_offset: int = 0):
         pos = end
 
 
-def _scan_export_normalized(data: bytes, *, extra_regex: str = "") -> str | None:
-    """Streaming, memory-bounded DLP scanner: checks raw bytes, declared/UTF-8/UTF-16/UTF-32 encodings,
-    XML numeric/named entities, and arbitrary-length XML tag stripping one decode at a time (H4, N3, N7)."""
+def _scan_export_normalized(
+    data: bytes,
+    *,
+    extra_regex: str = "",
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str | None:
+    """Streaming, memory-bounded O(N) DLP scanner honoring deadline/cancel across raw bytes, declared/UTF-8/UTF-16/UTF-32
+    encodings, XML numeric/named entities, and arbitrary-length XML tag stripping (H-2, H4, N3, N7)."""
     if not data:
         return None
+    _check_server_abort(deadline, cancel_event)
     # 1. Raw byte scan in bounded chunks (zero extra multi-MB copies)
     blocked = _scan_export(data, extra_regex=extra_regex)
     if blocked:
         return blocked
 
-    # 2. BOM-detected UTF-16 / UTF-32
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        enc = "utf-16-le" if data[:2] == b"\xff\xfe" else "utf-16-be"
-        return _scan_text_stream_xml_stripped(_iter_decoded_chunks(data, enc, byte_offset=2), extra_regex=extra_regex)
+    # 2. BOM-detected UTF-32 BEFORE UTF-16 (L-4: UTF-32-LE `\xff\xfe\x00\x00` shares prefix `\xff\xfe`!)
     if data[:4] in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"):
         enc = "utf-32-le" if data[:4] == b"\xff\xfe\x00\x00" else "utf-32-be"
-        return _scan_text_stream_xml_stripped(_iter_decoded_chunks(data, enc, byte_offset=4), extra_regex=extra_regex)
+        return _scan_text_stream_xml_stripped(
+            _iter_decoded_chunks(data, enc, byte_offset=4, deadline=deadline, cancel_event=cancel_event),
+            extra_regex=extra_regex,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        enc = "utf-16-le" if data[:2] == b"\xff\xfe" else "utf-16-be"
+        return _scan_text_stream_xml_stripped(
+            _iter_decoded_chunks(data, enc, byte_offset=2, deadline=deadline, cancel_event=cancel_event),
+            extra_regex=extra_regex,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
 
     # 3. Declared XML encoding header (if non-UTF-8)
     m_enc = _XML_ENC_RE.search(data[:256])
     if m_enc:
         enc_name = m_enc.group(1).decode("ascii", errors="ignore")
-        if enc_name and enc_name.lower() not in ("utf-8", "utf8", "ascii"):
+        if enc_name and enc_name.lower() not in ("utf-8", "utf8", "ascii") and _is_safe_text_encoding(enc_name):
             try:
                 blocked = _scan_text_stream_xml_stripped(
-                    _iter_decoded_chunks(data, enc_name), extra_regex=extra_regex
+                    _iter_decoded_chunks(data, enc_name, deadline=deadline, cancel_event=cancel_event),
+                    extra_regex=extra_regex,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
                 )
                 if blocked:
                     return blocked
-            except LookupError:
+            except (LookupError, UnicodeError, TypeError, ValueError):
                 pass
 
     # 4. UTF-8 entity + arbitrary-length XML tag scan (only when XML/entity markers exist!)
     if b"&" in data or b"<" in data:
-        blocked = _scan_text_stream_xml_stripped(_iter_decoded_chunks(data, "utf-8"), extra_regex=extra_regex)
+        blocked = _scan_text_stream_xml_stripped(
+            _iter_decoded_chunks(data, "utf-8", deadline=deadline, cancel_event=cancel_event),
+            extra_regex=extra_regex,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
         if blocked:
             return blocked
 
@@ -315,7 +1688,10 @@ def _scan_export_normalized(data: bytes, *, extra_regex: str = "") -> str | None
         for offset in (0, 1):
             for enc in ("utf-16-le", "utf-16-be"):
                 blocked = _scan_text_stream_xml_stripped(
-                    _iter_decoded_chunks(data, enc, byte_offset=offset), extra_regex=extra_regex
+                    _iter_decoded_chunks(data, enc, byte_offset=offset, deadline=deadline, cancel_event=cancel_event),
+                    extra_regex=extra_regex,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
                 )
                 if blocked:
                     return blocked
@@ -348,9 +1724,177 @@ def _decompress_bounded(data: bytes, kind: Literal["gzip", "bz2", "xz"], cap: in
             if not dec.eof:
                 return None
             rest = dec.unused_data.lstrip(b"\x00")
+        if rest:
+            return None
         return bytes(out)
     except (zlib.error, OSError, EOFError, lzma.LZMAError):
         return None
+
+
+def _scan_tar_stream_dlp(
+    tf: tarfile.TarFile,
+    *,
+    extra_regex: str,
+    depth: int,
+    budget: list[int],
+    max_entries: int,
+    max_entry_bytes: int,
+    max_total_bytes: int,
+    max_ratio: int,
+    pstream: _PrefixStream | None = None,
+    seekable_bytes: bytes | None = None,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+    strict_polyglot: bool = True,
+) -> tuple[str | None, int]:
+    """Streaming DLP scan of EVERY byte & member of a seekable or streaming tar archive (H-1, H-4, M-1, M-3)."""
+    if depth > MAX_ZIP_SCAN_DEPTH:
+        return "export refused: deliverable archive nesting exceeds limit", 0
+    meta_cursor = 0
+    for member in tf:
+        _check_server_abort(deadline, cancel_event)
+        budget[0] -= 1
+        if budget[0] < 0:
+            return "export refused: archive contains too many entries", meta_cursor
+        if seekable_bytes is not None:
+            meta_bytes: bytes | None = (
+                None if (member.offset_data - meta_cursor) > _MAX_TAR_META_GAP else seekable_bytes[meta_cursor : member.offset_data]
+            )
+        elif pstream is not None:
+            meta_bytes = pstream.slice_range(meta_cursor, member.offset_data)
+        else:
+            meta_bytes = b""
+        meta_err = _validate_tar_member_and_meta(
+            member,
+            meta_bytes,
+            prefix="export refused",
+            dlp_extra_regex=extra_regex,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+        if meta_err:
+            return meta_err, meta_cursor
+        meta_cursor = member.offset_data + (member.size if member.isfile() else 0)
+        if not member.isfile():
+            continue
+        cap = min(max_entry_bytes, budget[1])
+        if cap < 0:
+            return "export refused: archive exceeds decompressed size limit", meta_cursor
+        f = tf.extractfile(member)
+        if f is None:
+            continue
+        head = f.read(512)
+        if len(head) > cap:
+            return "export refused: archive exceeds decompressed size limit", meta_cursor
+        # M-3: Stream nested uncompressed `.tar` members directly in O(1) RAM!
+        if _is_tar_bytes(head):
+            nested_ps = _PrefixStream(
+                head,
+                f,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                dlp_extra_regex=extra_regex,
+                tar_guard_max_entries=max_entries,
+                tar_guard_max_entry_bytes=max_entry_bytes,
+                tar_guard_strict_polyglot=strict_polyglot,
+            )
+            try:
+                with tarfile.open(fileobj=nested_ps, mode="r|") as ntf:
+                    blocked_n, n_end = _scan_tar_stream_dlp(
+                        ntf,
+                        extra_regex=extra_regex,
+                        depth=depth + 1,
+                        budget=budget,
+                        max_entries=max_entries,
+                        max_entry_bytes=max_entry_bytes,
+                        max_total_bytes=max_total_bytes,
+                        max_ratio=max_ratio,
+                        pstream=nested_ps,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                        strict_polyglot=strict_polyglot,
+                    )
+                    if blocked_n:
+                        return blocked_n, meta_cursor
+                    ntf_end = ntf.offset
+            except _TarDlpAbort as exc:
+                return str(exc), meta_cursor
+            except _TarHeaderGuardAbort as exc:
+                return f"export refused: {exc}", meta_cursor
+            except TimeoutError:
+                raise
+            except (tarfile.TarError, EOFError, OSError):
+                return "export refused: unreadable archive", meta_cursor
+            tail_n = nested_ps.tail_from(n_end)
+            if b"PK\x05\x06" in tail_n or b"PK\x03\x04" in tail_n:
+                return "export refused: archive contains hidden ZIP payload in tar metadata", meta_cursor
+            if strict_polyglot and nested_ps.tail_from(ntf_end).lstrip(b"\x00"):
+                return "export refused: trailing data after tar archive", meta_cursor
+            while True:
+                rem = nested_ps.read(262_144)
+                if not rem:
+                    break
+                if strict_polyglot and rem.lstrip(b"\x00"):
+                    return "export refused: trailing data after tar archive", meta_cursor
+            continue
+        if head[:4] == b"PK\x03\x04" or _compressed_kind(head) is not None:
+            nested_cap = min(_EXPORT_MAX_NESTED_BYTES, cap)
+            nested_bytes = _read_bounded_single_copy(
+                head, f, cap=nested_cap, deadline=deadline, cancel_event=cancel_event
+            )
+            if nested_bytes is None:
+                return "export refused: nested archive member exceeds size limit", meta_cursor
+            budget[1] -= len(nested_bytes)
+            blocked_m = _scan_payload(
+                nested_bytes,
+                extra_regex=extra_regex,
+                _depth=depth + 1,
+                _budget=budget,
+                max_entries=max_entries,
+                max_entry_bytes=max_entry_bytes,
+                max_total_bytes=max_total_bytes,
+                max_ratio=max_ratio,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                strict_polyglot=strict_polyglot,
+            )
+            del nested_bytes
+            if blocked_m:
+                return blocked_m, meta_cursor
+        else:
+            blocked_s, nread, saw_eocd = _scan_stream_normalized(
+                _PrefixStream(head, f, keep_tail=0, deadline=deadline, cancel_event=cancel_event),
+                cap=cap,
+                extra_regex=extra_regex,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+            if blocked_s:
+                return blocked_s, meta_cursor
+            budget[1] -= nread
+            if saw_eocd:
+                if seekable_bytes is not None and nread <= _EXPORT_MAX_NESTED_BYTES:
+                    f2 = tf.extractfile(member)
+                    if f2 is not None:
+                        nested_b = f2.read(nread)
+                        blocked_z = _scan_payload(
+                            nested_b,
+                            extra_regex=extra_regex,
+                            _depth=depth + 1,
+                            _budget=budget,
+                            max_entries=max_entries,
+                            max_entry_bytes=max_entry_bytes,
+                            max_total_bytes=max_total_bytes,
+                            max_ratio=max_ratio,
+                            deadline=deadline,
+                            cancel_event=cancel_event,
+                            strict_polyglot=strict_polyglot,
+                        )
+                        if blocked_z:
+                            return blocked_z, meta_cursor
+                elif strict_polyglot:
+                    return "export refused: archive member contains hidden ZIP payload", meta_cursor
+    return None, meta_cursor
 
 
 def _scan_payload(
@@ -359,79 +1903,297 @@ def _scan_payload(
     extra_regex: str = "",
     _depth: int = 0,
     _budget: list[int] | None = None,
+    max_entries: int = MAX_ARCHIVE_ENTRIES,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_ratio: int = MAX_ARCHIVE_RATIO,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+    strict_polyglot: bool = True,
 ) -> str | None:
-    """Universal recursive DLP scanner for exports & deliverables: handles EOCD/prefixed ZIPs, gzip, bz2, xz,
-    tarballs, nested OOXML embeddings, UTF-16, XML entities, and arbitrary-length XML tags (H4, N3, N7)."""
+    """Universal streaming recursive DLP scanner for exports & deliverables: handles EOCD/prefixed ZIPs,
+    gzip, bz2, xz, ustar & v7 tarballs, nested OOXML embeddings, UTF-32/UTF-16, XML entities, full tar metadata
+    scanning, and rejects trailing polyglot data on exports (while scanning trailing bytes on snapshots, L-4)."""
+    _check_server_abort(deadline, cancel_event)
     if _depth > MAX_ZIP_SCAN_DEPTH:
         return "export refused: deliverable archive nesting exceeds limit"
-    budget = _budget if _budget is not None else [MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_TOTAL_BYTES]
+    budget = _budget if _budget is not None else [max_entries, max_total_bytes]
 
-    if _is_zip_bytes(data):
-        # Issue 1: ALWAYS scan outer raw bytes (prefix before PK, trailing bytes, ZIP comment) AND ZIP entries!
-        outer_blocked = _scan_export_normalized(data, extra_regex=extra_regex)
-        if outer_blocked:
-            return outer_blocked
-        return _scan_zip_xml(data, extra_regex=extra_regex, _depth=_depth, _budget=budget)
-
-    # Compressed stream detection (gzip, bz2, xz) — N3!
-    comp_kind: Literal["gzip", "bz2", "xz"] | None = None
-    if data[:2] == b"\x1f\x8b":
-        comp_kind = "gzip"
-    elif data[:3] == b"BZh":
-        comp_kind = "bz2"
-    elif data[:6] == b"\xfd7zXZ\x00":
-        comp_kind = "xz"
-
-    is_tar = len(data) >= 265 and data[257:262] == b"ustar"
+    comp_kind = _compressed_kind(data)
+    is_tar = _is_tar_bytes(data) if comp_kind is None else False
     if comp_kind is not None or is_tar:
-        # Always scan raw outer bytes too: headers, PAX records, and anything appended after the last stream/member.
-        outer_blocked = _scan_export_normalized(data, extra_regex=extra_regex)
+        outer_blocked = _scan_export_normalized(
+            data, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+        )
         if outer_blocked:
             return outer_blocked
 
     if comp_kind is not None:
-        cap = min(MAX_ARCHIVE_ENTRY_BYTES, budget[1])
+        cap = min(max_entry_bytes, budget[1])
         if cap <= 0:
             return "export refused: deliverable exceeds decompressed size limit"
-        inner = _decompress_bounded(data, comp_kind, cap)
-        if inner is None:
-            return "export refused: unreadable or oversized compressed archive"
-        budget[1] -= len(inner)
-        if len(inner) > 1_000_000 and len(data) > 0 and (len(inner) / len(data)) > MAX_ARCHIVE_RATIO:
-            return "export refused: deliverable archive exceeds compression ratio limit"
-        return _scan_payload(inner, extra_regex=extra_regex, _depth=_depth + 1, _budget=budget)
+        try:
+            dstream = _BoundedDecompressStream(
+                data,
+                comp_kind,
+                max_bytes=cap,
+                max_ratio=max_ratio,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                strict_polyglot=strict_polyglot,
+            )
+            head = dstream.read(512)
+            if _is_tar_bytes(head):
+                pstream = _PrefixStream(
+                    head,
+                    dstream,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                    dlp_extra_regex=extra_regex,
+                    tar_guard_max_entries=max_entries,
+                    tar_guard_max_entry_bytes=max_entry_bytes,
+                    tar_guard_strict_polyglot=strict_polyglot,
+                )
+                try:
+                    with tarfile.open(fileobj=pstream, mode="r|") as tf:
+                        blocked_t, end_cursor = _scan_tar_stream_dlp(
+                            tf,
+                            extra_regex=extra_regex,
+                            depth=_depth,
+                            budget=budget,
+                            max_entries=max_entries,
+                            max_entry_bytes=max_entry_bytes,
+                            max_total_bytes=max_total_bytes,
+                            max_ratio=max_ratio,
+                            pstream=pstream,
+                            deadline=deadline,
+                            cancel_event=cancel_event,
+                            strict_polyglot=strict_polyglot,
+                        )
+                        if blocked_t:
+                            return blocked_t
+                        tar_end_offset = tf.offset
+                except _TarDlpAbort as exc:
+                    return str(exc)
+                except _TarHeaderGuardAbort as exc:
+                    return f"export refused: {exc}"
+                except TimeoutError:
+                    raise
+                except (tarfile.TarError, EOFError, OSError):
+                    return "export refused: unreadable archive"
+                pad_tail = pstream.tail_from(end_cursor)
+                if b"PK\x05\x06" in pad_tail or b"PK\x03\x04" in pad_tail:
+                    return "export refused: archive contains hidden ZIP payload in tar metadata"
+                if pad_tail:
+                    b_pad = _scan_export_normalized(
+                        pad_tail, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                    )
+                    if b_pad:
+                        return b_pad
+                if strict_polyglot and pstream.tail_from(tar_end_offset).lstrip(b"\x00"):
+                    return "export refused: trailing data after tar archive"
+                while True:
+                    rem = pstream.read(262_144)
+                    if not rem:
+                        break
+                    if strict_polyglot and rem.lstrip(b"\x00"):
+                        return "export refused: trailing data after tar archive"
+                if not strict_polyglot and dstream.trailing_offset is not None:
+                    return _scan_payload(
+                        data[dstream.trailing_offset :],
+                        extra_regex=extra_regex,
+                        _depth=_depth + 1,
+                        _budget=budget,
+                        max_entries=max_entries,
+                        max_entry_bytes=max_entry_bytes,
+                        max_total_bytes=max_total_bytes,
+                        max_ratio=max_ratio,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                        strict_polyglot=False,
+                    )
+                return None
+            if head[:4] == b"PK\x03\x04" or _compressed_kind(head) is not None:
+                inner = _read_bounded_single_copy(
+                    head,
+                    dstream,
+                    cap=min(_EXPORT_MAX_NESTED_BYTES, cap) if _depth >= 1 else cap,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+                if inner is None:
+                    return "export refused: deliverable exceeds decompressed size limit"
+                budget[1] -= len(inner)
+                b_in = _scan_payload(
+                    inner,
+                    extra_regex=extra_regex,
+                    _depth=_depth + 1,
+                    _budget=budget,
+                    max_entries=max_entries,
+                    max_entry_bytes=max_entry_bytes,
+                    max_total_bytes=max_total_bytes,
+                    max_ratio=max_ratio,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                    strict_polyglot=strict_polyglot,
+                )
+                if b_in:
+                    return b_in
+                if not strict_polyglot and dstream.trailing_offset is not None:
+                    return _scan_payload(
+                        data[dstream.trailing_offset :],
+                        extra_regex=extra_regex,
+                        _depth=_depth + 1,
+                        _budget=budget,
+                        max_entries=max_entries,
+                        max_entry_bytes=max_entry_bytes,
+                        max_total_bytes=max_total_bytes,
+                        max_ratio=max_ratio,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                        strict_polyglot=False,
+                    )
+                return None
+            blocked_s, nread, saw_eocd = _scan_stream_normalized(
+                _PrefixStream(head, dstream, keep_tail=0, deadline=deadline, cancel_event=cancel_event),
+                cap=cap,
+                extra_regex=extra_regex,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+            if blocked_s:
+                return blocked_s
+            budget[1] -= nread
+            if saw_eocd:
+                if strict_polyglot:
+                    return "export refused: compressed file contains hidden ZIP payload"
+                if nread <= _EXPORT_MAX_NESTED_BYTES:
+                    d2 = _BoundedDecompressStream(
+                        data,
+                        comp_kind,
+                        max_bytes=nread,
+                        max_ratio=max_ratio,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                        strict_polyglot=False,
+                    )
+                    inner_z = d2.read(nread + 1)
+                    if _is_zip_bytes(inner_z):
+                        b_z = _scan_zip_xml(
+                            inner_z,
+                            extra_regex=extra_regex,
+                            _depth=_depth + 1,
+                            _budget=budget,
+                            max_entries=max_entries,
+                            max_entry_bytes=max_entry_bytes,
+                            max_total_bytes=max_total_bytes,
+                            max_ratio=max_ratio,
+                            deadline=deadline,
+                            cancel_event=cancel_event,
+                            strict_polyglot=False,
+                        )
+                        if b_z:
+                            return b_z
+            if not strict_polyglot and dstream.trailing_offset is not None:
+                return _scan_payload(
+                    data[dstream.trailing_offset :],
+                    extra_regex=extra_regex,
+                    _depth=_depth + 1,
+                    _budget=budget,
+                    max_entries=max_entries,
+                    max_entry_bytes=max_entry_bytes,
+                    max_total_bytes=max_total_bytes,
+                    max_ratio=max_ratio,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                    strict_polyglot=False,
+                )
+            return None
+        except TimeoutError as exc:
+            return f"export refused: {exc}"
+        except _TarDlpAbort as exc:
+            return str(exc)
+        except _TarHeaderGuardAbort as exc:
+            return f"export refused: {exc}"
+        except ValueError as exc:
+            return f"export refused: unreadable or oversized compressed archive ({exc})"
 
-    # Uncompressed POSIX tar archive
+    # Uncompressed POSIX or v7 tar archive
     if is_tar:
+        pre_err = _precheck_tar_bytes(
+            data,
+            max_entries=max_entries,
+            max_entry_bytes=max_entry_bytes,
+            strict_polyglot=strict_polyglot,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+        if pre_err:
+            return f"export refused: {pre_err}"
         try:
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
-                for member in tf:
-                    budget[0] -= 1
-                    if budget[0] < 0:
-                        return "export refused: archive contains too many entries"
-                    if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                        return "export refused: archive contains unsupported link or device member"
-                    blocked_n = _scan_export_normalized(member.name.encode("utf-8", errors="ignore"), extra_regex=extra_regex)
-                    if blocked_n:
-                        return blocked_n
-                    if not member.isfile():
-                        continue
-                    cap = min(MAX_ARCHIVE_ENTRY_BYTES, budget[1])
-                    f = tf.extractfile(member)
-                    if f is None:
-                        continue
-                    chunk = f.read(cap + 1)
-                    if len(chunk) > cap:
-                        return "export refused: archive exceeds decompressed size limit"
-                    budget[1] -= len(chunk)
-                    blocked_m = _scan_payload(chunk, extra_regex=extra_regex, _depth=_depth + 1, _budget=budget)
-                    if blocked_m:
-                        return blocked_m
+                blocked_t, end_cursor = _scan_tar_stream_dlp(
+                    tf,
+                    extra_regex=extra_regex,
+                    depth=_depth,
+                    budget=budget,
+                    max_entries=max_entries,
+                    max_entry_bytes=max_entry_bytes,
+                    max_total_bytes=max_total_bytes,
+                    max_ratio=max_ratio,
+                    seekable_bytes=data,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                    strict_polyglot=strict_polyglot,
+                )
+                if blocked_t:
+                    return blocked_t
+                if strict_polyglot and (b"PK\x05\x06" in data[end_cursor:] or b"PK\x03\x04" in data[end_cursor:]):
+                    return "export refused: archive contains hidden ZIP payload in tar metadata"
+                trailing = data[tf.offset :]
+                if trailing.lstrip(b"\x00"):
+                    if strict_polyglot:
+                        return "export refused: trailing data after tar archive"
+                    return _scan_payload(
+                        trailing,
+                        extra_regex=extra_regex,
+                        _depth=_depth + 1,
+                        _budget=budget,
+                        max_entries=max_entries,
+                        max_entry_bytes=max_entry_bytes,
+                        max_total_bytes=max_total_bytes,
+                        max_ratio=max_ratio,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                        strict_polyglot=False,
+                    )
             return None
+        except TimeoutError as exc:
+            return f"export refused: {exc}"
         except (tarfile.TarError, EOFError, OSError):
             return "export refused: unreadable archive"
 
-    return _scan_export_normalized(data, extra_regex=extra_regex)
+    if _is_zip_bytes(data):
+        outer_blocked = _scan_export_normalized(
+            data, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+        )
+        if outer_blocked:
+            return outer_blocked
+        return _scan_zip_xml(
+            data,
+            extra_regex=extra_regex,
+            _depth=_depth,
+            _budget=budget,
+            max_entries=max_entries,
+            max_entry_bytes=max_entry_bytes,
+            max_total_bytes=max_total_bytes,
+            max_ratio=max_ratio,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            strict_polyglot=strict_polyglot,
+        )
+
+    return _scan_export_normalized(data, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event)
 
 
 MAX_SNAPSHOT_MEMBERS = MAX_ARCHIVE_ENTRIES
@@ -445,32 +2207,79 @@ def _scan_tar_gz(archive: bytes, *, extra_regex: str = "") -> str | None:
     return blocked
 
 
-def _inspect_tar_gz(archive: bytes, *, extra_regex: str = "") -> tuple[str | None, str, int]:
-    """Scan every member of a snapshot tarball (including PAX headers & nested archives) AND return a deterministic
-    content SHA-256 + uncompressed byte count (Pass2-M20)."""
+def _inspect_tar_gz(
+    archive: bytes,
+    *,
+    extra_regex: str = "",
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str | None, str, int]:
+    """H-5 + M-4: Stream-inspect snapshot `.tar.gz` through `_BoundedDecompressStream` + `_PrefixStream`
+    (blocking GNU longname 3.2 GB / PAX 1.2 GB bombs at byte 512, global PAX `size=0`, gzip header comments,
+    tar `uname`/metadata credentials, trailing bytes after tar EOF / gzip stream, and `eyJ` timeout floods!)."""
+    _check_server_abort(deadline, cancel_event)
+    # M-4: Scan outer compressed bytes (catches credentials in gzip header FCOMMENT/FNAME/FEXTRA!).
+    outer_blocked = _scan_export_normalized(
+        archive, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+    )
+    if outer_blocked:
+        return outer_blocked, "", 0
+    if _compressed_kind(archive) != "gzip":
+        return "export refused: unreadable snapshot archive", "", 0
+
     budget = [MAX_SNAPSHOT_MEMBERS, MAX_SNAPSHOT_TOTAL_BYTES]
     total_bytes = 0
     file_digests: list[tuple[str, int, str]] = []
     try:
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:
+        dstream = _BoundedDecompressStream(
+            archive,
+            "gzip",
+            # L-2: Allow tar 512-byte headers + padding overhead on the stream while enforcing exact 50 MB
+            # `MAX_SNAPSHOT_TOTAL_BYTES` on actual file payload bytes via `budget[1]`!
+            max_bytes=MAX_SNAPSHOT_TOTAL_BYTES + MAX_SNAPSHOT_MEMBERS * 1024 + 65_536,
+            # M-3: Ordinary repetitive CSVs in snapshots compress >100:1 while staying well under the 10 MB/file &
+            # 50 MB total decompressed byte caps, so enforce byte limits & deadline rather than a 100:1 ratio cliff!
+            max_ratio=10_000,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            strict_polyglot=True,
+        )
+        head = dstream.read(512)
+        if not _is_tar_bytes(head):
+            return "export refused: unreadable snapshot archive", "", 0
+        pstream = _PrefixStream(
+            head,
+            dstream,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            dlp_extra_regex=extra_regex,
+            tar_guard_max_entries=MAX_SNAPSHOT_MEMBERS,
+            tar_guard_max_entry_bytes=MAX_SNAPSHOT_FILE_BYTES,
+            tar_guard_strict_polyglot=True,
+        )
+        meta_cursor = 0
+        with tarfile.open(fileobj=pstream, mode="r|") as tf:
             for member in tf:
+                _check_server_abort(deadline, cancel_event)
                 budget[0] -= 1
                 if budget[0] < 0:
                     return "export refused: snapshot contains too many files", "", 0
-                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-                    return "export refused: snapshot contains unsupported link or device member", "", 0
+                meta_bytes = pstream.slice_range(meta_cursor, member.offset_data)
+                err = _validate_tar_member_and_meta(
+                    member,
+                    meta_bytes,
+                    prefix="export refused",
+                    dlp_extra_regex=extra_regex,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+                if err:
+                    return err, "", 0
                 norm = posixpath.normpath(member.name)
                 if member.name.startswith("/") or norm == ".." or norm.startswith("../"):
                     return "export refused: snapshot contains unsafe path", "", 0
-                meta_blob = member.name.encode("utf-8", errors="ignore")
-                if member.pax_headers:
-                    meta_blob += b"\n" + "\n".join(
-                        f"{k}={v}" for k, v in member.pax_headers.items()
-                    ).encode("utf-8", errors="ignore")
-                blocked_meta = _scan_export_normalized(meta_blob, extra_regex=extra_regex)
-                if blocked_meta:
-                    return blocked_meta, "", 0
                 if not member.isfile():
+                    meta_cursor = member.offset_data
                     continue
                 if member.size > MAX_SNAPSHOT_FILE_BYTES:
                     return "export refused: snapshot member exceeds size limit", "", 0
@@ -478,17 +2287,56 @@ def _inspect_tar_gz(archive: bytes, *, extra_regex: str = "") -> tuple[str | Non
                     return "export refused: snapshot exceeds decompressed size limit", "", 0
                 f = tf.extractfile(member)
                 if f is None:
+                    meta_cursor = member.offset_data
                     continue
                 cap = min(MAX_SNAPSHOT_FILE_BYTES, budget[1])
                 chunk = f.read(cap + 1)
                 if len(chunk) > cap:
                     return "export refused: snapshot exceeds decompressed size limit", "", 0
+                meta_cursor = member.offset_data + ((member.size + 511) // 512) * 512
                 budget[1] -= len(chunk)
                 total_bytes += len(chunk)
-                blocked = _scan_payload(chunk, extra_regex=extra_regex, _depth=1, _budget=budget)
+                blocked = _scan_payload(
+                    chunk,
+                    extra_regex=extra_regex,
+                    _depth=1,
+                    _budget=budget,
+                    max_ratio=10_000,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                    strict_polyglot=False,
+                )
                 if blocked:
                     return blocked, "", 0
                 file_digests.append((norm, len(chunk), hashlib.sha256(chunk).hexdigest()))
+            tar_end_offset = tf.offset
+        # Drain remaining padding/EOF blocks so `_PrefixStream` scans & rejects trailing data after tar/gzip EOF!
+        pad_tail = pstream.tail_from(meta_cursor)
+        if pad_tail:
+            b_pad = _scan_export_normalized(
+                pad_tail, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+            )
+            if b_pad:
+                return b_pad, "", 0
+        if pstream.tail_from(tar_end_offset).lstrip(b"\x00"):
+            return "export refused: trailing data after snapshot archive", "", 0
+        while True:
+            rem = pstream.read(262_144)
+            if not rem:
+                break
+            if rem.lstrip(b"\x00"):
+                return "export refused: trailing data after snapshot archive", "", 0
+    except _TarDlpAbort as exc:
+        return str(exc), "", 0
+    except _TarHeaderGuardAbort as exc:
+        return f"export refused: {exc}", "", 0
+    except TimeoutError as exc:
+        return f"export refused: {exc}", "", 0
+    except ValueError as exc:
+        msg = str(exc)
+        if "size limit" in msg or "ratio" in msg or "too many" in msg:
+            return f"export refused: {msg}", "", 0
+        return "export refused: unreadable snapshot archive", "", 0
     except (tarfile.TarError, zlib.error, EOFError, OSError):
         return "export refused: unreadable snapshot archive", "", 0
     h = hashlib.sha256()
@@ -503,64 +2351,232 @@ def _scan_zip_xml(
     extra_regex: str = "",
     _depth: int = 0,
     _budget: list[int] | None = None,
+    max_entries: int = MAX_ARCHIVE_ENTRIES,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_ratio: int = MAX_ARCHIVE_RATIO,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+    strict_polyglot: bool = True,
 ) -> str | None:
     """Recursively scan all decompressed entries of any ZIP/OOXML archive (including EOCD-prefixed and nested
-    ZIP/gzip/bz2/xz payloads) with aligned size, ratio, nesting, UTF-16, and XML entity-decoded DLP checks."""
+    ZIP/gzip/bz2/xz payloads) with pre-open entry bounds (H-4), stored/deflate-only methods (H-5), strict layout
+    verification (M-5), and UTF-16/UTF-32/entity DLP checks."""
+    _check_server_abort(deadline, cancel_event)
     if _depth > MAX_ZIP_SCAN_DEPTH:
         return "export refused: deliverable archive nesting exceeds limit"
+    # H-4: Bound ZIP central-directory entry count BEFORE `zipfile.ZipFile` allocates any `ZipInfo` objects!
+    try:
+        eocd = validate_zip_pre_open(archive, max_entries=max_entries)
+    except ValueError as exc:
+        return f"export refused: {exc}"
     # Issue 1: Scan outer archive bytes (prefix before local header, archive comment, trailing bytes) as well!
-    outer_blocked = _scan_export_normalized(archive, extra_regex=extra_regex)
+    outer_blocked = _scan_export_normalized(
+        archive, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+    )
     if outer_blocked:
         return outer_blocked
-    budget = _budget if _budget is not None else [MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_TOTAL_BYTES]
+    budget = _budget if _budget is not None else [max_entries, max_total_bytes]
     try:
         with zipfile.ZipFile(io.BytesIO(archive), mode="r") as zf:
             if zf.comment:
-                blocked_c = _scan_export_normalized(zf.comment, extra_regex=extra_regex)
+                blocked_c = _scan_export_normalized(
+                    zf.comment, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                )
                 if blocked_c:
                     return blocked_c
-            for info in zf.infolist():
+            infos = zf.infolist()
+            for info in infos:
+                _check_server_abort(deadline, cancel_event)
                 budget[0] -= 1
                 if budget[0] < 0:
                     return "export refused: deliverable archive contains too many entries"
+                # H-5: Reject bz2/LZMA ZIP entries whose per-read output Python's zipfile does not bound!
+                if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    return f"export refused: unsupported ZIP compression method ({info.compress_type})"
                 blocked_name = _scan_export_normalized(
-                    info.filename.encode("utf-8", errors="ignore"), extra_regex=extra_regex
+                    info.filename.encode("utf-8", errors="ignore"),
+                    extra_regex=extra_regex,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
                 )
                 if blocked_name:
                     return blocked_name
                 if info.comment:
-                    blocked_ic = _scan_export_normalized(info.comment, extra_regex=extra_regex)
+                    blocked_ic = _scan_export_normalized(
+                        info.comment, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                    )
                     if blocked_ic:
                         return blocked_ic
                 if info.extra:
-                    blocked_ie = _scan_export_normalized(info.extra, extra_regex=extra_regex)
+                    blocked_ie = _scan_export_normalized(
+                        info.extra, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                    )
                     if blocked_ie:
                         return blocked_ie
-                if info.file_size > MAX_ARCHIVE_ENTRY_BYTES:
+                if info.file_size > max_entry_bytes:
                     return "export refused: deliverable entry exceeds size limit"
                 if (
                     info.file_size > 1_000_000
                     and info.compress_size > 0
-                    and (info.file_size / info.compress_size) > MAX_ARCHIVE_RATIO
+                    and (info.file_size / info.compress_size) > max_ratio
                 ):
                     return "export refused: deliverable archive exceeds compression ratio limit"
-                cap = min(MAX_ARCHIVE_ENTRY_BYTES, budget[1])
+                cap = min(max_entry_bytes, budget[1])
                 if cap < 0:
                     return "export refused: deliverable exceeds decompressed size limit"
-                with zf.open(info, "r") as mf:
-                    data = mf.read(cap + 1)
-                if len(data) > cap:
-                    return "export refused: deliverable exceeds decompressed size limit"
-                budget[1] -= len(data)
-                if _is_zip_bytes(data) or data[:2] == b"\x1f\x8b" or data[:3] == b"BZh" or data[:6] == b"\xfd7zXZ\x00":
+                # M-2: Stream-decompress directly from `archive` (NOT `zf.open` which silently truncates at `info.file_size`!)
+                # so credentials hidden past a forged/truncated `file_size` are ALWAYS scanned AND rejected!
+                entry_read = 0
+                raw_carry = b""
+                first_chunk = b""
+                tail_buf = ZipTailBuffer()
+                has_xml_or_ent = False
+                has_nul = False
+                try:
+                    for chunk in iter_verified_zip_chunks(
+                        archive,
+                        info,
+                        chunk_size=_SCAN_CHUNK_BYTES,
+                        max_entry_bytes=max_entry_bytes,
+                        max_total_remaining=budget[1],
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                    ):
+                        entry_read += len(chunk)
+                        if not first_chunk:
+                            first_chunk = chunk[:512]
+                        if not has_xml_or_ent and (b"&" in chunk or b"<" in chunk):
+                            has_xml_or_ent = True
+                        if not has_nul and b"\x00" in chunk:
+                            has_nul = True
+                        blocked = _scan_export(raw_carry + chunk, extra_regex=extra_regex)
+                        if blocked:
+                            return blocked
+                        raw_carry = chunk[-_SCAN_OVERLAP_BYTES:]
+                        tail_buf.push(chunk)
+                except ValueError as exc:
+                    return f"export refused: {exc}"
+                budget[1] -= entry_read
+
+                is_nested_archive = (
+                    first_chunk[:4] == b"PK\x03\x04"
+                    or _is_compressed_or_tar_bytes(first_chunk)
+                    or tail_buf.has_eocd()
+                )
+                if is_nested_archive:
+                    if entry_read > _EXPORT_MAX_NESTED_BYTES:
+                        return "export refused: nested archive entry exceeds size limit"
+                    with zf.open(info, "r") as mf2:
+                        nested_data = mf2.read(entry_read)
                     nested_blocked = _scan_payload(
-                        data, extra_regex=extra_regex, _depth=_depth + 1, _budget=budget
+                        nested_data,
+                        extra_regex=extra_regex,
+                        _depth=_depth + 1,
+                        _budget=budget,
+                        max_entries=max_entries,
+                        max_entry_bytes=max_entry_bytes,
+                        max_total_bytes=max_total_bytes,
+                        max_ratio=max_ratio,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                        strict_polyglot=strict_polyglot,
                     )
+                    del nested_data
                     if nested_blocked:
                         return nested_blocked
-                blocked = _scan_export_normalized(data, extra_regex=extra_regex)
-                if blocked:
-                    return blocked
+                    continue
+
+                # Stream entity/XML-tag/UTF-16/UTF-32 scans directly from `zf.open` (zero full-entry allocation!).
+                def _iter_entry_decoded(enc: str, *, byte_offset: int = 0, _info: zipfile.ZipInfo = info):
+                    align = 4 if enc.lower().startswith("utf-32") else (2 if enc.lower().startswith("utf-16") else 1)
+                    leftover = b""
+                    with zf.open(_info, "r") as mf_dec:
+                        if byte_offset:
+                            mf_dec.read(byte_offset)
+                        while True:
+                            _check_server_abort(deadline, cancel_event)
+                            raw_c = mf_dec.read(_SCAN_CHUNK_BYTES)
+                            if not raw_c:
+                                break
+                            buf = leftover + raw_c
+                            if align > 1:
+                                rem = len(buf) % align
+                                if rem:
+                                    leftover = buf[-rem:]
+                                    buf = buf[:-rem]
+                                else:
+                                    leftover = b""
+                            if buf:
+                                yield buf.decode(enc, errors="ignore")
+
+                # L-4: Check 4-byte UTF-32 BOM BEFORE 2-byte UTF-16 BOM!
+                if first_chunk[:4] in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"):
+                    bom_enc = "utf-32-le" if first_chunk[:4] == b"\xff\xfe\x00\x00" else "utf-32-be"
+                    blocked = _scan_text_stream_xml_stripped(
+                        _iter_entry_decoded(bom_enc, byte_offset=4),
+                        extra_regex=extra_regex,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                    )
+                    if blocked:
+                        return blocked
+                    continue
+                if first_chunk[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                    bom_enc = "utf-16-le" if first_chunk[:2] == b"\xff\xfe" else "utf-16-be"
+                    blocked = _scan_text_stream_xml_stripped(
+                        _iter_entry_decoded(bom_enc, byte_offset=2),
+                        extra_regex=extra_regex,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                    )
+                    if blocked:
+                        return blocked
+                    continue
+                m_enc = _XML_ENC_RE.search(first_chunk[:256])
+                if m_enc:
+                    enc_name = m_enc.group(1).decode("ascii", errors="ignore")
+                    if enc_name and enc_name.lower() not in ("utf-8", "utf8", "ascii") and _is_safe_text_encoding(enc_name):
+                        try:
+                            blocked = _scan_text_stream_xml_stripped(
+                                _iter_entry_decoded(enc_name),
+                                extra_regex=extra_regex,
+                                deadline=deadline,
+                                cancel_event=cancel_event,
+                            )
+                            if blocked:
+                                return blocked
+                        except (LookupError, UnicodeError, TypeError, ValueError):
+                            pass
+                if has_xml_or_ent:
+                    blocked = _scan_text_stream_xml_stripped(
+                        _iter_entry_decoded("utf-8"),
+                        extra_regex=extra_regex,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                    )
+                    if blocked:
+                        return blocked
+                if has_nul:
+                    for offset in (0, 1):
+                        for enc in ("utf-16-le", "utf-16-be"):
+                            blocked = _scan_text_stream_xml_stripped(
+                                _iter_entry_decoded(enc, byte_offset=offset),
+                                extra_regex=extra_regex,
+                                deadline=deadline,
+                                cancel_event=cancel_event,
+                            )
+                            if blocked:
+                                return blocked
+            # M-5: After DLP checks (so credential leaks in prefixed ZIPs still report "credential"), reject ambiguous
+            # polyglot ZIP layouts (`creds.zip + clean.zip`, comment-embedded clean ZIPs, missing CD entries)!
+            if strict_polyglot:
+                try:
+                    validate_zip_strict_layout(archive, infos, eocd=eocd)
+                except ValueError as exc:
+                    return f"export refused: {exc}"
+    except TimeoutError as exc:
+        return f"export refused: {exc}"
     except (zipfile.BadZipFile, zlib.error, EOFError, OSError, RuntimeError, NotImplementedError):
         return "export refused: unreadable deliverable archive"
     return None
@@ -680,6 +2696,7 @@ def create(
     snapshots = snapshots or SnapshotStore()
     sessions = SessionManager(core, backend, store, snapshots, limits=limits)
     guard = Guard(SERVER, core)
+    export_audit_sem = asyncio.Semaphore(1)
     server = build_server(
         SERVER,
         "A persistent Linux sandbox with Python for this conversation (chat or room thread). Variables, imports, "
@@ -911,7 +2928,10 @@ def create(
             "Run Python code in this conversation's persistent Python session. Variables, imports, and data frames "
             "survive between steps and follow-up questions; files stay in the work folder. Installed libraries: "
             "pandas, numpy, pyarrow, duckdb, matplotlib, scipy, statsmodels, numpy_financial, QuantLib, pypdf, "
-            "pdfplumber, reportlab, openpyxl, lxml, and Extend-HQ Office processors."
+            "pdfplumber, reportlab, openpyxl, lxml, Extend-HQ Office processors, and pre-installed `conclave_helpers` "
+            "(available inside `python` cells via `import conclave_helpers as ch`: `ch.inspect_files()`, `ch.load_table(path)`, "
+            "`ch.ExcelReport`, `ch.write_excel(...)`, `ch.save_bar`, `ch.save_line`, `ch.save_waterfall`, `ch.save_fig`). "
+            "Prefer 2-3 cohesive scripts using `conclave_helpers` over many small serial cells or hand-coded styling boilerplate."
         ),
     )
     async def python(code: str, timeout: int = 120) -> CallToolResult:
@@ -1094,12 +3114,72 @@ def create(
                 data = await backend.get_file(held.handle, src)
                 rt_cfg = await core.runtime_config(max_age=2.0)
                 extra_rx = str(rt_cfg.get("export_deny_regex") or "")
-                blocked = await asyncio.to_thread(_scan_payload, data, extra_regex=extra_rx)
-                if blocked:
-                    return text_result(blocked, is_error=True)
+                fname = _name(src, name)
+                ext_check = posixpath.splitext(fname.rstrip(". "))[1].lower()
+                is_ooxml_ext = ext_check in _OOXML_EXPORT_EXTS
+                is_tar_ext = ext_check in (".tar", ".tgz")
+
+                def _run_export_audit(cancel_ev: threading.Event) -> str | None:
+                    deadline = time.monotonic() + _EXPORT_AUDIT_TIMEOUT_SECONDS
+                    try:
+                        # L-5: Sniff the FULL payload, off the event loop.
+                        is_archive_payload = (
+                            _is_zip_bytes(data)
+                            or looks_like_flat_odf_bytes(data)
+                            or _is_compressed_or_tar_bytes(data)
+                            or ext_check in _ARCHIVE_EXPORT_EXTS
+                        )
+                        # M-1: Run DLP credential scan FIRST so credentials inside `.xlsb`/`.xls` still report
+                        # `"credential"`, then refuse legacy binary Office formats immediately afterward!
+                        if is_ooxml_ext or is_archive_payload:
+                            blk = _scan_payload(
+                                data,
+                                extra_regex=extra_rx,
+                                max_entries=_EXPORT_MAX_ENTRIES,
+                                max_entry_bytes=_EXPORT_MAX_ENTRY_BYTES,
+                                max_total_bytes=_EXPORT_MAX_TOTAL_BYTES,
+                                max_ratio=_EXPORT_MAX_RATIO,
+                                deadline=deadline,
+                                cancel_event=cancel_ev,
+                            )
+                        else:
+                            blk = _scan_payload(
+                                data, extra_regex=extra_rx, deadline=deadline, cancel_event=cancel_ev
+                            )
+                        if blk:
+                            return blk
+                        if ext_check in _DISALLOWED_BINARY_EXCEL_EXTS or data.startswith(_OLE2_MAGIC):
+                            return (
+                                f"workbook export blocked: binary/legacy Office ({ext_check or 'OLE2'}) exports are "
+                                "not supported; save and export as .xlsx/.docx/.pptx instead"
+                            )
+                        if is_ooxml_ext or is_archive_payload:
+                            return _audit_exported_archive(
+                                data,
+                                is_ooxml_ext,
+                                expect_tar=is_tar_ext,
+                                deadline=deadline,
+                                cancel_event=cancel_ev,
+                            )
+                        return None
+                    except TimeoutError as exc:
+                        return f"workbook export blocked: {exc}"
+
+                # M-2: Hold `export_audit_sem` until the worker thread ACTUALLY finishes, even if this coroutine is
+                # cancelled; signal `cancel_ev` on cancellation so the worker aborts promptly.
+                await export_audit_sem.acquire()
+                cancel_ev = threading.Event()
+                audit_fut = asyncio.ensure_future(_run_in_fresh_thread(_run_export_audit, cancel_ev))
+                audit_fut.add_done_callback(lambda _f: export_audit_sem.release())
+                try:
+                    audit_err = await asyncio.shield(audit_fut)
+                except asyncio.CancelledError:
+                    cancel_ev.set()
+                    raise
+                if audit_err:
+                    return text_result(audit_err, is_error=True)
                 await sessions.taint(call, held)
                 labels = await sessions.sync_reads(call, held)
-                fname = _name(src, name)
                 content_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
                 gated = await _check_gate(
                     call,
@@ -1181,9 +3261,29 @@ def create(
                     return text_result(f"snapshot failed: {r.stderr[:300]}", is_error=True)
                 data = await backend.get_file(held.handle, ".conclave/snapshot.tgz")
                 rt_cfg = await core.runtime_config(max_age=2.0)
-                blocked, content_sha256, content_bytes = await asyncio.to_thread(
-                    _inspect_tar_gz, data, extra_regex=str(rt_cfg.get("export_deny_regex") or "")
-                )
+                # M-2 + L-4: Acquire `export_audit_sem` FIRST, start the deadline INSIDE the worker after acquiring,
+                # hold the semaphore until the worker thread ACTUALLY exits, and signal `snap_cancel` on cancellation!
+                def _run_snap_audit(cancel_ev: threading.Event) -> tuple[str | None, str, int]:
+                    dl = time.monotonic() + _EXPORT_AUDIT_TIMEOUT_SECONDS
+                    try:
+                        return _inspect_tar_gz(
+                            data,
+                            extra_regex=str(rt_cfg.get("export_deny_regex") or ""),
+                            deadline=dl,
+                            cancel_event=cancel_ev,
+                        )
+                    except TimeoutError:
+                        return "export refused: snapshot audit timed out", "", 0
+
+                await export_audit_sem.acquire()
+                snap_cancel = threading.Event()
+                snap_fut = asyncio.ensure_future(_run_in_fresh_thread(_run_snap_audit, snap_cancel))
+                snap_fut.add_done_callback(lambda _f: export_audit_sem.release())
+                try:
+                    blocked, content_sha256, content_bytes = await asyncio.shield(snap_fut)
+                except asyncio.CancelledError:
+                    snap_cancel.set()
+                    raise
                 if blocked:
                     return text_result(blocked, is_error=True)
                 await sessions.taint(call, held)
@@ -1395,7 +3495,7 @@ def create(
                     await sessions.record_input(held, artifact_id, str(art["name"]), str(art["name"]), list(art["label_ids"]))
                 labels = await sessions.sync_reads(call, held)
                 try:
-                    validate_office_input_bounds(data)
+                    await _run_in_fresh_thread(validate_office_input_bounds, data)
                     worker_res = await run_office_in_executor(
                         backend,
                         held.handle,
@@ -1470,7 +3570,7 @@ def create(
         object_ref: str,
     ) -> CallToolResult:
         scanner = _scan_zip_xml if fmt in ("docx", "xlsx", "pptx") else _scan_export_normalized
-        blocked = await asyncio.to_thread(scanner, data, extra_regex=extra_rx)
+        blocked = await _run_in_fresh_thread(scanner, data, extra_regex=extra_rx)
         if blocked:
             return await labeled_error(call, labels, blocked)
 
@@ -1716,7 +3816,7 @@ def create(
                     )
                     data: bytes = worker_res["data"]
                     meta_info: dict[str, Any] = _whitelist_worker_meta(worker_res.get("meta"))
-                    await asyncio.to_thread(
+                    await _run_in_fresh_thread(
                         verify_office_output_invariants, data, fmt=fmt, expected_provenance=prov
                     )
                 except (ValueError, OfficeWorkerError) as exc:
@@ -1807,7 +3907,7 @@ def create(
                     return await labeled_error(call, prospective_labels, raw_blocked)
 
                 try:
-                    validate_office_input_bounds(src_bytes)
+                    await _run_in_fresh_thread(validate_office_input_bounds, src_bytes)
                 except ValueError as exc:
                     return await labeled_error(call, prospective_labels, f"office mutate failed: {exc}")
 
@@ -1842,7 +3942,7 @@ def create(
                     fmt: str = str(worker_res["format"]).lower()
                     if fmt not in ("docx", "xlsx", "pptx"):
                         raise ValueError("unsupported Office format")
-                    await asyncio.to_thread(
+                    await _run_in_fresh_thread(
                         verify_office_output_invariants,
                         out_bytes,
                         original_bytes=src_bytes,
@@ -1976,7 +4076,7 @@ def create(
                         )
                     res = await run_office_in_executor(backend, held.handle, "create", params=w_params, provenance=prov_obj)
                     out_b: bytes = res["data"]
-                    await asyncio.to_thread(
+                    await _run_in_fresh_thread(
                         verify_office_output_invariants, out_b, fmt=fmt, expected_provenance=prov_obj
                     )
                     return out_b
