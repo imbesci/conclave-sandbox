@@ -1336,3 +1336,88 @@ def test_escape_spreadsheet_text_handles_leading_whitespace_control_chars_and_ne
     assert "' =1+1" in csv_out
     assert "'\t=CMD()" in csv_out
 
+
+
+def _absolute_targets(deck: bytes) -> bytes:
+    """The same deck with package-absolute relationship targets, which python-pptx and hand-written decks use."""
+    import posixpath
+    import re
+
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(deck)) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for name in src.namelist():
+            data = src.read(name)
+            if name.startswith("ppt/") and name.endswith(".rels"):
+                base = posixpath.dirname(posixpath.dirname(name))
+                data = re.sub(
+                    r'Target="(?!/)([^":]+)"',
+                    lambda m, base=base: f'Target="/{posixpath.normpath(posixpath.join(base, m.group(1)))}"',
+                    data.decode(),
+                ).encode()
+            dst.writestr(name, data)
+    return out.getvalue()
+
+
+def test_a_deck_with_absolute_relationship_targets_can_be_mutated():
+    from sandbox_mcp.office import verify_office_output_invariants
+
+    made, _ = create_pptx(
+        title="Deck", provenance=_prov(),
+        sections=[{"heading": "One", "text": "Alpha", "notes": "First"}, {"heading": "Two", "text": "Beta", "notes": "Second"}],
+    )  # fmt: skip
+    deck = _absolute_targets(made)
+    with zipfile.ZipFile(io.BytesIO(deck)) as z:
+        assert 'Target="/ppt/slides/slide1.xml"' in z.read("ppt/_rels/presentation.xml.rels").decode()
+
+    same, _ = mutate_pptx(deck, [{"op": "replace_text", "find": "nowhere", "replace": "nowhere"}], provenance=_prov())
+    verify_office_output_invariants(same, original_bytes=deck, fmt="pptx", expected_provenance=_prov())
+    before = len(inspect_pptx(deck)["slides"])
+    assert len(inspect_pptx(same)["slides"]) == before
+
+    noted, _ = mutate_pptx(deck, [{"op": "set_speaker_notes", "slide_index": before - 1, "notes": "Rewritten"}], provenance=_prov())
+    with zipfile.ZipFile(io.BytesIO(noted)) as z:
+        notes = [z.read(n).decode() for n in z.namelist() if n.startswith("ppt/notesSlides/notesSlide")]
+    assert sum("Rewritten" in n for n in notes) == 1 and not any("Second" in n for n in notes)
+
+    fewer, _ = mutate_pptx(deck, [{"op": "delete_slide", "slide_index": before - 1}], provenance=_prov())
+    with zipfile.ZipFile(io.BytesIO(fewer)) as z:
+        left = [z.read(n).decode() for n in z.namelist() if n.startswith("ppt/notesSlides/notesSlide")]
+    assert len(inspect_pptx(fewer)["slides"]) == before - 1
+    assert not any("Second" in n for n in left) and any("First" in n for n in left)
+
+
+def test_office_errors_say_what_went_wrong():
+    import asyncio
+
+    from sandbox_mcp.office_worker import OfficeWorkerError, _safe_error_message, run_office_worker
+
+    deck, _ = create_pptx(title="Deck", provenance=_prov(), sections=[{"heading": "One", "text": "Alpha"}])
+    book, _ = create_xlsx(title="Book", provenance=_prov(), tables=[{"name": "T", "columns": ["K"], "rows": [["a"]]}])
+    memo, _ = create_docx(title="Memo", provenance=_prov(), sections=[{"heading": "One", "text": "Alpha"}])
+
+    def refusal(data: bytes, *operations) -> str:
+        params = {"filename": None, "operations": list(operations)}
+        with pytest.raises(OfficeWorkerError) as failed:
+            asyncio.run(run_office_worker("mutate", data=data, params=params, provenance=_prov()))
+        return str(failed.value)
+
+    fine = {"op": "replace_text", "find": "a", "replace": "b"}
+    assert refusal(deck, fine, {"op": "replace_text", "old": "a", "new": "b"}) == (
+        "operation 1 (replace_text) is missing `find`; fields given: new, old"
+    )
+    assert refusal(book, {"op": "set_cell", "value": 1}) == "operation 0 (set_cell) is missing `cell`; fields given: value"
+    assert "operation 0 (replace_text) is missing `find`" in refusal(memo, {"op": "replace_text", "replace": "b"})
+    assert refusal(deck, "replace_text") == "operation 0 must be an object with an `op`, not str"
+    assert "unsupported PowerPoint mutation op: noop" in refusal(deck, {"op": "noop"})
+
+    broken = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(deck)) as src, zipfile.ZipFile(broken, "w") as dst:
+        for name in src.namelist():
+            if name != "ppt/slides/slide1.xml":
+                dst.writestr(name, src.read(name))
+    assert "slide1.xml" in refusal(broken.getvalue(), fine)
+
+    assert _safe_error_message(KeyError("x")) == "KeyError: 'x'"
+    assert _safe_error_message(RuntimeError("one\n  two")) == "RuntimeError: one two"
+    assert _safe_error_message(RuntimeError()) == "RuntimeError"
+    assert len(_safe_error_message(ValueError("x" * 5000))) == 300

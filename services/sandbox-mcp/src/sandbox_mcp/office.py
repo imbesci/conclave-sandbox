@@ -5963,6 +5963,20 @@ def create_xlsx(
     }
 
 
+class _OpSpec(dict):
+    """One operation, which names itself and the field when a required one is missing."""
+
+    def __init__(self, index: int, spec: Any) -> None:
+        if not isinstance(spec, dict):
+            raise ValueError(f"operation {index} must be an object with an `op`, not {type(spec).__name__}")
+        super().__init__(spec)
+        self.index = index
+
+    def __missing__(self, key: str) -> Any:
+        given = ", ".join(sorted(str(k) for k in self if k != "op"))[:200] or "none"
+        raise ValueError(f"operation {self.index} ({self.get('op')}) is missing `{key}`; fields given: {given}")
+
+
 def mutate_xlsx(
     data: bytes,
     operations: list[dict[str, Any]],
@@ -5975,6 +5989,7 @@ def mutate_xlsx(
     (including defined names, conditional formatting & data validation), safe rename/remove/add_sheet handling,
     Purview/MIP label preservation, and live recalculation (C1, H3, H5, M4, N1, N4, N8, N10)."""
     validate_office_input_bounds(data)
+    operations = [_OpSpec(i, spec) for i, spec in enumerate(operations)]
     # Audit XML-level formulas (definedName, cfRule, dataValidation, cell formulas) in input OOXML BEFORE mutating!
     if data[:4] == b"PK\x03\x04":
         input_parts = _read_zip_parts(data)
@@ -7190,6 +7205,7 @@ def mutate_docx(
     targets + exact content verification (C2, C3, N2, Issue 4), run-level splicing (H6), MIP preservation (H5),
     and macro/OLE/DDE stripping (M6, N5)."""
     validate_office_input_bounds(data)
+    operations = [_OpSpec(i, spec) for i, spec in enumerate(operations)]
     initial_bundle = extend_pages.parse_bundle(data, {"includeRevisions": True})
     block_id_map = {
         str(b["id"]): b for b in (initial_bundle.get("blocks") or []) if isinstance(b, dict) and b.get("id")
@@ -7679,7 +7695,7 @@ def _write_notes_slide(parts: dict[str, bytes], slide_part: str, notes_text: str
     existing_notes: str | None = None
     for rel in s_rels_root.findall(f"{{{_NS_REL}}}Relationship"):
         if rel.get("Type") == _REL_NOTES_SLIDE and rel.get("Target"):
-            existing_notes = posixpath.normpath(posixpath.join("ppt/slides", rel.get("Target", "")))
+            existing_notes = _resolve_ooxml_rel_target(slide_part, rel.get("Target", ""))
             break
 
     if existing_notes:
@@ -8116,6 +8132,9 @@ def create_pptx(
 
 
 def _pptx_ordered_slide_parts(parts: dict[str, bytes]) -> list[tuple[str, str, str]]:
+    for needed in ("ppt/presentation.xml", "ppt/_rels/presentation.xml.rels"):
+        if needed not in parts:
+            raise ValueError(f"malformed .pptx: {needed} is missing")
     pres = _parse_xml(parts["ppt/presentation.xml"])
     rels = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
     rid_to_target = {
@@ -8126,8 +8145,12 @@ def _pptx_ordered_slide_parts(parts: dict[str, bytes]) -> list[tuple[str, str, s
     for sld_id in pres.findall(f".//{{{_NS_P}}}sldIdLst/{{{_NS_P}}}sldId"):
         sid = sld_id.get("id", "")
         rid = sld_id.get(f"{{{_NS_OREL}}}id", "")
-        target = rid_to_target[rid]
-        part = posixpath.normpath(posixpath.join("ppt", target))
+        if rid not in rid_to_target:
+            raise ValueError(f"malformed .pptx: ppt/_rels/presentation.xml.rels has no relationship {rid!r} for slide {sid}")
+        # A target may be absolute ("/ppt/slides/slide1.xml"), as python-pptx and hand-written decks have them.
+        part = _resolve_ooxml_rel_target("ppt/presentation.xml", rid_to_target[rid])
+        if part not in parts:
+            raise ValueError(f"malformed .pptx: slide part {rid_to_target[rid]!r} is missing from the file")
         ordered.append((sid, rid, part))
     return ordered
 
@@ -8207,9 +8230,9 @@ def _referenced_targets_across_rels(parts: dict[str, bytes], exclude_rels: set[s
         for rel in root.findall(f"{{{_NS_REL}}}Relationship"):
             if (rel.get("TargetMode") or "").lower() == "external":
                 continue
-            tgt = rel.get("Target", "")
-            if tgt:
-                refs.add(posixpath.normpath(posixpath.join(base_dir, tgt)))
+            resolved = _resolve_ooxml_rel_target(f"{base_dir}/_", rel.get("Target", ""))
+            if resolved:
+                refs.add(resolved)
     return refs
 
 
@@ -8224,6 +8247,7 @@ def mutate_pptx(
     clean `delete_slide` pruning (M2), proper `notesMaster`/notesSlide management (M3),
     MIP preservation (H5), and macro/OLE stripping (M6)."""
     validate_office_input_bounds(data)
+    operations = [_OpSpec(i, spec) for i, spec in enumerate(operations)]
     fmt = extend_slides.detect_format(data)
     if fmt != "pptx":
         raise ValueError("in-place mutation requires OOXML .pptx")
@@ -8485,8 +8509,8 @@ def mutate_pptx(
                     tgt = rel.get("Target", "")
                     if not tgt or rtype in (_REL_SLIDE_LAYOUT, _REL_SLIDE_MASTER, _REL_NOTES_MASTER, _REL_THEME):
                         continue
-                    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(part_path), tgt))
-                    if resolved.startswith(prefixes):
+                    resolved = _resolve_ooxml_rel_target(part_path, tgt)
+                    if resolved and resolved.startswith(prefixes):
                         out_t.append(resolved)
                 return out_t
 

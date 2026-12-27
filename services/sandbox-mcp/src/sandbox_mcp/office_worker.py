@@ -63,7 +63,7 @@ def _get_semaphore() -> asyncio.Semaphore:
 
 
 class OfficeWorkerError(RuntimeError):
-    """Sanitized failure from the isolated Office worker (never leaks raw Rust traces)."""
+    """Failure of the isolated Office worker, on one line (never a raw Rust trace)."""
 
 
 def disable_process_dumpable() -> None:
@@ -158,53 +158,21 @@ def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
     raise ValueError("unknown worker action")
 
 
+MAX_ERROR_CHARS = 300
+
+
 def _safe_error_message(exc: Exception) -> str:
-    """Return a concise, safe error message without raw internal traces or sensitive values (M1)."""
-    if isinstance(exc, ValueError):
-        msg = str(exc)
-        safe_prefixes = (
-            "empty Office",
-            "Office file exceeds",
-            "Office archive",
-            "Office output",
-            "corrupt or unreadable",
-            "unrecognized Office",
-            "unsupported ",
-            "worksheet name",
-            "requested worksheet",
-            "cannot remove",
-            "invalid defined name",
-            "disallowed formula",
-            "workbook contains disallowed",
-            "input is not an editable",
-            "malformed .docx",
-            "insertion anchor",
-            "target ",
-            "operation requires",
-            "after_block_id",
-            "before_block_id",
-            "after_index",
-            "before_index",
-            "update_paragraph",
-            "delete_block",
-            "update_table_cell",
-            "table ",
-            "add_tracked_",
-            "tracked deletion",
-            "add_comment",
-            "in-place mutation",
-            "slide_index",
-            "table_index",
-            "cannot delete",
-            "reorder_slides",
-            "replace_text",
-            "missing provenance",
-            "slide section",
-        )
-        if any(msg.startswith(p) for p in safe_prefixes):
-            return msg
-        return "invalid Office operation or file structure"
-    return "office processing failed"
+    """What went wrong, on one short line and without a traceback (M1). The caller labels it like any other output, so it
+    may quote the caller's own file and operations."""
+    msg = " ".join(str(exc).split())
+    if not (isinstance(exc, ValueError) and msg):  # ours say it all; others mean little without their type
+        msg = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+    return msg if len(msg) <= MAX_ERROR_CHARS else f"{msg[: MAX_ERROR_CHARS - 1]}…"
+
+
+def _died(exit_code: int | None, stderr: str) -> str:
+    last = next((line.strip() for line in reversed(stderr.splitlines()) if line.strip()), "no error output")
+    return f"office processor exceeded resource limits or terminated unexpectedly (exit code {exit_code}: {last[:MAX_ERROR_CHARS]})"
 
 
 def _run_request_safe(req: dict[str, Any]) -> dict[str, Any]:
@@ -292,7 +260,7 @@ def _decode_worker_response(stdout_text: str) -> dict[str, Any]:
     except Exception as exc:
         raise OfficeWorkerError("office processor returned invalid response") from exc
     if not resp.get("ok"):
-        raise OfficeWorkerError(str(resp.get("error") or "office processing failed"))
+        raise OfficeWorkerError(str(resp.get("error") or "office processing failed")[:MAX_ERROR_CHARS])
     if "data_b64" in resp:
         resp["data"] = base64.b64decode(resp.pop("data_b64"))
     return resp
@@ -341,7 +309,7 @@ async def run_office_in_executor(
     if r.timed_out:
         raise OfficeWorkerError("office processing timed out")
     if r.exit_code != 0:
-        raise OfficeWorkerError("office processor exceeded resource limits or terminated unexpectedly")
+        raise OfficeWorkerError(_died(r.exit_code, r.stderr or ""))
     return _decode_worker_response(r.stdout)
 
 
@@ -375,7 +343,7 @@ async def run_office_worker(
             env=_sanitized_worker_env(),
         )
         try:
-            stdout, _stderr = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=eff_timeout)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=eff_timeout)
         except TimeoutError as exc:
             proc.kill()
             await proc.wait()
@@ -386,7 +354,7 @@ async def run_office_worker(
             raise
 
     if proc.returncode != 0:
-        raise OfficeWorkerError("office processor exceeded resource limits or terminated unexpectedly")
+        raise OfficeWorkerError(_died(proc.returncode, stderr.decode("utf-8", errors="replace")))
     return _decode_worker_response(stdout.decode("utf-8"))
 
 
