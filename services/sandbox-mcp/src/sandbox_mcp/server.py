@@ -2906,6 +2906,33 @@ def create(
             return text_result(str(exc), is_error=True)
 
     @server.tool(
+        name="copy_from_subagent",
+        description=(
+            "For a lead: copy named files out of a subagent's working folder into your own, as they were last saved. "
+            "`subagent` is the id in the status of its `delegate` result, and works until your answer is finished, also "
+            f"for a subagent that ran out of turns. Up to {MAX_SEED_PATHS} files at once, placed under `into`."
+        ),
+    )
+    async def copy_from_subagent(subagent: str, paths: list[str], into: str = "from_subagent") -> CallToolResult:
+        try:
+            call = await guard.check("copy_from_subagent")
+            async with sessions.use(call, "copy_from_subagent") as held:
+                got = await sessions.copy_from_subagent(call, held, subagent.strip(), paths, into)
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "copy_from_subagent",
+                    {"subagent": subagent, "paths": [f["path"] for f in got["files"]], "save_state": got["save"].state},
+                    root_task_id=call.claims.root_task,
+                )
+                return await out(call, held, got["labels"], {"files": got["files"]}, save=got["save"])
+        except (PermissionError, SandboxPathError) as exc:
+            return refused(exc)
+        except (SessionBusy, FileNotFoundError, ValueError, RuntimeError) as exc:
+            return text_result(str(exc), is_error=True)
+
+    @server.tool(
         name="exec",
         description="Run a shell command in the work folder. background=true starts it and returns a job_id for job_status.",
     )

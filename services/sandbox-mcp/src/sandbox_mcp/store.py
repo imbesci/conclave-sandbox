@@ -1198,7 +1198,7 @@ class SandboxStore:
         """What core needs to say whether a session's room is still there. Not the file lists, which can be long."""
         return await self.all(
             """select session_id, space_id, epoch, thread_root_id, root_task_id, background, session_kind, owner_task_id,
-                      reset_marker
+                      reset_marker, state
                from sandbox_session where state = any(%s) order by session_id""",
             list(OPEN),
         )

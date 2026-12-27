@@ -5968,7 +5968,7 @@ class _OpSpec(dict):
 
     def __init__(self, index: int, spec: Any) -> None:
         if not isinstance(spec, dict):
-            raise ValueError(f"operation {index} must be an object with an `op`, not {type(spec).__name__}")
+            raise ValueError(f"operation {index} must be an object with an `op`, not {type(spec).__name__}")  # noqa: TRY004
         super().__init__(spec)
         self.index = index
 

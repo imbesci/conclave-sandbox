@@ -9,6 +9,7 @@ describes for Laminar), running on Agent Sandbox warm pools on EKS Fargate.
 |---|---|
 | `acquire` | Start or return this conversation's, run's or subagent's sandbox; optionally restore a snapshot artifact |
 | `seed_from_parent` | For a subagent: copy named files from its lead's working folder into its own |
+| `copy_from_subagent` | For a lead: copy named files out of one of its subagents' working folders, also of one that is done |
 | `load_data` | Copy an exported artifact in (default `data/<name>`) |
 | `python` | Run Python (pandas, numpy, duckdb, matplotlib, scipy, statsmodels) |
 | `exec` | Run a shell command; of long output the start and the end come back. `background=true` returns a job id |
@@ -21,16 +22,17 @@ describes for Laminar), running on Agent Sandbox warm pools on EKS Fargate.
 | `office_mutate` | Edit, update, or mutate OOXML `.docx`/`.pptx` or Excel `.xlsx`/`.xlsm`/`.xlsb`/`.xls` files (in `/work` or by `artifact_id`; legacy `.doc`/`.ppt` and `.odt`/`.odp` are inspect/extract-only) with round-trip Extend-HQ verification, live Excel recalculation & approval gating |
 | `render_deliverable` | Generate a deterministic, provenance-watermarked `.docx` Word memo, `.xlsx` financial model (live evaluated safe formulas via DukeSheets), `.pptx` IC memo deck, or multi-page `.pdf` IC memo |
 | `snapshot` | Save the whole work folder as an artifact |
-| `release` | Shut the sandbox down (not for subagents, whose sandbox ends with their task) |
+| `release` | Shut the sandbox down (not for subagents, whose sandbox ends with their run) |
 
 ## Rules
 
 - **One session per conversation, background run or subagent.** Follow-up questions share their conversation's session. A
   subagent gets a sandbox of its own, so it can't overwrite its lead's or a sibling's variables and files, and sees none
   of them unless it copies named files in with `seed_from_parent`. Its files are kept while it is paused, for example
-  while an export waits for approval, and deleted when its task ends. A new epoch never reuses an old sandbox.
+  while an export waits for approval, or once it is done, and deleted when the whole run ends: until then its lead can copy files out of it with
+  `copy_from_subagent`, or give it more to do. One that is done holds no sandbox. A new epoch never reuses an old sandbox.
 - **On the record.** What happens to a session and its sandboxes (opened, used by a follow-up question, created, seeded,
-  paused, closed, destroyed) goes to core's audit trail as ids and counts. Each event is written to the state database
+  files collected by a lead, paused, closed, destroyed) goes to core's audit trail as ids and counts. Each event is written to the state database
   first and stays there until core has it, so an outage of core delays the trail, loses nothing
   and leaves the time of each event as it was.
 - **No credentials, no route to data.** Data goes in only as artifacts the data servers exported. An

@@ -178,10 +178,10 @@ async def test_ending_either_session_leaves_the_others_files_alone(env):
     mine = await env.blobs(subs[0])
     assert len(kept) == len(mine) == 2 and all(p.is_file() for p in mine)
 
-    # A subagent changes its copy and ends: its files go, its lead's and its sibling's stay byte for byte.
+    # A subagent changes its copy and is stopped: its files go, its lead's and its sibling's stay byte for byte.
     await env.python(first, "open('a.txt','w').write('changed by the subagent')")
     mine |= await env.blobs(subs[0])
-    env.finish(first)
+    env.finish(first, "cancelled")
     await env.mgr.upkeep_once()
     await env.mgr.upkeep_once()
     assert (await env.session(subs[0]))["state"] == "closed"
@@ -341,7 +341,7 @@ async def test_a_hold_notices_between_renewals_that_it_is_lost(env, monkeypatch)
 
     monkeypatch.setattr(env.mgr.store, "renew", renew)
     with pytest.raises(RuntimeError, match="try again"):
-        async with env.mgr._hold_saved(top["session_id"], "t") as hold:
+        async with env.mgr._hold_saved(top["session_id"], "t", "seed_from_parent", "your lead") as hold:
             assert not hold.lost
             await asyncio.sleep(2.5)
             assert hold.lost
@@ -402,6 +402,83 @@ async def test_all_files_come_across_or_none(env, monkeypatch, how):
     assert "my own" not in (await env.python(sub, read))["result"]
 
 
+# --- Files of a subagent that is done ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ended", ["done", "failed"])
+async def test_a_lead_copies_files_out_of_a_subagent_that_is_done(env, core, world, ended):
+    env.start()
+    epoch = core.get(f"{env.core_url}/v1/spaces/{env.room}").json()["current_epoch"]
+    art = await _artifact(core, env.core_url, env.room, epoch, [world["credit"]], "book.csv", b"issuer,amt\nNorthwind,50\n")
+    root = env.lead()
+    sub = env.sub(root)
+    top = await env.python(root, "open('deck.txt','w').write('my own')")
+    await env.ok(sub, "load_data", artifact_id=art)
+    theirs = await env.python(sub, "import os; os.makedirs('out')\nopen('out/deck.txt','w').write('theirs')\nopen('deck.txt','w').write('draft')")
+    env.finish(sub, ended)
+    assert theirs["session_id"] in (await env.mgr.upkeep_once())["stopped_idle"], "it holds no sandbox meanwhile"
+
+    r = await env.call(root, "copy_from_subagent", subagent=sub, paths=["out/deck.txt", "deck.txt"])
+    assert not r.is_error, _text(r)
+    assert [f["path"] for f in _payload(r)["files"]] == ["from_subagent/out/deck.txt", "from_subagent/deck.txt"]
+    assert world["credit"] in _labels(r), "labels come with the files"
+    read = "[open(n).read() for n in ('deck.txt', 'from_subagent/out/deck.txt', 'from_subagent/deck.txt')]"
+    assert (await env.python(root, read))["result"] == "['my own', 'theirs', 'draft']"
+    sources = core.get(f"{env.core_url}/v1/tasks/{root}/sources").json()
+    assert any(s["object_ref"] == f"input:{art}" for s in sources)
+    lead, kept = await env.session(top["session_id"]), await env.session(theirs["session_id"])
+    assert world["credit"] in lead["label_ids"] and lead["parent_session_id"] is None and kept["state"] == "stopped"
+    assert not (await env.blobs(lead["session_id"]) & await env.blobs(kept["session_id"])), "copies of its own"
+
+    [event] = [e for e in env.details(root)["sandbox_events"] if e["event_kind"] == "sandbox.collected"]
+    assert (event["task_id"], event["session_id"]) == (root, top["session_id"])
+    assert event["detail"]["files"] == 2 and event["detail"]["from_task_id"] == sub and "deck" not in json.dumps(event)
+
+    # The run is over, and with it what was kept.
+    mine = await env.blobs(kept["session_id"])
+    env.finish(root)
+    await env.mgr.upkeep_once()
+    assert (await env.session(kept["session_id"]))["state"] == "closed" and not any(p.exists() for p in mine)
+
+
+async def test_who_cannot_copy_from_a_subagent(env, world):
+    env.start()
+    root, stranger = env.lead(), env.lead()
+    one, two = env.sub(root), env.sub(root)
+    got = await env.python(one, "open('a.txt','w').write('x')")
+
+    async def refused(task, why, sub, paths=("a.txt",), **more):
+        r = await env.call(task, "copy_from_subagent", subagent=sub, paths=list(paths), **more)
+        assert r.is_error and why in _text(r), _text(r)
+
+    await refused(two, "only a lead", one)
+    await refused(stranger, "no saved files", one)  # the same person and room, but not its run
+    await refused(root, "no saved files", env.sub(root))
+    await refused(root, "no saved files", root)
+    await refused(root, "missing.txt", one, ["a.txt", "missing.txt"])
+    await refused(root, "work folder", one, into="../elsewhere")
+    top = (await env.python(root, "__import__('os').path.exists('from_subagent')"))
+    assert top["result"] == "False", "all of them or none"
+
+    await env.mgr.store.add_labels(got["session_id"], [world["falcon"]])  # ben, who is in the room, may not read this
+    await refused(root, "may not read", one)
+    assert world["falcon"] not in (await env.session(top["session_id"]))["label_ids"]
+
+
+async def test_a_subagent_put_back_to_work_has_its_files(env, core):
+    env.start(max_sub_per_root=1)
+    root = env.lead()
+    one, two = env.sub(root), env.sub(root)
+    first = await env.python(one, "df = 1\nopen('work.txt','w').write('x')")
+    env.finish(one)
+    await env.python(two, "1")
+    env.finish(two)
+    core.post(f"{env.core_url}/v1/tasks/{one}/reopen").raise_for_status()
+    again = await env.python(one, SEEN)
+    assert again["session_id"] == first["session_id"] and again["result"] == "(False, True)"
+    assert "variables were lost" in again["notice"]
+
+
 async def test_starting_fresh_in_the_chat_ends_its_subagents_sessions(env):
     env.start()
     root = env.lead()
@@ -430,7 +507,8 @@ async def test_a_run_has_so_many_subagents_and_an_ended_one_makes_room_at_once(e
 
     env.finish(one)
     await env.python(two, "1")  # no clean-up round in between
-    assert (await env.session(a["session_id"]))["state"] == "closed"
+    put_away = await env.session(a["session_id"])
+    assert (put_away["state"], put_away["sandbox_id"]) == ("stopped", None), "its files are kept for its lead"
     assert (await env.python(root, "df"))["session_id"] == top["session_id"]
 
 
@@ -528,11 +606,15 @@ async def test_a_subagents_session_is_on_the_record_from_start_to_end(env):
     got = await env.ok(sub, "seed_from_parent", paths=["CODENAME.txt"])
     env.finish(sub)
     await env.mgr.upkeep_once()
+    done = [k for k, _, _ in env.events(sub)]
+    assert done == ["session.opened", "sandbox.created", "sandbox.seeded", "sandbox.paused", "sandbox.destroyed"]
+    env.finish(root)
+    await env.mgr.upkeep_once()
 
     events = env.details(root)["sandbox_events"]
     mine = [e for e in events if e["task_id"] == sub]
     assert [e["event_kind"] for e in mine] == [
-        "session.opened", "sandbox.created", "sandbox.seeded", "sandbox.closed", "sandbox.destroyed",
+        "session.opened", "sandbox.created", "sandbox.seeded", "sandbox.paused", "sandbox.destroyed", "sandbox.closed",
     ]  # fmt: skip
     assert {(e["session_id"], e["session_kind"], e["root_task_id"]) for e in mine} == {(got["session_id"], "sub", root)}
     assert mine[2]["parent_session_id"] == top["session_id"] and mine[2]["detail"]["files"] == 1

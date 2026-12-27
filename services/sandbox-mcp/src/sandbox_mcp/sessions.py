@@ -17,6 +17,7 @@ import contextlib
 import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 import shlex
@@ -283,7 +284,8 @@ class SessionManager:
                 await self.close_session(existing["session_id"], "revoked")
             raise PermissionError("access changed; this session is closed")
         if not scope.get("running"):
-            if existing and existing["session_kind"] in ("run", "sub"):
+            # A subagent's files are kept for its lead; upkeep closes the session once the whole run is over.
+            if existing and existing["session_kind"] == "run":
                 await self.close_session(existing["session_id"], "ended")
             raise PermissionError("task is no longer running")
         if not scope.get("allowed"):
@@ -558,7 +560,7 @@ class SessionManager:
                     full = str(info.get("for") or "all")
                     if full in ("sub", "all") and time.monotonic() >= next_reclaim:
                         next_reclaim = time.monotonic() + 1.0
-                        if await self._close_ended_subs(scope["requested_by"], sess["root_task_id"]):
+                        if await self._put_away_ended_subs(scope["requested_by"], sess["root_task_id"]):
                             continue
                     sub = sess["session_kind"] == "sub"
                     # When the run's own subagents fill its limit, pausing another run's frees no place.
@@ -586,8 +588,14 @@ class SessionManager:
 
             await asyncio.sleep(0.1)
 
-    async def _close_ended_subs(self, person: str, root_task_id: str) -> int:
-        """Close the sessions of subagents that are done, now that their places are needed, not at the next clean-up."""
+    async def _put_away(self, sess: dict) -> bool:
+        """Take the sandbox of a subagent that is done and keep its files, which its lead may still ask for. What can't be
+        saved goes with the sandbox: nobody is left to do anything about it."""
+        row = await self.store.begin_stop(sess["session_id"], self.holder, self.limits.switch_seconds)
+        return bool(row) and await self._finish_stop(row, force_age=True)
+
+    async def _put_away_ended_subs(self, person: str, root_task_id: str) -> int:
+        """Free the places of subagents that are done, now that they are needed, not at the next clean-up."""
         rows = await self.store.open_subs(person, root_task_id)
         if not rows:
             return 0
@@ -596,10 +604,14 @@ class SessionManager:
         except Exception as exc:  # noqa: BLE001
             log.warning("could not ask which subagents are done: %s", exc)
             return 0
-        ended = [r for r, status in zip(rows, checked, strict=False) if not status.get("alive")]
-        for row in ended:
-            await self.close_session(row["session_id"], "ended")
-        return len(ended)
+        freed = 0
+        for row, status in zip(rows, checked, strict=False):
+            if not status.get("alive"):
+                await self.close_session(row["session_id"], "ended")
+                freed += 1
+            elif status.get("running") is False:
+                freed += await self._put_away(row)
+        return freed
 
     @staticmethod
     def _queue_message(wait: dict) -> str:
@@ -1516,17 +1528,15 @@ class SessionManager:
         held.session["label_ids"] = list(fresh["label_ids"])
         return list(fresh["label_ids"])
 
-    # A subagent's copies of its lead's files
+    # Copies between a lead's files and a subagent's
 
     @asynccontextmanager
-    async def _hold_saved(self, session_id: str, task_id: str) -> AsyncIterator[SavedHold | None]:
+    async def _hold_saved(self, session_id: str, task_id: str, tool: str, whose: str) -> AsyncIterator[SavedHold | None]:
         """Keep another session's saved files from being cleaned up meanwhile. None if that session is gone.
 
         Raises at the end if they weren't kept the whole time, so nothing after the block works with files that may be
         gone."""
-        lease = await self.store.hold_saved(
-            session_id, task_id, "seed_from_parent:source", self.limits.lease_seconds
-        )
+        lease = await self.store.hold_saved(session_id, task_id, f"{tool}:source", self.limits.lease_seconds)
         if not lease:
             yield None
             return
@@ -1545,7 +1555,7 @@ class SessionManager:
             yield hold
             # Asked once more at the end, since a short copy is over before the first renewal.
             if hold.lost or not await self.store.renew(lease["lease_id"], self.limits.lease_seconds):
-                raise RuntimeError("your lead's files were let go before they were all copied; try again")
+                raise RuntimeError(f"{whose}'s files were let go before they were all copied; try again")
         finally:
             renewer.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1566,12 +1576,46 @@ class SessionManager:
         parent_key = held.scope.get("parent_scope_key")
         if sess["session_kind"] != "sub" or not parent_key:
             raise PermissionError("only a subagent can copy files from its lead's session")
+        parent = await self.store.find(parent_key)
+        got, parent_id, seq = await self._copy_saved(call, held, parent, paths, "seed_from_parent", "your lead")
+        await self.store.set_seed(held.session_id, parent_id, seq)
+        sess.update(parent_session_id=parent_id, seed_seq=seq)
+        await self._lifecycle(
+            sess, "sandbox.seeded", call=call, sandbox_id=held.sandbox_id, parent_session_id=parent_id,
+            detail={**got.pop("counts"), "seed_seq": seq},
+        )  # fmt: skip
+        return {**got, "seed_seq": seq}
+
+    async def copy_from_subagent(self, call: Call, held: SessionLease, task_id: str, paths: list[str], into: str) -> dict:
+        """The other way round: copy named files, as last saved, from one of this run's subagents into the lead's folder
+        ``into``. The same rules hold, so everything that ever entered the subagent's session counts as having entered the
+        lead's."""
+        sess = held.session
+        if sess["session_kind"] == "sub" or call.claims.task_id != call.claims.root_task:
+            raise PermissionError("only a lead can copy files from its subagents")
+        source = await self.store.find(f"sub:{task_id}")
+        if source and (source["session_kind"], source["root_task_id"]) != ("sub", call.claims.root_task):
+            source = None  # one of another run is as good as none
+        got, source_id, seq = await self._copy_saved(
+            call, held, source, paths, "copy_from_subagent", "that subagent", into=safe_user_path(into)
+        )
+        await self._lifecycle(
+            sess, "sandbox.collected", call=call, sandbox_id=held.sandbox_id,
+            detail={**got.pop("counts"), "from_task_id": task_id, "from_session_id": source_id, "save_seq": seq},
+        )  # fmt: skip
+        return got
+
+    async def _copy_saved(
+        self, call: Call, held: SessionLease, parent: dict | None, paths: list[str], tool: str, whose: str, *, into: str = ""
+    ) -> tuple[dict, str, int]:
+        """What both ways share. ``parent`` is the session the files come from, and ``whose`` it is, as the caller is told.
+        Gives the result, that session's id, and the save the files are from."""
+        sess = held.session
         if not isinstance(paths, list) or not paths or len(paths) > MAX_SEED_PATHS:
             raise ValueError(f"name between 1 and {MAX_SEED_PATHS} files")
         wanted = list(dict.fromkeys(safe_user_path(str(p)) for p in paths))
 
-        nothing = "your lead has no saved files to copy"
-        parent = await self.store.find(parent_key)
+        nothing = f"{whose} has no saved files to copy"
         if not parent or (parent["space_id"], parent["epoch"]) != (sess["space_id"], sess["epoch"]):
             raise FileNotFoundError(nothing)
         # Someone may have asked for a fresh start since the lead's last step: then its files are as good as gone.
@@ -1579,7 +1623,7 @@ class SessionManager:
         if not status.get("alive") or int(status.get("reset_marker") or 0) > int(parent["reset_marker"] or 0):
             raise FileNotFoundError(nothing)
 
-        async with self._hold_saved(parent["session_id"], call.claims.task_id) as hold:
+        async with self._hold_saved(parent["session_id"], call.claims.task_id, tool, whose) as hold:
             info = await self.store.save_info(parent["session_id"]) if hold else None
             # Read after the file list: labels are recorded before data goes in, so these cover every file on the list.
             parent = await self.store.session(parent["session_id"])
@@ -1588,12 +1632,12 @@ class SessionManager:
             parent_labels = list(parent["label_ids"])
             scope = await self.core.sandbox_scope(call.claims.task_id, parent_labels)
             if not scope.get("allowed"):
-                raise PermissionError("your lead's session holds data this task may not read")
+                raise PermissionError(f"{whose}'s session holds data this task may not read")
             missing = [p for p in wanted if not info.snapshot_manifest.get(p)]
             if missing:
-                raise FileNotFoundError(f"not among your lead's saved files: {', '.join(missing[:10])}")
+                raise FileNotFoundError(f"not among {whose}'s saved files: {', '.join(missing[:10])}")
             # Checked whole before anything counts as read: a damaged record is no reason to label this session.
-            specs = [self._seed_spec(p, info.snapshot_manifest[p]) for p in wanted]
+            specs = [self._seed_spec(p, info.snapshot_manifest[p], whose) for p in wanted]
 
             await self.taint(call, held, parent_labels)
             await self.store.copy_inputs(parent["session_id"], held.session_id)
@@ -1618,31 +1662,28 @@ class SessionManager:
             if not still or still["state"] not in OPEN:
                 raise FileNotFoundError(nothing)
 
+        if into:
+            specs = [{**s, "path": posixpath.normpath(posixpath.join(into, s["path"]))} for s in specs]
         await self._place_all(held, specs)
-        report = await self.save_workspace(held, interim=False, own_paths=set(wanted))
-        await self.store.set_seed(held.session_id, parent["session_id"], info.save_seq)
-        sess.update(parent_session_id=parent["session_id"], seed_seq=info.save_seq)
+        report = await self.save_workspace(held, interim=False, own_paths={s["path"] for s in specs})
         labels = await self.sync_reads(call, held)
         size = sum(max(0, s["bytes"]) for s in specs)
-        await self._lifecycle(
-            sess, "sandbox.seeded", call=call, sandbox_id=held.sandbox_id, parent_session_id=parent["session_id"],
-            detail={"files": len(specs), "bytes": size, "seed_seq": info.save_seq, "save_state": report.state},
-        )  # fmt: skip
-        return {
+        got = {
             "labels": labels,
             "save": report,
             "files": [{"path": s["path"], "bytes": s["bytes"], "sha256": s["sha256"]} for s in specs],
-            "seed_seq": info.save_seq,
+            "counts": {"files": len(specs), "bytes": size, "save_state": report.state},
         }
+        return got, parent["session_id"], info.save_seq
 
-    def _seed_spec(self, path: str, meta: object) -> dict:
-        """One of the lead's manifest entries, not yet with an address. Raises if the entry can't be right."""
+    def _seed_spec(self, path: str, meta: object, whose: str) -> dict:
+        """One of the source's manifest entries, not yet with an address. Raises if the entry can't be right."""
         spec = None
         if isinstance(meta, dict):
             with contextlib.suppress(KeyError, TypeError, ValueError, OverflowError):
                 spec = self._file_spec(path, meta, "")
         if not spec or not SHA256.fullmatch(spec["sha256"]) or (meta.get("bytes") is not None and spec["bytes"] < 0):
-            raise ValueError(f"your lead's saved record of {path} is damaged; ask your lead to save it again")
+            raise ValueError(f"{whose}'s saved record of {path} is damaged; it has to be saved again")
         return spec
 
     async def _place_all(self, held: SessionLease, specs: list[dict]) -> None:
@@ -2225,6 +2266,12 @@ class SessionManager:
                         elif int(status.get("reset_marker") or 0) > int(sess.get("reset_marker") or 0):
                             await self.close_session(sess["session_id"], "reset")
                             summary["closed_scopes"].append(sess["session_id"])
+                        elif status.get("running") is False and sess["state"] != "stopped":
+                            try:
+                                if await self._put_away(sess):
+                                    summary["stopped_idle"].append(sess["session_id"])
+                            except Exception as exc:  # noqa: BLE001
+                                summary["errors"].append(f"ended:{sess['session_id']}:{exc}")
 
                 # 4. Detect dead/evicted sandboxes on running sessions and save files produced by background jobs.
                 for sess in await self.store.running_unleased():
