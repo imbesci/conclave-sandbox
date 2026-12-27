@@ -3172,6 +3172,7 @@ dependencies = [
     { name = "duke-sheets" },
     { name = "extend-pages" },
     { name = "extend-slides" },
+    { name = "httpx" },
     { name = "kubernetes" },
     { name = "lxml" },
 ]
@@ -3182,6 +3183,7 @@ requires-dist = [
     { name = "duke-sheets", specifier = ">=0.1.20" },
     { name = "extend-pages", specifier = ">=0.6.7" },
     { name = "extend-slides", specifier = ">=0.6.4" },
+    { name = "httpx", specifier = ">=0.28" },
     { name = "kubernetes", specifier = ">=31" },
     { name = "lxml", specifier = ">=5.3" },
 ]

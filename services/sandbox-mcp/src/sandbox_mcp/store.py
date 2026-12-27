@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 
 import psycopg
 from conclave_mcp_kit.stores import connect
@@ -19,6 +20,10 @@ from .config import Limits
 OPEN = ("waiting", "starting", "ready", "busy", "idle", "saving", "stopped")
 RUNNING = ("ready", "busy", "idle")
 HOLDS_SANDBOX = ("starting", "ready", "busy", "idle", "saving")
+#: An event as core's audit trail wants it, and its number here.
+_FOR_CORE = (
+    "event_id, task_id, session_id, session_kind, tool as event_kind, sandbox_id, parent_session_id, detail, at as occurred_at"
+)
 _CAPACITY_LOCK = 0x5A4D_0001
 _UPKEEP_LOCK = 0x5A4D_0002
 
@@ -159,7 +164,11 @@ class SandboxStore:
     # Sessions
 
     async def open_session(self, scope: dict, template: str = "python") -> dict:
-        """The scope's session, made now if there is none."""
+        """The scope's session, made now if there is none. ``opened`` in the answer says whether it was."""
+        kind = scope.get("session_kind") or ("run" if scope["background"] else "conversation")
+        owner = scope.get("owner_task_id") or (scope["root_task_id"] if kind == "run" else None)
+        # Only a subagent isn't its own root, and it owns its session: either way this is the task that asks.
+        opener = owner or scope["root_task_id"]
         async with self.tx() as conn:
             for _ in range(5):
                 row = await (
@@ -168,9 +177,9 @@ class SandboxStore:
                     )
                 ).fetchone()
                 if row:
-                    return row
+                    return {**row, "opened": False}
                 # A sandbox from before sessions existed carries on as this conversation's first one.
-                old = await (
+                old = None if kind == "sub" else await (
                     await conn.execute(
                         """select * from sandbox b where root_task_id = %s and epoch = %s and space_id = %s and status = 'active'
                              and handle <> '{}' and not exists (select 1 from sandbox_session s where s.sandbox_id = b.sandbox_id)
@@ -181,20 +190,22 @@ class SandboxStore:
                 row = await (
                     await conn.execute(
                         """insert into sandbox_session (session_id, scope_key, space_id, epoch, thread_root_id, root_task_id,
-                             started_by, background, template, state, sandbox_id, label_ids, reset_marker)
-                           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                             started_by, background, session_kind, owner_task_id, last_task_id, last_root_task_id, template, state,
+                             sandbox_id, label_ids, reset_marker)
+                           values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                            on conflict (scope_key) where state not in ('closing', 'closed', 'failed') do nothing
                            returning *""",
                         (
                             new_id("ses"), scope["key"], scope["space_id"], scope["epoch"], scope["thread_root_id"],
-                            scope["root_task_id"], scope["requested_by"], scope["background"], template,
+                            scope["root_task_id"], scope["requested_by"], kind == "run", kind, owner, opener,
+                            scope["root_task_id"], template,
                             "idle" if old else "waiting", old["sandbox_id"] if old else None,
                             old["label_ids"] if old else [], scope["reset_marker"],
                         ),
                     )
                 ).fetchone()  # fmt: skip
                 if row:
-                    return row
+                    return {**row, "opened": True}
         raise RuntimeError("could not open a session")
 
     async def session(self, session_id: str) -> dict | None:
@@ -266,6 +277,30 @@ class SandboxStore:
             )
             return "ok", lease
 
+    async def hold_saved(self, session_id: str, task_id: str, tool: str, seconds: float) -> dict | None:
+        """A lease on a session's saved files, whether or not it has a sandbox now or loses it meanwhile: until it is given
+        back, none of those files is cleaned up. None if the session is no longer open."""
+        async with self.tx() as conn:
+            row = await (
+                await conn.execute(
+                    "select 1 as ok from sandbox_session where session_id = %s and state = any(%s) for update",
+                    (session_id, list(OPEN)),
+                )
+            ).fetchone()
+            if not row:
+                return None
+            return await (
+                await conn.execute(
+                    """insert into sandbox_lease (lease_id, session_id, kind, task_id, tool, expires_at)
+                       values (%s, %s, 'saved', %s, %s, now() + make_interval(secs => %s)) returning *""",
+                    (new_id("lse"), session_id, task_id, tool, seconds),
+                )
+            ).fetchone()
+
+    async def drop_lease(self, lease_id: str) -> None:
+        """Give back a lease from ``hold_saved``, which never counted as using the session."""
+        await self.one("delete from sandbox_lease where lease_id = %s", lease_id)
+
     async def renew(self, lease_id: str, seconds: float) -> bool:
         """False once the lease is gone: the session was closed under us, or we were too slow."""
         return bool(
@@ -313,6 +348,21 @@ class SandboxStore:
             """insert into sandbox_input (session_id, artifact_id, name, path, label_ids) values (%s, %s, %s, %s, %s)
                on conflict (session_id, artifact_id) do update set path = excluded.path""",
             session_id, artifact_id, name[:300], path[:500], sorted(set(label_ids)),
+        )  # fmt: skip
+
+    async def copy_inputs(self, from_session_id: str, to_session_id: str) -> None:
+        """Whatever was loaded into one session now counts as loaded into the other. What it has already stays as it is."""
+        await self.one(
+            """insert into sandbox_input (session_id, artifact_id, name, path, label_ids)
+               select %s, artifact_id, name, path, label_ids from sandbox_input where session_id = %s
+               on conflict (session_id, artifact_id) do nothing""",
+            to_session_id, from_session_id,
+        )  # fmt: skip
+
+    async def set_seed(self, session_id: str, parent_session_id: str, seed_seq: int) -> None:
+        await self.one(
+            "update sandbox_session set parent_session_id = %s, seed_seq = %s where session_id = %s",
+            parent_session_id, seed_seq, session_id,
         )  # fmt: skip
 
     async def unrecorded(self, session_id: str, root_task_id: str) -> tuple[list[int], list[dict], int]:
@@ -418,8 +468,10 @@ class SandboxStore:
     async def begin_start(self, session_id: str, holder: str, backend: str, limits: Limits, patience: float) -> tuple[str, dict]:
         """Give the session a sandbox if there is room.
 
-        ("start", sandbox) with the sandbox reserved and the session switching; ("wait", {"for", "place"}); or
+        ("start", sandbox) with the sandbox reserved and the session switching; ("wait", {"for", "place", "own_run"}); or
         ("moved", {}) if someone else is already on it. All servers decide under one lock, so the limits hold.
+        Conversations, background runs and subagents each have their own limit, and share the overall one. ``own_run``:
+        the run's own subagents fill its limit, so only one of them ending makes room.
         """
         async with self.tx() as conn:
             await conn.execute("select pg_advisory_xact_lock(%s)", (_CAPACITY_LOCK,))
@@ -432,17 +484,29 @@ class SandboxStore:
                 await conn.execute(
                     """select
                          (select count(*) from sandbox where status in ('starting', 'active', 'stopping') and space_id is not null) as live,
-                         (select count(*) from sandbox_session where state = any(%(holds)s) and background) as background,
                          (select count(*) from sandbox_session
-                            where state = any(%(holds)s) and not background and started_by = %(who)s) as mine,
+                            where state = any(%(holds)s) and session_kind = 'run') as background,
+                         (select count(*) from sandbox_session
+                            where state = any(%(holds)s) and session_kind = 'conversation' and started_by = %(who)s) as mine,
+                         (select count(*) from sandbox_session
+                            where state = any(%(holds)s) and session_kind = 'sub' and started_by = %(who)s) as my_subs,
+                         (select count(*) from sandbox_session
+                            where state = any(%(holds)s) and session_kind = 'sub' and root_task_id = %(root)s) as run_subs,
                          (select count(*) from sandbox_session where state = 'waiting' and waiting_for = 'all'
                             and waiting_until > now() and session_id <> %(me)s
                             and waiting_since < coalesce(%(since)s, now())) as ahead""",
-                    {"holds": list(HOLDS_SANDBOX), "who": row["started_by"], "me": session_id, "since": row["waiting_since"]},
+                    {
+                        "holds": list(HOLDS_SANDBOX), "who": row["started_by"], "root": row["root_task_id"],
+                        "me": session_id, "since": row["waiting_since"],
+                    },
                 )
             ).fetchone()
-            if row["background"]:
+            own_run = False
+            if row["session_kind"] == "run":
                 full = "background" if n["background"] >= max(1, limits.max_total // 2) else ""
+            elif row["session_kind"] == "sub":
+                own_run = n["run_subs"] >= limits.max_sub_per_root
+                full = "sub" if own_run or n["my_subs"] >= limits.max_sub_per_person else ""
             else:
                 full = "person" if n["mine"] >= limits.max_per_person else ""
             if not full and n["live"] + n["ahead"] >= limits.max_total:
@@ -455,7 +519,7 @@ class SandboxStore:
                        where session_id = %s""",
                     (full, patience, session_id),
                 )
-                return "wait", {"for": full, "place": n["ahead"] + 1}
+                return "wait", {"for": full, "place": n["ahead"] + 1, "own_run": own_run}
             clean = await (
                 await conn.execute(
                     """select * from sandbox where status = 'ready' and backend = %s and template = %s
@@ -522,12 +586,24 @@ class SandboxStore:
             )
         )
 
-    async def pick_idle(self, person: str, full: str, holder: str, limits: Limits) -> dict | None:
+    async def pick_idle(
+        self,
+        person: str,
+        full: str,
+        holder: str,
+        limits: Limits,
+        *,
+        exclude_root_task_id: str | None = None,
+        exclude_scope_key: str | None = None,
+    ) -> dict | None:
         """The idle session that can best do without its sandbox, now switching to "saving".
 
         ``full`` is the limit that was reached (see ``begin_start``). Only a session that counts towards that limit is
         put away: ending any other costs somebody their variables and frees no place.
         Sessions with unsaved or failed-save files are kept alive rather than evicted for capacity.
+
+        A subagent never puts away its lead or the lead's other subagents. ``exclude_root_task_id`` is their run. The
+        lead's own session may have been opened by an earlier question, so ``exclude_scope_key`` names it as well.
         """
         return await self.one(
             """update sandbox_session set state = 'saving', switch_by = %s, switch_until = now() + make_interval(secs => %s)
@@ -536,11 +612,15 @@ class SandboxStore:
                  where s.state in ('ready', 'idle') and not s.has_jobs
                    and s.save_state not in ('failed', 'partial')
                    and not exists (select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now())
-                   and case %s when 'person' then s.started_by = %s and not s.background when 'background' then s.background else true end
+                   and case %s when 'person' then s.started_by = %s and s.session_kind = 'conversation'
+                               when 'background' then s.session_kind = 'run'
+                               when 'sub' then s.started_by = %s and s.session_kind = 'sub'
+                               else true end
+                   and s.root_task_id is distinct from %s and s.scope_key is distinct from %s
                    and s.last_used_at < now() - make_interval(secs => case when s.started_by = %s then %s else %s end)
                  order by s.last_used_at limit 1 for update skip locked)
                returning *""",
-            holder, limits.switch_seconds, full, person,
+            holder, limits.switch_seconds, full, person, person, exclude_root_task_id, exclude_scope_key,
             person, limits.yield_own_minutes * 60, limits.yield_other_minutes * 60,
         )  # fmt: skip
 
@@ -664,11 +744,11 @@ class SandboxStore:
         )
 
     async def other_active_leases(self, session_id: str, exclude_lease_id: str | None = None) -> bool:
-        """Whether another live tool call holds a lease on this session right now."""
+        """Whether another live tool call may be writing in this session right now. Copying its saved files isn't."""
         row = await self.one(
             """select exists (
                  select 1 from sandbox_lease
-                 where session_id = %s and expires_at > now()
+                 where session_id = %s and expires_at > now() and kind <> 'saved'
                    and (%s::text is null or lease_id <> %s)
                ) as busy""",
             session_id, exclude_lease_id, exclude_lease_id,
@@ -919,8 +999,10 @@ class SandboxStore:
 
     @staticmethod
     async def _let_go(conn: psycopg.AsyncConnection, row: dict) -> None:
-        """Take the sandbox away from its session for good. It is destroyed next, by us or by the clean-up."""
-        await conn.execute("delete from sandbox_lease where session_id = %s", (row["session_id"],))
+        """Take the sandbox away from its session for good. It is destroyed next, by us or by the clean-up.
+
+        Whoever was using the sandbox no longer is. Whoever is copying the saved files still is."""
+        await conn.execute("delete from sandbox_lease where session_id = %s and kind <> 'saved'", (row["session_id"],))
         await conn.execute("delete from sandbox_cell where session_id = %s", (row["session_id"],))
         await conn.execute("update sandbox_session set sandbox_id = null where session_id = %s", (row["session_id"],))
         await conn.execute(
@@ -940,6 +1022,7 @@ class SandboxStore:
             if not row:
                 return None
             await self._let_go(conn, row)
+            await conn.execute("delete from sandbox_lease where session_id = %s", (session_id,))  # its files go too
             await conn.execute("delete from sandbox_input where session_id = %s", (session_id,))
             await conn.execute("delete from sandbox_session_task where session_id = %s", (session_id,))
             await conn.execute(
@@ -1018,12 +1101,77 @@ class SandboxStore:
                 (sandbox_id,),
             )
 
-    async def event(self, sandbox_id: str | None, session_id: str, task_id: str, tool: str, detail: dict) -> None:
-        if sandbox_id:
-            await self.one(
-                "insert into sandbox_event (sandbox_id, session_id, task_id, tool, detail) values (%s, %s, %s, %s, %s)",
-                sandbox_id, session_id, task_id, tool, json.dumps(detail, default=str),
-            )  # fmt: skip
+    async def event(
+        self,
+        sandbox_id: str | None,
+        session_id: str,
+        task_id: str,
+        tool: str,
+        detail: dict,
+        *,
+        root_task_id: str | None = None,
+        session_kind: str | None = None,
+        parent_session_id: str | None = None,
+        report_to_core: bool = False,
+    ) -> tuple[int, datetime]:
+        """Also for a session that has no sandbox. Without ``root_task_id``, the run is the one that opened the session.
+        With ``report_to_core`` it waits in ``unreported`` until ``reported``. Returns its number and when it happened."""
+        row = await self.one(
+            """insert into sandbox_event (sandbox_id, session_id, task_id, tool, detail, root_task_id, session_kind,
+                                          parent_session_id, report_to_core)
+               values (%s, %s, %s, %s, %s,
+                       coalesce(%s, (select root_task_id from sandbox_session where session_id = %s)), %s, %s, %s)
+               returning event_id, at""",
+            sandbox_id, session_id, task_id, tool, json.dumps(detail, default=str), root_task_id, session_id, session_kind,
+            parent_session_id, report_to_core,
+        )  # fmt: skip
+        return int(row["event_id"]), row["at"]
+
+    async def note_use(self, session_id: str, sandbox_id: str, task_id: str, root_task_id: str) -> dict | None:
+        """From now on this task is the last one that worked in the session.
+
+        The first time a task works in a session it didn't open, that is an event for core (``session.used``), which is
+        returned as in ``unreported``. The update holds the row, so two calls of one task at once still make one event."""
+        async with self.tx() as conn:
+            await conn.execute(
+                "update sandbox_session set last_task_id = %s, last_root_task_id = %s where session_id = %s",
+                (task_id, root_task_id, session_id),
+            )
+            return await (
+                await conn.execute(
+                    f"""insert into sandbox_event (sandbox_id, session_id, task_id, tool, root_task_id, session_kind,
+                                                  parent_session_id, report_to_core)
+                       select %s, session_id, %s, 'session.used', %s, session_kind, parent_session_id, true
+                       from sandbox_session where session_id = %s and not exists (
+                         select 1 from sandbox_event where root_task_id = %s and task_id = %s and session_id = %s
+                           and tool in ('session.opened', 'session.used'))
+                       returning {_FOR_CORE}""",
+                    (sandbox_id, task_id, root_task_id, session_id, root_task_id, task_id, session_id),
+                )
+            ).fetchone()
+
+    async def unreported(self, after: int = 0, limit: int = 200) -> list[dict]:
+        """Events core doesn't have yet, as far as we know, oldest first."""
+        return await self.all(
+            f"""select {_FOR_CORE} from sandbox_event where report_to_core and reported_at is null and event_id > %s
+                order by event_id limit %s""",
+            after, limit,
+        )  # fmt: skip
+
+    async def reported(self, event_id: int, error: str | None = None) -> None:
+        """Core has the event, or will never take it because of ``error``. Either way it isn't sent again."""
+        await self.one(
+            "update sandbox_event set reported_at = now(), report_error = %s where event_id = %s and reported_at is null",
+            error, event_id,
+        )  # fmt: skip
+
+    async def last_session_of(self, sandbox_id: str) -> dict | None:
+        """The session a sandbox belonged to, also after it let go of it. None for one that was never used."""
+        return await self.one(
+            """select s.* from sandbox_event e join sandbox_session s using (session_id)
+               where e.sandbox_id = %s order by e.event_id desc limit 1""",
+            sandbox_id,
+        )
 
     # Clean-up
 
@@ -1049,10 +1197,20 @@ class SandboxStore:
     async def open_sessions(self) -> list[dict]:
         """What core needs to say whether a session's room is still there. Not the file lists, which can be long."""
         return await self.all(
-            """select session_id, space_id, epoch, thread_root_id, root_task_id, background, reset_marker
+            """select session_id, space_id, epoch, thread_root_id, root_task_id, background, session_kind, owner_task_id,
+                      reset_marker
                from sandbox_session where state = any(%s) order by session_id""",
             list(OPEN),
         )
+
+    async def open_subs(self, person: str, root_task_id: str) -> list[dict]:
+        """The subagent sessions that may stand in the way of another one of this person or run."""
+        return await self.all(
+            """select session_id, space_id, epoch, thread_root_id, root_task_id, background, session_kind, owner_task_id
+               from sandbox_session where session_kind = 'sub' and state = any(%s) and state <> 'stopped'
+                 and (started_by = %s or root_task_id = %s) order by session_id limit 200""",
+            list(OPEN), person, root_task_id,
+        )  # fmt: skip
 
     async def unused(self, limits: Limits) -> list[dict]:
         """Running sessions that have been idle for too long, or whose sandbox is too old, and that nobody is using."""
@@ -1062,11 +1220,12 @@ class SandboxStore:
                from sandbox_session s join sandbox b using (sandbox_id)
                where s.state in ('ready', 'idle')
                  and not exists (select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now())
-                 and (s.last_used_at < now() - make_interval(secs => case when s.background then %s else %s end)
+                 and (s.last_used_at < now() - make_interval(secs => case s.session_kind when 'run' then %s when 'sub' then %s else %s end)
                       or b.created_at < now() - make_interval(secs => %s))
                order by s.last_used_at limit 50""",
             limits.max_age_hours * 3600, limits.job_minutes * 60,
-            limits.background_idle_minutes * 60, limits.idle_minutes * 60, limits.max_age_hours * 3600,
+            limits.background_idle_minutes * 60, limits.sub_idle_minutes * 60, limits.idle_minutes * 60,
+            limits.max_age_hours * 3600,
         )  # fmt: skip
 
     async def expired(self, limits: Limits) -> list[dict]:

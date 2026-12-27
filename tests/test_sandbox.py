@@ -108,8 +108,8 @@ async def test_one_sandbox_per_conversation(core, stack, world, task):
     followup = task()
     other_space = task(space="personal_ana", who="ana")
     await tool(core, stack, root, "write_file", {"path": "notes/plan.md", "content": "step 1"})
-    seen = await tool(core, stack, child, "read_file", {"path": "notes/plan.md"})
-    assert payload(seen)["content"] == "step 1", "subagents share their conversation's session"
+    hidden = await tool(core, stack, child, "read_file", {"path": "notes/plan.md"})
+    assert hidden.is_error, "a subagent has a session of its own"
     seen_followup = await tool(core, stack, followup, "read_file", {"path": "notes/plan.md"})
     assert payload(seen_followup)["content"] == "step 1", "follow-up questions share the session"
     missing = await tool(core, stack, other_space, "read_file", {"path": "notes/plan.md"})

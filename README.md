@@ -7,7 +7,8 @@ describes for Laminar), running on Agent Sandbox warm pools on EKS Fargate.
 
 | Tool | What it does |
 |---|---|
-| `acquire` | Start or return this task tree's sandbox; optionally restore a snapshot artifact |
+| `acquire` | Start or return this conversation's, run's or subagent's sandbox; optionally restore a snapshot artifact |
+| `seed_from_parent` | For a subagent: copy named files from its lead's working folder into its own |
 | `load_data` | Copy an exported artifact in (default `data/<name>`) |
 | `python` | Run Python (pandas, numpy, duckdb, matplotlib, scipy, statsmodels) |
 | `exec` | Run a shell command; of long output the start and the end come back. `background=true` returns a job id |
@@ -20,12 +21,18 @@ describes for Laminar), running on Agent Sandbox warm pools on EKS Fargate.
 | `office_mutate` | Edit, update, or mutate OOXML `.docx`/`.pptx` or Excel `.xlsx`/`.xlsm`/`.xlsb`/`.xls` files (in `/work` or by `artifact_id`; legacy `.doc`/`.ppt` and `.odt`/`.odp` are inspect/extract-only) with round-trip Extend-HQ verification, live Excel recalculation & approval gating |
 | `render_deliverable` | Generate a deterministic, provenance-watermarked `.docx` Word memo, `.xlsx` financial model (live evaluated safe formulas via DukeSheets), `.pptx` IC memo deck, or multi-page `.pdf` IC memo |
 | `snapshot` | Save the whole work folder as an artifact |
-| `release` | Shut the sandbox down |
+| `release` | Shut the sandbox down (not for subagents, whose sandbox ends with their task) |
 
 ## Rules
 
-- **One sandbox per task tree.** Keyed by root task and epoch: subagents share their lead's sandbox, other
-  tasks get their own, and a new epoch never reuses an old sandbox.
+- **One session per conversation, background run or subagent.** Follow-up questions share their conversation's session. A
+  subagent gets a sandbox of its own, so it can't overwrite its lead's or a sibling's variables and files, and sees none
+  of them unless it copies named files in with `seed_from_parent`. Its files are kept while it is paused, for example
+  while an export waits for approval, and deleted when its task ends. A new epoch never reuses an old sandbox.
+- **On the record.** What happens to a session and its sandboxes (opened, used by a follow-up question, created, seeded,
+  paused, closed, destroyed) goes to core's audit trail as ids and counts. Each event is written to the state database
+  first and stays there until core has it, so an outage of core delays the trail, loses nothing
+  and leaves the time of each event as it was.
 - **No credentials, no route to data.** Data goes in only as artifacts the data servers exported. An
   artifact loads only if it belongs to this space and the epoch may read every label on it; forbidden,
   foreign and missing artifacts get the same answer.
@@ -71,6 +78,17 @@ agents ns ──MCP──▶ sandbox-mcp (EC2) ──Kubernetes exec API──�
 Files move through the command channel as base64 (`head -c N | base64 -d`), so the same recipes work on
 every backend and no transport has to signal end-of-input.
 
+## Rolling out subagent sessions
+
+Migration `0004` and core's `sub:` scope keys belong together. The order that works throughout:
+
+1. **Apply migration `0004`** with the new image and leave the running servers as they are:
+   `conclave-store-migrate sandbox_mcp --url "$ADMIN_URL/<state db>"`. The previous version keeps working on it. Without it,
+   the database allows one sandbox per run, so a subagent that asks for its own gets an error.
+2. **Deploy core.** From here on subagents get sessions of their own, also from the previous sandbox version.
+3. **Deploy this chart.** Its migration hook finds nothing left to do. The new version needs a core that takes
+   `/v1/sandbox-audit`; events wait in the state database until there is one.
+
 ## Run the tests
 
 Needs Postgres on `localhost:5432` and conclave-core checked out next to this repo.
@@ -83,8 +101,8 @@ uv run pytest
 
 The integration tests boot core and sandbox-mcp on the local backend and check: a labeled CSV goes in,
 Python sums it, the export carries its label and core's read log records it; artifacts with labels the
-room can't read, from another space, or missing are refused identically; subagents share a sandbox and
-other tasks don't; no network; timeouts; path escapes; background jobs; snapshot and restore keep labels;
+room can't read, from another space, or missing are refused identically; follow-up questions share a sandbox and
+subagents don't; no network; timeouts; path escapes; background jobs; snapshot and restore keep labels;
 a revocation stops a token mid-life.
 
 ## Images

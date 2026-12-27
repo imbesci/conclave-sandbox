@@ -1,6 +1,6 @@
 """Sandbox MCP server: one persistent Python session per conversation, with label tracking on everything that comes out.
 
-One session per chat, room thread, or background run, backed by a clean sandbox on demand. The sandbox holds no
+One session per chat, room thread, background run, or subagent, backed by a clean sandbox on demand. The sandbox holds no
 credentials and has no route to data: data goes in only as artifacts the data servers exported, which this server copies
 in after checking they belong to the space and the epoch may read them.
 
@@ -79,7 +79,7 @@ from .office import (
     verify_office_output_invariants,
 )
 from .office_worker import OfficeWorkerError, disable_process_dumpable, run_office_in_executor
-from .sessions import SaveReport, SessionBusy, SessionLease, SessionManager
+from .sessions import MAX_SEED_PATHS, SaveReport, SessionBusy, SessionLease, SessionManager
 from .snapshots import SnapshotStore
 from .store import SandboxStore
 
@@ -2821,6 +2821,7 @@ def create(
                     call.claims.task_id,
                     "acquire",
                     {"template": template, "restore": restore_artifact_id},
+                    root_task_id=call.claims.root_task,
                 )
                 acq_payload: dict[str, Any] = {
                     "template": held.sandbox["template"],
@@ -2865,6 +2866,7 @@ def create(
                     call.claims.task_id,
                     "load_data",
                     {"artifact_id": artifact_id, "path": dest, "bytes": len(data), "save_state": save_report.state},
+                    root_task_id=call.claims.root_task,
                 )
                 return await out(
                     call, held, labels, {"path": dest, "bytes": len(data), "kind": art["kind"]}, save=save_report
@@ -2872,6 +2874,35 @@ def create(
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
         except SessionBusy as exc:
+            return text_result(str(exc), is_error=True)
+
+    @server.tool(
+        name="seed_from_parent",
+        description=(
+            "For a subagent: copy named files from your lead's working folder into your own, at the same paths, as they "
+            "were last saved. You work in a sandbox of your own and don't see your lead's files or variables otherwise. "
+            f"Up to {MAX_SEED_PATHS} files at once. Your copies are yours to change; your lead's stay as they are."
+        ),
+    )
+    async def seed_from_parent(paths: list[str]) -> CallToolResult:
+        try:
+            call = await guard.check("seed_from_parent")
+            async with sessions.use(call, "seed_from_parent") as held:
+                got = await sessions.seed_from_parent(call, held, paths)
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "seed_from_parent",
+                    {"paths": [f["path"] for f in got["files"]], "save_state": got["save"].state},
+                    root_task_id=call.claims.root_task,
+                )
+                return await out(
+                    call, held, got["labels"], {"files": got["files"], "seed_seq": got["seed_seq"]}, save=got["save"]
+                )
+        except (PermissionError, SandboxPathError) as exc:
+            return refused(exc)
+        except (SessionBusy, FileNotFoundError, ValueError, RuntimeError) as exc:
             return text_result(str(exc), is_error=True)
 
     @server.tool(
@@ -2897,6 +2928,7 @@ def create(
                         call.claims.task_id,
                         "exec",
                         {"command_sha256": _cmd_digest(command), "command_bytes": len(command), "job_id": job_id},
+                        root_task_id=call.claims.root_task,
                     )
                     return await out(call, held, labels, {"job_id": job_id, "state": "running"}, save=save_report)
                 r, save_report = await sessions.run_with_periodic_save(
@@ -2915,6 +2947,7 @@ def create(
                         "seconds": round(time.monotonic() - t0, 2),
                         "save_state": save_report.state,
                     },
+                    root_task_id=call.claims.root_task,
                 )
                 return await out(call, held, labels, r.clipped(), save=save_report)
         except PermissionError as exc:
@@ -2964,6 +2997,7 @@ def create(
                     call.claims.task_id,
                     "python",
                     py_ev_detail,
+                    root_task_id=call.claims.root_task,
                 )
                 # Gather session inputs + current work files so Click-to-Verify Citation Drawer displays them.
                 inputs: list[str] = []
@@ -3064,6 +3098,7 @@ def create(
                     call.claims.task_id,
                     "write_file",
                     {"path": dest, "bytes": len(content), "save_state": save_report.state},
+                    root_task_id=call.claims.root_task,
                 )
                 return await out(call, held, labels, {"path": dest, "bytes": len(content.encode())}, save=save_report)
         except (PermissionError, SandboxPathError) as exc:
@@ -3229,6 +3264,7 @@ def create(
                     call.claims.task_id,
                     "export",
                     {"path": src, "artifact_id": artifact_id, "bytes": len(data)},
+                    root_task_id=call.claims.root_task,
                 )
                 return await out(
                     call,
@@ -3314,6 +3350,7 @@ def create(
                     call.claims.task_id,
                     "snapshot",
                     {"artifact_id": artifact_id, "bytes": len(data)},
+                    root_task_id=call.claims.root_task,
                 )
                 return await out(
                     call, held, labels, {"artifact_id": artifact_id, "bytes": len(data)}, artifact_ids=[artifact_id]
@@ -3513,6 +3550,7 @@ def create(
                     call.claims.task_id,
                     tool_name,
                     {"source": src_name, **(event_detail or {"bytes": len(data)})},
+                    root_task_id=call.claims.root_task,
                 )
                 if not with_evidence:
                     return await out(call, held, labels, {**result_obj, "source": src_name})
@@ -3618,6 +3656,7 @@ def create(
             call.claims.task_id,
             tool_name,
             {**event_detail, "artifact_id": new_artifact_id, "format": fmt, "bytes": len(data), "sources": cited[:50]},
+            root_task_id=call.claims.root_task,
         )
         ev_inputs = [*(ev_inputs_prefix or []), *cited][:20]
         ev: dict[str, Any] = {
@@ -4142,8 +4181,15 @@ def create(
             had = await sessions.reset(call, reason="reset")
         except PermissionError as exc:
             return refused(exc)
-        if had and had.get("sandbox_id"):
-            await store.event(had["sandbox_id"], had["session_id"], call.claims.task_id, "reset", {})
+        if had:
+            await store.event(
+                had.get("sandbox_id"),
+                had["session_id"],
+                call.claims.task_id,
+                "reset",
+                {},
+                root_task_id=call.claims.root_task,
+            )
         return text_result(
             json.dumps(
                 {
@@ -4163,8 +4209,14 @@ def create(
             return refused(exc)
         if not had:
             return text_result(json.dumps({"released": False, "reason": "no sandbox"}))
-        if had.get("sandbox_id"):
-            await store.event(had["sandbox_id"], had["session_id"], call.claims.task_id, "release", {})
+        await store.event(
+            had.get("sandbox_id"),
+            had["session_id"],
+            call.claims.task_id,
+            "release",
+            {},
+            root_task_id=call.claims.root_task,
+        )
         return text_result(
             json.dumps({"released": True, "session_id": had["session_id"], "sandbox_id": had.get("sandbox_id")})
         )

@@ -17,9 +17,12 @@ executor:
 
 sessions:
   backgroundIdleMinutes: 2
+  subIdleMinutes: 15
   jobMinutes: 120
   maxTotal: 20
   maxPerPerson: 3
+  maxSubPerPerson: 3
+  maxSubPerRoot: 3
   poolSize: 1
   poolMinutes: 60
   retentionDays: 7

@@ -2,7 +2,8 @@
 
 Objects sit under a dedicated prefix of their own, and only this service may read, write, or delete there. They are
 never artifacts: no row in core, no listing, no download. The only way back is into a clean sandbox of the same
-session (matching space, epoch, session ID, and SHA-256).
+session (matching space, epoch, session ID, and SHA-256). A subagent that needs its lead's files gets copies under its
+own session, so that either can be deleted without touching the other.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import io
 import json
 import os
 import re
+import tempfile
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
@@ -220,6 +222,13 @@ class SnapshotStore(ArtifactStore):
         if parsed.scheme == "s3":
             return await asyncio.to_thread(self._stream_s3_to_fd, parsed, want, dest_fd)
         raise ValueError(f"unsupported snapshot store {self.base}")
+
+    async def copy(self, src_uri: str, dst_uri: str, space: str, sha: str) -> int:
+        """Store a verified copy of one object at another address. Raises ``SnapshotMissing`` if it is gone or differs."""
+        with tempfile.TemporaryFile() as tmp:
+            await self.load_to_fd(src_uri, sha, tmp.fileno())
+            _, total = await self.save_fd(dst_uri, space, tmp.fileno(), expected_sha=sha)
+        return total
 
     async def delete(self, uri: str) -> None:
         """Fine to call for something that was never written."""

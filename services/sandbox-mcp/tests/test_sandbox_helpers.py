@@ -775,7 +775,7 @@ async def test_v4_real_export_tool_streaming_memory_xlsb_nested_and_word_charts(
         snapshots=_Snapshots(),  # type: ignore[arg-type]
     )
 
-    claims = SimpleNamespace(space="spc_1", epoch=1, task_id="tsk_1", root_task_id="tsk_1", sub="u1")
+    claims = SimpleNamespace(space="spc_1", epoch=1, task_id="tsk_1", root_task="tsk_1", sub="u1")
     fake_call = SimpleNamespace(claims=claims, permitted=[])
     fake_held = SimpleNamespace(
         session_id="ses_1",
@@ -1080,7 +1080,7 @@ async def test_v5_audit_polyglots_oom_xlsb_v7tar_docprops_and_streaming(tmp_path
         artifacts=_Artifacts(),  # type: ignore[arg-type]
         snapshots=_Snapshots(),  # type: ignore[arg-type]
     )
-    claims = SimpleNamespace(space="spc_1", epoch=1, task_id="tsk_1", root_task_id="tsk_1", sub="u1")
+    claims = SimpleNamespace(space="spc_1", epoch=1, task_id="tsk_1", root_task="tsk_1", sub="u1")
     fake_call = SimpleNamespace(claims=claims, permitted=[])
     fake_held = SimpleNamespace(
         session_id="ses_1",
@@ -1397,7 +1397,7 @@ async def test_v6_audit_tar_metadata_xml_oom_speed_cancel_nested_and_lows(tmp_pa
         artifacts=_Artifacts(),  # type: ignore[arg-type]
         snapshots=_Snapshots(),  # type: ignore[arg-type]
     )
-    claims = SimpleNamespace(space="spc_1", epoch=1, task_id="tsk_1", root_task_id="tsk_1", sub="u1")
+    claims = SimpleNamespace(space="spc_1", epoch=1, task_id="tsk_1", root_task="tsk_1", sub="u1")
     fake_call = SimpleNamespace(claims=claims, permitted=[])
     fake_held = SimpleNamespace(
         session_id="ses_1",

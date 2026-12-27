@@ -7,9 +7,12 @@
 - { name: CONCLAVE_SANDBOX_MAX_HOURS, value: {{ .Values.executor.maxHours | quote }} }
 - { name: CONCLAVE_SANDBOX_IDLE_MINUTES, value: {{ .Values.executor.idleMinutes | quote }} }
 - { name: CONCLAVE_SANDBOX_BACKGROUND_IDLE_MINUTES, value: {{ .Values.sessions.backgroundIdleMinutes | quote }} }
+- { name: CONCLAVE_SANDBOX_SUB_IDLE_MINUTES, value: {{ .Values.sessions.subIdleMinutes | quote }} }
 - { name: CONCLAVE_SANDBOX_JOB_MINUTES, value: {{ .Values.sessions.jobMinutes | quote }} }
 - { name: CONCLAVE_SANDBOX_MAX_TOTAL, value: {{ .Values.sessions.maxTotal | quote }} }
 - { name: CONCLAVE_SANDBOX_MAX_PER_PERSON, value: {{ .Values.sessions.maxPerPerson | quote }} }
+- { name: CONCLAVE_SANDBOX_MAX_SUB_PER_PERSON, value: {{ .Values.sessions.maxSubPerPerson | quote }} }
+- { name: CONCLAVE_SANDBOX_MAX_SUB_PER_ROOT, value: {{ .Values.sessions.maxSubPerRoot | quote }} }
 - { name: CONCLAVE_SANDBOX_POOL_SIZE, value: {{ .Values.sessions.poolSize | quote }} }
 - { name: CONCLAVE_SANDBOX_POOL_MINUTES, value: {{ .Values.sessions.poolMinutes | quote }} }
 - { name: CONCLAVE_SANDBOX_RETENTION_DAYS, value: {{ .Values.sessions.retentionDays | quote }} }

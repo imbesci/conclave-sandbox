@@ -16,6 +16,8 @@ class Limits:
     idle_minutes: float = _env("IDLE_MINUTES", 15)
     #: The same for monitors, grids and other background runs, whose files are not kept.
     background_idle_minutes: float = _env("BACKGROUND_IDLE_MINUTES", 2)
+    #: The same for subagents, whose files are kept until their task ends.
+    sub_idle_minutes: float = _env("SUB_IDLE_MINUTES", 15)
     #: A command left running in the background holds the sandbox this long after the last use, at most.
     job_minutes: float = _env("JOB_MINUTES", 120)
     #: The oldest a sandbox may get. It must end before the Kubernetes claim does (CONCLAVE_SANDBOX_MAX_HOURS).
@@ -28,6 +30,9 @@ class Limits:
     #: Sandboxes in use at once, overall and per person. Background runs get at most half of them.
     max_total: int = _env("MAX_TOTAL", 6, int)
     max_per_person: int = _env("MAX_PER_PERSON", 3, int)
+    #: Subagents have limits of their own, per person and per run, and never use up a person's conversations.
+    max_sub_per_person: int = _env("MAX_SUB_PER_PERSON", 3, int)
+    max_sub_per_root: int = _env("MAX_SUB_PER_ROOT", 3, int)
     #: Clean sandboxes with Python already started, kept waiting for the next session.
     pool_size: int = _env("POOL_SIZE", 1, int)
     pool_minutes: float = _env("POOL_MINUTES", 60)

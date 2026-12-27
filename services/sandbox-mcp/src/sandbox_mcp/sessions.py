@@ -1,4 +1,4 @@
-"""One session per conversation, apart from the sandbox it happens to be running in.
+"""One session per conversation, background run or subagent, apart from the sandbox it happens to be running in.
 
 A session outlives questions and outlives sandboxes: changed files in ``/work`` are saved incrementally after every
 mutating step and periodically during long steps as content-addressed blobs with an atomic manifest switch. Whenever a
@@ -17,7 +17,9 @@ import contextlib
 import json
 import logging
 import os
+import re
 import secrets
+import shlex
 import socket
 import time
 import uuid
@@ -27,18 +29,24 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TypeVar
 
+import httpx
 from conclave_mcp_kit import CoreClient
 from conclave_mcp_kit.guard import Call
 
-from .backends import Backend
+from .backends import Backend, safe_user_path
 from .backends.base import SMALL_FILE_BYTES
 from .config import Limits
 from .snapshots import SnapshotMissing, SnapshotStore, digest, new_blob_nonce
-from .store import HOLDS_SANDBOX, LiveWorker, SandboxStore
+from .store import HOLDS_SANDBOX, OPEN, LiveWorker, SandboxStore
 from .worker import GRACE, Worker, WorkerBusy, WorkerCut, WorkerEnded, WorkerGone, WorkerUnreachable
 
 log = logging.getLogger("conclave.sandbox.sessions")
 SERVER = "sandbox"
+MAX_SEED_PATHS = 50
+AUDIT_SECONDS = 5.0
+#: At most this long in each clean-up round for the events that core doesn't have yet.
+AUDIT_ROUND_SECONDS = 30.0
+SHA256 = re.compile(r"[0-9a-f]{64}")
 T = TypeVar("T")
 
 
@@ -48,6 +56,30 @@ class SessionBusy(Exception):
 
 class _WarmSandboxDead(Exception):
     """A warm-pool sandbox died or ended before being claimed; retry with a clean sandbox."""
+
+
+def _refused_for_good(exc: Exception) -> bool:
+    """Whether core looked at an event and will never take it, however often it is sent: it is malformed, or its task is gone.
+
+    Anything else can come right by itself. A 400 or 404 may well be from a proxy, or from a core too old to know the route."""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    if exc.response.status_code == 422:
+        return True
+    if exc.response.status_code != 404:
+        return False
+    try:
+        said = exc.response.json()
+    except ValueError:
+        return False
+    return isinstance(said, dict) and said.get("detail") == "unknown task"
+
+
+@dataclass
+class SavedHold:
+    """Another session's saved files, kept from being cleaned up while we copy them. ``lost`` once that is no longer sure."""
+
+    lost: bool = False
 
 
 @dataclass
@@ -117,6 +149,125 @@ class SessionManager:
         self._before_commit_hook: Callable[[str, int, str], Awaitable[None]] | None = None
         self._health_retry_delay: float = 0.2
 
+    # What core and our own log are told
+
+    @staticmethod
+    def _scope_ref(sess: dict) -> dict:
+        """What core needs to say whether a session still belongs to something."""
+        return {
+            "space_id": sess["space_id"],
+            "epoch": sess["epoch"],
+            "thread_root_id": sess.get("thread_root_id"),
+            "root_task_id": sess.get("root_task_id"),
+            "background": bool(sess.get("background")),
+            "session_kind": sess["session_kind"],
+            "owner_task_id": sess.get("owner_task_id"),
+        }
+
+    async def _lifecycle(
+        self,
+        sess: dict,
+        event: str,
+        *,
+        call: Call | None = None,
+        sandbox_id: str | None = None,
+        parent_session_id: str | None = None,
+        detail: dict | None = None,
+    ) -> None:
+        """Record that something happened to a session or its sandbox, here and in core's audit trail. Ids and counts only.
+
+        It is written here first. If core can't be told now, the clean-up tells it later, and neither ever breaks the step
+        the event belongs to. Without a ``call``, the event is on the account of the task that used the session last."""
+        if call:
+            task_id, root_task_id = call.claims.task_id, call.claims.root_task
+        else:
+            task_id = str(sess.get("last_task_id") or sess.get("owner_task_id") or sess["root_task_id"])
+            root_task_id = str(sess.get("last_root_task_id") or sess["root_task_id"])
+        record = {
+            "task_id": task_id,
+            "session_id": sess["session_id"],
+            "session_kind": sess["session_kind"],
+            "event_kind": event,
+            "sandbox_id": sandbox_id,
+            "parent_session_id": parent_session_id or sess.get("parent_session_id"),
+            "detail": detail or {},
+        }
+        event_id = None
+        try:
+            event_id, record["occurred_at"] = await self.store.event(
+                sandbox_id,
+                sess["session_id"],
+                task_id,
+                event,
+                record["detail"],
+                root_task_id=root_task_id,
+                session_kind=record["session_kind"],
+                parent_session_id=record["parent_session_id"],
+                report_to_core=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.error("%s of session %s was not logged: %s", event, sess["session_id"], exc)
+        await self._report_now(record, event_id)
+
+    async def _note_use(self, call: Call, held: SessionLease) -> None:
+        """Remember who works in the session now. A follow-up question's own record says so too, since it opened nothing."""
+        sess, task_id, root_task_id = held.session, call.claims.task_id, call.claims.root_task
+        if sess.get("last_task_id") == task_id:
+            return
+        try:
+            used = await self.store.note_use(sess["session_id"], held.sandbox_id, task_id, root_task_id)
+        except Exception as exc:  # noqa: BLE001
+            log.error("the use of session %s was not logged: %s", sess["session_id"], exc)
+            return
+        sess.update(last_task_id=task_id, last_root_task_id=root_task_id)
+        if used:
+            await self._report_now(used, int(used.pop("event_id")))
+
+    async def _report(self, record: dict, event_id: int | None) -> None:
+        """Tell core about one event, and note that it needn't be told again. Raises if it has to be told later.
+
+        Core keeps an event once however often it is sent, so sending one whose answer got lost does no harm."""
+        refusal = None
+        try:
+            async with asyncio.timeout(AUDIT_SECONDS):
+                await self.core.record_sandbox_audit(**record, source_event_id=event_id)
+        except Exception as exc:
+            if not _refused_for_good(exc):
+                raise
+            refusal = str(exc)[:500]
+            log.error("core will not take %s of session %s: %s", record["event_kind"], record["session_id"], exc)
+        if event_id is not None:
+            await self.store.reported(event_id, refusal)
+
+    async def _report_now(self, record: dict, event_id: int | None) -> None:
+        try:
+            await self._report(record, event_id)
+        except Exception as exc:  # noqa: BLE001
+            what = "will be sent to core again" if event_id is not None else "did not reach core's audit trail"
+            log.error("%s of session %s %s: %r", record["event_kind"], record["session_id"], what, exc)
+
+    async def _report_waiting(self) -> int:
+        """Tell core what it couldn't be told when it happened, in order. Returns how many events are settled.
+
+        An event that core trips over is passed by until the next round, so that it never holds up the others. If core
+        doesn't answer at all, a few tries are enough."""
+        settled, silent, after, until = 0, 0, 0, time.monotonic() + AUDIT_ROUND_SECONDS
+        while rows := await self.store.unreported(after):
+            for row in rows:
+                if time.monotonic() >= until:
+                    return settled
+                after = int(row.pop("event_id"))
+                try:
+                    await self._report(row, after)
+                    settled, silent = settled + 1, 0
+                except Exception as exc:
+                    log.warning("%s of session %s will be sent again: %r", row["event_kind"], row["session_id"], exc)
+                    if not (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 500):
+                        silent += 1
+                    if silent >= 3:
+                        raise
+        return settled
+
     # Scope & session resolution
 
     async def _resolve_scope(self, call: Call, template: str = "python") -> tuple[dict, dict]:
@@ -132,7 +283,7 @@ class SessionManager:
                 await self.close_session(existing["session_id"], "revoked")
             raise PermissionError("access changed; this session is closed")
         if not scope.get("running"):
-            if existing and scope.get("background"):
+            if existing and existing["session_kind"] in ("run", "sub"):
                 await self.close_session(existing["session_id"], "ended")
             raise PermissionError("task is no longer running")
         if not scope.get("allowed"):
@@ -155,6 +306,8 @@ class SessionManager:
             scope = recheck
 
         sess = existing or await self.store.open_session(scope, template)
+        if sess.pop("opened", False):
+            await self._lifecycle(sess, "session.opened", call=call, detail={"template": template})
         # Re-check after open_session in case a concurrent caller opened it or adopted a legacy labeled sandbox.
         if sess.get("label_ids") and existing is None:
             recheck = await self.core.sandbox_scope(call.claims.task_id, list(sess["label_ids"]))
@@ -176,6 +329,7 @@ class SessionManager:
             held = SessionLease(session=sess, sandbox=sb, scope=scope, lease=lease, notice=notice)
             renewer = asyncio.create_task(self._renew_loop(lease["lease_id"], sb["sandbox_id"], sb["handle"]))
             try:
+                await self._note_use(call, held)
                 yield held
             finally:
                 renewer.cancel()
@@ -327,6 +481,7 @@ class SessionManager:
         queue_deadline = time.monotonic() + self.limits.queue_wait
         busy_deadline: float | None = None
         last_wait: dict = {}
+        next_reclaim = 0.0
 
         while True:
             status, lease = await self.store.take(
@@ -400,8 +555,20 @@ class SessionManager:
                     continue
                 if act == "wait":
                     last_wait = info
-                    victim = await self.store.pick_idle(
-                        scope["requested_by"], str(info.get("for") or "all"), self.holder, self.limits
+                    full = str(info.get("for") or "all")
+                    if full in ("sub", "all") and time.monotonic() >= next_reclaim:
+                        next_reclaim = time.monotonic() + 1.0
+                        if await self._close_ended_subs(scope["requested_by"], sess["root_task_id"]):
+                            continue
+                    sub = sess["session_kind"] == "sub"
+                    # When the run's own subagents fill its limit, pausing another run's frees no place.
+                    victim = None if info.get("own_run") else await self.store.pick_idle(
+                        scope["requested_by"],
+                        full,
+                        self.holder,
+                        self.limits,
+                        exclude_root_task_id=sess["root_task_id"] if sub else None,
+                        exclude_scope_key=scope.get("parent_scope_key") if sub else None,
                     )
                     if victim:
                         await self._finish_stop(victim)
@@ -412,12 +579,27 @@ class SessionManager:
                     continue
                 # act == "start": we hold the switch_by lock and own `info` (the sandbox row).
                 try:
-                    await self._bring_up(sess, info)
+                    await self._bring_up(sess, info, call=call)
                 except _WarmSandboxDead:
                     sess = await self.store.session(sess["session_id"]) or sess
                 continue
 
             await asyncio.sleep(0.1)
+
+    async def _close_ended_subs(self, person: str, root_task_id: str) -> int:
+        """Close the sessions of subagents that are done, now that their places are needed, not at the next clean-up."""
+        rows = await self.store.open_subs(person, root_task_id)
+        if not rows:
+            return 0
+        try:
+            checked = await self.core.check_sandbox_scopes([self._scope_ref(r) for r in rows])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not ask which subagents are done: %s", exc)
+            return 0
+        ended = [r for r, status in zip(rows, checked, strict=False) if not status.get("alive")]
+        for row in ended:
+            await self.close_session(row["session_id"], "ended")
+        return len(ended)
 
     @staticmethod
     def _queue_message(wait: dict) -> str:
@@ -430,9 +612,14 @@ class SessionManager:
             )
         if reason == "background":
             return f"Background Python sessions are currently at capacity (position #{place} in queue). Try again shortly."
+        if reason == "sub":
+            return (
+                "As many subagents as may have a Python sandbox at once already do. "
+                "Wait for one of them to finish, then try again."
+            )
         return f"All Python sandboxes are currently in use (position #{place} in queue). Please try again shortly."
 
-    async def _bring_up(self, sess: dict, box: dict) -> None:
+    async def _bring_up(self, sess: dict, box: dict, *, call: Call | None = None) -> None:
         """Create (if not from warm pool), write workspace marker, start Python worker, restore saved files, mark ready."""
         session_id = sess["session_id"]
         sandbox_id = box["sandbox_id"]
@@ -445,8 +632,12 @@ class SessionManager:
                 await self.backend.write_workspace_mark(handle, ws_mark)
                 ok = await self.store.created(sandbox_id, handle)
                 if not ok:
-                    await self._destroy_box(sandbox_id, handle)
+                    await self._destroy_box(sandbox_id, handle, call=call)
                     return
+                await self._lifecycle(
+                    sess, "sandbox.created", call=call, sandbox_id=sandbox_id,
+                    detail={"template": box["template"], "backend": box["backend"]},
+                )  # fmt: skip
                 w = await self._start_worker(sandbox_id, handle, gen=1, ws_mark=ws_mark)
             else:
                 # Claimed from warm pool: verify sandbox and supervisor are healthy (not self-ended or wiped).
@@ -454,6 +645,10 @@ class SessionManager:
                 if health != "healthy":
                     raise _WarmSandboxDead(f"warm sandbox unavailable ({why})")
                 assert handle is not None
+                await self._lifecycle(
+                    sess, "sandbox.claimed", call=call, sandbox_id=sandbox_id,
+                    detail={"template": box["template"], "backend": box["backend"]},
+                )  # fmt: skip
                 w = await self.store.worker(sandbox_id)
                 ws_mark = str((w or {}).get("workspace_mark") or "")
                 if not ws_mark:
@@ -509,11 +704,11 @@ class SessionManager:
                         await pinger
 
             if not await self.store.started(session_id, self.holder):
-                await self._destroy_box(sandbox_id, handle)
+                await self._destroy_box(sandbox_id, handle, call=call)
         except Exception:
             await self.store.lose_sandbox(session_id, "", sandbox_id=sandbox_id)
             with contextlib.suppress(Exception):
-                await self._destroy_box(sandbox_id, handle or self.backend.handle_for(sandbox_id))
+                await self._destroy_box(sandbox_id, handle or self.backend.handle_for(sandbox_id), call=call)
             raise
 
     def _make_switch_progress(self, session_id: str) -> Callable[[], Awaitable[None]]:
@@ -561,34 +756,42 @@ class SessionManager:
         files = doc.get("files")
         if not isinstance(files, dict):
             raise SnapshotMissing("manifest files invalid")
-        space_id = sess["space_id"]
-        epoch = int(sess["epoch"])
-        session_id = sess["session_id"]
-        small_items: list[dict] = []
-        large_items: list[dict] = []
+        specs: list[dict] = []
         missing: list[str] = []
         for rel_path, meta in sorted(files.items()):
             if not isinstance(meta, dict) or not meta.get("sha256"):
                 missing.append(str(rel_path))
                 continue
-            sha = str(meta["sha256"])
-            nonce = str(meta.get("nonce") or "") or None
-            blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha, nonce=nonce)
-            size = int(meta["bytes"]) if "bytes" in meta and meta["bytes"] is not None else -1
-            spec = {
-                "path": str(rel_path),
-                "uri": blob_uri,
-                "sha256": sha,
-                "bytes": size,
-                "mtime_ns": int(meta.get("mtime_ns") or 0),
-                "mode": int(meta.get("mode") or 0o644),
-            }
-            if 0 <= size <= SMALL_FILE_BYTES:
-                small_items.append(spec)
-            else:
-                large_items.append(spec)
+            specs.append(self._file_spec(str(rel_path), meta, self._blob_uri(sess, meta)))
+        restored, gone = await self._place_files(handle, specs, on_progress=on_progress)
+        return restored, missing + gone
 
+    def _blob_uri(self, sess: dict, meta: dict) -> str:
+        """Where a session keeps the content of one of its manifest entries."""
+        return self.snapshots.blob_place(
+            sess["space_id"], int(sess["epoch"]), sess["session_id"], str(meta["sha256"]), nonce=str(meta.get("nonce") or "") or None
+        )
+
+    @staticmethod
+    def _file_spec(path: str, meta: dict, uri: str) -> dict:
+        """One manifest entry, and where its bytes are, as the backend wants it for placing the file."""
+        return {
+            "path": path,
+            "uri": uri,
+            "sha256": str(meta["sha256"]),
+            "bytes": int(meta["bytes"]) if meta.get("bytes") is not None else -1,
+            "mtime_ns": int(meta.get("mtime_ns") or 0),
+            "mode": int(meta.get("mode") or 0o644),
+        }
+
+    async def _place_files(
+        self, handle: dict, specs: list[dict], *, on_progress: Callable[[], Awaitable[None]] | None = None
+    ) -> tuple[list[str], list[str]]:
+        """Write stored files into ``/work``, small ones together. Returns ``(placed_paths, missing_paths)``."""
+        small_items = [s for s in specs if 0 <= s["bytes"] <= SMALL_FILE_BYTES]
+        large_items = [s for s in specs if not 0 <= s["bytes"] <= SMALL_FILE_BYTES]
         restored: list[str] = []
+        missing: list[str] = []
         if small_items:
             batch_ok, batch_missing = await self.backend.restore_work_files_batch(
                 handle, small_items, snapshots=self.snapshots, on_progress=on_progress
@@ -1313,6 +1516,185 @@ class SessionManager:
         held.session["label_ids"] = list(fresh["label_ids"])
         return list(fresh["label_ids"])
 
+    # A subagent's copies of its lead's files
+
+    @asynccontextmanager
+    async def _hold_saved(self, session_id: str, task_id: str) -> AsyncIterator[SavedHold | None]:
+        """Keep another session's saved files from being cleaned up meanwhile. None if that session is gone.
+
+        Raises at the end if they weren't kept the whole time, so nothing after the block works with files that may be
+        gone."""
+        lease = await self.store.hold_saved(
+            session_id, task_id, "seed_from_parent:source", self.limits.lease_seconds
+        )
+        if not lease:
+            yield None
+            return
+        hold = SavedHold()
+
+        async def renew() -> None:
+            while not hold.lost:
+                await asyncio.sleep(max(1.0, self.limits.lease_seconds / 3.0))
+                try:
+                    hold.lost = not await self.store.renew(lease["lease_id"], self.limits.lease_seconds)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("lease %s was not renewed, trying again: %s", lease["lease_id"], exc)
+
+        renewer = asyncio.create_task(renew())
+        try:
+            yield hold
+            # Asked once more at the end, since a short copy is over before the first renewal.
+            if hold.lost or not await self.store.renew(lease["lease_id"], self.limits.lease_seconds):
+                raise RuntimeError("your lead's files were let go before they were all copied; try again")
+        finally:
+            renewer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await renewer
+            try:
+                await self.store.drop_lease(lease["lease_id"])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("lease %s was not given back and runs out by itself: %s", lease["lease_id"], exc)
+
+    async def seed_from_parent(self, call: Call, held: SessionLease, paths: list[str]) -> dict:
+        """Copy named files, as last saved, from the lead's working folder into this subagent's.
+
+        All of them or none, over whatever the subagent had under the same names. The subagent gets copies of its own, so
+        closing either session leaves the other's files alone. It may have them only if its person may see everything that
+        ever entered the lead's session, all of which counts as having entered this one before the first byte does.
+        """
+        sess = held.session
+        parent_key = held.scope.get("parent_scope_key")
+        if sess["session_kind"] != "sub" or not parent_key:
+            raise PermissionError("only a subagent can copy files from its lead's session")
+        if not isinstance(paths, list) or not paths or len(paths) > MAX_SEED_PATHS:
+            raise ValueError(f"name between 1 and {MAX_SEED_PATHS} files")
+        wanted = list(dict.fromkeys(safe_user_path(str(p)) for p in paths))
+
+        nothing = "your lead has no saved files to copy"
+        parent = await self.store.find(parent_key)
+        if not parent or (parent["space_id"], parent["epoch"]) != (sess["space_id"], sess["epoch"]):
+            raise FileNotFoundError(nothing)
+        # Someone may have asked for a fresh start since the lead's last step: then its files are as good as gone.
+        [status] = await self.core.check_sandbox_scopes([self._scope_ref(parent)])
+        if not status.get("alive") or int(status.get("reset_marker") or 0) > int(parent["reset_marker"] or 0):
+            raise FileNotFoundError(nothing)
+
+        async with self._hold_saved(parent["session_id"], call.claims.task_id) as hold:
+            info = await self.store.save_info(parent["session_id"]) if hold else None
+            # Read after the file list: labels are recorded before data goes in, so these cover every file on the list.
+            parent = await self.store.session(parent["session_id"])
+            if not info or not parent or parent["state"] not in OPEN:
+                raise FileNotFoundError(nothing)
+            parent_labels = list(parent["label_ids"])
+            scope = await self.core.sandbox_scope(call.claims.task_id, parent_labels)
+            if not scope.get("allowed"):
+                raise PermissionError("your lead's session holds data this task may not read")
+            missing = [p for p in wanted if not info.snapshot_manifest.get(p)]
+            if missing:
+                raise FileNotFoundError(f"not among your lead's saved files: {', '.join(missing[:10])}")
+            # Checked whole before anything counts as read: a damaged record is no reason to label this session.
+            specs = [self._seed_spec(p, info.snapshot_manifest[p]) for p in wanted]
+
+            await self.taint(call, held, parent_labels)
+            await self.store.copy_inputs(parent["session_id"], held.session_id)
+
+            space, epoch = str(sess["space_id"]), int(sess["epoch"])
+            copies: dict[str, str] = {}  # content -> where our own copy of it is
+            for spec in specs:
+                path, sha = spec["path"], spec["sha256"]
+                if sha not in copies:
+                    source = self._blob_uri(parent, info.snapshot_manifest[path])
+                    copy = self.snapshots.blob_place(space, epoch, held.session_id, sha, nonce=new_blob_nonce())
+                    await self.store.register_blob(held.session_id, sha, copy, max(0, spec["bytes"]))
+                    try:
+                        await self._retry(lambda s=source, c=copy, h=sha: self.snapshots.copy(s, c, space, h))
+                    except SnapshotMissing as exc:
+                        raise FileNotFoundError(f"{path} is no longer in storage") from exc
+                    await self.store.mark_blob_uploaded(held.session_id, copy)
+                    copies[sha] = copy
+                spec["uri"] = copies[sha]
+
+            still = await self.store.session(parent["session_id"])
+            if not still or still["state"] not in OPEN:
+                raise FileNotFoundError(nothing)
+
+        await self._place_all(held, specs)
+        report = await self.save_workspace(held, interim=False, own_paths=set(wanted))
+        await self.store.set_seed(held.session_id, parent["session_id"], info.save_seq)
+        sess.update(parent_session_id=parent["session_id"], seed_seq=info.save_seq)
+        labels = await self.sync_reads(call, held)
+        size = sum(max(0, s["bytes"]) for s in specs)
+        await self._lifecycle(
+            sess, "sandbox.seeded", call=call, sandbox_id=held.sandbox_id, parent_session_id=parent["session_id"],
+            detail={"files": len(specs), "bytes": size, "seed_seq": info.save_seq, "save_state": report.state},
+        )  # fmt: skip
+        return {
+            "labels": labels,
+            "save": report,
+            "files": [{"path": s["path"], "bytes": s["bytes"], "sha256": s["sha256"]} for s in specs],
+            "seed_seq": info.save_seq,
+        }
+
+    def _seed_spec(self, path: str, meta: object) -> dict:
+        """One of the lead's manifest entries, not yet with an address. Raises if the entry can't be right."""
+        spec = None
+        if isinstance(meta, dict):
+            with contextlib.suppress(KeyError, TypeError, ValueError, OverflowError):
+                spec = self._file_spec(path, meta, "")
+        if not spec or not SHA256.fullmatch(spec["sha256"]) or (meta.get("bytes") is not None and spec["bytes"] < 0):
+            raise ValueError(f"your lead's saved record of {path} is damaged; ask your lead to save it again")
+        return spec
+
+    async def _place_all(self, held: SessionLease, specs: list[dict]) -> None:
+        """Write every file into ``/work``. If one doesn't make it, take the others out again and raise."""
+        placed: list[str] = []
+        try:
+            placed, gone = await self._place_files(held.handle, specs)
+            if not gone:
+                return
+            problem: Exception = RuntimeError(f"could not copy {', '.join(gone[:10])}; try again")
+        except Exception as exc:  # noqa: BLE001
+            problem = exc
+        try:
+            await self._unplace(held, specs, set(placed))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("session %s may hold part of what it was to copy: %s", held.session_id, exc)
+            raise RuntimeError(f"{problem} (some of the files may be in your folder already)") from problem
+        raise problem
+
+    async def _unplace(self, held: SessionLease, specs: list[dict], placed: set[str]) -> None:
+        """Put back what this session had saved under the names that were written, and delete what is new."""
+        info = await self.store.save_info(held.session_id)
+        own = info.snapshot_manifest if info else {}
+        put_back: list[dict] = []
+        delete: list[str] = []
+        for spec in specs:
+            path = spec["path"]
+            if path not in placed:
+                # When writing broke off, nobody said how far it got: look for our copy.
+                there = await self.backend.hash_work_file(
+                    held.handle,
+                    path,
+                    expected_size=spec["bytes"],
+                    expected_mtime_ns=spec["mtime_ns"],
+                    max_bytes=self.limits.snapshot_max_file_bytes,
+                )
+                if not there or there["sha256"] != spec["sha256"]:
+                    continue
+            if path in own:
+                put_back.append(self._file_spec(path, own[path], self._blob_uri(held.session, own[path])))
+            else:
+                delete.append(path)
+        if delete:
+            names = " ".join(shlex.quote(f"./{p}") for p in delete)
+            r = await self.backend.run(held.handle, f"rm -f -- {names}", timeout=30)
+            if r.exit_code != 0:
+                raise RuntimeError(r.stderr.strip()[-300:])
+        if put_back:
+            _, gone = await self._place_files(held.handle, put_back)
+            if gone:
+                raise RuntimeError(f"no saved copy of {', '.join(gone[:10])}")
+
     async def session_inputs(self, session_id: str) -> list[dict]:
         return await self.store.all("select * from sandbox_input where session_id = %s order by at", session_id)
 
@@ -1490,6 +1872,8 @@ class SessionManager:
         """Close the caller's current conversation session permanently so the next step starts fresh."""
         async with self.store.one_connection():
             scope = await self.core.sandbox_scope(call.claims.task_id, [])
+            if scope.get("session_kind") == "sub":
+                raise PermissionError("a subagent's session ends with its task; it can't be reset or released")
             if not scope.get("allowed"):
                 existing = await self.store.find(scope["key"])
                 if existing and scope.get("revoked"):
@@ -1513,7 +1897,7 @@ class SessionManager:
         """
         session_id = sess["session_id"]
         sandbox_id = sess.get("sandbox_id")
-        if sess.get("background"):
+        if sess["session_kind"] == "run":
             await self.close_session(session_id, "idle")
             return True
         sb = await self.store.sandbox(sandbox_id) if sandbox_id else None
@@ -1581,6 +1965,10 @@ class SessionManager:
             old_uri = await self.store.stopped(session_id, self.holder, None, notice)
             if old_uri is None:
                 return False
+            await self._lifecycle(
+                sess, "sandbox.paused", sandbox_id=sandbox_id,
+                detail={"files": kept, "unsaved": len(unsaved), "save_seq": int(fresh.get("save_seq") or 0)},
+            )  # fmt: skip
             if sandbox_id:
                 await self._destroy_box(sandbox_id, handle or self.backend.handle_for(sandbox_id))
             return True
@@ -1594,6 +1982,7 @@ class SessionManager:
         row = await self.store.begin_close(session_id, reason)
         if not row:
             return
+        await self._lifecycle(row, "sandbox.closed", sandbox_id=row.get("sandbox_id"), detail={"reason": reason})
         await self._finalize_closed(row)
 
     async def _finalize_closed(self, row: dict) -> bool:
@@ -1630,12 +2019,18 @@ class SessionManager:
             return False
         return await self.store.closed(session_id)
 
-    async def _destroy_box(self, sandbox_id: str, handle: dict) -> bool:
+    async def _destroy_box(self, sandbox_id: str, handle: dict, *, call: Call | None = None) -> bool:
         """Destroy an unowned sandbox. Returns False if an active session owns it; never marks released on failure."""
         if not await self.store.stopping(sandbox_id):
             return False
         await self.backend.destroy(handle)
         await self.store.released(sandbox_id)
+        # A sandbox from the warm pool that nobody used belongs to no task, so there is nothing to tell core.
+        used_by = None
+        with contextlib.suppress(Exception):
+            used_by = await self.store.last_session_of(sandbox_id)
+        if used_by:
+            await self._lifecycle(used_by, "sandbox.destroyed", call=call, sandbox_id=sandbox_id)
         return True
 
     # Periodic upkeep, heartbeat, garbage collection, & warm pool
@@ -1752,6 +2147,7 @@ class SessionManager:
             "lost": [],
             "gc_blobs": [],
             "gc_manifests": [],
+            "reported": 0,
             "errors": [],
         }
         async with self.store.only_one() as mine:
@@ -1807,22 +2203,18 @@ class SessionManager:
                     except Exception as exc:  # noqa: BLE001
                         summary["errors"].append(f"closing:{row['session_id']}:{exc}")
 
+                # 2b. Tell core what it couldn't be told at the time, before this round adds to it.
+                try:
+                    summary["reported"] = await self._report_waiting()
+                except Exception as exc:  # noqa: BLE001
+                    summary["errors"].append(f"audit:{exc!r}")
+
                 # 3. Ask core which open sessions are still alive / not reset.
                 open_rows = await self.store.open_sessions()
                 for i in range(0, len(open_rows), 200):
                     batch = open_rows[i : i + 200]
-                    refs = [
-                        {
-                            "space_id": r["space_id"],
-                            "epoch": r["epoch"],
-                            "thread_root_id": r.get("thread_root_id"),
-                            "root_task_id": r.get("root_task_id"),
-                            "background": bool(r.get("background")),
-                        }
-                        for r in batch
-                    ]
                     try:
-                        checked = await self.core.check_sandbox_scopes(refs)
+                        checked = await self.core.check_sandbox_scopes([self._scope_ref(r) for r in batch])
                     except Exception as exc:  # noqa: BLE001
                         summary["errors"].append(f"scopes:{exc}")
                         break
@@ -1874,7 +2266,7 @@ class SessionManager:
                 for sess in await self.store.unused(self.limits):
                     sid = sess["session_id"]
                     try:
-                        if sess.get("background"):
+                        if sess["session_kind"] == "run":
                             await self.close_session(sid, "idle")
                             summary["stopped_idle"].append(sid)
                             continue
