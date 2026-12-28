@@ -36,6 +36,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+import httpx
 import uvicorn
 from conclave_contracts import CONCLAVE_META_KEY, ToolResultMeta
 from conclave_mcp_kit import (
@@ -3607,6 +3608,17 @@ def create(
         except (SessionBusy, FileNotFoundError, ValueError) as exc:
             return text_result(str(exc), is_error=True)
 
+    async def _save_refused(call: Call, labels: list[int], exc: httpx.HTTPStatusError) -> CallToolResult:
+        """Core's own words when a newer version of the file was saved: they say which one to use now. Raises anything else."""
+        try:
+            detail = exc.response.json()["detail"]
+            message = detail["message"] if exc.response.status_code == 409 else None
+        except (ValueError, KeyError, TypeError):
+            message = None
+        if not isinstance(message, str):
+            raise exc
+        return await labeled_error(call, labels, message)
+
     async def _finalize_office_output(
         call: Call,
         held: SessionLease,
@@ -3638,6 +3650,13 @@ def create(
         blocked = await _run_in_fresh_thread(scanner, data, extra_regex=extra_rx)
         if blocked:
             return await labeled_error(call, labels, blocked)
+
+        if export_artifact and parent_artifact_id is not None:
+            # Ask before anybody approves it and before the file is stored; core checks again when it saves.
+            try:
+                await core.artifact(parent_artifact_id, task_id=call.claims.task_id, to_revise=True)
+            except httpx.HTTPStatusError as exc:
+                return await _save_refused(call, labels, exc)
 
         content_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
         gated = await _check_gate(
@@ -3675,7 +3694,10 @@ def create(
                 create_kw["title"] = artifact_title
             if parent_artifact_id is not None:
                 create_kw["parent_artifact_id"] = parent_artifact_id
-            new_artifact_id = await core.create_artifact(**create_kw)
+            try:
+                new_artifact_id = await core.create_artifact(**create_kw)
+            except httpx.HTTPStatusError as exc:
+                return await _save_refused(call, labels, exc)
             artifact_ids.append(new_artifact_id)
         await store.event(
             held.sandbox_id,
