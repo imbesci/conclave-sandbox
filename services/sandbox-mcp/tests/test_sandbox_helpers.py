@@ -3439,3 +3439,65 @@ def test_load_table_reads_other_csvs_at_their_commas(tmp_path, text, columns, fi
     path.write_text(text, encoding="utf-8")
     df = ch.load_table(str(path))
     assert list(df.columns) == columns and df.iloc[0].tolist() == first
+
+
+def _drawn_bars(monkeypatch: pytest.MonkeyPatch, draw) -> list[tuple[float, float]]:
+    """Where each bar that ``draw`` makes starts, and how tall it is."""
+    from matplotlib.axes import Axes
+
+    bars: list[tuple[float, float]] = []
+    real = Axes.bar
+
+    def spy(self, *args, **kwargs):
+        made = real(self, *args, **kwargs)
+        bars.extend((round(float(b.get_y()), 6), round(float(b.get_height()), 6)) for b in made)
+        return made
+
+    monkeypatch.setattr(Axes, "bar", spy)
+    draw()
+    return bars
+
+
+WATERFALLS = [
+    # Changes alone get no closing total.
+    (["FY23 EBITDA", "Price", "Volume", "FX"], [100, 12, 5, -8], [(0, 100), (100, 12), (112, 5), (109, 8)]),
+    (["Price", "Volume", "Net new debt"], [12, 5, 3], [(0, 12), (12, 5), (17, 3)]),
+    (["Price", "Volume", "Mix"], [5, 3, 8], [(0, 5), (5, 3), (8, 8)]),
+    # A closing figure is told by the sum of the others, also when rounded, or by its name.
+    (["Opening", "Debt", "Growth", "Closing"], [3.5, 0.9, -0.3, 4.1], [(0, 3.5), (3.5, 0.9), (4.1, 0.3), (0, 4.1)]),
+    (["FY23", "Price", "FX", "FY24"], [100.2, 12.3, -3.1, 109.5], [(0, 100.2), (100.2, 12.3), (109.4, 3.1), (0, 109.5)]),
+    (["Start", "Other", "Total"], [10, 5, 18], [(0, 10), (10, 5), (0, 18)]),
+    # So is a subtotal.
+    (["Revenue", "Costs", "Gross profit", "Overheads"], [100, -60, 40, -25], [(0, 100), (40, 60), (0, 40), (15, 25)]),
+]
+
+
+@pytest.mark.parametrize(("labels", "values", "bars"), WATERFALLS)
+def test_waterfalls_draw_only_real_totals_from_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, labels: list[str], values: list[float], bars: list[tuple[float, float]]
+) -> None:
+    from sandbox_mcp.pptx_builder import _render_chart_png, resolve_theme
+
+    chart = {"type": "waterfall", "labels": labels, "series": [{"name": "v", "values": values}]}
+    theme = resolve_theme("institutional")
+    with monkeypatch.context() as m:
+        assert _drawn_bars(m, lambda: ch.save_waterfall(str(tmp_path / "w.png"), labels, values)) == bars
+    with monkeypatch.context() as m:
+        assert _drawn_bars(m, lambda: _render_chart_png(chart, 5_000_000, 3_000_000, theme)) == bars
+
+
+def test_waterfall_totals_that_are_given_are_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sandbox_mcp.pptx_builder import _render_chart_png, resolve_theme
+
+    labels, values, theme = ["Start", "Step", "Result"], [10, 5, 14], resolve_theme("institutional")
+    rows = [{"stage": lbl, "val": v} for lbl, v in zip(labels, values, strict=True)]
+    rows[-1]["isTotal"] = True
+    for draw in (
+        lambda: ch.save_waterfall(str(tmp_path / "w.png"), labels, values, totals=[0, -1]),
+        lambda: _render_chart_png(
+            {"type": "waterfall", "labels": labels, "values": values, "totals": [0, -1]}, 5_000_000, 3_000_000, theme
+        ),
+        lambda: _render_chart_png({"type": "waterfall", "xKey": "stage", "data": rows}, 5_000_000, 3_000_000, theme),
+    ):
+        with monkeypatch.context() as m:
+            assert _drawn_bars(m, draw) == [(0, 10), (10, 5), (0, 14)]

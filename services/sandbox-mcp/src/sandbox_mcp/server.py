@@ -2991,7 +2991,8 @@ def create(
             "pandas, numpy, pyarrow, duckdb, matplotlib, scipy, statsmodels, numpy_financial, QuantLib, pypdf, "
             "pdfplumber, reportlab, openpyxl, lxml, Extend-HQ Office processors, and pre-installed `conclave_helpers` "
             "(available inside `python` cells via `import conclave_helpers as ch`: `ch.inspect_files()`, `ch.load_table(path)`, "
-            "`ch.ExcelReport`, `ch.write_excel(...)`, `ch.save_bar`, `ch.save_line`, `ch.save_waterfall`, `ch.save_fig`). "
+            "`ch.ExcelReport`, `ch.write_excel(...)`, `ch.save_bar`, `ch.save_line`, `ch.save_waterfall(path, labels, values, totals=[0, -1])` "
+            "(`totals`: the bars that are totals and not changes, `[]` if none), `ch.save_fig`). "
             "Prefer 2-3 cohesive scripts using `conclave_helpers` over many small serial cells or hand-coded styling boilerplate."
         ),
     )
@@ -3821,7 +3822,8 @@ def create(
             "`layout` ('section' for a dark divider slide), `notes` (speaker notes)\n"
             "- `metrics` (list of 2-4 KPI cards): `{label, value, delta?, tone?: 'positive'|'negative'|'warning'}`\n"
             "- `chart`: `{type: 'bar'|'horizontal_bar'|'grouped_bar'|'stacked_bar'|'line'|'area'|'donut'|'waterfall', "
-            "title?, labels: [...], series: [{name, values: [...]}], value_prefix?, value_suffix?}` (auto-splits side-by-side with bullets/text)\n"
+            "title?, labels: [...], series: [{name, values: [...]}], value_prefix?, value_suffix?, totals?: [...]}` (auto-splits side-by-side with bullets/text). For a waterfall, `totals` "
+            "gives the indexes of the bars that are totals and not changes: [0, -1] for an opening and a closing figure, [] if none.\n"
             "- `table`: `{columns: [...], rows: [[...]], total_row?: bool, footnote?: str}` (auto-proportioned, numeric right-aligned)\n"
             "- `columns` (list of 2-3 cards): `{heading, bullets?: [...], text?, tone?}`\n"
             "- `bullets` (list[str], supports `**Bold lead:** text`), `text` (str), `callout`: `{title?, text, tone?}`.\n"

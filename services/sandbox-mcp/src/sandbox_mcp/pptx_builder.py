@@ -630,6 +630,10 @@ def _render_chart_png(
     except Exception:  # noqa: BLE001
         return None
 
+    # Here and not at the top: the Office worker's bundle loads this file before the helpers.
+    from .sandbox_helpers import waterfall_totals
+
+    marks: list[bool | None] = []  # what the rows of a waterfall say about themselves
     ctype = str(chart.get("type") or "bar").strip().lower().replace("-", "_")
     labels = [str(x) for x in (chart.get("labels") or chart.get("categories") or [])]
     raw_series = list(chart.get("series") or [])
@@ -643,6 +647,10 @@ def _render_chart_png(
             x_key = next((k for k, v in rows[0].items() if isinstance(v, str)), "")
         if x_key:
             labels = [str(r.get(x_key, "")) for r in rows if isinstance(r, dict)]
+            marks = [
+                None if m is None else bool(m)
+                for m in (r.get("isTotal", r.get("is_total")) for r in rows if isinstance(r, dict))
+            ]
             num_keys = [
                 k for k in rows[0]
                 if k != x_key and k not in ("isTotal", "is_total") and isinstance(rows[0].get(k), (int, float))
@@ -782,21 +790,26 @@ def _render_chart_png(
                 ax.set_ylim(0, max(bottoms or [1.0]) * 1.18)
             elif ctype == "waterfall":
                 _, vals, _ = series_clean[0]
+                n_v = len(vals)
+                given = chart.get("totals")
+                if isinstance(given, list):
+                    totals = {i + n_v if i < 0 else i for i in given if isinstance(i, int) and -n_v <= i < n_v}
+                else:
+                    totals = waterfall_totals(labels, vals, marks)
                 running = 0.0
                 for i, v in enumerate(vals):
-                    is_last = i == len(vals) - 1 and len(vals) >= 3
-                    if i == 0 or is_last:
+                    if i in totals:
                         bot, h = 0.0, v
-                        clr = f"#{theme.table_hdr_bg}" if is_last else palette[0]
+                        clr = palette[0] if i == 0 else f"#{theme.table_hdr_bg}"
+                        running = v
                     else:
                         bot = running if v >= 0 else running + v
                         h = abs(v)
                         clr = f"#{theme.positive}" if v >= 0 else f"#{theme.negative}"
-                    if not is_last:
-                        running = v if i == 0 else running + v
+                        running += v
                     ax.bar(i, h, bottom=bot, width=0.56, color=clr, zorder=3)
                     top_y = bot + h
-                    lbl_s = ("+" if v > 0 and 0 < i and not is_last else "") + _fmt_val(v, prefix, suffix)
+                    lbl_s = ("+" if v > 0 and i not in totals else "") + _fmt_val(v, prefix, suffix)
                     ax.text(i, top_y + max(abs(x) for x in vals) * 0.02, lbl_s, ha="center", va="bottom", fontsize=8.5, fontweight="bold", color=fg_c)
                 ax.set_xticks(x_idx)
                 ax.set_xticklabels([lbl[:15] for lbl in labels], fontsize=9, color=fg_c)
