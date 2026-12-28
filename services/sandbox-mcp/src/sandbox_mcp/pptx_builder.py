@@ -614,6 +614,26 @@ def _fmt_val(v: float, prefix: str = "", suffix: str = "") -> str:
     return f"{prefix}{num}{suffix}"
 
 
+_CHART_NUMBER_RE = re.compile(r"(\()?\s*([-−+]?)\s*[$€£¥]?\s*([-−]?)((?:\d[\d,]*)?(?:\.\d+)?)\s*%?\s*(\))?")
+
+
+def _chart_number(v: Any) -> float | None:
+    """A chart's value. None for one that is missing or can't be read: it is left out, never drawn as zero."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, str):
+        m = _CHART_NUMBER_RE.fullmatch(v.strip())
+        if not m or not m[4] or bool(m[1]) != bool(m[5]):
+            return None
+        n = float(m[4].replace(",", ""))
+        return -n if m[1] or "-" in m[2] + m[3] or "−" in m[2] + m[3] else n
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return None
+    return n if math.isfinite(n) else None
+
+
 def _render_chart_png(
     chart: dict[str, Any],
     width_emu: int,
@@ -651,14 +671,13 @@ def _render_chart_png(
                 None if m is None else bool(m)
                 for m in (r.get("isTotal", r.get("is_total")) for r in rows if isinstance(r, dict))
             ]
-            num_keys = [
-                k for k in rows[0]
-                if k != x_key and k not in ("isTotal", "is_total") and isinstance(rows[0].get(k), (int, float))
+            dict_rows = [r for r in rows if isinstance(r, dict)]
+            num_keys = [  # in any row, as the first may lack a value
+                k for k in dict.fromkeys(k for r in dict_rows for k in r)
+                if k != x_key and k not in ("isTotal", "is_total")
+                and any(isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) for r in dict_rows)
             ]
-            raw_series = [
-                {"name": k, "values": [float(r.get(k, 0) or 0) for r in rows if isinstance(r, dict)]}
-                for k in num_keys
-            ]
+            raw_series = [{"name": k, "values": [r.get(k) for r in dict_rows]} for k in num_keys]
 
     if not labels or not raw_series:
         return None
@@ -681,28 +700,23 @@ def _render_chart_png(
         ax.set_facecolor(bg_c)
         plt.rcParams["font.sans-serif"] = ["DejaVu Sans", "Arial", "Helvetica"]
 
-        series_clean: list[tuple[str, list[float], str]] = []
+        series_clean: list[tuple[str, list[float | None], str]] = []
         for idx, s in enumerate(raw_series):
             if not isinstance(s, dict):
                 continue
-            vals = []
-            for v in (s.get("values") or [])[: len(labels)]:
-                try:
-                    vals.append(float(v))
-                except (TypeError, ValueError):
-                    vals.append(0.0)
-            while len(vals) < len(labels):
-                vals.append(0.0)
+            vals = [_chart_number(v) for v in (s.get("values") or [])[: len(labels)]]
+            vals += [None] * (len(labels) - len(vals))
             clr = str(s.get("color") or "").lstrip("#")
             color_hex = f"#{clr}" if re.fullmatch(r"[0-9A-Fa-f]{6}", clr) else palette[idx % len(palette)]
             series_clean.append((str(s.get("name") or f"Series {idx + 1}"), vals, color_hex))
 
-        if not series_clean:
+        every = [v for _, vs, _ in series_clean for v in vs if v is not None]
+        if not every:
             return None
 
         if ctype in ("donut", "pie"):
             _, vals, _ = series_clean[0]
-            pos_pairs = [(lbl, max(0.0, v)) for lbl, v in zip(labels, vals) if v > 0]
+            pos_pairs = [(lbl, max(0.0, v)) for lbl, v in zip(labels, vals) if v is not None and v > 0]
             if not pos_pairs:
                 return None
             p_labels, p_vals = zip(*pos_pairs)
@@ -747,35 +761,44 @@ def _render_chart_png(
             if ctype in ("horizontal_bar", "hbar"):
                 n_s = len(series_clean)
                 bar_h = 0.66 / max(1, n_s)
+                lo, hi = min(0.0, *every), max(0.0, *every)
+                span = (hi - lo) or 1.0
                 for si, (sname, vals, clr) in enumerate(series_clean):
-                    offsets = [i + (si - (n_s - 1) / 2) * bar_h for i in x_idx]
-                    bars = ax.barh(offsets, vals, height=bar_h * 0.9, label=sname, color=clr, zorder=3)
-                    for b, v in zip(bars, vals):
+                    given = [(i + (si - (n_s - 1) / 2) * bar_h, v) for i, v in enumerate(vals) if v is not None]
+                    ax.barh([o for o, _ in given], [v for _, v in given], height=bar_h * 0.9, label=sname, color=clr, zorder=3)
+                    for o, v in given:
                         ax.text(
-                            b.get_width() + (max(vals or [1]) * 0.015),
-                            b.get_y() + b.get_height() / 2,
+                            v + span * (0.015 if v >= 0 else -0.015),
+                            o,
                             _fmt_val(v, prefix, suffix),
                             va="center",
-                            ha="left",
+                            ha="left" if v >= 0 else "right",
                             fontsize=8.5,
                             fontweight="bold",
                             color=fg_c,
                         )
                 ax.set_yticks(x_idx)
                 ax.set_yticklabels([lbl[:26] for lbl in labels], fontsize=9, color=fg_c)
-                ax.invert_yaxis()
                 ax.grid(axis="x", linestyle="--", linewidth=0.7, color=grid_c, zorder=0)
-                max_v = max((max(v) for _, v, _ in series_clean), default=1.0)
-                ax.set_xlim(0, max_v * 1.22 if max_v > 0 else 1.0)
+                ax.set_ylim(len(labels) - 0.5, -0.5)  # also the rows without a bar, the first on top
+                ax.set_xlim(lo - span * 0.22 if lo < 0 else 0, hi + span * 0.22 if hi > 0 or lo == 0 else 0)
+                if lo < 0:
+                    ax.axvline(0, color=muted_c, linewidth=0.9, zorder=4)
                 ax.xaxis.set_visible(False)
             elif ctype == "stacked_bar":
                 tops, lows = [0.0] * len(labels), [0.0] * len(labels)
-                for sname, vals, clr in series_clean:
+                for sname, given, clr in series_clean:
+                    vals = [v or 0.0 for v in given]
                     starts = [t if v >= 0 else low for t, low, v in zip(tops, lows, vals)]
-                    ax.bar(x_idx, vals, width=0.56, bottom=starts, label=sname, color=clr, zorder=3)
+                    at = [i for i in x_idx if given[i] is not None]
+                    ax.bar(at, [vals[i] for i in at], width=0.56, bottom=[starts[i] for i in at], label=sname, color=clr, zorder=3)
                     tops = [t + max(v, 0.0) for t, v in zip(tops, vals)]
                     lows = [low + min(v, 0.0) for low, v in zip(lows, vals)]
+                if min(lows) < 0:
+                    ax.axhline(0, color=muted_c, linewidth=0.9, zorder=4)
                 for i, (top, low) in enumerate(zip(tops, lows)):
+                    if all(vs[i] is None for _, vs, _ in series_clean):
+                        continue
                     tot = top + low
                     ax.text(
                         i,
@@ -790,9 +813,11 @@ def _render_chart_png(
                 ax.set_xticks(x_idx)
                 ax.set_xticklabels([lbl[:16] for lbl in labels], fontsize=9, color=fg_c, rotation=18 if len(labels) > 6 else 0)
                 ax.grid(axis="y", linestyle="--", linewidth=0.7, color=grid_c, zorder=0)
+                ax.set_xlim(-0.6, len(labels) - 0.4)
                 ax.set_ylim(min(lows or [0.0]) * 1.18, (max(tops or [1.0]) or -min(lows) * 0.15 or 1.0) * 1.18)
             elif ctype == "waterfall":
-                _, vals, _ = series_clean[0]
+                _, steps, _ = series_clean[0]
+                vals = [v or 0.0 for v in steps]  # a missing step has no bar and changes nothing
                 n_v = len(vals)
                 given = chart.get("totals")
                 if isinstance(given, list):
@@ -801,6 +826,8 @@ def _render_chart_png(
                     totals = waterfall_totals(labels, vals, marks)
                 running = 0.0
                 for i, v in enumerate(vals):
+                    if steps[i] is None:
+                        continue
                     if i in totals:
                         bot, h = 0.0, v
                         clr = palette[0] if i == 0 else f"#{theme.table_hdr_bg}"
@@ -813,17 +840,21 @@ def _render_chart_png(
                     ax.bar(i, h, bottom=bot, width=0.56, color=clr, zorder=3)
                     top_y = bot + h
                     lbl_s = ("+" if v > 0 and i not in totals else "") + _fmt_val(v, prefix, suffix)
-                    ax.text(i, top_y + max(abs(x) for x in vals) * 0.02, lbl_s, ha="center", va="bottom", fontsize=8.5, fontweight="bold", color=fg_c)
+                    ax.text(i, top_y + (max(abs(x) for x in vals) or 1.0) * 0.02, lbl_s, ha="center", va="bottom", fontsize=8.5, fontweight="bold", color=fg_c)
                 ax.set_xticks(x_idx)
                 ax.set_xticklabels([lbl[:15] for lbl in labels], fontsize=9, color=fg_c)
+                ax.set_xlim(-0.6, len(labels) - 0.4)
                 ax.grid(axis="y", linestyle="--", linewidth=0.7, color=grid_c, zorder=0)
             elif ctype in ("line", "area"):
-                for sname, vals, clr in series_clean:
+                for sname, given, clr in series_clean:
+                    vals = [math.nan if v is None else v for v in given]  # a gap in the line
                     ax.plot(x_idx, vals, marker="o", linewidth=2.4, markersize=5.5, label=sname, color=clr, zorder=4)
                     if ctype == "area":
                         ax.fill_between(x_idx, vals, alpha=0.14, color=clr, zorder=2)
                     if len(series_clean) <= 2 and len(labels) <= 8:
-                        for i, v in enumerate(vals):
+                        for i, v in enumerate(given):
+                            if v is None:
+                                continue
                             ax.text(i, v, f" {_fmt_val(v, prefix, suffix)}", ha="center", va="bottom", fontsize=8, fontweight="bold", color=fg_c)
                 ax.set_xticks(x_idx)
                 ax.set_xticklabels([lbl[:15] for lbl in labels], fontsize=9, color=fg_c)
@@ -832,18 +863,16 @@ def _render_chart_png(
                 # bar / grouped_bar / column
                 n_s = len(series_clean)
                 bar_w = 0.66 / max(1, n_s)
-                all_v = [v for _, vs, _ in series_clean for v in vs]
-                max_v = max(all_v or [1.0])
-                min_v = min(all_v or [0.0])
+                max_v, min_v = max(every), min(every)
                 span = max(1.0, max_v - min(0.0, min_v))
                 for si, (sname, vals, clr) in enumerate(series_clean):
-                    offsets = [i + (si - (n_s - 1) / 2) * bar_w for i in x_idx]
-                    bars = ax.bar(offsets, vals, width=bar_w * 0.9, label=sname, color=clr, zorder=3)
+                    given = [(i + (si - (n_s - 1) / 2) * bar_w, v) for i, v in enumerate(vals) if v is not None]
+                    ax.bar([o for o, _ in given], [v for _, v in given], width=bar_w * 0.9, label=sname, color=clr, zorder=3)
                     if len(labels) * n_s <= 14:
-                        for b, v in zip(bars, vals):
+                        for o, v in given:
                             y_pos = v + span * 0.02 if v >= 0 else v - span * 0.04
                             ax.text(
-                                b.get_x() + b.get_width() / 2,
+                                o,
                                 y_pos,
                                 _fmt_val(v, prefix, suffix),
                                 ha="center",
@@ -855,7 +884,8 @@ def _render_chart_png(
                 ax.set_xticks(x_idx)
                 ax.set_xticklabels([lbl[:16] for lbl in labels], fontsize=9, color=fg_c, rotation=18 if len(labels) > 6 else 0)
                 ax.grid(axis="y", linestyle="--", linewidth=0.7, color=grid_c, zorder=0)
-                ax.set_ylim(min(0.0, min_v * 1.18), max_v * 1.18 if max_v > 0 else 1.0)
+                ax.set_xlim(-0.6, len(labels) - 0.4)
+                ax.set_ylim(min(0.0, min_v * 1.18), max_v * 1.18 if max_v > 0 else (1.0 if min_v >= 0 else span * 0.06))
 
             for spine in ("top", "right"):
                 ax.spines[spine].set_visible(False)
@@ -1142,12 +1172,14 @@ def _render_vector_fallback_chart(
     """Pure DrawingML horizontal bar chart fallback when matplotlib is unavailable."""
     labels = [str(v) for v in (chart.get("labels") or [])][:8]
     raw_s = list(chart.get("series") or [])
-    vals = [float(v) for v in (raw_s[0].get("values") or [])[: len(labels)]] if raw_s else []
-    if not labels or not vals:
+    vals = [_chart_number(v) for v in (raw_s[0].get("values") or [])[: len(labels)]] if raw_s else []
+    given = [v for v in vals if v is not None]
+    if not labels or not given:
         return []
     prefix = str(chart.get("value_prefix") or "")
     suffix = str(chart.get("value_suffix") or "")
-    max_v = max(abs(v) for v in vals) or 1.0
+    lo, hi = min(0.0, *given), max(0.0, *given)
+    span = (hi - lo) or 1.0
     shapes = [_rect_shape(seq, "ChartCard", x, y, w, h, fill=theme.surface, border=theme.border, rounded=True, radius_adj=3500)]
     cur_y = y + 140_000
     ctitle = str(chart.get("title") or "").strip()
@@ -1159,10 +1191,14 @@ def _render_vector_fallback_chart(
     bar_max_w = int(w * 0.52)
     for i, (lbl, v) in enumerate(zip(labels, vals)):
         ry = cur_y + i * row_h
-        bw = max(60_000, int(bar_max_w * (abs(v) / max_v)))
         shapes.append(_text_shape(seq, f"BarLbl_{i}", x + 140_000, ry, lbl_w, row_h, [_para(lbl[:24], sz=1050, color=theme.text, align="r", parse_bold=False)], anchor="ctr"))
-        shapes.append(_rect_shape(seq, f"Bar_{i}", x + 180_000 + lbl_w, ry + int(row_h * 0.2), bw, int(row_h * 0.6), fill=theme.chart_palette[i % len(theme.chart_palette)], rounded=True, radius_adj=12000))
-        shapes.append(_text_shape(seq, f"BarVal_{i}", x + 220_000 + lbl_w + bw, ry, 950_000, row_h, [_para(_fmt_val(v, prefix, suffix), sz=1050, color=theme.title, bold=True, parse_bold=False)], anchor="ctr"))
+        if v is None:
+            continue
+        bw = max(60_000, int(bar_max_w * (abs(v) / span)))
+        zero = x + 180_000 + lbl_w + int(bar_max_w * (-lo / span))
+        left = max(x + 180_000 + lbl_w, zero - bw) if v < 0 else zero
+        shapes.append(_rect_shape(seq, f"Bar_{i}", left, ry + int(row_h * 0.2), bw, int(row_h * 0.6), fill=theme.chart_palette[i % len(theme.chart_palette)], rounded=True, radius_adj=12000))
+        shapes.append(_text_shape(seq, f"BarVal_{i}", max(zero, left + bw) + 40_000, ry, 950_000, row_h, [_para(_fmt_val(v, prefix, suffix), sz=1050, color=theme.title, bold=True, parse_bold=False)], anchor="ctr"))
     return shapes
 
 

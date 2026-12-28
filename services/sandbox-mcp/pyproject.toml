@@ -8,6 +8,7 @@ dependencies = [
     "httpx>=0.28",
     "kubernetes>=31",
     "lxml>=5.3",
+    "fonttools>=4.60",
     "extend-pages>=0.6.7",
     "extend-slides>=0.6.4",
     "duke-sheets>=0.1.20",

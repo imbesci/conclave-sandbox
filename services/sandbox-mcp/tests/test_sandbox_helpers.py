@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
@@ -3542,3 +3543,79 @@ def test_a_waterfalls_closing_level_may_be_off_the_sum_by_rounding(
     labels: list[str], values: list[float], totals: set[int]
 ) -> None:
     assert ch.waterfall_totals(labels, values) == totals
+
+
+def _chart_drawing(draw, monkeypatch: pytest.MonkeyPatch, method: str) -> list[list[float]]:
+    """What was given to ``Axes.bar``, ``barh`` or ``plot`` as values, call by call."""
+    from matplotlib.axes import Axes
+
+    calls: list[list[float]] = []
+    real = getattr(Axes, method)
+
+    def spy(self, at, values, *args, **kwargs):
+        calls.append(list(values))
+        return real(self, at, values, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(Axes, method, spy)
+        assert draw()
+    return calls
+
+
+@pytest.mark.parametrize(("kind", "method"), [("bar", "bar"), ("stacked_bar", "bar"), ("horizontal_bar", "barh")])
+def test_a_deck_chart_leaves_out_missing_values(monkeypatch: pytest.MonkeyPatch, kind: str, method: str) -> None:
+    from sandbox_mcp.pptx_builder import _render_chart_png, resolve_theme
+
+    values = [4, None, 0, "n/a", "(1,200)", float("nan")]
+    chart = {"type": kind, "labels": list("abcdef"), "series": [{"name": "v", "values": values}]}
+    drawn = _chart_drawing(lambda: _render_chart_png(chart, 5_000_000, 3_000_000, resolve_theme("institutional")), monkeypatch, method)
+    assert drawn == [[4, 0, -1200]]
+
+
+def test_a_deck_line_has_a_gap_and_a_waterfall_no_bar_for_a_missing_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sandbox_mcp.pptx_builder import _render_chart_png, resolve_theme
+
+    theme = resolve_theme("institutional")
+    # The key is missing in the first row, which is no reason to drop the series.
+    line = {"type": "line", "xKey": "y", "data": [{"y": "a"}, {"y": "b", "v": 2}, {"y": "c", "v": 3}]}
+    [[first, *rest]] = _chart_drawing(lambda: _render_chart_png(line, 5_000_000, 3_000_000, theme), monkeypatch, "plot")
+    assert math.isnan(first) and rest == [2, 3]
+    steps = {"type": "waterfall", "labels": ["Start", "Price", "FX"], "series": [{"name": "v", "values": [10, None, -4]}]}
+    assert _drawn_bars(monkeypatch, lambda: _render_chart_png(steps, 5_000_000, 3_000_000, theme)) == [(0, 10), (6, 4)]
+
+
+def test_a_chart_without_any_value_is_not_drawn() -> None:
+    from sandbox_mcp.pptx_builder import _render_chart_png, resolve_theme
+
+    chart = {"type": "bar", "labels": ["a", "b"], "series": [{"name": "v", "values": [None, "n/a"]}]}
+    assert _render_chart_png(chart, 5_000_000, 3_000_000, resolve_theme("institutional")) is None
+
+
+@pytest.mark.parametrize(
+    ("header", "values", "adds"),
+    [
+        ("Year", [2024, 2025], False),
+        ("Vintage year", [2019, 2021], False),
+        ("Rank", [1, 2], False),
+        ("Leverage", [4.1, 5.2], False),
+        ("EV/EBITDA", [11.0, 9.5], False),
+        ("Share price", [102.5, 88.0], False),
+        ("Year 1", [100, 120], True),
+        ("FY2024", [2010.0, 1990.0], True),
+        ("Revenue", [10, 20], True),
+        ("Gross margin", [1200.0, 900.0], True),  # in dollars
+        ("% of total", [0.4, 0.6], True),
+        ("Units", [2000, 1950], True),
+    ],
+)
+def test_only_columns_that_add_up_are_totalled(header: str, values: list[float], adds: bool) -> None:
+    assert ch.adds_up(header, values) is adds
+
+
+def test_the_total_row_leaves_out_years_unless_asked(tmp_path: Path) -> None:
+    rows = [{"Fund": "A", "Year": 2023, "Commitment": 10.0}, {"Fund": "B", "Year": 2024, "Commitment": 20.0}]
+    rep = ch.ExcelReport("Funds")
+    ws = rep.add_sheet("S")
+    hdr, end = rep.add_table(ws, rows, total_row=True)
+    assert ws.cell(row=end, column=2).value is None
+    assert ws.cell(row=end, column=3).value == f"=SUM(C{hdr + 1}:C{end - 1})"

@@ -513,6 +513,44 @@ def _is_ratio_format(spec: str | None) -> bool:
     return bool(re.search(r"0(?:\.0+)?\s*x(?:\s|$|;)", stripped))
 
 
+# Headers of columns whose sum means nothing. A bare "Year" or "Rank", not "Year 1" or "FY2024", which head amounts.
+_NAMES_ROWS_RE = re.compile(
+    r"(?:(?:fiscal|calendar|reporting|vintage|maturity|founding|as of)\s+)?(?:years?|fy|cy|yrs?|quarters?|qtrs?|months?|weeks?|dates?|periods?"
+    r"|vintages?|rank(?:ing)?|ids?|nos?\.?|#|codes?|cusip|isin|zip(?: code)?)",
+    re.IGNORECASE,
+)
+_YEAR_WORD_RE = re.compile(r"(?<![a-z])(?:years?|yrs?|fy|vintages?|maturit(?:y|ies)|founded|built|established|since|due|expir(?:y|es|ation))(?![a-z]| ?\d)", re.IGNORECASE)
+_RATE_NAME_RE = re.compile(
+    r"%|\(x\)|(?<![a-z])(?:multiples?|ratios?|leverage|coverage|margins?|rates?|yields?|spreads?|average|avg|mean|median|irr|moic|tvpi|dpi|beta"
+    r"|duration|dso|dpo|dscr|ltv|wacc|cagr|bps?|pct|percent(?:age)?|growth$"
+    r"|ev ?/ ?[a-z]+|p ?/ ?e|debt ?/ ?ebitda)(?![a-z])",
+    re.IGNORECASE,
+)
+_PART_OF_WHOLE_RE = re.compile(r"% of|(?:share|percent(?:age)?|pct) of|weight|allocation", re.IGNORECASE)
+
+
+_EACH_RE = re.compile(r"(?<![a-z])(?:unit|share|strike|closing|entry|exit) prices?(?![a-z])|(?<![a-z])(?:prices? )?per (?:share|unit)", re.IGNORECASE)
+_AMOUNT_NAME_RE = re.compile(
+    r"run[ -]?rate|margin (?:loan|call|debt|balance)|[$€£¥]|(?<![a-z])(?:notional|revenues?|amounts?|expenses?|costs?|income|profit|balance)(?![a-z])",
+    re.IGNORECASE,
+)
+
+
+def adds_up(header: str, values: list[float], *, money: bool = False) -> bool:
+    """Whether the sum of a column says anything: not that of years, ranks, multiples or rates. ``money``: its cells are
+    shown as amounts."""
+    name = re.sub(r"[\s_]+", " ", header).strip()
+    if _NAMES_ROWS_RE.fullmatch(name):
+        return False
+    if values and _YEAR_WORD_RE.search(name) and all(v == int(v) and 1900 <= v <= 2100 for v in values):
+        return False
+    if _EACH_RE.search(name) or re.search(r"(?<![a-z])bps?(?![a-z])", name, re.IGNORECASE):
+        return False
+    if money or _AMOUNT_NAME_RE.search(name) or _PART_OF_WHOLE_RE.search(name) or not _RATE_NAME_RE.search(name):
+        return True
+    return any(abs(v) > 100 for v in values)  # such numbers are amounts: "Gross margin" in dollars
+
+
 def _formula_is_unsafe(expr: str) -> bool:
     """Lexical scanner rejecting network/DDE/external-workbook/command/dynamic-eval formulas while properly
     handling quoted strings, quoted sheet names, `_xlfn.`/`_xll.` prefixes, and structured table refs."""
@@ -1244,6 +1282,7 @@ class ExcelReport:
 
         Formula columns default to ``=SUM(...)`` on the Total row (preventing ``SUM(qty)*SUM(price)`` errors); ratio
         formats (``%``, ``x``, ``bps``) or columns opted in via ``total_formulas`` reuse the row formula or a custom formula.
+        ``total_row=True`` leaves out columns that don't add up, such as Year or a multiple; name the columns to choose yourself.
         Returns ``(header_row, last_row)`` so subsequent formulas or notes can reference exact Excel row numbers.
         """
         from openpyxl.utils import get_column_letter
@@ -1282,6 +1321,7 @@ class ExcelReport:
 
         data_start = header_row + 1
         numeric_cols: set[int] = set()
+        col_numbers: dict[int, list[float]] = {}
 
         for i, row_vals in enumerate(rows):
             cur_r = data_start + i
@@ -1296,6 +1336,8 @@ class ExcelReport:
                 else:
                     raw_val = row_vals[j] if j < len(row_vals) else None
                     is_num = _is_numeric(raw_val)
+                    if is_num:
+                        col_numbers.setdefault(j, []).append(float(raw_val))
                 if is_num:
                     numeric_cols.add(j)
                 cell = _assign_cell(
@@ -1343,7 +1385,9 @@ class ExcelReport:
                     if col_name in explicit_sum or j in explicit_sum:
                         planned_total_expr[j] = f"=SUM({col_let}{data_start}:{col_let}{last_row})"
                         totalled_letters.add(col_let)
-                elif (j in numeric_cols) and not is_ratio:
+                elif (j in numeric_cols) and not is_ratio and adds_up(
+                    col_name, col_numbers.get(j, []), money="$" in (fmt_spec or "")
+                ):
                     planned_total_expr[j] = f"=SUM({col_let}{data_start}:{col_let}{last_row})"
                     totalled_letters.add(col_let)
 

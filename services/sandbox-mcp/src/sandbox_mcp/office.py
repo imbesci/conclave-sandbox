@@ -66,7 +66,7 @@ from .pptx_builder import build_provenance_appendix_slide as _build_pptx_prov_sl
 from .pptx_builder import build_section_divider_slide as _build_pptx_divider_slide
 from .pptx_builder import resolve_theme as _resolve_pptx_theme
 from .pptx_builder import shown_decimals
-from .sandbox_helpers import CSV_SAMPLE_CHARS, csv_separator
+from .sandbox_helpers import CSV_SAMPLE_CHARS, adds_up, csv_separator
 
 # Aligned archive & input bounds shared between office.py and server.py (H1, M8).
 MAX_OFFICE_INPUT_BYTES = int(os.environ.get("CONCLAVE_OFFICE_MAX_INPUT_BYTES", str(10_000_000)))
@@ -5968,7 +5968,8 @@ def create_xlsx(
                 for ci in range(2, len(cols) + 1):
                     col_l = col_letter(ci)
                     ref = f"{col_l}{r}"
-                    if ci in rate_cols:
+                    header = str(cols[ci - 1])
+                    if ci in rate_cols and (rate_cols[ci][0] or adds_up(header, col_values[ci])):
                         is_rate, is_pct = rate_cols[ci]
                         func = "AVERAGE" if is_rate else "SUM"
                         ws.set_formula(ref, f"={func}({col_l}{data_start}:{col_l}{data_end})")
