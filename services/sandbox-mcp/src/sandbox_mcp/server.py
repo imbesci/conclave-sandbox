@@ -2840,7 +2840,7 @@ def create(
         except SessionBusy as exc:
             return text_result(str(exc), is_error=True)
 
-    @server.tool(name="load_data", description="Copy an exported artifact into the sandbox (default path: data/<name>).")
+    @server.tool(name="load_data", description="Copy an artifact, such as an uploaded room file or a data export, into the sandbox to work on it in Python (default path: data/<name>).")
     async def load_data(artifact_id: str, path: str | None = None) -> CallToolResult:
         try:
             call = await guard.check("load_data")
@@ -3087,7 +3087,7 @@ def create(
         except (SessionBusy, RuntimeError) as exc:
             return text_result(str(exc), is_error=True)
 
-    @server.tool(name="job_status", description="State, exit code and the end of the log for a background job.")
+    @server.tool(name="job_status", description="Check on a background shell job started with exec: its state, exit code and the end of its log.")
     async def job_status(job_id: str) -> CallToolResult:
         try:
             call = await guard.check("job_status")
@@ -3109,7 +3109,7 @@ def create(
         except FileNotFoundError:
             return text_result("unknown job", is_error=True)
 
-    @server.tool(name="write_file", description="Write a text file in the work folder.")
+    @server.tool(name="write_file", description="Write a text file, such as a script, CSV or markdown, in the sandbox's work folder.")
     async def write_file(path: str, content: str) -> CallToolResult:
         try:
             call = await guard.check("write_file")
@@ -3133,7 +3133,7 @@ def create(
         except SessionBusy as exc:
             return text_result(str(exc), is_error=True)
 
-    @server.tool(name="read_file", description="Read a text file from the work folder (up to 200 KB).")
+    @server.tool(name="read_file", description="Read a text file from the sandbox's work folder (up to 200 KB). For uploaded room files or library documents use their own tools.")
     async def read_file(path: str) -> CallToolResult:
         try:
             call = await guard.check("read_file")
@@ -3152,7 +3152,7 @@ def create(
         except FileNotFoundError as exc:
             return text_result(str(exc), is_error=True)
 
-    @server.tool(name="list_files", description="List files in the work folder (three levels deep).")
+    @server.tool(name="list_files", description="List the files in the sandbox's work folder (three levels deep), to see what is loaded or was made.")
     async def list_files(path: str = ".") -> CallToolResult:
         try:
             call = await guard.check("list_files")
@@ -3925,8 +3925,8 @@ def create(
     @server.tool(
         name="office_mutate",
         description=(
-            "Edit, update, or mutate an existing Word (.docx), Excel (.xlsx/.xlsm/.xlsb/.xls), or PowerPoint "
-            "(.pptx) file in /work or by artifact_id using Extend-HQ processors (extend-pages, duke-sheets, "
+            "Edit, update, or modify an existing Word document (.docx), Excel workbook (.xlsx/.xlsm/.xlsb/.xls), or PowerPoint "
+            "deck (.pptx) in /work or by artifact_id using Extend-HQ processors (extend-pages, duke-sheets, "
             "extend-slides). Preserves formatting, recalculates Excel formulas, enforces formula & DLP guards, "
             "updates Conclave provenance, verifies round-trip integrity, and optionally exports as a new artifact.\n"
             "Excel operations (each item in `operations` has `op` and optional `sheet`):\n"
