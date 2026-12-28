@@ -769,14 +769,17 @@ def _render_chart_png(
                 ax.set_xlim(0, max_v * 1.22 if max_v > 0 else 1.0)
                 ax.xaxis.set_visible(False)
             elif ctype == "stacked_bar":
-                bottoms = [0.0] * len(labels)
+                tops, lows = [0.0] * len(labels), [0.0] * len(labels)
                 for sname, vals, clr in series_clean:
-                    ax.bar(x_idx, vals, width=0.56, bottom=bottoms, label=sname, color=clr, zorder=3)
-                    bottoms = [b + v for b, v in zip(bottoms, vals)]
-                for i, tot in enumerate(bottoms):
+                    starts = [t if v >= 0 else low for t, low, v in zip(tops, lows, vals)]
+                    ax.bar(x_idx, vals, width=0.56, bottom=starts, label=sname, color=clr, zorder=3)
+                    tops = [t + max(v, 0.0) for t, v in zip(tops, vals)]
+                    lows = [low + min(v, 0.0) for low, v in zip(lows, vals)]
+                for i, (top, low) in enumerate(zip(tops, lows)):
+                    tot = top + low
                     ax.text(
                         i,
-                        tot + (max(bottoms or [1]) * 0.02),
+                        top + (max(tops or [1]) * 0.02),
                         _fmt_val(tot, prefix, suffix),
                         ha="center",
                         va="bottom",
@@ -787,7 +790,7 @@ def _render_chart_png(
                 ax.set_xticks(x_idx)
                 ax.set_xticklabels([lbl[:16] for lbl in labels], fontsize=9, color=fg_c, rotation=18 if len(labels) > 6 else 0)
                 ax.grid(axis="y", linestyle="--", linewidth=0.7, color=grid_c, zorder=0)
-                ax.set_ylim(0, max(bottoms or [1.0]) * 1.18)
+                ax.set_ylim(min(lows or [0.0]) * 1.18, (max(tops or [1.0]) or -min(lows) * 0.15 or 1.0) * 1.18)
             elif ctype == "waterfall":
                 _, vals, _ = series_clean[0]
                 n_v = len(vals)

@@ -3501,3 +3501,12 @@ def test_waterfall_totals_that_are_given_are_kept(tmp_path: Path, monkeypatch: p
     ):
         with monkeypatch.context() as m:
             assert _drawn_bars(m, draw) == [(0, 10), (10, 5), (0, 14)]
+
+
+def test_a_stacked_deck_chart_keeps_negative_parts_below_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sandbox_mcp.pptx_builder import _render_chart_png, resolve_theme
+
+    series = [{"name": n, "values": [v]} for n, v in (("Core", 100), ("NewCo", -30), ("Other", 20))]
+    chart = {"type": "stacked_bar", "labels": ["2026"], "series": series}
+    bars = _drawn_bars(monkeypatch, lambda: _render_chart_png(chart, 5_000_000, 3_000_000, resolve_theme("institutional")))
+    assert bars == [(0, 100), (0, -30), (100, 20)]
