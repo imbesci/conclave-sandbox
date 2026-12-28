@@ -522,7 +522,7 @@ _NAMES_ROWS_RE = re.compile(
 _YEAR_WORD_RE = re.compile(r"(?<![a-z])(?:years?|yrs?|fy|vintages?|maturit(?:y|ies)|founded|built|established|since|due|expir(?:y|es|ation))(?![a-z]| ?\d)", re.IGNORECASE)
 _RATE_NAME_RE = re.compile(
     r"%|\(x\)|(?<![a-z])(?:multiples?|ratios?|leverage|coverage|margins?|rates?|yields?|spreads?|average|avg|mean|median|irr|moic|tvpi|dpi|beta"
-    r"|duration|dso|dpo|dscr|ltv|wacc|cagr|bps?|pct|percent(?:age)?|growth$"
+    r"|duration|dso|dpo|dscr|ltv|wacc|cagr|bps|pct|percent(?:age)?|growth$"
     r"|ev ?/ ?[a-z]+|p ?/ ?e|debt ?/ ?ebitda)(?![a-z])",
     re.IGNORECASE,
 )
@@ -530,6 +530,8 @@ _PART_OF_WHOLE_RE = re.compile(r"% of|(?:share|percent(?:age)?|pct) of|weight|al
 
 
 _EACH_RE = re.compile(r"(?<![a-z])(?:unit|share|strike|closing|entry|exit) prices?(?![a-z])|(?<![a-z])(?:prices? )?per (?:share|unit)", re.IGNORECASE)
+_BASIS_POINTS_RE = re.compile(r"(?i:(?<![a-z])bps(?![a-z])|\(bp\))|(?<![A-Za-z])bp(?![A-Za-z])")  # "BP" is a company
+_OWED_RE = re.compile(r"(?<![a-z])(?:amounts?|balances?|payments?|principal|interest|fees?|tax(?:es)?) due(?![a-z])", re.IGNORECASE)
 _AMOUNT_NAME_RE = re.compile(
     r"run[ -]?rate|margin (?:loan|call|debt|balance)|[$€£¥]|(?<![a-z])(?:notional|revenues?|amounts?|expenses?|costs?|income|profit|balance)(?![a-z])",
     re.IGNORECASE,
@@ -542,9 +544,9 @@ def adds_up(header: str, values: list[float], *, money: bool = False) -> bool:
     name = re.sub(r"[\s_]+", " ", header).strip()
     if _NAMES_ROWS_RE.fullmatch(name):
         return False
-    if values and _YEAR_WORD_RE.search(name) and all(v == int(v) and 1900 <= v <= 2100 for v in values):
+    if values and _YEAR_WORD_RE.search(_OWED_RE.sub("", name)) and all(v == int(v) and 1900 <= v <= 2100 for v in values):
         return False
-    if _EACH_RE.search(name) or re.search(r"(?<![a-z])bps?(?![a-z])", name, re.IGNORECASE):
+    if _EACH_RE.search(name) or _BASIS_POINTS_RE.search(name):
         return False
     if money or _AMOUNT_NAME_RE.search(name) or _PART_OF_WHOLE_RE.search(name) or not _RATE_NAME_RE.search(name):
         return True

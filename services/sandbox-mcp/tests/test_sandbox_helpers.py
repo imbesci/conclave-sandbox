@@ -3606,6 +3606,12 @@ def test_a_chart_without_any_value_is_not_drawn() -> None:
         ("Gross margin", [1200.0, 900.0], True),  # in dollars
         ("% of total", [0.4, 0.6], True),
         ("Units", [2000, 1950], True),
+        ("Amount due", [2000, 1950], True),
+        ("Due", [2027, 2030], False),
+        ("BP", [40.0, 60.0], True),
+        ("BP plc", [40.0, 60.0], True),
+        ("Spread (bp)", [450, 500], False),
+        ("Change bps", [25, 50], False),
     ],
 )
 def test_only_columns_that_add_up_are_totalled(header: str, values: list[float], adds: bool) -> None:
