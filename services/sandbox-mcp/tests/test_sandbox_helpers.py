@@ -714,7 +714,9 @@ def test_v4_audit_sheet_aliases_dynamic_arrays_ratios_and_validator(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_v4_real_export_tool_streaming_memory_xlsb_nested_and_word_charts(tmp_path: Path) -> None:
+async def test_v4_real_export_tool_streaming_memory_xlsb_nested_and_word_charts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """End-to-end test driving the REAL `server.create()` `export` tool closure:
     - H-1: 40k x 12 random floats & crafted 40 MB XML stay bounded in memory (streaming iterparse!)
     - M-1: crafted .xlsb (b&#105;nary, UTF-16 CT, renamed xl/wb.bin, application/octet-stream + \\xa0) BLOCKED
@@ -974,11 +976,19 @@ async def test_v4_real_export_tool_streaming_memory_xlsb_nested_and_word_charts(
     files["crafted_20mb.xlsx"] = big_z.getvalue()
     del big_xml
 
-    tracemalloc.start()
+    # Once as it is, within the real time limit.
     is_err, msg = await _call_export("crafted_20mb.xlsx")
-    _cur, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
     assert not is_err, f"clean 20 MB XML workbook blocked: {msg}"
+    # Once more to measure memory. Tracing makes the audit about ten times slower, so only here it gets more time.
+    with monkeypatch.context() as m:
+        m.setattr(srv_mod, "_EXPORT_AUDIT_TIMEOUT_SECONDS", 240.0)
+        tracemalloc.start()
+        try:
+            is_err, msg = await _call_export("crafted_20mb.xlsx")
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+    assert not is_err, f"clean 20 MB XML workbook blocked while traced: {msg}"
     assert peak < 50_000_000, f"streaming audit memory too high: {peak / 1_000_000:.1f} MB"
 
     rng = random.Random(7)
