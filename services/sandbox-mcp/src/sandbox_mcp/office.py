@@ -66,6 +66,7 @@ from .pptx_builder import build_provenance_appendix_slide as _build_pptx_prov_sl
 from .pptx_builder import build_section_divider_slide as _build_pptx_divider_slide
 from .pptx_builder import resolve_theme as _resolve_pptx_theme
 from .pptx_builder import shown_decimals
+from .sandbox_helpers import CSV_SAMPLE_CHARS, csv_separator
 
 # Aligned archive & input bounds shared between office.py and server.py (H1, M8).
 MAX_OFFICE_INPUT_BYTES = int(os.environ.get("CONCLAVE_OFFICE_MAX_INPUT_BYTES", str(10_000_000)))
@@ -5700,6 +5701,21 @@ def _write_provenance_sheet(
     pws.set_column_width(1, 76.0)
 
 
+def _open_csv(data: bytes) -> duke_sheets.Workbook:
+    text = data.decode("utf-8", errors="replace")
+    unmarked = text.removeprefix("\ufeff")
+    if csv_separator(unmarked[:CSV_SAMPLE_CHARS]) == ",":
+        return duke_sheets.Workbook.from_csv_string(text)
+    # DukeSheets only splits at commas, and would read 1.250 (1250 in these files) as 1.25: keep every cell as written.
+    wb = duke_sheets.Workbook()
+    ws = wb.get_sheet(0)
+    for r, row in enumerate(csv.reader(io.StringIO(unmarked, newline=""), delimiter=";"), start=1):
+        for c, value in enumerate(row, start=1):
+            if value:
+                ws.set_cell(f"{col_letter(c)}{r}", value)
+    return wb
+
+
 def inspect_xlsx(
     data: bytes,
     *,
@@ -5712,7 +5728,7 @@ def inspect_xlsx(
     """Inspect an Excel/CSV workbook using Extend-HQ DukeSheets with strict total-output budget (M7)."""
     validate_office_input_bounds(data)
     if (filename or "").lower().endswith(".csv"):
-        wb = duke_sheets.Workbook.from_csv_string(data.decode("utf-8", errors="replace"))
+        wb = _open_csv(data)
     else:
         wb = duke_sheets.Workbook.from_bytes(data)
 
@@ -8680,7 +8696,7 @@ def export_office_content(
 
     # Excel / CSV -> HTML table, Markdown table, or formula-safe CSV (using csv.writer) via DukeSheets!
     if (filename or "").lower().endswith(".csv"):
-        wb = duke_sheets.Workbook.from_csv_string(data.decode("utf-8", errors="replace"))
+        wb = _open_csv(data)
     else:
         wb = duke_sheets.Workbook.from_bytes(data)
     calc_stats = _calc_stats_dict(wb.calculate())

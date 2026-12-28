@@ -1573,3 +1573,20 @@ def test_office_errors_say_what_went_wrong():
     assert _safe_error_message(RuntimeError("one\n  two")) == "RuntimeError: one two"
     assert _safe_error_message(RuntimeError()) == "RuntimeError"
     assert len(_safe_error_message(ValueError("x" * 5000))) == 300
+
+
+def test_csv_saved_with_semicolons_is_shown_with_its_figures_whole():
+    # What Excel saves where the decimal mark is a comma. The dot in 1.250 marks thousands, so it must not become 1.25.
+    data = b'Name;Amount;Units\r\nAcme;1.250,50;1.250\r\n\r\n"Beta; Co";300;=1+1\r\n'
+    rows = inspect_xlsx(data, filename="eu.csv")["sheets"][0]["rows"]
+    assert {c["cell"]: c["value"] for r in rows for c in r["cells"]} == {
+        "A1": "Name", "B1": "Amount", "C1": "Units",
+        "A2": "Acme", "B2": "1.250,50", "C2": "1.250",
+        "A4": "Beta; Co", "B4": "300", "C4": "=1+1",
+    }
+    shown = export_office_content(data, filename="eu.csv", table_format="markdown")["content"]
+    assert "| Acme | 1.250,50 | 1.250 |" in shown
+
+    # Commas between the fields, semicolons only in the text.
+    plain = export_office_content(b"Name,Notes\nAcme,a; b\nBeta,none\n", filename="p.csv", table_format="markdown")["content"]
+    assert "| Acme | a; b |" in plain

@@ -3400,3 +3400,42 @@ def test_v13_audit_ods_condition_named_range_deferred() -> None:
         ),
         expect_ooxml=True,
     ) is not None
+
+
+def test_load_table_splits_a_csv_saved_with_semicolons_at_its_semicolons(tmp_path, capsys):
+    # What Excel saves where the decimal mark is a comma.
+    eu = tmp_path / "eu.csv"
+    eu.write_bytes(b'\xef\xbb\xbfName;Amount;Rate;Units;Due\r\nAcme;1.250,50;4,5;1.250;31.12.2025\r\n"Beta; Co";300;5;2.000;01.02.2026\r\n')
+    df = ch.load_table(str(eu))
+    assert list(df.columns) == ["Name", "Amount", "Rate", "Units", "Due"]
+    assert df["Name"].tolist() == ["Acme", "Beta; Co"]
+    assert df["Amount"].tolist() == ["1.250,50", "300"]
+    assert df["Rate"].tolist() == [4.5, 5.0]
+    assert df["Units"].tolist() == ["1.250", "2.000"]  # never 1.25: here the dot marks thousands
+    assert df["Due"].tolist() == ["31.12.2025", "01.02.2026"]
+    ch.inspect_files(str(eu))
+    assert "2x5" in capsys.readouterr().out
+    assert ch.load_table(str(eu), sep=";", thousands=".", decimal=",")["Amount"].tolist() == [1250.5, 300]
+
+    # Semicolons with a dot as the decimal mark.
+    dots = tmp_path / "dots.csv"
+    dots.write_text("Name;Rate;Amount\nAcme;4.5;1,250\nBeta;5.25;2,000\n", encoding="utf-8")
+    df = ch.load_table(str(dots))
+    assert df["Rate"].tolist() == [4.5, 5.25] and df["Amount"].tolist() == ["1,250", "2,000"]
+
+
+@pytest.mark.parametrize(
+    ("text", "columns", "first"),
+    [
+        ("Name,Notes\nAcme,senior; secured\nBeta,none\n", ["Name", "Notes"], ["Acme", "senior; secured"]),
+        ('Name,"Notes; other"\nAcme,"a; b"\nBeta,"c; d"\n', ["Name", "Notes; other"], ["Acme", "a; b"]),
+        ("A;B,Rate\nUS;CA,1.5\n", ["A;B", "Rate"], ["US;CA", 1.5]),  # either could be the separator
+        ("Notes\nsenior; secured\nnone\n", ["Notes"], ["senior; secured"]),
+        ("a;b\tc\nd;e\tf\n", ["a;b\tc"], ["d;e\tf"]),
+    ],
+)
+def test_load_table_reads_other_csvs_at_their_commas(tmp_path, text, columns, first):
+    path = tmp_path / "plain.csv"
+    path.write_text(text, encoding="utf-8")
+    df = ch.load_table(str(path))
+    assert list(df.columns) == columns and df.iloc[0].tolist() == first

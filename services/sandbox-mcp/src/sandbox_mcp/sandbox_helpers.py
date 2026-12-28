@@ -21,7 +21,10 @@ Standard library at import time; heavy libraries (openpyxl, matplotlib, pandas) 
 
 from __future__ import annotations
 
+import csv
 import glob
+import io
+import itertools
 import json
 import math
 import os
@@ -914,12 +917,54 @@ def _tabularize(data: Any, headers: list[str] | None = None) -> tuple[list[str],
 # ---------------------------------------------------------------- Schema & Data Helpers
 
 
+CSV_SAMPLE_CHARS = 65_536  # read to tell what separates the fields
+# 4.5 or 1,250.75: the dot is the decimal mark (1.250 could be either); 4,5 or 1.250,75: the comma is.
+_DOT_DECIMAL_RE = re.compile(r"[-+]?(?:\d+\.(?:\d{1,2}|\d{4,})|0\.\d+|\d{1,3}(?:,\d{3})+\.\d+)")
+_COMMA_DECIMAL_RE = re.compile(r"[-+]?(?:\d+,(?:\d{1,2}|\d{4,})|0,\d+|\d{1,3}(?:\.\d{3})+,\d+)")
+
+
+def csv_separator(sample: str) -> str:
+    """What stands between a CSV's fields: ";" when only that cuts its first rows evenly, as Excel saves them where the
+    decimal mark is a comma, and "," otherwise. The edge's upload reader decides the same way."""
+
+    def even(separator: str) -> bool:
+        reader = csv.reader(io.StringIO(sample, newline=""), delimiter=separator)
+        try:
+            rows = list(itertools.islice((r for r in reader if any(c.strip() for c in r)), 21))
+        except csv.Error:
+            return False
+        if len(rows) < 21 and len(sample) >= CSV_SAMPLE_CHARS:
+            rows = rows[:-1]  # the sample ends partway through this one
+        rows = rows[:20]
+        return len(rows) > 1 and len(rows[0]) > 1 and all(len(r) == len(rows[0]) for r in rows)
+
+    return ";" if even(";") and not even(",") and not even("\t") else ","
+
+
+def _csv_options(path: str, kwargs: dict[str, Any]) -> None:
+    """Tell pandas about a CSV saved with semicolons, unless the caller already said how to read it."""
+    if {"sep", "delimiter", "dialect"} & kwargs.keys() or not os.path.isfile(path):
+        return
+    encoding = kwargs.get("encoding") or "utf-8-sig"
+    with open(path, encoding=encoding, errors="replace", newline="") as fh:
+        sample = fh.read(CSV_SAMPLE_CHARS)
+    if csv_separator(sample) != ";":
+        return
+    kwargs["sep"] = ";"
+    # Such files nearly always write 1.250 for 1250, which must not be read as 1.25.
+    cells = [c.strip().strip('"') for c in re.split(r"[;\r\n]", sample)]
+    dots = any(map(_DOT_DECIMAL_RE.fullmatch, cells)) and not any(map(_COMMA_DECIMAL_RE.fullmatch, cells))
+    if not dots and kwargs.get("thousands") != ",":
+        kwargs.setdefault("decimal", ",")
+
+
 def load_table(path: str, sheet: int | str | None = 0, **kwargs: Any) -> Any:
     """Load CSV, TSV, Excel (.xlsx/.xlsm), Parquet, or JSON into a pandas DataFrame with stripped, unique column names."""
     import pandas as pd
 
     ext = os.path.splitext(path)[1].lower()
     if ext == ".csv":
+        _csv_options(path, kwargs)
         df = pd.read_csv(path, **kwargs)
     elif ext == ".tsv":
         kwargs.setdefault("sep", "\t")
