@@ -65,6 +65,7 @@ from .pptx_builder import build_modern_content_slide as _build_pptx_modern_slide
 from .pptx_builder import build_provenance_appendix_slide as _build_pptx_prov_slide
 from .pptx_builder import build_section_divider_slide as _build_pptx_divider_slide
 from .pptx_builder import resolve_theme as _resolve_pptx_theme
+from .pptx_builder import shown_decimals
 
 # Aligned archive & input bounds shared between office.py and server.py (H1, M8).
 MAX_OFFICE_INPUT_BYTES = int(os.environ.get("CONCLAVE_OFFICE_MAX_INPUT_BYTES", str(10_000_000)))
@@ -5829,6 +5830,15 @@ def _rate_column(header: str, values: list[float]) -> tuple[bool, bool]:
     return True, not _PLAIN_RATE_RE.search(name) and all(abs(v) <= 1 for v in values)
 
 
+def _number_style(base: dict[str, Any], values: list[float]) -> dict[str, Any]:
+    """`base` (one of the number or percent styles) with as many decimals as `values` need."""
+    if base in (_STYLE_PCT, _STYLE_TOTAL_PCT):
+        code = "0." + "0" * (shown_decimals(values, 3, computed=2) - 2) + "%"
+    else:
+        code = "#,##0." + "0" * shown_decimals(values, 2)
+    return _normalize_duke_style({**base, "number_format": code})
+
+
 def create_xlsx(
     *,
     title: str,
@@ -5917,13 +5927,15 @@ def create_xlsx(
             if has_formula:
                 wb.calculate()  # so a formula's result counts when choosing its column's format
             rate_cols: dict[int, tuple[bool, bool]] = {}
+            col_values: dict[int, list[float]] = {}
             for ci, refs in numeric_cells.items():
                 results = [ws.get_calculated_value(ref) for ref in refs]
-                rate_cols[ci] = _rate_column(
-                    str(cols[ci - 1]) if ci - 1 < len(cols) else "", [v.as_number() for v in results if v.is_number]
-                )
+                values = [v.as_number() for v in results if v.is_number]
+                col_values[ci] = values
+                rate_cols[ci] = _rate_column(str(cols[ci - 1]) if ci - 1 < len(cols) else "", values)
+                style = _number_style(_STYLE_PCT if rate_cols[ci][1] else _STYLE_NUM, values)
                 for ref in refs:
-                    ws.set_cell_style(ref, _STYLE_PCT if rate_cols[ci][1] else _STYLE_NUM)
+                    ws.set_cell_style(ref, style)
             data_end = r - 1
             if tbl.get("total_row", False) and data_end >= data_start:
                 ws.set_cell(f"A{r}", "Total")
@@ -5935,7 +5947,7 @@ def create_xlsx(
                         is_rate, is_pct = rate_cols[ci]
                         func = "AVERAGE" if is_rate else "SUM"
                         ws.set_formula(ref, f"={func}({col_l}{data_start}:{col_l}{data_end})")
-                        ws.set_cell_style(ref, _STYLE_TOTAL_PCT if is_pct else _STYLE_TOTAL_NUM)
+                        ws.set_cell_style(ref, _number_style(_STYLE_TOTAL_PCT if is_pct else _STYLE_TOTAL_NUM, col_values[ci]))
                     else:
                         ws.set_cell(ref, "")
                         ws.set_cell_style(ref, _STYLE_SUBHEADER)
@@ -5953,7 +5965,8 @@ def create_xlsx(
             val = a.get("value")
             _set_guarded_cell(ws, f"B{r}", val, allow_formula=False)
             if is_number(val):
-                ws.set_cell_style(f"B{r}", _STYLE_NUM)
+                is_pct = _rate_column(str(a.get("name", "")), [val])[1]
+                ws.set_cell_style(f"B{r}", _number_style(_STYLE_PCT if is_pct else _STYLE_NUM, [val]))
             ws.set_cell(f"C{r}", escape_spreadsheet_text(str(a.get("note", ""))))
             ws.set_cell_style(f"C{r}", _STYLE_MUTED)
             r += 1

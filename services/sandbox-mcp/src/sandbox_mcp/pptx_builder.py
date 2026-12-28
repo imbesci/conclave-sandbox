@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import html as html_mod
 import io
+import math
 import os
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 # 16:9 widescreen dimensions in EMU (1 inch = 914,400 EMU)
@@ -585,13 +587,30 @@ def _table_shape(
     )
 
 
+def shown_decimals(values: list[float], least: int, *, computed: int = 4) -> int:
+    """How many decimals show these numbers together without losing digits people act on (0.085, 1.0825).
+
+    A number of up to six digits is taken as given and shown in full; a longer one (1/3) comes from a calculation, and
+    `computed` significant digits are enough. Large numbers limit the decimals, so all still fit a spreadsheet column."""
+    need, whole = least, 1
+    for v in values:
+        if not math.isfinite(v):
+            continue
+        text = f"{v:.6g}"
+        if float(text) != float(f"{v:.12g}"):
+            text = f"{v:.{computed}g}"
+        need = max(need, -int(Decimal(text).as_tuple().exponent))
+        whole = max(whole, len(str(int(abs(v)))))
+    return max(least, min(need, 9 - whole))
+
+
 def _fmt_val(v: float, prefix: str = "", suffix: str = "") -> str:
     if abs(v - round(v)) < 1e-6:
         num = f"{round(v):,}"
     elif abs(v) >= 100:
         num = f"{v:,.1f}"
     else:
-        num = f"{v:,.2f}".rstrip("0").rstrip(".")
+        num = f"{v:,.{shown_decimals([v], 2)}f}".rstrip("0").rstrip(".")
     return f"{prefix}{num}{suffix}"
 
 

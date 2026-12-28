@@ -182,6 +182,54 @@ def test_excel_requested_total_adds_amounts_and_averages_rates(header, values, f
     assert cells["B8"]["formula"] == f"={formula}(B6:B7)"
 
 
+@pytest.mark.parametrize(
+    ("name", "value", "shown"),
+    [
+        ("Discount Rate", 0.085, "8.5%"),
+        ("Interest Rate", 0.0825, "8.25%"),
+        ("Terminal Growth %", 0.02, "2.0%"),
+        ("Gross Margin", 53 / 987, "5.4%"),
+        ("Interest Rate", 5.375, "5.375"),
+        ("WACC", 0.085, "0.085"),
+        ("FX Rate (USD/EUR)", 1.0825, "1.0825"),
+        ("Beta", 0.1 + 0.2, "0.30"),
+        ("Loss given default", 1 / 3, "0.3333"),
+        ("Exit multiple", 12.5, "12.50"),
+        ("Opening cash", 1234567.891, "1,234,567.89"),
+        ("Shares", 15, "15.00"),
+        ("Nothing", 0, "0.00"),
+    ],
+)
+def test_excel_assumptions_show_the_digits_they_were_given(name, value, shown):
+    data, _ = create_xlsx(title="Model", assumptions=[{"name": name, "value": value}], provenance=_prov())
+    row = next(c["cell"][1:] for c in _sheet_cells(data).values() if c["value"] == name)
+    assert _sheet_cells(data)[f"B{row}"]["formatted"] == shown
+
+
+@pytest.mark.parametrize(
+    ("header", "values", "shown"),
+    [
+        ("FX Rate", [1.0825, 0.92], ["1.0825", "0.9200", "1.0013"]),
+        ("Interest Rate", [0.0825, 0.06], ["8.25%", "6.00%", "7.13%"]),
+        ("EBITDA Margin", ["=53/987", "=1/3"], ["5.4%", "33.3%", "19.4%"]),
+        ("Discount factor", [0.925, 1], ["0.925", "1.000", "1.925"]),
+        # Never so many decimals that the number no longer fits its column, which Excel shows as ####.
+        ("Amount", [1250000000, 0.0001], ["1,250,000,000.00", "0.00", "1,250,000,000.00"]),
+    ],
+)
+def test_excel_columns_show_the_digits_they_were_given(header, values, shown):
+    table = {"columns": ["Line", header], "rows": [["a", values[0]], ["b", values[1]]], "total_row": True}
+    cells = _sheet_cells(create_xlsx(title="Model", tables=[table], provenance=_prov())[0])
+    assert [cells[ref]["formatted"] for ref in ("B6", "B7", "B8")] == shown
+
+
+def test_chart_labels_on_slides_show_the_digits_they_were_given():
+    from sandbox_mcp.pptx_builder import _fmt_val
+
+    shown = {0.085: "0.085", 1.0825: "1.0825", 12.5: "12.5", 1 / 3: "0.3333", 15.0: "15", 149.26: "149.3", 0.1 + 0.2: "0.3"}
+    assert {v: _fmt_val(v) for v in shown} == shown
+
+
 def test_word_create_inspect_mutate_revisions_comments_and_determinism():
     prov = _prov()
     sections = [
