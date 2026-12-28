@@ -5701,18 +5701,27 @@ def _write_provenance_sheet(
     pws.set_column_width(1, 76.0)
 
 
+_CSV_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]{0,14})(?:\.[0-9]{1,15})?")
+
+
 def _open_csv(data: bytes) -> duke_sheets.Workbook:
-    text = data.decode("utf-8", errors="replace")
-    unmarked = text.removeprefix("\ufeff")
-    if csv_separator(unmarked[:CSV_SAMPLE_CHARS]) == ",":
-        return duke_sheets.Workbook.from_csv_string(text)
-    # DukeSheets only splits at commas, and would read 1.250 (1250 in these files) as 1.25: keep every cell as written.
+    """A CSV with its cells as written. DukeSheets' own import turns 1 into TRUE, 00123 into 123 and 1E5 into 100000."""
+    text = data.decode("utf-8", errors="replace").removeprefix("\ufeff")
+    separator = csv_separator(text[:CSV_SAMPLE_CHARS])
+    csv.field_size_limit(MAX_OFFICE_INPUT_BYTES)  # Python refuses cells over 131,072 characters otherwise
     wb = duke_sheets.Workbook()
     ws = wb.get_sheet(0)
-    for r, row in enumerate(csv.reader(io.StringIO(unmarked, newline=""), delimiter=";"), start=1):
-        for c, value in enumerate(row, start=1):
-            if value:
-                ws.set_cell(f"{col_letter(c)}{r}", value)
+    for r, row in enumerate(csv.reader(io.StringIO(text, newline=""), delimiter=separator)):
+        for c, value in enumerate(map(str.strip, row)):
+            if not value:
+                continue
+            ref = f"{col_letter(c + 1)}{r + 1}"
+            # A number only when it still looks the same; with semicolons, 1.255 is most likely 1255 and stays text.
+            if separator == "," and _CSV_NUMBER_RE.fullmatch(value):
+                ws.set_cell(ref, float(value))
+                if ws.get_formatted_value_at(r, c) == value:
+                    continue
+            ws.set_cell(ref, value)
     return wb
 
 

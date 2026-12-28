@@ -1590,3 +1590,26 @@ def test_csv_saved_with_semicolons_is_shown_with_its_figures_whole():
     # Commas between the fields, semicolons only in the text.
     plain = export_office_content(b"Name,Notes\nAcme,a; b\nBeta,none\n", filename="p.csv", table_format="markdown")["content"]
     assert "| Acme | a; b |" in plain
+
+
+def test_csv_cells_are_shown_as_the_file_has_them():
+    # DukeSheets' own import turned 1 and yes into TRUE, 00123 into 123 and 1E5 into 100000.
+    written = [
+        "1", "0", "2", "-3", "0.1", "1234.5", "00123", "12345678901234567890", "123456789012345", "1E5", "1.50", "+441234",
+        "true", "yes", "no", "NaN", "2025-12-31", "31.12.2025", "1,250", "5%", "=1+1",
+    ]
+    data = ("Name,Code\n" + "".join(f'r,"{v}"\n' for v in written)).encode()
+    cells = {c["cell"]: c for r in inspect_xlsx(data, filename="ids.csv")["sheets"][0]["rows"] for c in r["cells"]}
+    assert [cells[f"B{i}"]["formatted"] for i in range(2, len(written) + 2)] == written
+    # Plain numbers are still numbers, and nothing else is.
+    values = [cells[f"B{i}"]["value"] for i in range(2, len(written) + 2)]
+    assert values == [1.0, 0.0, 2.0, -3.0, 0.1, 1234.5, *written[6:]]
+    assert not any(isinstance(v, bool) for v in values)
+    shown = export_office_content(data, filename="ids.csv", table_format="markdown")["content"]
+    assert all(f"| r | {v} |" in shown for v in written)
+
+    # Blank lines count, as in Excel, and a row may be shorter or longer than the others.
+    rows = inspect_xlsx(b"a,b\n\n1,2,3\nx\n", filename="gaps.csv")["sheets"][0]["rows"]
+    assert [(c["cell"], c["value"]) for r in rows for c in r["cells"]] == [
+        ("A1", "a"), ("B1", "b"), ("A3", 1.0), ("B3", 2.0), ("C3", 3.0), ("A4", "x"),
+    ]
