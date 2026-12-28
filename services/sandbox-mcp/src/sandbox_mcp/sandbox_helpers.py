@@ -1775,9 +1775,13 @@ def save_line(
 
 _TOTAL_LABEL = re.compile(r"(sub-?total|total|ending)|(net|final|closing|close|end)$", re.IGNORECASE)
 _END_LABEL = re.compile(r"(net|final|closing|close|end|exit|pro[ -]?forma)\b", re.IGNORECASE)
+_MONTH = (
+    r"\b(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sept?(ember)?|oct(ober)?|nov(ember)?|dec(ember)?)"
+    r"(?![a-z])"
+)
 _LEVEL_LABEL = re.compile(
-    r"\b(ebitda?|profit|income|earnings|revenue|margin|nav|balance|leverage|value|position|adjusted)\b"
-    r"|\b(19|20)\d\d|\b[fc]y ?\d|\b[qh][1-4]\b",
+    r"\b(ebit(da)?|profit|income|earnings|revenue|margin|nav|aum|balance|leverage|value|position|adjusted|[ln]tm|ttm|run[ -]?rate)\b"
+    r"|\b(19|20)\d\d|\b[fc]ye? ?'?\d|\b[qh][1-4]\b|\b[1-4][qh] ?'?\d|" + _MONTH + r"[ '-]*\d\d",
     re.IGNORECASE,
 )
 _CHANGE_LABEL = re.compile(
@@ -1789,25 +1793,38 @@ def _decimals(v: float) -> int:
     return next((d for d in range(6) if abs(v - round(v, d)) <= 1e-9 * max(1.0, abs(v))), 6)
 
 
+def _label_kind(label: str) -> str:
+    """What a label is about, without its dates or that it opens: the same for FY23 and FY24E, or Opening debt and Debt."""
+    text = re.sub(_MONTH, "month", label.lower())
+    return re.sub(r"\d+[aefpb]?\b|\b(opening|starting|start|beginning|initial)\b|[\W\d_]", "", text)
+
+
 def waterfall_totals(labels: list[str], values: list[float], marks: list[bool | None] | None = None) -> set[int]:
     """Which bars of a waterfall are totals, drawn from zero, when nobody said: the first, which opens it, and any later
     one that comes last and is called a total, or that the bars before it add up to, but for rounding, and whose name fits.
 
-    With another name, only a figure of three digits or more counts: 5, 3 and 8 may well be three changes. ``marks``
-    decides for the bars where it has True or False. The web app follows the same rules for the bars after the first:
-    `waterfallTotals` in conclave-edge's chart-spec.ts.
+    A last bar named as a level (FY24, NAV), or like the first one, may be 5% off: parts are rounded one by one. With
+    another name, only a figure of three digits or more counts: 5, 3 and 8 may well be three changes. Q3 after Q2 is one
+    more period and no level. ``marks`` decides for the bars where it has True or False. The web app follows the same
+    rules for the bars after the first: `waterfallTotals` in conclave-edge's chart-spec.ts.
     """
     totals: set[int] = set()
     running, places = 0.0, 0
+    kinds = [_label_kind(str(label)) for label in labels] + [""] * (len(values) - len(labels))
     for i, value in enumerate(values):
+        last = i == len(values) - 1
         label = str(labels[i]).strip() if i < len(labels) else ""
         places = max(places, _decimals(value))
         named, is_end = bool(_TOTAL_LABEL.match(label)), bool(_END_LABEL.match(label))
+        no_level = bool(_CHANGE_LABEL.search(label)) or (i > 0 and kinds[i] == kinds[i - 1])
+        is_level = not no_level and (bool(_LEVEL_LABEL.search(label)) or (last and kinds[i] != "" and kinds[i] == kinds[0]))
         rounding = min(0.5 * 10**-places * (i + 1), (0.05 if is_end else 0.005) * abs(value))
-        total = i == 0 or (named and i == len(values) - 1)
+        if last and (is_end or is_level):
+            rounding = 0.05 * abs(running)
+        total = i == 0 or (named and last)
         if not total and i > 1 and value and abs(value - running) <= rounding + 1e-9 * abs(value):
             digits = len(f"{abs(value) * 10**places:.0f}".rstrip("0"))
-            total = named or is_end or (not _CHANGE_LABEL.search(label) and (bool(_LEVEL_LABEL.search(label)) or digits > 2))
+            total = named or is_end or is_level or (not no_level and digits > 2)
         if marks and i < len(marks) and marks[i] is not None:
             total = bool(marks[i])
         if total:

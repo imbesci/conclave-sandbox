@@ -3510,3 +3510,35 @@ def test_a_stacked_deck_chart_keeps_negative_parts_below_zero(monkeypatch: pytes
     chart = {"type": "stacked_bar", "labels": ["2026"], "series": series}
     bars = _drawn_bars(monkeypatch, lambda: _render_chart_png(chart, 5_000_000, 3_000_000, resolve_theme("institutional")))
     assert bars == [(0, 100), (0, -30), (100, 20)]
+
+
+@pytest.mark.parametrize(
+    ("labels", "values", "totals"),
+    [
+        # A closing level may be off the sum: its parts were rounded one by one, or a small one was left out.
+        (["FY23", "Price", "FX", "FY24"], [100, 12, -3, 110], {0, 3}),
+        (["FY23 EBITDA", "Price", "Volume", "FX", "FY24 EBITDA"], [100, 12, 5, -8, 110], {0, 4}),
+        (["FY23", "Price", "FX", "FY24"], [1000, 120, -30, 1095], {0, 3}),
+        (["Start", "Price", "FX", "LTM"], [100, 12, -3, 110], {0, 3}),
+        (["2024A", "Price", "FX", "2025E"], [100, 12, -3, 110], {0, 3}),
+        (["Q4 23", "Price", "FX", "Q4 24"], [100, 12, -3, 110], {0, 3}),
+        (["Dec-23", "Q1", "Q2", "Dec-24"], [100, 12, -3, 110], {0, 3}),
+        (["Start", "Price", "FX", "EBIT"], [100, 12, -3, 110], {0, 3}),
+        (["Start", "Inflows", "Fees", "NAV"], [100, 12, -3, 110], {0, 3}),
+        (["Opening debt", "Drawn", "Repaid", "Debt"], [100, 12, -3, 110], {0, 3}),
+        (["期初", "价格", "数量", "期末"], [100, 12, -3.5, 108.5], {0, 3}),
+        # Changes stay changes.
+        (["Price", "Volume", "Mix", "FX"], [12, 5, -3, -8], {0}),
+        (["Price", "Volume", "Mix"], [5, 3, 8], {0}),
+        (["FY23", "Price", "Volume", "FX"], [100, 12, -3, 110], {0}),
+        (["Start", "Price", "FX", "EBITDA growth"], [100, 12, -3, 110], {0}),
+        (["FY23", "Price", "FX", "FY24"], [100, 12, -3, 130], {0}),
+        # A row of periods is a row of flows, also when one happens to equal those before it.
+        (["Q1", "Q2", "Q3"], [10, 5, 15], {0}),
+        (["2022", "2023", "2024E"], [125, 110, 235], {0}),
+    ],
+)
+def test_a_waterfalls_closing_level_may_be_off_the_sum_by_rounding(
+    labels: list[str], values: list[float], totals: set[int]
+) -> None:
+    assert ch.waterfall_totals(labels, values) == totals
