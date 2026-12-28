@@ -3792,6 +3792,8 @@ def create(
             "Create an executive-grade Word (.docx), Excel (.xlsx with live evaluated formulas via DukeSheets), or "
             "16:9 widescreen PowerPoint (.pptx with KPI cards, high-DPI charts, styled tables, multi-column cards, "
             "callouts, and speaker notes) file using Extend-HQ processors, with embedded provenance and DLP scanning.\n"
+            "For XLSX `tables`: `{name?, columns: [...], rows: [[...]], total_row?: bool}`; `total_row` (off by default) adds a "
+            "Total row. Give percentages as fractions (0.25) under a header with '%'.\n"
             "For PPTX, each item in `sections` is one slide and supports:\n"
             "- `heading` (str, required): slide title; optional `kicker` (short category tag), `subtitle` (takeaway line), "
             "`layout` ('section' for a dark divider slide), `notes` (speaker notes)\n"
@@ -4072,6 +4074,8 @@ def create(
             "Generate a board-ready deliverable (.docx Word memo via extend-pages, .xlsx financial model with live "
             "evaluated Excel formulas via DukeSheets, 16:9 widescreen .pptx IC deck with KPI cards, high-DPI charts, "
             "styled tables & callouts via extend-slides, or .pdf IC memo) carrying embedded Conclave provenance, and export it as an artifact.\n"
+            "For XLSX `tables`: `{name?, columns: [...], rows: [[...]], total_row?: bool}`; `total_row` (off by default) adds a "
+            "Total row. Give percentages as fractions (0.25) under a header with '%'.\n"
             "For PPTX `sections`, pass `{heading, kicker?, subtitle?, layout?, metrics?, chart?, table?, columns?, bullets?, text?, callout?, notes?}`."
         ),
     )

@@ -116,6 +116,72 @@ def test_excel_create_inspect_mutate_recalculate_and_determinism():
     assert "Northwind Model" in md["content"] and "70.00" in md["content"]
 
 
+def _sheet_cells(data: bytes) -> dict[str, dict]:
+    sheet = inspect_xlsx(data)["sheets"][0]
+    return {c["cell"]: c for row in sheet["rows"] for c in row["cells"]}
+
+
+def test_excel_amounts_are_not_shown_as_percentages_and_no_total_is_added_unasked():
+    columns = ["Line", "FY25", "Run-Rate Revenue", "Corporate Debt", "FX Rate", "Margin Loan ($M)", "Strategy AUM"]
+    rows = [
+        ["Revenue", 100, 120, 50, 1.08, 0.5, 12],
+        ["COGS", -40, 0, 0, 0.92, 0.75, 8],
+        ["Gross Profit", 60, 130, 70, 1.10, "=F7+F8", 20],
+    ]
+    # The same table given as `tables` and as a flat sheet reads the same.
+    for given in (
+        {"tables": [{"name": "P&L", "columns": columns, "rows": rows}]},
+        {"sheets": [{"name": "P&L", "table_name": "P&L", "columns": columns, "rows": rows}]},
+        {"sheets": [{"name": "P&L", "tables": [{"name": "P&L", "columns": columns, "rows": rows}]}]},
+    ):
+        cells = _sheet_cells(create_xlsx(title="Model", provenance=_prov(), **given)[0])
+        assert cells["C7"]["formatted"] == "120.00"
+        assert not [c for c in cells.values() if str(c.get("formatted", "")).endswith("%")]
+        assert "Total" not in [c["value"] for c in cells.values()]
+
+
+@pytest.mark.parametrize(
+    ("header", "values", "shown"),
+    [
+        ("EBITDA Margin", [0.25, 0.3], ["25.0%", "30.0%"]),
+        ("ebitda_margin", [0.25, -0.1], ["25.0%", "-10.0%"]),
+        ("Interest Rate", [0.055, 0.06], ["5.5%", "6.0%"]),
+        ("Growth %", [0.12, 1.35], ["12.0%", "135.0%"]),
+        ("growth_pct", [-1.2, 0.5], ["-120.0%", "50.0%"]),
+        ("Run-Rate Growth %", [0.12, 0.2], ["12.0%", "20.0%"]),
+        ("Gross Margin", ["=1/4", "=3/10"], ["25.0%", "30.0%"]),
+        # Already in percentage points: multiplying again would be wrong.
+        ("Growth %", [12.5, 0.8], ["12.50", "0.80"]),
+        ("Growth %", ["=(6/5-1)*100", "=5*2"], ["20.00", "10.00"]),
+        ("Interest Rate", [5.5, 6.25], ["5.50", "6.25"]),
+        ("USD/EUR Rate", [0.92, 0.95], ["0.92", "0.95"]),
+        ("Gross Margin ($M)", [0.5, 0.75], ["0.50", "0.75"]),
+    ],
+)
+def test_excel_percent_format_needs_a_percent_header_and_fraction_values(header, values, shown):
+    table = {"name": "T", "columns": ["Line", header], "rows": [["a", values[0]], ["b", values[1]]]}
+    cells = _sheet_cells(create_xlsx(title="Model", tables=[table], provenance=_prov())[0])
+    assert [cells["B7"]["formatted"], cells["B8"]["formatted"]] == shown
+
+
+@pytest.mark.parametrize(
+    ("header", "values", "formula"),
+    [
+        ("Interest Rate", [5.5, 6.5], "AVERAGE"),
+        ("FX Rate", [1.08, 1.1], "AVERAGE"),
+        ("Growth %", [0.1, 0.2], "AVERAGE"),
+        ("Run-Rate Revenue", [100, 120], "SUM"),
+        ("Corporate Debt", [50, 70], "SUM"),
+        ("Gross Margin ($M)", [40, 60], "SUM"),
+    ],
+)
+def test_excel_requested_total_adds_amounts_and_averages_rates(header, values, formula):
+    table = {"columns": ["Line", header], "rows": [["a", values[0]], ["b", values[1]]], "total_row": True}
+    cells = _sheet_cells(create_xlsx(title="Model", tables=[table], provenance=_prov())[0])
+    assert cells["A8"]["value"] == "Total"
+    assert cells["B8"]["formula"] == f"={formula}(B6:B7)"
+
+
 def test_word_create_inspect_mutate_revisions_comments_and_determinism():
     prov = _prov()
     sections = [

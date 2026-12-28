@@ -5806,6 +5806,29 @@ def inspect_xlsx(
     return _enforce_inspect_total_budget(out, list_key="sheets")
 
 
+# What a column's header says about its numbers, matched on whole words ("Corporate" is not a rate).
+_PCT_SIGN_RE = re.compile(r"%|(?<![a-z])pct(?![a-z])")
+_RATE_WORD_RE = re.compile(r"(?<![a-z])(?:rate|margin)s?(?![a-z])")
+_MONEY = r"(?:[$€£¥]|(?<![a-z])(?:usd|eur|gbp|jpy|chf|cad|aud)(?![a-z]))"
+# Amounts of money despite the word: run-rate revenue, margin loans, "Gross Margin ($M)".
+_AMOUNT_RE = re.compile(rf"run[\s_-]*rate|margin[\s_-]*(?:loan|call|debt|balance)|margin.*{_MONEY}")
+# Rates that are not percentages: exchange rates, prices per unit, basis points.
+_PLAIN_RATE_RE = re.compile(rf"(?:fx|forex|exchange|currency)[\s_-]*rate|{_MONEY}|(?<![a-z])bps?(?![a-z])")
+
+
+def _rate_column(header: str, values: list[float]) -> tuple[bool, bool]:
+    """Whether a column holds rates (averaged in a total, not added up), and whether to show them as percentages.
+
+    The percent format multiplies by 100, so it only fits fractions: 0.055, not 5.5 or an amount. A header with a
+    percent sign may go past 100% (1.35 is 135%); from 2 up the values are read as percentage points already."""
+    name = header.lower()
+    if _PCT_SIGN_RE.search(name):
+        return True, all(abs(v) < 2 for v in values)
+    if not _RATE_WORD_RE.search(name) or _AMOUNT_RE.search(name):
+        return False, False
+    return True, not _PLAIN_RATE_RE.search(name) and all(abs(v) <= 1 for v in values)
+
+
 def create_xlsx(
     *,
     title: str,
@@ -5880,34 +5903,39 @@ def create_xlsx(
                 ws.set_cell_style(ref, _STYLE_HEADER)
             r += 1
             data_start = r
-            numeric_cols: set[int] = set()
+            numeric_cells: dict[int, list[str]] = {}
+            has_formula = False
             for data_row in tbl.get("rows") or []:
                 for ci, val in enumerate(data_row, start=1):
-                    col_name = str(cols[ci - 1]).lower() if ci - 1 < len(cols) else ""
-                    is_pct = any(k in col_name for k in ("%", "pct", "rate", "margin"))
                     ref = f"{col_letter(ci)}{r}"
                     can_formula = ci >= 2
                     wrote_formula = _set_guarded_cell(ws, ref, val, allow_formula=can_formula)
+                    has_formula = has_formula or wrote_formula
                     if is_number(val) or wrote_formula:
-                        numeric_cols.add(ci)
-                        ws.set_cell_style(ref, _STYLE_PCT if is_pct else _STYLE_NUM)
+                        numeric_cells.setdefault(ci, []).append(ref)
                 r += 1
+            if has_formula:
+                wb.calculate()  # so a formula's result counts when choosing its column's format
+            rate_cols: dict[int, tuple[bool, bool]] = {}
+            for ci, refs in numeric_cells.items():
+                results = [ws.get_calculated_value(ref) for ref in refs]
+                rate_cols[ci] = _rate_column(
+                    str(cols[ci - 1]) if ci - 1 < len(cols) else "", [v.as_number() for v in results if v.is_number]
+                )
+                for ref in refs:
+                    ws.set_cell_style(ref, _STYLE_PCT if rate_cols[ci][1] else _STYLE_NUM)
             data_end = r - 1
-            if tbl.get("total_row", True) and data_end >= data_start:
+            if tbl.get("total_row", False) and data_end >= data_start:
                 ws.set_cell(f"A{r}", "Total")
                 ws.set_cell_style(f"A{r}", _STYLE_SUBHEADER)
                 for ci in range(2, len(cols) + 1):
                     col_l = col_letter(ci)
                     ref = f"{col_l}{r}"
-                    col_name = str(cols[ci - 1]).lower() if ci - 1 < len(cols) else ""
-                    if ci in numeric_cols:
-                        is_pct = any(k in col_name for k in ("%", "pct", "rate", "margin"))
-                        if is_pct:
-                            ws.set_formula(ref, f"=AVERAGE({col_l}{data_start}:{col_l}{data_end})")
-                            ws.set_cell_style(ref, _STYLE_TOTAL_PCT)
-                        else:
-                            ws.set_formula(ref, f"=SUM({col_l}{data_start}:{col_l}{data_end})")
-                            ws.set_cell_style(ref, _STYLE_TOTAL_NUM)
+                    if ci in rate_cols:
+                        is_rate, is_pct = rate_cols[ci]
+                        func = "AVERAGE" if is_rate else "SUM"
+                        ws.set_formula(ref, f"={func}({col_l}{data_start}:{col_l}{data_end})")
+                        ws.set_cell_style(ref, _STYLE_TOTAL_PCT if is_pct else _STYLE_TOTAL_NUM)
                     else:
                         ws.set_cell(ref, "")
                         ws.set_cell_style(ref, _STYLE_SUBHEADER)
