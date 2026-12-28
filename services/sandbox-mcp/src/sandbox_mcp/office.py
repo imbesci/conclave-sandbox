@@ -7052,6 +7052,7 @@ def _direct_word_text_segments(p: LET._Element) -> list[tuple[LET._Element, LET.
 def _splice_word_paragraph_replace(p: LET._Element, find_s: str, repl_s: str) -> int:
     """Run-level text replacement preserving hyperlinks, inline images, drawings, comments, fields & formatting (H6)."""
     replacements = 0
+    search_from = 0  # behind the text just written, which may contain find_s itself ("5%" -> "5.5%")
     while True:
         segs = _direct_word_text_segments(p)
         if not segs:
@@ -7063,7 +7064,7 @@ def _splice_word_paragraph_replace(p: LET._Element, find_s: str, repl_s: str) ->
             spans.append((pos, pos + len(txt), r_el, t_el, txt))
             pos += len(txt)
         full = "".join(s[4] for s in spans)
-        hit = full.find(find_s)
+        hit = full.find(find_s, search_from)
         if hit < 0:
             break
         hit_end = hit + len(find_s)
@@ -7080,6 +7081,7 @@ def _splice_word_paragraph_replace(p: LET._Element, find_s: str, repl_s: str) ->
                 new_txt = txt[:local_start] + txt[local_end:]
             t_el.text = new_txt
             t_el.set(f"{{{_NS_XML}}}space", "preserve")
+        search_from = hit + len(repl_s)
         replacements += 1
         if find_s == repl_s or replacements > 1_000:
             break
@@ -8186,6 +8188,7 @@ def _pptx_ordered_slide_parts(parts: dict[str, bytes]) -> list[tuple[str, str, s
 def _splice_pptx_paragraph_replace(p_el: LET._Element, find_s: str, repl_s: str) -> int:
     """Run-level replacement in DrawingML `<a:p>` preserving hyperlinks (`a:hlinkClick`), fields, breaks & styling (H6)."""
     replacements = 0
+    search_from = 0  # behind the text just written, which may contain find_s itself ("5%" -> "5.5%")
     while True:
         segs: list[tuple[int, int, LET._Element, str]] = []
         pos = 0
@@ -8204,7 +8207,7 @@ def _splice_pptx_paragraph_replace(p_el: LET._Element, find_s: str, repl_s: str)
         if not segs:
             break
         full = "".join(s[3] for s in segs)
-        hit = full.find(find_s)
+        hit = full.find(find_s, search_from)
         if hit < 0:
             break
         hit_end = hit + len(find_s)
@@ -8219,6 +8222,7 @@ def _splice_pptx_paragraph_replace(p_el: LET._Element, find_s: str, repl_s: str)
                 first_applied = True
             else:
                 t_el.text = txt[:local_start] + txt[local_end:]
+        search_from = hit + len(repl_s)
         replacements += 1
         if find_s == repl_s or replacements > 1_000:
             break

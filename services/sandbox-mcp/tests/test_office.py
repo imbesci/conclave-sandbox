@@ -651,6 +651,44 @@ def test_h5_purview_mip_labels_and_docmetadata_preserved_across_mutations():
         assert "MSIP_Label_1234_Name" in zf.read("docProps/custom.xml").decode("utf-8")
 
 
+def test_replace_text_leaves_the_replacement_alone_when_it_contains_the_search_text():
+    """Every place is replaced once: "5%" -> "5.5%" must not find the "5%" it has just written."""
+    cases = [
+        ("Revenue grew 5% to $10M", "5%", "5.5%", "Revenue grew 5.5% to $10M"),
+        ("5% and 5%, then 5%", "5%", "5.5%", "5.5% and 5.5%, then 5.5%"),
+        ("Revenue and Revenue", "Revenue", "Net Revenue", "Net Revenue and Net Revenue"),
+        ("$10M", "$10M", "$10M (unaudited)", "$10M (unaudited)"),
+        ("aXbXb", "Xb", "X", "aXX"),
+    ]
+    for text, find, replace, expected in cases:
+        op = {"op": "replace_text", "find": find, "replace": replace}
+        doc, _ = create_docx(title="T", sections=[{"heading": "H", "text": text}], provenance=_prov())
+        doc, _ = mutate_docx(doc, [op], provenance=_prov())
+        assert expected in [b.get("content") for b in extend_pages.parse_bundle(doc, {})["blocks"]]
+
+        deck, _ = create_pptx(title="T", sections=[{"heading": "H", "bullets": [text]}], provenance=_prov())
+        deck, _ = mutate_pptx(deck, [op], provenance=_prov())
+        with zipfile.ZipFile(io.BytesIO(deck)) as zf:
+            assert f"<a:t>{expected}</a:t>" in zf.read("ppt/slides/slide2.xml").decode("utf-8")
+
+
+def test_replace_text_split_over_runs_is_replaced_once():
+    """The same when Word or PowerPoint has cut the search text into runs."""
+    from lxml import etree as LET
+    from sandbox_mcp.office import (
+        _NS_A,
+        _NS_W,
+        _splice_pptx_paragraph_replace,
+        _splice_word_paragraph_replace,
+    )
+
+    for ns, splice in ((_NS_W, _splice_word_paragraph_replace), (_NS_A, _splice_pptx_paragraph_replace)):
+        runs = "".join(f"<x:r><x:t>{t}</x:t></x:r>" for t in ("FY", "25 and F", "Y", "25."))
+        p = LET.fromstring(f'<x:p xmlns:x="{ns}">{runs}</x:p>')
+        assert splice(p, "FY25", "FY25E") == 2
+        assert "".join(p.itertext()) == "FY25E and FY25E."
+
+
 def test_h6_run_level_splicing_preserves_hyperlinks_drawings_and_comment_anchors():
     """H6: replace_text and add_tracked_deletion preserve hyperlinks, populated drawings, and comment anchors."""
     base_docx, _ = create_docx(title="Rich", sections=[{"heading": "H", "text": "x"}], provenance=_prov())
