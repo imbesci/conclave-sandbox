@@ -13,10 +13,13 @@ Design invariants:
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import io
 import posixpath
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,6 +31,7 @@ _NS_OREL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _NS_P14 = "http://schemas.microsoft.com/office/powerpoint/2010/main"
 _NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_NS_ASVG = "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
 
 _REL_SLIDE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
 _REL_SLIDE_LAYOUT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout"
@@ -481,6 +485,37 @@ class LayoutSpec:
 
 
 @dataclass
+class HarvestedIcon:
+    """An accessibility-labeled corporate icon discovered inside a `.pptx`/`.potx` slide pack."""
+
+    icon_id: str
+    label: str
+    alt_text: str
+    category: str
+    kind: str  # "vector_shape" | "vector_group" | "svg_picture" | "raster_picture"
+    slide_index: int
+    slide_part: str
+    shape_id: str
+    width_emu: int
+    height_emu: int
+    aspect_ratio: float
+    tags: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.icon_id,
+            "label": self.label,
+            **({"alt_text": self.alt_text} if self.alt_text and self.alt_text != self.label else {}),
+            **({"category": self.category} if self.category else {}),
+            "kind": self.kind,
+            "slide_index": self.slide_index,
+            "shape_id": self.shape_id,
+            "aspect_ratio": round(self.aspect_ratio, 3),
+            **({"tags": list(self.tags[:10])} if self.tags else {}),
+        }
+
+
+@dataclass
 class TemplateCatalog:
     slide_w: int
     slide_h: int
@@ -500,6 +535,7 @@ class TemplateCatalog:
     detected_fonts: list[str] = field(default_factory=list)
     layouts: list[LayoutSpec] = field(default_factory=list)
     sample_slides: list[dict[str, Any]] = field(default_factory=list)
+    icons: list[HarvestedIcon] = field(default_factory=list)
 
     def resolve_scheme_hex(self, slot: str) -> str | None:
         mapped = self.clr_map.get(slot, slot)
@@ -590,7 +626,16 @@ class TemplateCatalog:
         if self.detected_fonts:
             out["detected_fonts"] = self.detected_fonts[:8]
         if self.sample_slides:
-            out["sample_slides"] = self.sample_slides[: (20 if detailed else 10)]
+            out["sample_slides"] = self.sample_slides[: (30 if detailed else 10)]
+        out["icon_count"] = len(self.icons)
+        if self.icons:
+            cats = list(dict.fromkeys(ic.category for ic in self.icons if ic.category))[:16]
+            if cats:
+                out["icon_categories"] = cats
+            if detailed:
+                out["icons"] = [ic.to_dict() for ic in self.icons[:200]]
+            else:
+                out["sample_icons"] = [ic.label for ic in self.icons[:20]]
         return out
 
 
@@ -1216,6 +1261,36 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
     else:
         styling_mode = "theme_master"
 
+    icons, icon_sheet_counts = harvest_pptx_icons(parts, ordered_slides, slide_w, slide_h)
+    sample_by_idx = {int(s["slide_index"]): s for s in sample_slides}
+    for s_idx, cnt in sorted(icon_sheet_counts.items()):
+        if s_idx in sample_by_idx:
+            sample_by_idx[s_idx]["is_icon_sheet"] = True
+            sample_by_idx[s_idx]["icon_count"] = cnt
+        elif len(sample_slides) < 30:
+            # Icon library slides often live at the back of corporate packs (e.g. slide 35+); surface them!
+            spath = ordered_slides[s_idx]
+            title_preview = ""
+            try:
+                sroot = _parse_xml(parts[spath])
+                for t_el in sroot.findall(f".//{{{_NS_A}}}t"):
+                    txt = (t_el.text or "").strip()
+                    if txt:
+                        title_preview = txt[:80]
+                        break
+            except Exception:  # noqa: BLE001, S110
+                pass
+            sample_slides.append(
+                {
+                    "slide_index": s_idx,
+                    "layout_name": "Icon Library",
+                    "layout_role": "blank",
+                    "title": title_preview or "Corporate Icons",
+                    "is_icon_sheet": True,
+                    "icon_count": cnt,
+                }
+            )
+
     return TemplateCatalog(
         slide_w=slide_w,
         slide_h=slide_h,
@@ -1235,6 +1310,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         detected_fonts=detected_fonts,
         layouts=layouts,
         sample_slides=sample_slides,
+        icons=icons,
     )
 
 
@@ -1707,3 +1783,647 @@ def register_new_slide(
     _remove_section_lst(pres_root)
     parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
     return new_slide_part, new_rid
+
+
+# ==============================================================================
+# ACCESSIBLE CORPORATE ICON HARVESTING & LOSSLESS CLONING
+# ==============================================================================
+
+_ICON_MIN_EMU = 137_160       # ~0.15 in
+_ICON_MAX_EMU = 2_286_000     # ~2.50 in
+_MAX_HARVESTED_ICONS = 250
+_ICON_SHEET_KEYWORDS = (
+    "icon",
+    "icons",
+    "pictogram",
+    "pictograms",
+    "symbol",
+    "symbols",
+    "glyph",
+    "glyphs",
+    "visual library",
+    "asset library",
+    "brand assets",
+    "graphics library",
+)
+_GENERIC_SHAPE_NAME_RE = re.compile(
+    r"^(?:picture|image|graphic|group|shape|rectangle|oval|ellipse|line|connector|freeform|"
+    r"text ?box|title|subtitle|content|placeholder|slide number|footer|date|object|chart|table|"
+    r"diagram|straight connector|rounded rectangle|right arrow|left arrow|up arrow|down arrow|"
+    r"callout|frame|graphicframe|isosceles triangle|isoceles triangle|parallelogram|chevron|"
+    r"google shape|slide)\s*[\d#:_-]*$",
+    re.IGNORECASE,
+)
+_TRIVIAL_PRST_GEOMS = frozenset({"rect", "roundRect", "line", "straightConnector1", "accentBorderCallout1"})
+_SAFE_ICON_MEDIA_EXTS = frozenset({".svg", ".png", ".jpg", ".jpeg", ".gif"})
+_ICON_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ICON_WS_RE = re.compile(r"[\r\n\t]+")
+_ICON_STOPWORDS = frozenset(
+    {"icon", "icons", "pictogram", "symbol", "shape", "graphic", "image", "picture", "the", "a", "an", "of", "for", "with", "and", "or", "in", "on", "to"}
+)
+
+
+def _clean_icon_text(raw: str | None, max_len: int) -> str:
+    if not raw:
+        return ""
+    s = _ICON_CTRL_RE.sub("", str(raw))
+    s = _ICON_WS_RE.sub(" ", s)
+    s = re.sub(r" {2,}", " ", s).strip()
+    return s[:max_len]
+
+
+def _slugify_icon(raw: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
+    return s[:48] or "corp_icon"
+
+
+def _icon_tokens(raw: str) -> list[str]:
+    toks = [t for t in re.findall(r"[a-z0-9]+", raw.lower()) if len(t) >= 2 and t not in _ICON_STOPWORDS]
+    return list(dict.fromkeys(toks))
+
+
+def _is_meaningful_name(name: str) -> bool:
+    n = _clean_icon_text(name, 80)
+    if len(n) < 2:
+        return False
+    return _GENERIC_SHAPE_NAME_RE.fullmatch(n) is None
+
+
+def _el_cnvpr(el: LET._Element) -> LET._Element | None:
+    tag = el.tag.rsplit("}", 1)[-1]
+    if tag == "sp":
+        return el.find(f"{{{_NS_P}}}nvSpPr/{{{_NS_P}}}cNvPr")
+    if tag == "grpSp":
+        return el.find(f"{{{_NS_P}}}nvGrpSpPr/{{{_NS_P}}}cNvPr")
+    if tag == "pic":
+        return el.find(f"{{{_NS_P}}}nvPicPr/{{{_NS_P}}}cNvPr")
+    return None
+
+
+def _el_xfrm_box(el: LET._Element) -> tuple[int, int, int, int] | None:
+    tag = el.tag.rsplit("}", 1)[-1]
+    pr = el.find(f"{{{_NS_P}}}grpSpPr") if tag == "grpSp" else el.find(f"{{{_NS_P}}}spPr")
+    if pr is None:
+        return None
+    xfrm = pr.find(f"{{{_NS_A}}}xfrm")
+    if xfrm is None:
+        return None
+    off = xfrm.find(f"{{{_NS_A}}}off")
+    ext = xfrm.find(f"{{{_NS_A}}}ext")
+    if off is None or ext is None:
+        return None
+    try:
+        x = int(off.get("x", "0"))
+        y = int(off.get("y", "0"))
+        cx = int(ext.get("cx", "0"))
+        cy = int(ext.get("cy", "0"))
+    except (TypeError, ValueError):
+        return None
+    if cx <= 0 or cy <= 0:
+        return None
+    return (x, y, cx, cy)
+
+
+def _el_plain_text(el: LET._Element) -> str:
+    pieces = [(t.text or "") for t in el.findall(f".//{{{_NS_A}}}t") if t.text]
+    return _clean_icon_text(" ".join(pieces), 120)
+
+
+def _el_has_placeholder(el: LET._Element) -> bool:
+    return el.find(f".//{{{_NS_P}}}ph") is not None
+
+
+def _extract_slide_heading(sroot: LET._Element) -> str:
+    sp_tree = sroot.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
+    if sp_tree is None:
+        return ""
+    for sp in sp_tree.findall(f"{{{_NS_P}}}sp"):
+        ph = sp.find(f"{{{_NS_P}}}nvSpPr/{{{_NS_P}}}nvPr/{{{_NS_P}}}ph")
+        if ph is not None and (ph.get("type") or "").lower() in ("title", "ctrtitle"):
+            txt = _el_plain_text(sp)
+            if txt:
+                return txt[:64]
+    # Fallback: top-most text shape on the slide
+    best: tuple[int, str] | None = None
+    for sp in sp_tree.findall(f"{{{_NS_P}}}sp"):
+        txt = _el_plain_text(sp)
+        if not txt or len(txt) < 2:
+            continue
+        box = _el_xfrm_box(sp)
+        y = box[1] if box else 9_999_999
+        if best is None or y < best[0]:
+            best = (y, txt[:64])
+    return best[1] if best else ""
+
+
+def harvest_pptx_icons(
+    parts: dict[str, bytes],
+    ordered_slides: list[str],
+    slide_w: int,
+    slide_h: int,
+) -> tuple[list[HarvestedIcon], dict[int, int]]:
+    """Scan a corporate `.pptx`/`.potx` slide pack for accessibility-labeled icons and icon-library slides.
+
+    Discovers:
+    1. `<p:pic>` SVG (`<asvg:svgBlip>`) or raster icons carrying accessibility `descr`/`title`/meaningful `name`
+       (or paired with captions on an icon-sheet slide).
+    2. `<p:grpSp>` grouped DrawingML vector icons (very common in corporate slide packs).
+    3. `<p:sp>` native DrawingML vector icons (`<a:custGeom>` or non-trivial `<a:prstGeom>`).
+
+    Returns `(harvested_icons, icon_sheet_counts_by_slide_index)`.
+    """
+    harvested: list[HarvestedIcon] = []
+    icon_sheet_counts: dict[int, int] = {}
+    used_ids: set[str] = set()
+    max_w = min(_ICON_MAX_EMU, int(slide_w * 0.32))
+    max_h = min(_ICON_MAX_EMU, int(slide_h * 0.35))
+
+    for s_idx, spath in enumerate(ordered_slides[:120]):
+        if len(harvested) >= _MAX_HARVESTED_ICONS:
+            break
+        raw_slide = parts.get(spath)
+        if not raw_slide:
+            continue
+        try:
+            sroot = _parse_xml(raw_slide)
+        except Exception:  # noqa: BLE001, S112
+            continue
+        sp_tree = sroot.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
+        if sp_tree is None:
+            continue
+
+        slide_heading = _extract_slide_heading(sroot)
+        heading_low = slide_heading.lower()
+        title_hints_icons = any(kw in heading_low for kw in _ICON_SHEET_KEYWORDS)
+
+        # Pass 1: collect icon candidates and small caption text boxes on this slide
+        candidates: list[dict[str, Any]] = []
+        captions: list[tuple[int, int, int, int, str]] = []  # (x, y, cx, cy, text)
+
+        for child in sp_tree:
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag not in ("sp", "grpSp", "pic"):
+                continue
+            if _el_has_placeholder(child):
+                continue
+            box = _el_xfrm_box(child)
+            if box is None:
+                continue
+            x, y, cx, cy = box
+            cnv = _el_cnvpr(child)
+            if cnv is None:
+                continue
+            sid = (cnv.get("id") or "").strip()
+            if not sid:
+                continue
+
+            # Small standalone text box -> potential caption on an icon-sheet slide
+            if tag == "sp":
+                txt = _el_plain_text(child)
+                sp_pr = child.find(f"{{{_NS_P}}}spPr")
+                has_cust = sp_pr is not None and sp_pr.find(f"{{{_NS_A}}}custGeom") is not None
+                prst_el = sp_pr.find(f"{{{_NS_A}}}prstGeom") if sp_pr is not None else None
+                prst = (prst_el.get("prst") or "") if prst_el is not None else ""
+                if txt and not has_cust and (not prst or prst in _TRIVIAL_PRST_GEOMS):
+                    if 2 <= len(txt) <= 64 and cy <= 680_000 and cx <= int(slide_w * 0.35):
+                        captions.append((x, y, cx, cy, txt))
+                    continue
+
+            # Size & aspect-ratio check for icons
+            if not (_ICON_MIN_EMU <= cx <= max_w and _ICON_MIN_EMU <= cy <= max_h):
+                continue
+            aspect = cx / float(cy)
+            if not (0.35 <= aspect <= 2.85):
+                continue
+
+            descr = _clean_icon_text(cnv.get("descr"), 200)
+            title_attr = _clean_icon_text(cnv.get("title"), 80)
+            raw_name = _clean_icon_text(cnv.get("name"), 80)
+            meaningful_name = raw_name if _is_meaningful_name(raw_name) else ""
+
+            kind: str | None = None
+            if tag == "pic":
+                bf = child.find(f"{{{_NS_P}}}blipFill")
+                blip = bf.find(f"{{{_NS_A}}}blip") if bf is not None else None
+                if blip is None or not (blip.get(f"{{{_NS_OREL}}}embed") or "").strip():
+                    continue
+                has_svg = blip.find(f".//{{{_NS_ASVG}}}svgBlip") is not None
+                kind = "svg_picture" if has_svg else "raster_picture"
+            elif tag == "grpSp":
+                # Must contain at least one vector shape or embedded picture
+                has_visual = (
+                    child.find(f".//{{{_NS_A}}}custGeom") is not None
+                    or child.find(f".//{{{_NS_A}}}prstGeom") is not None
+                    or child.find(f".//{{{_NS_P}}}pic") is not None
+                )
+                if not has_visual:
+                    continue
+                kind = "vector_group"
+                # Aggregate accessibility attributes from direct/nested children when group cNvPr is blank/generic
+                if not descr and not title_attr and not meaningful_name:
+                    for sub_cnv in child.findall(f".//{{{_NS_P}}}cNvPr"):
+                        if sub_cnv is cnv:
+                            continue
+                        sd = _clean_icon_text(sub_cnv.get("descr"), 200)
+                        st = _clean_icon_text(sub_cnv.get("title"), 80)
+                        sn = _clean_icon_text(sub_cnv.get("name"), 80)
+                        if sd and not descr:
+                            descr = sd
+                        if st and not title_attr:
+                            title_attr = st
+                        if _is_meaningful_name(sn) and not meaningful_name:
+                            meaningful_name = sn
+                        if descr or title_attr:
+                            break
+                # Check if a small label text sits inside the group itself (e.g. icon + text grouped)
+                grp_txt = _el_plain_text(child)
+                if grp_txt and 2 <= len(grp_txt) <= 48 and not title_attr and not meaningful_name:
+                    meaningful_name = grp_txt
+            else:  # tag == "sp"
+                sp_pr = child.find(f"{{{_NS_P}}}spPr")
+                has_cust = sp_pr is not None and sp_pr.find(f"{{{_NS_A}}}custGeom") is not None
+                prst_el = sp_pr.find(f"{{{_NS_A}}}prstGeom") if sp_pr is not None else None
+                prst = (prst_el.get("prst") or "") if prst_el is not None else ""
+                if not has_cust and (not prst or (prst in _TRIVIAL_PRST_GEOMS and not descr and not title_attr)):
+                    continue
+                txt = _el_plain_text(child)
+                if len(txt) > 3:
+                    continue
+                kind = "vector_shape"
+
+            candidates.append(
+                {
+                    "sid": sid,
+                    "kind": kind,
+                    "box": box,
+                    "aspect": aspect,
+                    "descr": descr,
+                    "title": title_attr,
+                    "name": meaningful_name,
+                }
+            )
+
+        if not candidates:
+            continue
+
+        is_icon_sheet = (title_hints_icons and len(candidates) >= 2) or len(candidates) >= 6
+
+        # Pass 2: on icon-sheet slides, pair nearest below caption text box with each icon
+        used_captions: set[int] = set()
+        if is_icon_sheet and captions:
+            # Sort icons top-to-bottom, left-to-right for deterministic caption matching
+            candidates.sort(key=lambda c: (c["box"][1] // 200_000, c["box"][0]))
+            for cand in candidates:
+                ix, iy, icx, icy = cand["box"]
+                icx_mid = ix + icx / 2.0
+                ibot = iy + icy
+                best_ci: int | None = None
+                best_dist = float("inf")
+                for ci, (cx0, cy0, ccx, ccy, ctxt) in enumerate(captions):
+                    if ci in used_captions:
+                        continue
+                    ccx_mid = cx0 + ccx / 2.0
+                    dx = abs(ccx_mid - icx_mid)
+                    dy = cy0 - ibot
+                    if dx <= max(icx * 1.15, ccx * 0.65, 550_000) and -150_000 <= dy <= 680_000:
+                        dist = dx + max(0.0, dy) * 1.5
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_ci = ci
+                if best_ci is not None:
+                    used_captions.add(best_ci)
+                    cand["caption"] = captions[best_ci][4]
+
+        slide_harvested = 0
+        for cand in candidates:
+            if len(harvested) >= _MAX_HARVESTED_ICONS:
+                break
+            descr = cand["descr"]
+            title_attr = cand["title"]
+            name_attr = cand["name"]
+            caption = cand.get("caption", "")
+
+            # Determine best human-readable label & full alt_text
+            label = title_attr or caption or name_attr or (descr[:64] if descr else "")
+            if not label:
+                continue
+            alt_text = descr or (f"{title_attr}: {caption}" if title_attr and caption and title_attr.lower() != caption.lower() else label)
+            # Clean redundant prefix like "Icon - " or "ic_" for cleaner slug/label
+            clean_lbl = re.sub(r"^(?:icon\s*[-:_]\s*|ic_)", "", label, flags=re.IGNORECASE).strip() or label
+            base_slug = _slugify_icon(clean_lbl)
+            icon_id = base_slug
+            suffix = 2
+            while icon_id in used_ids:
+                icon_id = f"{base_slug[:42]}_{suffix}"
+                suffix += 1
+            used_ids.add(icon_id)
+
+            cat = slide_heading if is_icon_sheet else ""
+            tags = tuple(_icon_tokens(f"{clean_lbl} {alt_text} {cat}")[:12])
+            _, _, cx, cy = cand["box"]
+            harvested.append(
+                HarvestedIcon(
+                    icon_id=icon_id,
+                    label=clean_lbl[:80],
+                    alt_text=alt_text[:200],
+                    category=cat[:64],
+                    kind=cand["kind"],
+                    slide_index=s_idx,
+                    slide_part=spath,
+                    shape_id=cand["sid"],
+                    width_emu=cx,
+                    height_emu=cy,
+                    aspect_ratio=cand["aspect"],
+                    tags=tags,
+                )
+            )
+            slide_harvested += 1
+
+        if is_icon_sheet and slide_harvested >= 2:
+            icon_sheet_counts[s_idx] = slide_harvested
+
+    return harvested, icon_sheet_counts
+
+
+def match_harvested_icon(icons: list[HarvestedIcon], query: str) -> HarvestedIcon | None:
+    """Match a requested icon name/label against a corporate slide pack's harvested accessible icons.
+
+    Supports explicit `pack:<id>` / `corp:<id>` prefixes, exact ID/label matches, and high-precision
+    accessibility alt-text/tag token overlap. Returns `None` when no corporate icon clearly fits so
+    callers can gracefully fall back to the built-in offline vector icon set.
+    """
+    if not icons or not query:
+        return None
+    raw = str(query).strip()
+    explicit_pack = False
+    for pref in ("pack:", "corp:", "brand:", "template:"):
+        if raw.lower().startswith(pref):
+            raw = raw[len(pref) :].strip()
+            explicit_pack = True
+            break
+    if not raw:
+        return None
+    low = raw.lower()
+    slug_q = _slugify_icon(raw)
+
+    # 1. Exact ID or exact label match
+    for ic in icons:
+        if ic.icon_id.lower() == low or ic.icon_id == slug_q:
+            return ic
+    for ic in icons:
+        if ic.label.lower() == low:
+            return ic
+
+    # 2. Token scoring across label, tags, alt_text, and category
+    q_toks = _icon_tokens(raw)
+    if not q_toks:
+        return None
+
+    best_ic: HarvestedIcon | None = None
+    best_score = 0.0
+    for ic in icons:
+        lbl_toks = set(_icon_tokens(ic.label))
+        tag_toks = set(ic.tags)
+        alt_toks = set(_icon_tokens(ic.alt_text))
+        cat_toks = set(_icon_tokens(ic.category))
+
+        hits = 0
+        score = 0.0
+        for qt in q_toks:
+            if qt in lbl_toks or any(lt.startswith(qt) or (len(lt) >= 4 and qt.startswith(lt)) for lt in lbl_toks):
+                hits += 1
+                score += 3.0
+            elif qt in tag_toks or any(tt.startswith(qt) or (len(tt) >= 4 and qt.startswith(tt)) for tt in tag_toks):
+                hits += 1
+                score += 2.0
+            elif qt in alt_toks:
+                hits += 1
+                score += 1.5
+            elif explicit_pack and qt in cat_toks:
+                hits += 1
+                score += 0.75
+        if hits == 0:
+            continue
+        # Require strong precision: all tokens for 1-2 word queries (or >=60% for longer queries)
+        min_hits = len(q_toks) if len(q_toks) <= 2 and not explicit_pack else max(1, (len(q_toks) * 3 + 4) // 5)
+        if hits < min_hits:
+            continue
+        # Bonus for exact label word count match (prefer concise specific icons over broad descriptions)
+        if lbl_toks and len(lbl_toks) == len(q_toks):
+            score += 0.5
+        if score > best_score:
+            best_score = score
+            best_ic = ic
+
+    return best_ic
+
+
+def search_harvested_icons(
+    icons: list[HarvestedIcon] | list[dict[str, Any]],
+    query: str = "",
+    *,
+    limit: int = 40,
+) -> list[dict[str, Any]]:
+    """Search harvested corporate icons (dataclass or catalog dicts) by accessibility label/alt-text/category."""
+    dicts = [ic.to_dict() if isinstance(ic, HarvestedIcon) else dict(ic) for ic in icons if isinstance(ic, (HarvestedIcon, dict))]
+    q = (query or "").strip()
+    if not q:
+        return dicts[:limit]
+    q_low = q.lower()
+    q_toks = _icon_tokens(q) or [q_low]
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for idx, d in enumerate(dicts):
+        lbl = str(d.get("label") or "").lower()
+        iid = str(d.get("id") or "").lower()
+        alt = str(d.get("alt_text") or "").lower()
+        cat = str(d.get("category") or "").lower()
+        tags = " ".join(str(t).lower() for t in (d.get("tags") or []))
+        score = 0.0
+        if q_low == iid or q_low == lbl:
+            score += 10.0
+        elif q_low in lbl or q_low in iid:
+            score += 5.0
+        for t in q_toks:
+            if t in lbl or t in iid:
+                score += 3.0
+            elif t in tags:
+                score += 2.0
+            elif t in alt:
+                score += 1.5
+            elif t in cat:
+                score += 1.0
+        if score > 0:
+            scored.append((-score, idx, d))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return [d for _, _, d in scored[:limit]]
+
+
+def _rel_map_for_slide(parts: dict[str, bytes], slide_part: str) -> dict[str, tuple[str, str, str]]:
+    """Return `{rId: (type, target, target_mode)}` for `slide_part`."""
+    rpath = _rel_path_for(slide_part)
+    if rpath not in parts:
+        return {}
+    out: dict[str, tuple[str, str, str]] = {}
+    try:
+        for rel in _parse_xml(parts[rpath]).findall(f"{{{_NS_REL}}}Relationship"):
+            rid = (rel.get("Id") or "").strip()
+            rtype = (rel.get("Type") or "").strip()
+            tgt = (rel.get("Target") or "").strip()
+            tmode = (rel.get("TargetMode") or "").strip().lower()
+            if rid:
+                out[rid] = (rtype, tgt, tmode)
+    except Exception:  # noqa: BLE001
+        return {}
+    return out
+
+
+def _resolve_media_part_case_insensitive(parts: dict[str, bytes], owner_part: str, target: str) -> str | None:
+    resolved = _resolve_part_key(parts, owner_part, target)
+    if resolved and resolved in parts:
+        return resolved
+    # Fallback: try raw target without unquoting or case-insensitive lookup
+    lower_map = {k.lower(): k for k in parts}
+    cand_raw = posixpath.normpath(posixpath.join(posixpath.dirname(owner_part), target.split("#", 1)[0])).lstrip("/")
+    if cand_raw in parts:
+        return cand_raw
+    return lower_map.get(cand_raw.lower())
+
+
+def clone_harvested_icon_xml(
+    src_parts: dict[str, bytes],
+    icon: HarvestedIcon,
+    *,
+    x_emu: int,
+    y_emu: int,
+    w_emu: int,
+    h_emu: int,
+    next_shape_id_fn: Callable[[], int],
+    next_rel_id_fn: Callable[[], str],
+    media_out: list[tuple[str, bytes]],
+    media_counter: list[int],
+    media_cache: dict[str, str],
+) -> tuple[str, list[tuple[str, str]]] | None:
+    """Losslessly clone a harvested corporate icon (`<p:sp>`, `<p:grpSp>`, or `<p:pic>` including SVG blips)
+    from `src_parts` into a target bounding box `(x_emu, y_emu, w_emu, h_emu)`.
+
+    - Scales proportionally centered inside `(x_emu, y_emu, w_emu, h_emu)` (for `<p:grpSp>`, updates outer
+      `<a:xfrm>` while preserving `<a:chOff>`/`<a:chExt>` so nested vector shapes scale cleanly).
+    - Assigns fresh unique `cNvPr/@id` recursively across all shapes.
+    - Re-wires all embedded media (`a:blip/@r:embed` and `asvg:svgBlip/@r:embed`) with SHA-256 deduplication.
+    - Scrubs hyperlinks and any unmapped `r:*` references so zero dangling relationships are introduced.
+    - Preserves accessibility `descr` and `title` attributes.
+
+    Returns `(xml_fragment_str, [(new_rid, "../media/...")])` or `None` if source element/media is unusable.
+    """
+    raw_slide = src_parts.get(icon.slide_part)
+    if not raw_slide:
+        return None
+    try:
+        sroot = _parse_xml(raw_slide)
+    except Exception:  # noqa: BLE001
+        return None
+    sp_tree = sroot.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
+    if sp_tree is None:
+        return None
+
+    target_el: LET._Element | None = None
+    for child in sp_tree:
+        cnv = _el_cnvpr(child)
+        if cnv is not None and (cnv.get("id") or "").strip() == icon.shape_id:
+            target_el = child
+            break
+    if target_el is None:
+        return None
+
+    cloned = copy.deepcopy(target_el)
+    src_rels = _rel_map_for_slide(src_parts, icon.slide_part)
+    added_rels: list[tuple[str, str]] = []
+    rid_remap: dict[str, str] = {}
+
+    # 1. Re-wire all embedded media blips (<a:blip> and <asvg:svgBlip>); reject external links or unsafe extensions
+    r_embed_attr = f"{{{_NS_OREL}}}embed"
+    r_link_attr = f"{{{_NS_OREL}}}link"
+    for el in list(cloned.iter()):
+        local = el.tag.rsplit("}", 1)[-1]
+        if local in ("hlinkClick", "hlinkHover", "hlinkMouseOver"):
+            par = el.getparent()
+            if par is not None:
+                par.remove(el)
+            continue
+        if r_link_attr in el.attrib:
+            del el.attrib[r_link_attr]
+        if local in ("blip", "svgBlip") and r_embed_attr in el.attrib:
+            old_rid = el.attrib[r_embed_attr]
+            if old_rid in rid_remap:
+                el.attrib[r_embed_attr] = rid_remap[old_rid]
+                continue
+            rel_info = src_rels.get(old_rid)
+            if not rel_info or rel_info[2] == "external":
+                return None
+            src_media = _resolve_media_part_case_insensitive(src_parts, icon.slide_part, rel_info[1])
+            if not src_media or src_media not in src_parts:
+                return None
+            ext = posixpath.splitext(src_media)[1].lower()
+            if ext not in _SAFE_ICON_MEDIA_EXTS:
+                return None
+            mbytes = src_parts[src_media]
+            if not mbytes or len(mbytes) > MAX_IMAGE_BYTES:
+                return None
+            digest = hashlib.sha256(mbytes).hexdigest()
+            if digest in media_cache:
+                dst_media = media_cache[digest]
+            else:
+                media_counter[0] += 1
+                dst_media = f"ppt/media/corp_icon_{media_counter[0]}{ext}"
+                media_cache[digest] = dst_media
+                media_out.append((dst_media, mbytes))
+            new_rid = next_rel_id_fn()
+            rid_remap[old_rid] = new_rid
+            el.attrib[r_embed_attr] = new_rid
+            added_rels.append((new_rid, f"../media/{posixpath.basename(dst_media)}"))
+
+    # 2. Scrub any remaining unmapped relationship attributes (e.g. audio/video/action r:id) so nothing dangles
+    valid_new_rids = set(rid_remap.values())
+    for el in list(cloned.iter()):
+        for ak, av in list(el.attrib.items()):
+            if "relationships" in ak.lower() and av not in valid_new_rids:
+                del el.attrib[ak]
+
+    # 3. Assign fresh unique shape IDs recursively & preserve accessibility alt-text on root cNvPr
+    root_cnv = _el_cnvpr(cloned)
+    for cnv in cloned.findall(f".//{{{_NS_P}}}cNvPr"):
+        cnv.set("id", str(next_shape_id_fn()))
+    if root_cnv is not None:
+        if icon.alt_text and not (root_cnv.get("descr") or "").strip():
+            root_cnv.set("descr", icon.alt_text)
+        if icon.label and not (root_cnv.get("title") or "").strip():
+            root_cnv.set("title", icon.label)
+
+    # 4. Proportionally fit root bounding box centered inside (x_emu, y_emu, w_emu, h_emu)
+    src_w = max(1, icon.width_emu)
+    src_h = max(1, icon.height_emu)
+    scale = min(w_emu / float(src_w), h_emu / float(src_h))
+    fit_w = max(1, round(src_w * scale))
+    fit_h = max(1, round(src_h * scale))
+    fit_x = x_emu + (w_emu - fit_w) // 2
+    fit_y = y_emu + (h_emu - fit_h) // 2
+
+    tag = cloned.tag.rsplit("}", 1)[-1]
+    pr = cloned.find(f"{{{_NS_P}}}grpSpPr") if tag == "grpSp" else cloned.find(f"{{{_NS_P}}}spPr")
+    if pr is None:
+        return None
+    xfrm = pr.find(f"{{{_NS_A}}}xfrm")
+    if xfrm is None:
+        return None
+    off = xfrm.find(f"{{{_NS_A}}}off")
+    ext = xfrm.find(f"{{{_NS_A}}}ext")
+    if off is None or ext is None:
+        return None
+    off.set("x", str(fit_x))
+    off.set("y", str(fit_y))
+    ext.set("cx", str(fit_w))
+    ext.set("cy", str(fit_h))
+
+    # Strip any XML declaration and emit clean fragment string
+    xml_str = LET.tostring(cloned, encoding="unicode")
+    return xml_str, added_rels

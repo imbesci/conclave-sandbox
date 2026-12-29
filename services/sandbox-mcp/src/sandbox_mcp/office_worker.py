@@ -38,6 +38,7 @@ from .office import (
     detect_office_family,
     export_office_content,
     inspect_office,
+    inspect_pptx_template_bytes,
     mutate_docx,
     mutate_pptx,
     mutate_xlsx,
@@ -124,6 +125,9 @@ def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
     if action == "inspect":
         return {"ok": True, "result": inspect_office(data, **params)}
 
+    if action == "inspect_pptx_template":
+        return {"ok": True, "result": inspect_pptx_template_bytes(data, **params)}
+
     if action == "export_content":
         return {"ok": True, "result": export_office_content(data, **params)}
 
@@ -184,8 +188,15 @@ def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
     if action == "mutate":
         filename = params.pop("filename", None)
         raw_blobs = params.pop("asset_blobs_b64", None)
-        if isinstance(raw_blobs, dict) and isinstance(params.get("operations"), list):
-            blob_map = {str(k): base64.b64decode(v) for k, v in raw_blobs.items()}
+        blob_map: dict[str, bytes] = (
+            {str(k): base64.b64decode(v) for k, v in raw_blobs.items()}
+            if isinstance(raw_blobs, dict)
+            else {}
+        )
+        pack_tpl_key = params.pop("pack_template_key", None)
+        if pack_tpl_key is not None and str(pack_tpl_key) in blob_map:
+            params["pack_template_bytes"] = blob_map[str(pack_tpl_key)]
+        if blob_map and isinstance(params.get("operations"), list):
             hydrated_ops = []
             for op_item in params["operations"]:
                 if isinstance(op_item, dict) and "image_key" in op_item:
@@ -199,9 +210,11 @@ def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
             params["operations"] = hydrated_ops
         family = detect_office_family(data, filename)
         if family == "excel":
+            params.pop("pack_template_bytes", None)
             out_bytes, meta = mutate_xlsx(data, provenance=prov, **params)
             fmt = "xlsx"
         elif family == "word":
+            params.pop("pack_template_bytes", None)
             out_bytes, meta = mutate_docx(data, provenance=prov, **params)
             fmt = "docx"
         else:

@@ -1902,3 +1902,162 @@ async def test_corporate_pptx_audit_h1_caps_dedup_m1_labeled_errors_and_potx_exp
     assert len(clamped["theme_applied"]) == 64
     assert len(clamped["layouts_used"]) == 40 and all(len(x) == 80 for x in clamped["layouts_used"])
     assert len(clamped["warnings"]) == 50 and all(len(x) == 300 for x in clamped["warnings"])
+
+
+
+async def test_corporate_slide_pack_discovery_auto_default_and_icons(core, stack, world, task):
+    """End-to-end live MCP test for Corporate Slide Pack Registry:
+    - Register firm global default pack + division default pack (with harvested accessible corporate SVG+vector icons & logo)
+    - Verify `office_slide_packs` discovery, `office_slide_pack_inspect(icon_query=...)` search + IFC label propagation
+    - Verify `office_create(format='pptx')` automatically uses the effective default corporate slide pack & clones its icons
+    - Verify `slide_pack='none'` opts out cleanly, and `office_mutate` inserts corporate icons from the active pack!
+    """
+    import hashlib
+    import io
+    import sys
+    import zipfile
+    from pathlib import Path
+
+    from PIL import Image
+    from sandbox_mcp.office import inspect_pptx_template_bytes
+
+    s = stack["session"].url
+    # Build a corporate .potx pack with an accessible Icon Library slide (reusing unit test helper)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "services" / "sandbox-mcp" / "tests"))
+    from test_pptx_corporate import _build_pack_with_accessible_icon_sheet
+
+    pack_bytes = _build_pack_with_accessible_icon_sheet()
+    pack_catalog = inspect_pptx_template_bytes(pack_bytes, filename="Acme_Global.potx")
+    pack_uri = await ArtifactStore().put("slide-packs", 0, "Acme_Global.potx", pack_bytes)
+    pack_sha = hashlib.sha256(pack_bytes).hexdigest()
+
+    logo_io = io.BytesIO()
+    Image.new("RGBA", (240, 80), (0, 58, 112, 255)).save(logo_io, format="PNG")
+    logo_bytes = logo_io.getvalue()
+    logo_uri = await ArtifactStore().put("slide-packs", 0, "acme-logo.png", logo_bytes)
+    logo_sha = hashlib.sha256(logo_bytes).hexdigest()
+
+    # Grant platform_admin to 'ana' for test setup (or create a dedicated admin principal)
+    core.post(
+        f"{s}/v1/principals",
+        json={"principal_id": "sbx_sp_admin", "display_name": "Slide Pack Admin", "groups": ["credit"], "active": True},
+    )
+    core.post(
+        f"{s}/v1/roles",
+        json={"actor": "system", "principal_id": "sbx_sp_admin", "role": "platform_admin", "scope_id": "*"},
+    )
+    r_global = core.post(
+        f"{s}/v1/slide-packs",
+        json={
+            "actor": "sbx_sp_admin",
+            "slug": "acme-global",
+            "scope": "global",
+            "name": "Acme Corporate Master",
+            "when_to_use": "Default firm-wide corporate template with brand icons",
+            "is_default": True,
+            "brand_name": "Acme Corp",
+            "footer_text": "ACME CORP GLOBAL DEFAULT",
+            "template_uri": pack_uri,
+            "template_filename": "Acme_Global.potx",
+            "template_sha256": pack_sha,
+            "template_size_bytes": len(pack_bytes),
+            "logo_light_uri": logo_uri,
+            "logo_light_filename": "acme-logo.png",
+            "logo_light_sha256": logo_sha,
+            "catalog": pack_catalog,
+        },
+    )
+    assert r_global.status_code == 201, r_global.text
+    global_pack_id = r_global.json()["pack_id"]
+
+    try:
+        t = task(space="personal_ana")
+
+        # 1. Discover slide packs via MCP
+        listed = await tool(core, stack, t, "office_slide_packs", {})
+        assert not listed.is_error, text(listed)
+        lp = payload(listed)
+        assert lp["effective_default_slug"] == "acme-global"
+        assert any(p["slug"] == "acme-global" and p["icon_count"] == 3 for p in lp["slide_packs"])
+
+        # 2. Inspect default slide pack and search its accessible icons by alt-text
+        insp = await tool(core, stack, t, "office_slide_pack_inspect", {"icon_query": "logistics"})
+        assert not insp.is_error, text(insp)
+        ip = payload(insp)
+        assert ip["slug"] == "acme-global"
+        assert ip["icon_count"] == 3
+        assert ip["icons"] and ip["icons"][0]["id"] == "supply_chain"
+
+        # 3. office_create WITHOUT template_artifact_id or slide_pack AUTOMATICALLY uses 'acme-global'!
+        auto_deck = await tool(
+            core,
+            stack,
+            t,
+            "office_create",
+            {
+                "format": "pptx",
+                "path": "decks/auto_branded.pptx",
+                "title": "Q4 Operations Review",
+                "sections": [
+                    {
+                        "heading": "Core Initiatives",
+                        "icon_items": [
+                            {"icon": "supply_chain", "heading": "Logistics", "text": "Faster fulfillment."},
+                            {"icon": "pack:cyber_shield", "heading": "Security", "text": "Zero-trust controls."},
+                        ],
+                    }
+                ],
+            },
+        )
+        assert not auto_deck.is_error, text(auto_deck)
+        ap = payload(auto_deck)
+        assert ap["template_used"] is True
+        assert ap["slide_pack_used"]["slug"] == "acme-global"
+        assert set(ap.get("pack_icons_used") or []) == {"supply_chain", "cyber_shield"}
+
+        # Inspect generated zip: carries ACME CORP GLOBAL DEFAULT footer + cloned SVG icon + logo!
+        art_rec = core.get(f"{s}/v1/artifacts/{ap['artifact_id']}").json()
+        deck_bytes = await ArtifactStore().get(art_rec["uri"])
+        with zipfile.ZipFile(io.BytesIO(deck_bytes)) as zf:
+            names = set(zf.namelist())
+            assert any(n.startswith("ppt/media/") and n.endswith(".svg") for n in names)
+            all_slide_xml = b"".join(zf.read(n) for n in names if n.startswith("ppt/slides/slide") and n.endswith(".xml")).decode()
+            assert "ACME CORP GLOBAL DEFAULT" in all_slide_xml
+            assert "Global supply chain and logistics delivery truck" in all_slide_xml
+
+        # 4. Opting out with slide_pack='none' creates standalone deck without template
+        opt_out = await tool(
+            core,
+            stack,
+            t,
+            "office_create",
+            {
+                "format": "pptx",
+                "path": "decks/standalone.pptx",
+                "title": "Plain Deck",
+                "slide_pack": "none",
+                "sections": [{"heading": "Overview", "bullets": ["Plain standalone bullet."]}],
+            },
+        )
+        assert not opt_out.is_error, text(opt_out)
+        op = payload(opt_out)
+        assert op["template_used"] is False
+        assert "slide_pack_used" not in op
+
+        # 5. office_mutate with pack:cyber_shield automatically pulls corporate icon from default slide pack
+        mut = await tool(
+            core,
+            stack,
+            t,
+            "office_mutate",
+            {
+                "artifact_id": op["artifact_id"],
+                "operations": [{"op": "add_icon", "slide_index": 1, "icon": "pack:cyber_shield", "x_in": 9.5, "y_in": 1.4}],
+            },
+        )
+        assert not mut.is_error, text(mut)
+        mp = payload(mut)
+        assert mp["operations_applied"][0]["icon"] == "cyber_shield"
+        assert mp["operations_applied"][0]["icon_source"] == "slide_pack"
+    finally:
+        core.delete(f"{s}/v1/slide-packs/{global_pack_id}", params={"actor": "sbx_sp_admin"})

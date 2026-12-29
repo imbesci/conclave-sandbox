@@ -24,20 +24,24 @@ import os
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass, replace
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any
 
 from .pptx_icons import render_icon_shapes, resolve_icon_name
 from .pptx_templates import (
+    HarvestedIcon,
     LayoutSpec,
     PlaceholderSpec,
     TemplateCatalog,
     blend_hex,
+    clone_harvested_icon_xml,
     contrast_ratio,
     ensure_contrast,
     fit_image_box,
     is_dark_color,
+    match_harvested_icon,
     normalize_hex,
     validate_font_bytes,
 )
@@ -2003,6 +2007,110 @@ def _normalize_section(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@dataclass
+class PackIconContext:
+    """Carries a corporate slide pack's harvested accessible icons so any slide component can clone them natively."""
+
+    src_parts: dict[str, bytes]
+    icons: list[HarvestedIcon]
+    media_cache: dict[str, str] = field(default_factory=dict)
+    used_icons: list[str] = field(default_factory=list)
+
+
+def _next_extra_rid(extra_rels: list[tuple[str, str]]) -> str:
+    used = {r for r, _ in extra_rels}
+    n = 10 + len(extra_rels)
+    while f"rId{n}" in used:
+        n += 1
+    return f"rId{n}"
+
+
+def _make_rid_alloc(extra_rels: list[tuple[str, str]]) -> Callable[[], str]:
+    used = {r for r, _ in extra_rels}
+    nxt = [10 + len(extra_rels)]
+
+    def _alloc() -> str:
+        while f"rId{nxt[0]}" in used:
+            nxt[0] += 1
+        rid = f"rId{nxt[0]}"
+        used.add(rid)
+        nxt[0] += 1
+        return rid
+
+    return _alloc
+
+
+def _emit_icon_shapes(
+    seq: _ShapeSeq,
+    raw_icon: Any,
+    x: int,
+    y: int,
+    size: int,
+    *,
+    color: str,
+    badge_fill: str | None = None,
+    name_prefix: str = "Icon",
+    fallback_builtin: str | None = None,
+    pack_icon_ctx: PackIconContext | None = None,
+    extra_rels: list[tuple[str, str]] | None = None,
+    media_out: list[tuple[str, bytes]] | None = None,
+    media_counter: list[int] | None = None,
+) -> list[str]:
+    """Render an icon preferring the active corporate slide pack's harvested accessible icons first,
+    then gracefully falling back to the built-in offline DrawingML vector icon library."""
+    raw_s = str(raw_icon).strip() if isinstance(raw_icon, str) else ""
+    if (
+        raw_s
+        and pack_icon_ctx is not None
+        and pack_icon_ctx.icons
+        and extra_rels is not None
+        and media_out is not None
+        and media_counter is not None
+    ):
+        matched = match_harvested_icon(pack_icon_ctx.icons, raw_s)
+        if matched is not None:
+            pad = int(size * 0.14) if badge_fill else 0
+            cloned = clone_harvested_icon_xml(
+                pack_icon_ctx.src_parts,
+                matched,
+                x_emu=x + pad,
+                y_emu=y + pad,
+                w_emu=max(10_000, size - 2 * pad),
+                h_emu=max(10_000, size - 2 * pad),
+                next_shape_id_fn=seq.next,
+                next_rel_id_fn=_make_rid_alloc(extra_rels),
+                media_out=media_out,
+                media_counter=media_counter,
+                media_cache=pack_icon_ctx.media_cache,
+            )
+            if cloned is not None:
+                ic_xml, added_rels = cloned
+                extra_rels.extend(added_rels)
+                if matched.icon_id not in pack_icon_ctx.used_icons:
+                    pack_icon_ctx.used_icons.append(matched.icon_id)
+                out: list[str] = []
+                if badge_fill:
+                    out.append(_rect_shape(seq, f"{name_prefix}_Bg", x, y, size, size, fill=badge_fill, rounded=True, radius_adj=22000))
+                out.append(ic_xml)
+                return out
+
+    builtin_name = resolve_icon_name(raw_s) if raw_s else None
+    if not builtin_name:
+        builtin_name = fallback_builtin
+    if not builtin_name:
+        return []
+    return render_icon_shapes(
+        seq,
+        builtin_name,
+        x,
+        y,
+        size,
+        color=color,
+        badge_fill=badge_fill,
+        name_prefix=name_prefix,
+    )
+
+
 def _render_kpi_strip(
     seq: _ShapeSeq,
     metrics: list[dict[str, Any]],
@@ -2011,6 +2119,11 @@ def _render_kpi_strip(
     w: int,
     h: int,
     theme: DeckTheme,
+    *,
+    pack_icon_ctx: PackIconContext | None = None,
+    extra_rels: list[tuple[str, str]] | None = None,
+    media_out: list[tuple[str, bytes]] | None = None,
+    media_counter: list[int] | None = None,
 ) -> list[str]:
     cards = metrics[:4]
     if not cards:
@@ -2027,30 +2140,34 @@ def _render_kpi_strip(
         tone = _infer_delta_tone(delta, m.get("tone"))
         bar_clr = _tone_color(theme, tone)
         bar_sch = _tone_scheme(theme, tone)
-        icon_name = resolve_icon_name(m.get("icon"))
+        raw_icon = m.get("icon")
 
         shapes.append(_rect_shape(seq, f"KpiCard_{i}", cx, y, card_w, h, fill=theme.surface, border=theme.border, rounded=True, radius_adj=5500))
         shapes.append(_rect_shape(seq, f"KpiBar_{i}", cx + 110_000, y, card_w - 220_000, 42_000, fill=bar_clr, fill_scheme=bar_sch, theme=theme))
 
         r_ins = 120_000
-        if icon_name:
+        if raw_icon:
             ic_sz = min(380_000, max(240_000, int(h * 0.28)))
             ic_x = cx + card_w - ic_sz - 120_000
             ic_y = y + 115_000
             ic_clr = f"scheme:{bar_sch}" if (bar_sch and theme.use_scheme_clr) else bar_clr
-            shapes.extend(
-                render_icon_shapes(
-                    seq,
-                    icon_name,
-                    ic_x,
-                    ic_y,
-                    ic_sz,
-                    color=ic_clr,
-                    badge_fill=theme.accent_soft,
-                    name_prefix=f"KpiIcon_{i}",
-                )
+            ic_shapes = _emit_icon_shapes(
+                seq,
+                raw_icon,
+                ic_x,
+                ic_y,
+                ic_sz,
+                color=ic_clr,
+                badge_fill=theme.accent_soft,
+                name_prefix=f"KpiIcon_{i}",
+                pack_icon_ctx=pack_icon_ctx,
+                extra_rels=extra_rels,
+                media_out=media_out,
+                media_counter=media_counter,
             )
-            r_ins = ic_sz + 180_000
+            if ic_shapes:
+                shapes.extend(ic_shapes)
+                r_ins = ic_sz + 180_000
 
         val_sz = 2600 if len(val) <= 9 else (2200 if len(val) <= 13 else 1800)
         paras = [
@@ -2087,6 +2204,11 @@ def _render_column_cards(
     w: int,
     h: int,
     theme: DeckTheme,
+    *,
+    pack_icon_ctx: PackIconContext | None = None,
+    extra_rels: list[tuple[str, str]] | None = None,
+    media_out: list[tuple[str, bytes]] | None = None,
+    media_counter: list[int] | None = None,
 ) -> list[str]:
     cols = columns[:3]
     if not cols:
@@ -2107,27 +2229,34 @@ def _render_column_cards(
         body_txt = str(col.get("text") or col.get("body") or col.get("summary") or "").strip()
         raw_b = col.get("bullets") or col.get("items") or col.get("points") or []
         bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
-        icon_name = resolve_icon_name(col.get("icon"))
+        raw_icon = col.get("icon")
 
         shapes.append(_rect_shape(seq, f"ColCard_{i}", cx, y, col_w, h, fill=theme.surface, border=theme.border, rounded=True, radius_adj=4000))
         shapes.append(_rect_shape(seq, f"ColAccent_{i}", cx + 95_000, y, col_w - 190_000, 46_000, fill=tone_clr, fill_scheme=tone_sch, theme=theme))
 
         body_top_y = y + 48_000
-        if icon_name:
-            ic_sz = 380_000
-            ic_clr = f"scheme:{tone_sch}" if (tone_sch and theme.use_scheme_clr) else tone_clr
-            shapes.extend(
-                render_icon_shapes(
-                    seq,
-                    icon_name,
-                    cx + 160_000,
-                    y + 150_000,
-                    ic_sz,
-                    color=ic_clr,
-                    badge_fill=theme.accent_soft,
-                    name_prefix=f"ColIcon_{i}",
-                )
+        ic_sz = 380_000
+        ic_clr = f"scheme:{tone_sch}" if (tone_sch and theme.use_scheme_clr) else tone_clr
+        ic_shapes = (
+            _emit_icon_shapes(
+                seq,
+                raw_icon,
+                cx + 160_000,
+                y + 150_000,
+                ic_sz,
+                color=ic_clr,
+                badge_fill=theme.accent_soft,
+                name_prefix=f"ColIcon_{i}",
+                pack_icon_ctx=pack_icon_ctx,
+                extra_rels=extra_rels,
+                media_out=media_out,
+                media_counter=media_counter,
             )
+            if raw_icon
+            else []
+        )
+        if ic_shapes:
+            shapes.extend(ic_shapes)
             shapes.append(
                 _text_shape(
                     seq,
@@ -2146,7 +2275,7 @@ def _render_column_cards(
             paras = [_para(hdr, sz=1400, color=theme.title, bold=True, spc_aft=900, parse_bold=False, font=theme.heading_font)]
 
         all_lines = ([body_txt] if body_txt else []) + bullets
-        body_avail_h = max(600_000, (y + h) - body_top_y - (260_000 if not icon_name else 160_000))
+        body_avail_h = max(600_000, (y + h) - body_top_y - (260_000 if not ic_shapes else 160_000))
         b_sz = _estimate_fit_font_sz(
             all_lines,
             col_w - 330_000,
@@ -2182,7 +2311,7 @@ def _render_column_cards(
                 paras,
                 l_ins=170_000,
                 r_ins=160_000,
-                t_ins=140_000 if not icon_name else 60_000,
+                t_ins=140_000 if not ic_shapes else 60_000,
                 b_ins=120_000,
                 anchor="t",
             )
@@ -2198,8 +2327,13 @@ def _render_icon_grid(
     w: int,
     h: int,
     theme: DeckTheme,
+    *,
+    pack_icon_ctx: PackIconContext | None = None,
+    extra_rels: list[tuple[str, str]] | None = None,
+    media_out: list[tuple[str, bytes]] | None = None,
+    media_counter: list[int] | None = None,
 ) -> list[str]:
-    """Render a 2–6 card executive icon grid (2x1, 3x1, 4x1, 2x2, 3x2) with themed vector icons."""
+    """Render a 2–6 card executive icon grid (2x1, 3x1, 4x1, 2x2, 3x2) with themed vector or corporate pack icons."""
     cards = items[:6]
     if not cards:
         return []
@@ -2233,7 +2367,8 @@ def _render_icon_grid(
             else (theme.accent if idx % 2 == 0 else theme.chart_palette[idx % len(theme.chart_palette)])
         )
         tone_sch = _tone_scheme(theme, item.get("tone")) if (item.get("tone") or idx == 0) else None
-        icon_name = resolve_icon_name(item.get("icon")) or resolve_icon_name(hdr) or "layers"
+        raw_icon = item.get("icon") or hdr
+        fallback_ic = resolve_icon_name(hdr) or "layers"
 
         shapes.append(_rect_shape(seq, f"GridCard_{idx}", cx, cy, card_w, card_h, fill=theme.surface, border=theme.border, rounded=True, radius_adj=4500))
         shapes.append(_rect_shape(seq, f"GridBar_{idx}", cx + 90_000, cy, card_w - 180_000, 40_000, fill=tone_clr, fill_scheme=tone_sch, theme=theme))
@@ -2241,15 +2376,20 @@ def _render_icon_grid(
         ic_sz = min(440_000, max(300_000, int(card_h * 0.24)))
         ic_clr = f"scheme:{tone_sch}" if (tone_sch and theme.use_scheme_clr) else tone_clr
         shapes.extend(
-            render_icon_shapes(
+            _emit_icon_shapes(
                 seq,
-                icon_name,
+                raw_icon,
                 cx + 160_000,
                 cy + 150_000,
                 ic_sz,
                 color=ic_clr,
                 badge_fill=theme.accent_soft,
                 name_prefix=f"GridIcon_{idx}",
+                fallback_builtin=fallback_ic,
+                pack_icon_ctx=pack_icon_ctx,
+                extra_rels=extra_rels,
+                media_out=media_out,
+                media_counter=media_counter,
             )
         )
 
@@ -2312,6 +2452,11 @@ def _render_process_steps(
     w: int,
     h: int,
     theme: DeckTheme,
+    *,
+    pack_icon_ctx: PackIconContext | None = None,
+    extra_rels: list[tuple[str, str]] | None = None,
+    media_out: list[tuple[str, bytes]] | None = None,
+    media_counter: list[int] | None = None,
 ) -> list[str]:
     """Render a 2–5 stage horizontal executive process or milestone timeline."""
     stages = steps[:5]
@@ -2344,7 +2489,7 @@ def _render_process_steps(
             else (theme.accent if i == 0 else theme.chart_palette[i % len(theme.chart_palette)])
         )
         tone_sch = _tone_scheme(theme, st.get("tone")) if (st.get("tone") or i == 0) else None
-        icon_name = resolve_icon_name(st.get("icon"))
+        raw_icon = st.get("icon")
         num_lbl = str(st.get("number") or st.get("phase") or f"{i + 1:02d}")[:6]
         date_lbl = str(st.get("date") or st.get("timeframe") or st.get("timing") or "").strip()
         hdr = str(st.get("heading") or st.get("title") or st.get("label") or f"Phase {i + 1}").strip()
@@ -2352,23 +2497,29 @@ def _render_process_steps(
         raw_b = st.get("bullets") or st.get("points") or []
         bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
 
-        if icon_name:
-            node_fg = "FFFFFF" if contrast_ratio("FFFFFF", tone_clr) >= contrast_ratio("0F172A", tone_clr) else "0F172A"
-            shapes.append(_ellipse_shape(seq, f"StepNode_{i}", node_x, node_y, node_sz, node_sz, fill=tone_clr, fill_scheme=tone_sch, theme=theme))
-            ic_pad = int(node_sz * 0.24)
-            shapes.extend(
-                render_icon_shapes(
-                    seq,
-                    icon_name,
-                    node_x + ic_pad,
-                    node_y + ic_pad,
-                    node_sz - 2 * ic_pad,
-                    color=node_fg,
-                    name_prefix=f"StepIcon_{i}",
-                )
+        node_fg = "FFFFFF" if contrast_ratio("FFFFFF", tone_clr) >= contrast_ratio("0F172A", tone_clr) else "0F172A"
+        ic_pad = int(node_sz * 0.24)
+        ic_shapes = (
+            _emit_icon_shapes(
+                seq,
+                raw_icon,
+                node_x + ic_pad,
+                node_y + ic_pad,
+                node_sz - 2 * ic_pad,
+                color=node_fg,
+                name_prefix=f"StepIcon_{i}",
+                pack_icon_ctx=pack_icon_ctx,
+                extra_rels=extra_rels,
+                media_out=media_out,
+                media_counter=media_counter,
             )
+            if raw_icon
+            else []
+        )
+        if ic_shapes:
+            shapes.append(_ellipse_shape(seq, f"StepNode_{i}", node_x, node_y, node_sz, node_sz, fill=tone_clr, fill_scheme=tone_sch, theme=theme))
+            shapes.extend(ic_shapes)
         else:
-            node_fg = "FFFFFF" if contrast_ratio("FFFFFF", tone_clr) >= contrast_ratio("0F172A", tone_clr) else "0F172A"
             shapes.append(
                 _ellipse_shape(
                     seq,
@@ -2431,6 +2582,11 @@ def _render_callout(
     w: int,
     h: int,
     theme: DeckTheme,
+    *,
+    pack_icon_ctx: PackIconContext | None = None,
+    extra_rels: list[tuple[str, str]] | None = None,
+    media_out: list[tuple[str, bytes]] | None = None,
+    media_counter: list[int] | None = None,
 ) -> list[str]:
     if isinstance(callout, dict):
         title = str(callout.get("title") or callout.get("label") or "").strip()
@@ -2440,12 +2596,12 @@ def _render_callout(
         tone_sch = _tone_scheme(theme, tone)
         raw_ic = callout.get("icon")
         if raw_ic is False:
-            icon_name = None
+            icon_req: str | None = None
         elif isinstance(raw_ic, str) and raw_ic.strip():
-            icon_name = resolve_icon_name(raw_ic)
+            icon_req = raw_ic.strip()
         else:
             t_low = str(tone or "").strip().lower()
-            icon_name = {
+            icon_req = {
                 "positive": "check_circle",
                 "good": "check_circle",
                 "warning": "alert_triangle",
@@ -2456,7 +2612,7 @@ def _render_callout(
                 "alert": "alert_circle",
             }.get(t_low)
     else:
-        title, text, tone_clr, tone_sch, icon_name = "Key Takeaway", str(callout).strip(), theme.accent, _tone_scheme(theme, None), None
+        title, text, tone_clr, tone_sch, icon_req = "Key Takeaway", str(callout).strip(), theme.accent, _tone_scheme(theme, None), None
     if not text:
         return []
     line = f"**{title}:** {text}" if title else text
@@ -2465,13 +2621,27 @@ def _render_callout(
         _rect_shape(seq, "CalloutStripe", x + 32_000, y + 72_000, 48_000, h - 144_000, fill=tone_clr, fill_scheme=tone_sch, theme=theme),
     ]
     text_x = x + 92_000
-    if icon_name:
+    if icon_req:
         ic_sz = min(300_000, max(210_000, int(h * 0.44)))
         ic_x = x + 135_000
         ic_y = y + (h - ic_sz) // 2
         ic_clr = f"scheme:{tone_sch}" if (tone_sch and theme.use_scheme_clr) else tone_clr
-        shapes.extend(render_icon_shapes(seq, icon_name, ic_x, ic_y, ic_sz, color=ic_clr, name_prefix="CalloutIcon"))
-        text_x = ic_x + ic_sz + 85_000
+        ic_shapes = _emit_icon_shapes(
+            seq,
+            icon_req,
+            ic_x,
+            ic_y,
+            ic_sz,
+            color=ic_clr,
+            name_prefix="CalloutIcon",
+            pack_icon_ctx=pack_icon_ctx,
+            extra_rels=extra_rels,
+            media_out=media_out,
+            media_counter=media_counter,
+        )
+        if ic_shapes:
+            shapes.extend(ic_shapes)
+            text_x = ic_x + ic_sz + 85_000
     shapes.append(
         _text_shape(
             seq,
@@ -2547,6 +2717,7 @@ def _render_slide_body_components(
     extra_rels: list[tuple[str, str]],
     slide_image: SlideImageAsset | None = None,
     custom_fonts: list[tuple[str, bytes]] | None = None,
+    pack_icon_ctx: PackIconContext | None = None,
 ) -> list[str]:
     """Render KPI strips, charts, tables, images, column cards, icon grids, process timelines, and callouts
     strictly inside `(box_x, box_y, box_w, box_h)`."""
@@ -2568,23 +2739,29 @@ def _render_slide_body_components(
     text = sec["text"]
 
     has_main_body = bool(columns or icon_items or steps or table or chart or slide_image or bullets or text)
+    ic_kw = {
+        "pack_icon_ctx": pack_icon_ctx,
+        "extra_rels": extra_rels,
+        "media_out": media_out,
+        "media_counter": media_counter,
+    }
 
     # 1. KPI strip (or full KPI showcase if no other body)
     if metrics:
         if not has_main_body and len(metrics) > 4:
             half = (len(metrics) + 1) // 2
             row_h = max(700_000, (end_y - cur_y - 200_000) // 2)
-            shapes.extend(_render_kpi_strip(seq, metrics[:half], box_x, cur_y, box_w, row_h, theme))
-            shapes.extend(_render_kpi_strip(seq, metrics[half:], box_x, cur_y + row_h + 200_000, box_w, row_h, theme))
+            shapes.extend(_render_kpi_strip(seq, metrics[:half], box_x, cur_y, box_w, row_h, theme, **ic_kw))
+            shapes.extend(_render_kpi_strip(seq, metrics[half:], box_x, cur_y + row_h + 200_000, box_w, row_h, theme, **ic_kw))
             cur_y = end_y
         elif not has_main_body:
             kpi_h = min(2_150_000, max(900_000, end_y - cur_y))
             top_pad = max(0, ((end_y - cur_y) - kpi_h) // 2)
-            shapes.extend(_render_kpi_strip(seq, metrics, box_x, cur_y + top_pad, box_w, kpi_h, theme))
+            shapes.extend(_render_kpi_strip(seq, metrics, box_x, cur_y + top_pad, box_w, kpi_h, theme, **ic_kw))
             cur_y = end_y
         else:
             kpi_h = min(1_260_000, max(820_000, int((end_y - cur_y) * 0.27)))
-            shapes.extend(_render_kpi_strip(seq, metrics, box_x, cur_y, box_w, kpi_h, theme))
+            shapes.extend(_render_kpi_strip(seq, metrics, box_x, cur_y, box_w, kpi_h, theme, **ic_kw))
             cur_y += kpi_h + 180_000
 
     avail_h = max(800_000, end_y - cur_y)
@@ -2617,7 +2794,7 @@ def _render_slide_body_components(
         m_ext = "jpg" if slide_image.ext == "jpeg" else "png"
         m_name = f"slide_img{media_counter[0]}.{m_ext}"
         media_out.append((f"ppt/media/{m_name}", slide_image.data))
-        rid = f"rId{10 + len(extra_rels)}"
+        rid = _next_extra_rid(extra_rels)
         extra_rels.append((rid, f"../media/{m_name}"))
         shapes.append(_rect_shape(seq, "ImageFrame", img_x, img_y, img_w, img_h, fill=theme.surface, border=theme.border, rounded=True, radius_adj=2500))
         px, py, pw, ph, srect = fit_image_box(
@@ -2670,7 +2847,7 @@ def _render_slide_body_components(
             media_counter[0] += 1
             media_name = f"chart{media_counter[0]}.png"
             media_out.append((f"ppt/media/{media_name}", png_bytes))
-            rid = f"rId{10 + len(extra_rels)}"
+            rid = _next_extra_rid(extra_rels)
             extra_rels.append((rid, f"../media/{media_name}"))
             shapes.append(_rect_shape(seq, "ChartFrame", box_x, cur_y, chart_w, avail_h, fill=theme.bg, border=theme.border, rounded=True, radius_adj=3000))
             shapes.append(_pic_shape(seq, "ChartImg", rid, box_x + 60_000, cur_y + 60_000, chart_w - 120_000, avail_h - 120_000))
@@ -2691,9 +2868,9 @@ def _render_slide_body_components(
                 shapes.append(_rect_shape(seq, "SideBar", side_x + 95_000, cur_y, side_w - 190_000, 46_000, fill=theme.accent, fill_scheme="accent1", theme=theme))
                 shapes.append(_text_shape(seq, "SideBody", side_x, cur_y + 46_000, side_w, avail_h - 46_000, side_paras, l_ins=160_000, r_ins=150_000, t_ins=140_000, b_ins=120_000))
     elif steps:
-        shapes.extend(_render_process_steps(seq, steps, box_x, cur_y, box_w, avail_h, theme))
+        shapes.extend(_render_process_steps(seq, steps, box_x, cur_y, box_w, avail_h, theme, **ic_kw))
     elif icon_items:
-        shapes.extend(_render_icon_grid(seq, icon_items, box_x, cur_y, box_w, avail_h, theme))
+        shapes.extend(_render_icon_grid(seq, icon_items, box_x, cur_y, box_w, avail_h, theme, **ic_kw))
     elif table:
         if bullets or text:
             tbl_w = int(box_w * 0.62)
@@ -2717,14 +2894,14 @@ def _render_slide_body_components(
             if fn:
                 shapes.append(_text_shape(seq, "TableFootnote", box_x, cur_y + t_h + 40_000, box_w, 240_000, [_para(fn, sz=900, color=theme.muted, parse_bold=False, font=theme.body_font)]))
     elif columns:
-        shapes.extend(_render_column_cards(seq, columns, box_x, cur_y, box_w, avail_h, theme))
+        shapes.extend(_render_column_cards(seq, columns, box_x, cur_y, box_w, avail_h, theme, **ic_kw))
     elif len(bullets) >= 6 and not text:
         mid = (len(bullets) + 1) // 2
         auto_cols = [
             {"heading": "Key Points", "bullets": bullets[:mid]},
             {"heading": "Additional Detail", "bullets": bullets[mid:]},
         ]
-        shapes.extend(_render_column_cards(seq, auto_cols, box_x, cur_y, box_w, avail_h, theme))
+        shapes.extend(_render_column_cards(seq, auto_cols, box_x, cur_y, box_w, avail_h, theme, **ic_kw))
     elif bullets or text:
         fit_sz = _estimate_fit_font_sz(([text] if text else []) + bullets, box_w - 480_000, avail_h - 380_000, base_sz=1400 if len(bullets) <= 4 else 1300, min_sz=950)
         paras = []
@@ -2736,7 +2913,7 @@ def _render_slide_body_components(
         shapes.append(_text_shape(seq, "ContentBody", box_x, cur_y, box_w, avail_h, paras, l_ins=240_000, r_ins=240_000, t_ins=200_000, b_ins=180_000, anchor="t"))
 
     if sec["callout"] and callout_h > 0:
-        shapes.extend(_render_callout(seq, sec["callout"], box_x, end_y + 140_000, box_w, callout_h, theme))
+        shapes.extend(_render_callout(seq, sec["callout"], box_x, end_y + 140_000, box_w, callout_h, theme, **ic_kw))
     return shapes
 
 
@@ -2905,6 +3082,7 @@ def build_modern_content_slide(
     logo: BrandLogoAsset | None = None,
     slide_image: SlideImageAsset | None = None,
     custom_fonts: list[tuple[str, bytes]] | None = None,
+    pack_icon_ctx: PackIconContext | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
     """Build one standalone content slide, returning `(slide_xml, [(rel_id, media_rel_target), ...])`."""
     sec = _normalize_section(section)
@@ -2988,6 +3166,7 @@ def build_modern_content_slide(
             extra_rels=extra_rels,
             slide_image=slide_image,
             custom_fonts=custom_fonts,
+            pack_icon_ctx=pack_icon_ctx,
         )
     )
 
@@ -3215,6 +3394,7 @@ def build_template_content_slide(
     custom_fonts: list[tuple[str, bytes]] | None = None,
     styling_mode: str = "theme_master",
     warnings: list[str] | None = None,
+    pack_icon_ctx: PackIconContext | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
     """Build a content slide inheriting the corporate Slide Layout's master chrome, placeholders, and safe content box."""
     sec = _normalize_section(section)
@@ -3354,6 +3534,7 @@ def build_template_content_slide(
                 extra_rels=extra_rels,
                 slide_image=slide_image,
                 custom_fonts=custom_fonts,
+                pack_icon_ctx=pack_icon_ctx,
             )
         )
 

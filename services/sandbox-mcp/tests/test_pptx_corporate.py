@@ -1445,3 +1445,179 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
         ch = {"type": "bar", "title": "FontTest", "labels": ["A", "B"], "series": [{"name": "s", "values": [1, 2]}]}
         imgs_f = [_render_chart_png(ch, 5_000_000, 3_000_000, th, custom_fonts=[("Brand.ttf", fbytes)]) for _ in range(3)]
         assert all(imgs_f) and imgs_f[0] == imgs_f[1] == imgs_f[2]
+
+
+
+def _build_pack_with_accessible_icon_sheet() -> bytes:
+    """Build a realistic corporate `.potx` slide pack containing an Icon Library slide with:
+    1. A grouped DrawingML vector icon (`<p:grpSp>`) with accessibility `title` + `descr` and an internal hyperlink
+    2. A PowerPoint 2016+ SVG icon (`<p:pic>` with `<asvg:svgBlip>` + PNG fallback) paired with a caption box below
+    3. A custom vector `<p:sp><a:custGeom>` icon with accessibility `descr`
+    4. An unlabeled decorative rectangle that must NOT be harvested.
+    """
+    parts = _unzip(_build_corporate_template(is_potx=True, zero_slides=False))
+    svg_bytes = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+        b'<path d="M12 2L4 5v6c0 5 3.5 9.7 8 11 4.5-1.3 8-6 8-11V5l-8-3z" fill="#003A70"/></svg>'
+    )
+    png_bytes = _make_png(64, 64, color=(0, 58, 112))
+    parts["ppt/media/cyber_shield.svg"] = svg_bytes
+    parts["ppt/media/cyber_shield.png"] = png_bytes
+    parts["[Content_Types].xml"] = parts["[Content_Types].xml"].replace(
+        b"</Types>",
+        b'<Default Extension="svg" ContentType="image/svg+xml"/>'
+        b'<Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
+        b"</Types>",
+    )
+    parts["ppt/slides/slide2.xml"] = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        b'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        b'xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main">'
+        b"<p:cSld><p:spTree>"
+        b'<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>'
+        # Title placeholder identifying this as an Icon Library slide
+        b'<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="500000" y="300000"/><a:ext cx="10000000" cy="600000"/></a:xfrm></p:spPr>'
+        b"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Brand Icons - Operations &amp; Security</a:t></a:r></a:p></p:txBody></p:sp>"
+        # 1. Grouped vector icon with alt text + internal hyperlink that must be scrubbed on clone
+        b'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="10" name="Group 42" title="Supply Chain" '
+        b'descr="Global supply chain and logistics delivery truck">'
+        b'<a:hlinkClick r:id="rId9"/></p:cNvPr><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        b'<p:grpSpPr><a:xfrm><a:off x="800000" y="1500000"/><a:ext cx="600000" cy="600000"/>'
+        b'<a:chOff x="0" y="0"/><a:chExt cx="600000" cy="600000"/></a:xfrm></p:grpSpPr>'
+        b'<p:sp><p:nvSpPr><p:cNvPr id="11" name="TruckBody"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="50000" y="150000"/><a:ext cx="400000" cy="300000"/></a:xfrm>'
+        b'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="003A70"/></a:solidFill></p:spPr></p:sp>'
+        b'<p:sp><p:nvSpPr><p:cNvPr id="12" name="TruckWheel"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="100000" y="420000"/><a:ext cx="120000" cy="120000"/></a:xfrm>'
+        b'<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="C8102E"/></a:solidFill></p:spPr></p:sp>'
+        b"</p:grpSp>"
+        # 2. SVG + PNG picture icon with generic name, paired with caption text box directly underneath
+        b'<p:pic><p:nvPicPr><p:cNvPr id="20" name="Picture 4"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>'
+        b'<p:blipFill><a:blip r:embed="rId2"><a:extLst>'
+        b'<a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip r:embed="rId3"/></a:ext>'
+        b"</a:extLst></a:blip><a:stretch><a:fillRect/></a:stretch></p:blipFill>"
+        b'<p:spPr><a:xfrm><a:off x="2500000" y="1500000"/><a:ext cx="600000" cy="600000"/></a:xfrm>'
+        b'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
+        b'<p:sp><p:nvSpPr><p:cNvPr id="21" name="TextBox 7"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="2350000" y="2180000"/><a:ext cx="900000" cy="300000"/></a:xfrm>'
+        b'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>'
+        b"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Cyber Shield</a:t></a:r></a:p></p:txBody></p:sp>"
+        # 3. Single custGeom vector icon with accessibility descr
+        b'<p:sp><p:nvSpPr><p:cNvPr id="30" name="Freeform 9" descr="ESG sustainability leaf"/>'
+        b"<p:cNvSpPr/><p:nvPr/></p:nvSpPr>"
+        b'<p:spPr><a:xfrm><a:off x="4200000" y="1500000"/><a:ext cx="600000" cy="600000"/></a:xfrm>'
+        b'<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="24000" b="24000"/>'
+        b'<a:pathLst><a:path w="24000" h="24000"><a:moveTo><a:pt x="12000" y="2000"/></a:moveTo>'
+        b'<a:lnTo><a:pt x="20000" y="20000"/></a:lnTo><a:lnTo><a:pt x="4000" y="20000"/></a:lnTo><a:close/></a:path></a:pathLst>'
+        b'</a:custGeom><a:solidFill><a:srgbClr val="16A34A"/></a:solidFill></p:spPr></p:sp>'
+        # 4. Unlabeled decorative rectangle (must NOT be harvested!)
+        b'<p:sp><p:nvSpPr><p:cNvPr id="40" name="Rectangle 99"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="6000000" y="1500000"/><a:ext cx="500000" cy="500000"/></a:xfrm>'
+        b'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></p:spPr></p:sp>'
+        b"</p:spTree></p:cSld></p:sld>"
+    )
+    parts["ppt/slides/_rels/slide2.xml.rels"] = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout5.xml"/>'
+        b'<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/cyber_shield.png"/>'
+        b'<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/cyber_shield.svg"/>'
+        b'<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slide1.xml"/>'
+        b"</Relationships>"
+    )
+    parts["ppt/presentation.xml"] = parts["ppt/presentation.xml"].replace(
+        b"</p:sldIdLst>",
+        b'<p:sldId id="257" r:id="rId9"/></p:sldIdLst>',
+    )
+    parts["ppt/_rels/presentation.xml.rels"] = parts["ppt/_rels/presentation.xml.rels"].replace(
+        b"</Relationships>",
+        b'<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>',
+    )
+    return _rezip(parts)
+
+
+def test_accessible_corporate_icon_harvesting_and_cloning():
+    from sandbox_mcp.office import inspect_pptx_template_bytes
+    from sandbox_mcp.pptx_templates import search_harvested_icons
+
+    prov = _prov()
+    pack_bytes = _build_pack_with_accessible_icon_sheet()
+
+    # 1. Inspect harvests all 3 accessible icons (vector_group, svg_picture via caption, vector_shape) and ignores unlabeled rect
+    cat_dict = inspect_pptx_template_bytes(pack_bytes, filename="Acme_Pack.potx")
+    assert cat_dict["icon_count"] == 3
+    by_id = {ic["id"]: ic for ic in cat_dict["icons"]}
+    assert set(by_id) == {"supply_chain", "cyber_shield", "esg_sustainability_leaf"}
+    assert by_id["supply_chain"]["kind"] == "vector_group"
+    assert "logistics" in by_id["supply_chain"]["alt_text"].lower()
+    assert by_id["cyber_shield"]["kind"] == "svg_picture"
+    assert by_id["esg_sustainability_leaf"]["kind"] == "vector_shape"
+    assert any(s.get("is_icon_sheet") and s.get("icon_count") == 3 for s in cat_dict["sample_slides"])
+
+    # Search by accessibility alt text works!
+    hits = search_harvested_icons(cat_dict["icons"], "logistics truck")
+    assert hits and hits[0]["id"] == "supply_chain"
+
+    # 2. create_pptx automatically clones corporate icons (with SVG + PNG + grpSp + custGeom), scrubs hyperlinks,
+    # deduplicates repeated SVG icons, prunes the template icon-sheet slide, and falls back to built-in for unknown icons
+    out, meta = create_pptx(
+        title="Corporate Icon Pack Deck",
+        sections=[
+            {
+                "heading": "Strategic Pillars",
+                "icon_items": [
+                    {"icon": "supply_chain", "heading": "Global Logistics", "text": "End-to-end delivery."},
+                    {"icon": "pack:cyber_shield", "heading": "Zero Trust", "text": "Hardened perimeter."},
+                    {"icon": "sustainability", "heading": "Net Zero", "text": "ESG commitments."},
+                    {"icon": "rocket", "heading": "Innovation", "text": "Built-in fallback icon."},
+                ],
+            },
+            {
+                "heading": "Operational KPIs",
+                "metrics": [
+                    {"label": "On-Time", "value": "99.4%", "icon": "logistics"},
+                    {"label": "Uptime", "value": "99.99%", "icon": "Cyber Shield"},
+                ],
+                "callout": {"title": "Security", "text": "All controls verified.", "icon": "pack:cyber_shield"},
+            },
+        ],
+        provenance=prov,
+        template_bytes=pack_bytes,
+    )
+    verify_office_output_invariants(out, original_bytes=pack_bytes, fmt="pptx", expected_provenance=prov)
+    assert set(meta.get("pack_icons_used") or []) == {"supply_chain", "cyber_shield", "esg_sustainability_leaf"}
+    out_parts = _unzip(out)
+    # Template's icon-sheet slide pruned -> 3 slides total (cover + 2 content)
+    assert meta["slide_count"] == 3
+    # SVG content type registered and SVG media deduplicated to ONE copy despite 3 uses of cyber_shield!
+    assert 'Extension="svg" ContentType="image/svg+xml"' in out_parts["[Content_Types].xml"].decode()
+    svg_files = [k for k in out_parts if k.startswith("ppt/media/") and k.endswith(".svg")]
+    assert len(svg_files) == 1
+    # Cloned grpSp had its internal hyperlink scrubbed & accessibility descr preserved
+    from sandbox_mcp.office import _pptx_ordered_slide_parts
+
+    out_slides = [sp for _, _, sp in _pptx_ordered_slide_parts(out_parts)]
+    s2_xml = out_parts[out_slides[1]].decode()
+    assert "hlinkClick" not in s2_xml
+    assert "Global supply chain and logistics delivery truck" in s2_xml
+    assert "svgBlip" in s2_xml
+
+    # 3. mutate_pptx with pack_template_bytes clones corporate icons via add_icon and add_slide
+    mut, mut_meta = mutate_pptx(
+        out,
+        [
+            {"op": "add_icon", "slide_index": 1, "icon": "pack:cyber_shield", "x_in": 10.5, "y_in": 1.2, "size_in": 0.6},
+            {"op": "add_slide", "heading": "Supply Chain Deep Dive", "metrics": [{"label": "Fulfillment", "value": "98%", "icon": "supply_chain"}]},
+        ],
+        provenance=prov,
+        pack_template_bytes=pack_bytes,
+    )
+    verify_office_output_invariants(mut, original_bytes=out, fmt="pptx", expected_provenance=prov)
+    assert mut_meta["operations_applied"][0]["icon"] == "cyber_shield"
+    assert mut_meta["operations_applied"][0]["icon_source"] == "slide_pack"
+    mut_parts = _unzip(mut)
+    mut_slides = [sp for _, _, sp in _pptx_ordered_slide_parts(mut_parts)]
+    assert "Global supply chain and logistics delivery truck" in mut_parts[mut_slides[3]].decode()

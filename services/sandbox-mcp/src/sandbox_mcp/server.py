@@ -34,7 +34,9 @@ import zlib
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 import uvicorn
@@ -80,7 +82,7 @@ from .office import (
     verify_office_output_invariants,
 )
 from .office_worker import OfficeWorkerError, disable_process_dumpable, run_office_in_executor
-from .pptx_templates import validate_font_bytes
+from .pptx_templates import search_harvested_icons, validate_font_bytes
 from .sessions import MAX_SEED_PATHS, SaveReport, SessionBusy, SessionLease, SessionManager
 from .snapshots import SnapshotStore
 from .store import SandboxStore
@@ -2605,6 +2607,7 @@ _ALLOWED_WORKER_META_KEYS = frozenset(
         "theme_applied",
         "template_used",
         "layouts_used",
+        "pack_icons_used",
         "warnings",
     }
 )
@@ -2627,6 +2630,8 @@ def _whitelist_worker_meta(meta_info: Any) -> dict[str, Any]:
             out[k] = bool(v)
         elif k == "layouts_used":
             out[k] = [str(x)[:80] for x in v[:40]] if isinstance(v, list) else []
+        elif k == "pack_icons_used":
+            out[k] = [str(x)[:64] for x in v[:40]] if isinstance(v, list) else []
         elif k == "warnings":
             out[k] = [str(x)[:300] for x in v[:50]] if isinstance(v, list) else []
         elif k == "sheet_names":
@@ -3644,6 +3649,68 @@ def create(
             cache[cache_key] = res
         return res
 
+    def _assert_uri_in_artifact_store(uri: str, kind_label: str) -> str:
+        """Defense-in-depth containment check: slide pack URIs must reside inside `artifacts.base`."""
+        u = str(uri or "").strip()
+        parsed = urlparse(u)
+        base = urlparse(artifacts.base.rstrip("/"))
+        if parsed.scheme == base.scheme == "file":
+            resolved = Path(parsed.path).resolve()
+            base_resolved = Path(base.path).resolve()
+            if resolved.is_relative_to(base_resolved) and resolved != base_resolved:
+                return u
+        elif parsed.scheme == base.scheme == "s3" and parsed.netloc == base.netloc:
+            base_prefix = base.path.rstrip("/")
+            if parsed.path.startswith(f"{base_prefix}/") and ".." not in parsed.path.split("/"):
+                return u
+        raise ValueError(f"{kind_label} URI is outside Conclave artifact storage")
+
+    async def _load_slide_pack_blob(
+        uri: str,
+        *,
+        max_bytes: int,
+        kind_label: str,
+        budget: dict[str, Any],
+    ) -> tuple[bytes, str]:
+        safe_uri = _assert_uri_in_artifact_store(uri, kind_label)
+        cache: dict[str, tuple[bytes, str]] = budget.setdefault("pack_cache", {})
+        if safe_uri in cache:
+            return cache[safe_uri]
+        data = await artifacts.get(safe_uri)
+        if not data:
+            raise ValueError(f"{kind_label} is empty")
+        if len(data) > max_bytes:
+            raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
+        if budget["total_bytes"] + len(data) > budget["max_total_bytes"]:
+            raise ValueError(
+                f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
+            )
+        budget["total_bytes"] += len(data)
+        blob_key = f"pk{len(cache)}"
+        cache[safe_uri] = (data, blob_key)
+        return data, blob_key
+
+    async def _resolve_slide_pack_for_call(
+        call: Call,
+        *,
+        ref: str | None = None,
+    ) -> dict[str, Any] | None:
+        resolver = getattr(core, "resolve_task_slide_pack", None)
+        if resolver is None:
+            return None
+        try:
+            pack = await resolver(call.claims.task_id, ref=ref)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return None
+            raise
+        if not pack or not isinstance(pack, dict):
+            return None
+        pack_labels = [int(x) for x in (pack.get("label_ids") or [])]
+        if pack_labels and not (set(pack_labels) <= set(call.permitted)):
+            return None
+        return pack
+
     async def _resolve_pptx_brand_assets(
         call: Call,
         held: SessionLease,
@@ -3652,9 +3719,10 @@ def create(
         template_artifact_id: str | None,
         brand: dict[str, Any] | None,
         sections: list[dict[str, Any]] | None,
+        slide_pack_rec: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bytes | None, list[int], list[tuple[str, dict]], list[str], list[str]]:
-        """Load corporate template, brand logos, custom fonts, and per-section images with strict H1 caps,
-        blob deduplication, and full incremental IFC label tracking on both success and error paths (H1, M1, M7)."""
+        """Load corporate template (or registered slide pack), brand logos, custom fonts, and per-section images
+        with strict H1 caps, blob deduplication, and full incremental IFC label tracking on both success and error paths."""
         # Pre-check counts BEFORE reading any bytes (H1, M7)
         img_sections = [
             (idx, sec["image"])
@@ -3706,6 +3774,31 @@ def create(
                 input_names.append(name)
 
         try:
+            # Merge corporate slide pack brand defaults underneath explicit caller brand overrides
+            merged_brand: dict[str, Any] = {}
+            if slide_pack_rec is not None:
+                if slide_pack_rec.get("brand_name"):
+                    merged_brand["brand_name"] = str(slide_pack_rec["brand_name"])
+                if slide_pack_rec.get("footer_text"):
+                    merged_brand["footer_text"] = str(slide_pack_rec["footer_text"])
+                if slide_pack_rec.get("logo_position"):
+                    merged_brand["logo_position"] = str(slide_pack_rec["logo_position"])
+                if slide_pack_rec.get("logo_width_in") is not None:
+                    merged_brand["logo_width_in"] = float(slide_pack_rec["logo_width_in"])
+            if isinstance(brand, dict):
+                for k, v in brand.items():
+                    if k not in (
+                        "logo_path",
+                        "logo_artifact_id",
+                        "logo_dark_path",
+                        "logo_dark_artifact_id",
+                        "font_paths",
+                        "font_artifact_ids",
+                    ):
+                        merged_brand[k] = v
+            if merged_brand:
+                worker_extras["brand"] = merged_brand
+
             if template_path or template_artifact_id:
                 t_bytes, t_name, t_labels, t_art, t_key = await _load_optional_asset(
                     call,
@@ -3722,83 +3815,125 @@ def create(
                 template_bytes = t_bytes
                 worker_extras["template_key"] = t_key
                 digests.append(f"tpl:{hashlib.sha256(t_bytes).hexdigest()[:16]}")
+            elif slide_pack_rec is not None and slide_pack_rec.get("template_uri"):
+                pack_labels = [int(x) for x in (slide_pack_rec.get("label_ids") or [])]
+                pack_name = str(slide_pack_rec.get("template_filename") or f"{slide_pack_rec.get('slug', 'pack')}.potx")
+                t_bytes, t_key = await _load_slide_pack_blob(
+                    str(slide_pack_rec["template_uri"]),
+                    max_bytes=MAX_PPTX_AUX_ASSETS_BYTES,
+                    kind_label="corporate slide pack template",
+                    budget=budget,
+                )
+                _track_loaded(t_bytes, f"slide_pack:{slide_pack_rec.get('slug')}/{pack_name}", pack_labels, None, None, t_key)
+                await _run_in_fresh_thread(validate_office_input_bounds, t_bytes)
+                template_bytes = t_bytes
+                worker_extras["template_key"] = t_key
+                digests.append(f"pack:{slide_pack_rec.get('pack_id')}:v{slide_pack_rec.get('version', 1)}:{hashlib.sha256(t_bytes).hexdigest()[:16]}")
 
-            if isinstance(brand, dict):
-                clean_brand = {
-                    k: v
-                    for k, v in brand.items()
-                    if k
-                    not in (
-                        "logo_path",
-                        "logo_artifact_id",
-                        "logo_dark_path",
-                        "logo_dark_artifact_id",
-                        "font_paths",
-                        "font_artifact_ids",
-                    )
-                }
-                if clean_brand:
-                    worker_extras["brand"] = clean_brand
-                if brand.get("logo_path") or brand.get("logo_artifact_id"):
-                    lb, ln, ll, la, lk = await _load_optional_asset(
-                        call,
-                        held,
-                        path=brand.get("logo_path"),
-                        artifact_id=brand.get("logo_artifact_id"),
-                        max_bytes=5_000_000,
-                        kind_label="brand logo",
+            # Logos: explicit caller logos override slide pack logos
+            caller_logo = isinstance(brand, dict) and (brand.get("logo_path") or brand.get("logo_artifact_id"))
+            caller_logo_dark = isinstance(brand, dict) and (brand.get("logo_dark_path") or brand.get("logo_dark_artifact_id"))
+            if caller_logo:
+                assert isinstance(brand, dict)
+                lb, ln, ll, la, lk = await _load_optional_asset(
+                    call,
+                    held,
+                    path=brand.get("logo_path"),
+                    artifact_id=brand.get("logo_artifact_id"),
+                    max_bytes=5_000_000,
+                    kind_label="brand logo",
+                    budget=budget,
+                )
+                _track_loaded(
+                    lb,
+                    ln,
+                    ll,
+                    la,
+                    str(brand["logo_artifact_id"]) if brand.get("logo_artifact_id") else None,
+                    lk,
+                )
+                worker_extras["logo_key"] = lk
+                digests.append(f"logo:{hashlib.sha256(lb).hexdigest()[:16]}")
+            elif slide_pack_rec is not None and slide_pack_rec.get("logo_light_uri"):
+                pack_labels = [int(x) for x in (slide_pack_rec.get("label_ids") or [])]
+                lb, lk = await _load_slide_pack_blob(
+                    str(slide_pack_rec["logo_light_uri"]),
+                    max_bytes=5_000_000,
+                    kind_label="slide pack light logo",
+                    budget=budget,
+                )
+                _track_loaded(lb, str(slide_pack_rec.get("logo_light_filename") or "logo.png"), pack_labels, None, None, lk)
+                worker_extras["logo_key"] = lk
+                digests.append(f"logo:{hashlib.sha256(lb).hexdigest()[:16]}")
+
+            if caller_logo_dark:
+                assert isinstance(brand, dict)
+                ldb, ldn, ldl, lda, ldk = await _load_optional_asset(
+                    call,
+                    held,
+                    path=brand.get("logo_dark_path"),
+                    artifact_id=brand.get("logo_dark_artifact_id"),
+                    max_bytes=5_000_000,
+                    kind_label="dark brand logo",
+                    budget=budget,
+                )
+                _track_loaded(
+                    ldb,
+                    ldn,
+                    ldl,
+                    lda,
+                    str(brand["logo_dark_artifact_id"]) if brand.get("logo_dark_artifact_id") else None,
+                    ldk,
+                )
+                worker_extras["logo_dark_key"] = ldk
+                digests.append(f"logo_dark:{hashlib.sha256(ldb).hexdigest()[:16]}")
+            elif slide_pack_rec is not None and slide_pack_rec.get("logo_dark_uri"):
+                pack_labels = [int(x) for x in (slide_pack_rec.get("label_ids") or [])]
+                ldb, ldk = await _load_slide_pack_blob(
+                    str(slide_pack_rec["logo_dark_uri"]),
+                    max_bytes=5_000_000,
+                    kind_label="slide pack dark logo",
+                    budget=budget,
+                )
+                _track_loaded(ldb, str(slide_pack_rec.get("logo_dark_filename") or "logo-dark.png"), pack_labels, None, None, ldk)
+                worker_extras["logo_dark_key"] = ldk
+                digests.append(f"logo_dark:{hashlib.sha256(ldb).hexdigest()[:16]}")
+
+            custom_font_keys: list[list[str]] = []
+            for fp in raw_font_paths:
+                fb, fn, fl, _, fk = await _load_optional_asset(
+                    call, held, path=fp, max_bytes=4_000_000, kind_label="font", budget=budget
+                )
+                _track_loaded(fb, fn, fl, None, None, fk)
+                validate_font_bytes(fb)
+                custom_font_keys.append([posixpath.basename(fn), fk])
+                digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
+            for fa_id in raw_font_aids:
+                fb, fn, fl, fa, fk = await _load_optional_asset(
+                    call, held, artifact_id=fa_id, max_bytes=4_000_000, kind_label="font", budget=budget
+                )
+                _track_loaded(fb, fn, fl, fa, fa_id, fk)
+                validate_font_bytes(fb)
+                custom_font_keys.append([posixpath.basename(fn), fk])
+                digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
+            if not custom_font_keys and slide_pack_rec is not None and isinstance(slide_pack_rec.get("fonts"), list):
+                pack_labels = [int(x) for x in (slide_pack_rec.get("label_ids") or [])]
+                for pf in slide_pack_rec["fonts"][:MAX_PPTX_CUSTOM_FONTS]:
+                    if not isinstance(pf, dict) or not pf.get("uri"):
+                        continue
+                    fb, fk = await _load_slide_pack_blob(
+                        str(pf["uri"]),
+                        max_bytes=4_000_000,
+                        kind_label="slide pack font",
                         budget=budget,
                     )
-                    _track_loaded(
-                        lb,
-                        ln,
-                        ll,
-                        la,
-                        str(brand["logo_artifact_id"]) if brand.get("logo_artifact_id") else None,
-                        lk,
-                    )
-                    worker_extras["logo_key"] = lk
-                    digests.append(f"logo:{hashlib.sha256(lb).hexdigest()[:16]}")
-                if brand.get("logo_dark_path") or brand.get("logo_dark_artifact_id"):
-                    ldb, ldn, ldl, lda, ldk = await _load_optional_asset(
-                        call,
-                        held,
-                        path=brand.get("logo_dark_path"),
-                        artifact_id=brand.get("logo_dark_artifact_id"),
-                        max_bytes=5_000_000,
-                        kind_label="dark brand logo",
-                        budget=budget,
-                    )
-                    _track_loaded(
-                        ldb,
-                        ldn,
-                        ldl,
-                        lda,
-                        str(brand["logo_dark_artifact_id"]) if brand.get("logo_dark_artifact_id") else None,
-                        ldk,
-                    )
-                    worker_extras["logo_dark_key"] = ldk
-                    digests.append(f"logo_dark:{hashlib.sha256(ldb).hexdigest()[:16]}")
-
-                custom_font_keys: list[list[str]] = []
-                for fp in raw_font_paths:
-                    fb, fn, fl, _, fk = await _load_optional_asset(
-                        call, held, path=fp, max_bytes=4_000_000, kind_label="font", budget=budget
-                    )
-                    _track_loaded(fb, fn, fl, None, None, fk)
+                    fn = str(pf.get("filename") or "brand.ttf")
+                    _track_loaded(fb, fn, pack_labels, None, None, fk)
                     validate_font_bytes(fb)
                     custom_font_keys.append([posixpath.basename(fn), fk])
                     digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
-                for fa_id in raw_font_aids:
-                    fb, fn, fl, fa, fk = await _load_optional_asset(
-                        call, held, artifact_id=fa_id, max_bytes=4_000_000, kind_label="font", budget=budget
-                    )
-                    _track_loaded(fb, fn, fl, fa, fa_id, fk)
-                    validate_font_bytes(fb)
-                    custom_font_keys.append([posixpath.basename(fn), fk])
-                    digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
-                if custom_font_keys:
-                    worker_extras["custom_font_keys"] = custom_font_keys
+            if custom_font_keys:
+                worker_extras["custom_font_keys"] = custom_font_keys
 
             slide_image_keys: dict[str, str] = {}
             for idx, img_spec in img_sections:
@@ -4072,6 +4207,205 @@ def create(
         )
 
     @server.tool(
+        name="office_slide_packs",
+        description=(
+            "List and search approved corporate PowerPoint slide packs (global firm defaults and division/group/space "
+            "variants) available in this workspace. Shows each pack's `slug`, `scope`, whether it is the active "
+            "`is_effective_default`, `when_to_use` guidance, layout count, theme colors/fonts, and harvested corporate "
+            "icon categories & sample labels. Pass a pack's `slug` to `office_slide_pack_inspect` to browse its layouts "
+            "and accessible corporate icons, or to `office_create(format='pptx', slide_pack='<slug>')`."
+        ),
+    )
+    async def office_slide_packs(query: str = "") -> CallToolResult:
+        try:
+            call = await guard.check("office_slide_packs")
+        except PermissionError as exc:
+            return refused(exc)
+        lister = getattr(core, "list_task_slide_packs", None)
+        if lister is None:
+            return text_result(json.dumps({"slide_packs": [], "effective_default_slug": None}))
+        try:
+            packs = await lister(call.claims.task_id)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return text_result(json.dumps({"slide_packs": [], "effective_default_slug": None}))
+            return text_result(f"could not list corporate slide packs: HTTP {exc.response.status_code}", is_error=True)
+
+        permitted_set = set(call.permitted)
+        visible: list[dict[str, Any]] = []
+        q_low = (query or "").strip().lower()
+        q_toks = [t for t in re.findall(r"[a-z0-9]+", q_low) if len(t) >= 2]
+        eff_default_slug: str | None = None
+        all_labels: set[int] = set()
+        for p in packs or []:
+            if not isinstance(p, dict):
+                continue
+            pl = [int(x) for x in (p.get("label_ids") or [])]
+            if pl and not (set(pl) <= permitted_set):
+                continue
+            if p.get("is_effective_default"):
+                eff_default_slug = str(p.get("slug") or "")
+            if q_low:
+                hay = " ".join(
+                    [
+                        str(p.get("slug") or ""),
+                        str(p.get("name") or ""),
+                        str(p.get("description") or ""),
+                        str(p.get("when_to_use") or ""),
+                        str(p.get("scope_label") or ""),
+                        " ".join(str(t) for t in (p.get("tags") or [])),
+                        " ".join(str(c) for c in (p.get("icon_categories") or [])),
+                        " ".join(str(ic) for ic in (p.get("sample_icon_labels") or [])),
+                    ]
+                ).lower()
+                if q_low not in hay and not (q_toks and any(t in hay for t in q_toks)):
+                    continue
+            all_labels.update(pl)
+            visible.append(
+                {
+                    "pack_id": p.get("pack_id"),
+                    "slug": p.get("slug"),
+                    "name": p.get("name"),
+                    "scope": p.get("scope"),
+                    "scope_label": p.get("scope_label"),
+                    "is_default": bool(p.get("is_default")),
+                    "is_effective_default": bool(p.get("is_effective_default")),
+                    "description": p.get("description") or "",
+                    "when_to_use": p.get("when_to_use") or "",
+                    "tags": list(p.get("tags") or []),
+                    "layout_count": int(p.get("layout_count") or 0),
+                    "sample_slide_count": int(p.get("sample_slide_count") or 0),
+                    "icon_count": int(p.get("icon_count") or 0),
+                    "icon_categories": list(p.get("icon_categories") or []),
+                    "sample_icon_labels": list(p.get("sample_icon_labels") or [])[:16],
+                    "theme_summary": p.get("theme_summary") or {},
+                    "has_logos": bool(p.get("has_logo_light") or p.get("has_logo_dark")),
+                    "font_count": int(p.get("font_count") or 0),
+                    "version": int(p.get("version") or 1),
+                }
+            )
+        payload = {
+            "effective_default_slug": eff_default_slug,
+            "slide_packs": visible[:25],
+        }
+        return await labeled_result(
+            call,
+            core,
+            SERVER,
+            [],
+            extra_label_ids=sorted(all_labels),
+            payload=[payload],
+            extra_object_ref="slide_packs:list",
+        )
+
+    @server.tool(
+        name="office_slide_pack_inspect",
+        description=(
+            "Inspect an approved corporate PowerPoint slide pack by `slug` or `pack_id` (omit `slide_pack` to inspect "
+            "this workspace's active default slide pack). Returns its corporate theme colors & fonts, all named Slide "
+            "Layouts with roles & placeholders, cloneable sample slides (marking icon-library sheets), and searchable "
+            "accessibility-labeled corporate icons (`icon_query` filters icons by label, alt text, or category). "
+            "Use returned icon `id` or `label` directly in `office_create` / `office_mutate`."
+        ),
+    )
+    async def office_slide_pack_inspect(
+        slide_pack: str | None = None,
+        icon_query: str = "",
+        include_layouts: bool = True,
+        include_icons: bool = True,
+    ) -> CallToolResult:
+        try:
+            call = await guard.check("office_slide_pack_inspect")
+        except PermissionError as exc:
+            return refused(exc)
+        pack = await _resolve_slide_pack_for_call(call, ref=slide_pack.strip() if slide_pack else None)
+        if not pack:
+            return text_result("no matching corporate slide pack is available here", is_error=True)
+
+        pack_labels = sorted({int(x) for x in (pack.get("label_ids") or [])})
+        cat = pack.get("catalog") if isinstance(pack.get("catalog"), dict) else {}
+        if not cat and pack.get("template_uri"):
+            # Fallback: inspect live in isolated executor if pack was registered without a cached catalog
+            try:
+                async with sessions.use(call, "office_slide_pack_inspect") as held:
+                    tpl_b, _ = await _load_slide_pack_blob(
+                        str(pack["template_uri"]),
+                        max_bytes=MAX_PPTX_AUX_ASSETS_BYTES,
+                        kind_label="corporate slide pack template",
+                        budget={"total_bytes": 0, "max_total_bytes": MAX_PPTX_AUX_ASSETS_BYTES},
+                    )
+                    await sessions.taint(call, held, pack_labels or None)
+                    wres = await run_office_in_executor(
+                        backend,
+                        held.handle,
+                        "inspect_pptx_template",
+                        data=tpl_b,
+                        params={"filename": str(pack.get("template_filename") or "pack.potx")},
+                    )
+                    cat = wres.get("result") if isinstance(wres.get("result"), dict) else {}
+            except (ValueError, OfficeWorkerError, SessionBusy) as exc:
+                return await labeled_error(call, pack_labels, f"slide pack inspect failed: {exc}")
+
+        raw_icons = cat.get("icons") if isinstance(cat.get("icons"), list) else []
+        matched_icons = search_harvested_icons(raw_icons, icon_query, limit=60) if include_icons else []
+        raw_layouts = cat.get("layouts") if isinstance(cat.get("layouts"), list) else []
+        raw_samples = cat.get("sample_slides") if isinstance(cat.get("sample_slides"), list) else []
+
+        detail: dict[str, Any] = {
+            "pack_id": pack.get("pack_id"),
+            "slug": pack.get("slug"),
+            "name": pack.get("name"),
+            "scope": pack.get("scope"),
+            "scope_label": pack.get("scope_label"),
+            "is_default": bool(pack.get("is_default")),
+            "is_effective_default": bool(pack.get("is_effective_default")),
+            "description": pack.get("description") or "",
+            "when_to_use": pack.get("when_to_use") or "",
+            "brand_name": pack.get("brand_name") or "",
+            "footer_text": pack.get("footer_text") or "",
+            "has_logo_light": bool(pack.get("has_logo_light")),
+            "has_logo_dark": bool(pack.get("has_logo_dark")),
+            "font_filenames": list(pack.get("font_filenames") or []),
+            "version": int(pack.get("version") or 1),
+            "slide_size": cat.get("slide_size") or {},
+            "styling_mode": cat.get("styling_mode") or "theme_master",
+            "theme": cat.get("theme") or pack.get("theme_summary") or {},
+            "layout_count": int(cat.get("layout_count") or len(raw_layouts)),
+            "sample_slides": raw_samples[:25],
+            "icon_count": int(cat.get("icon_count") or len(raw_icons)),
+            "icon_categories": list(cat.get("icon_categories") or pack.get("icon_categories") or []),
+        }
+        if include_layouts:
+            detail["layouts"] = raw_layouts[:40]
+        if include_icons:
+            detail["icons"] = matched_icons
+            if icon_query:
+                detail["icon_query"] = icon_query
+                detail["icon_match_count"] = len(matched_icons)
+
+        # Hard cap serialized response under MAX_INSPECT_JSON_BYTES
+        if len(json.dumps(detail, default=str).encode("utf-8")) > MAX_INSPECT_JSON_BYTES:
+            if include_icons and len(detail.get("icons", [])) > 25:
+                detail["icons"] = detail["icons"][:25]
+                detail["icons_truncated"] = True
+            if include_layouts and len(json.dumps(detail, default=str).encode("utf-8")) > MAX_INSPECT_JSON_BYTES:
+                detail["layouts"] = [
+                    {k: ly[k] for k in ("index", "name", "role", "master") if isinstance(ly, dict) and k in ly}
+                    for ly in detail.get("layouts", [])
+                ]
+                detail["layouts_compacted"] = True
+
+        return await labeled_result(
+            call,
+            core,
+            SERVER,
+            [],
+            extra_label_ids=pack_labels,
+            payload=[detail],
+            extra_object_ref=f"slide_pack:{pack.get('pack_id')}@v{pack.get('version', 1)}",
+        )
+
+    @server.tool(
         name="office_inspect",
         description=(
             "Inspect a Word (.docx/.doc/.odt), Excel (.xlsx/.xlsm/.xlsb/.xls/.csv), or PowerPoint "
@@ -4149,9 +4483,14 @@ def create(
             "For XLSX `tables`: `{name?, columns: [...], rows: [[...]], total_row?: bool}`; `total_row` (off by default) adds a "
             "Total row. Give percentages as fractions (0.25) under a header with '%'.\n"
             "For PPTX corporate templates & branding:\n"
-            "- Pass `template_artifact_id` or `template_path` (a corporate `.pptx` or `.potx` file) to inherit its real Slide "
-            "Master, named Slide Layouts, placeholders, slide dimensions, logos, theme colors, and fonts. Inspect the template "
-            "first with `office_inspect` to see its `template_info` layouts and sample slides.\n"
+            "- Approved corporate slide packs: if this workspace has a global/division/group/space default slide pack, "
+            "`office_create(format='pptx')` automatically uses it (with its Slide Masters, layouts, theme, logos, fonts, "
+            "and accessibility-labeled corporate icons!). Pass `slide_pack='<slug>'` to pick a specific approved variant "
+            "(discover packs with `office_slide_packs`, inspect layouts & icons with `office_slide_pack_inspect`), or "
+            "`slide_pack='none'` / `use_default_slide_pack=False` to opt out.\n"
+            "- Or pass `template_artifact_id` or `template_path` (a corporate `.pptx` or `.potx` file uploaded to this room) "
+            "to inherit its real Slide Master, named Slide Layouts, placeholders, slide dimensions, logos, theme colors, fonts, "
+            "and harvested icons. Inspect the template first with `office_inspect(template_only=True)`.\n"
             "- Pass `theme` as a preset ('institutional', 'midnight', 'forest', 'executive_slate', 'burgundy', 'warm_sand', "
             "'cobalt_dark') OR a custom Brand Kit dict (`{primary, accent, bg?, is_dark?, heading_font?, body_font?, chart_palette?, ...}`), "
             "and/or `brand`: `{brand_name?, footer_text?, colors?: {...}, heading_font?, body_font?, logo_path?|logo_artifact_id?, "
@@ -4190,6 +4529,8 @@ def create(
         brand: dict[str, Any] | None = None,
         template_path: str | None = None,
         template_artifact_id: str | None = None,
+        slide_pack: str | None = None,
+        use_default_slide_pack: bool = True,
         skip_cover: bool = False,
         include_provenance_slide: bool = False,
         export_artifact: bool = True,
@@ -4230,6 +4571,7 @@ def create(
                 asset_art_inputs: list[tuple[str, dict]] = []
                 asset_input_names: list[str] = []
                 asset_digests: list[str] = []
+                resolved_slide_pack: dict[str, Any] | None = None
 
                 create_params: dict[str, Any] = {"format": fmt, "title": title, "subtitle": subtitle}
                 if fmt == "xlsx":
@@ -4241,6 +4583,31 @@ def create(
                         {"sections": sections, "tables": tables, "comments": comments, "template": "office_create_docx"}
                     )
                 else:
+                    # Resolve explicit corporate slide pack OR workspace default slide pack (space > group > division > global)
+                    clean_pack_ref = (slide_pack or "").strip()
+                    opt_out_pack = (not use_default_slide_pack) or clean_pack_ref.lower() in ("none", "off", "false")
+                    if clean_pack_ref and not opt_out_pack:
+                        if template_path or template_artifact_id:
+                            return text_result(
+                                "office create failed: specify either slide_pack or template_path/template_artifact_id, not both",
+                                is_error=True,
+                            )
+                        resolved_slide_pack = await _resolve_slide_pack_for_call(call, ref=clean_pack_ref)
+                        if resolved_slide_pack is None:
+                            return text_result(
+                                "office create failed: that corporate slide pack isn't available here",
+                                is_error=True,
+                            )
+                    elif (
+                        not template_path
+                        and not template_artifact_id
+                        and not opt_out_pack
+                        and isinstance(theme, str)
+                        and theme.strip().lower() == "institutional"
+                        and not (isinstance(brand, dict) and brand.get("colors"))
+                    ):
+                        resolved_slide_pack = await _resolve_slide_pack_for_call(call, ref=None)
+
                     try:
                         (
                             pptx_extras,
@@ -4256,6 +4623,7 @@ def create(
                             template_artifact_id=template_artifact_id,
                             brand=brand,
                             sections=sections,
+                            slide_pack_rec=resolved_slide_pack,
                         )
                     except _AssetLoadError as exc:
                         await sessions.taint(call, held, exc.labels or None)
@@ -4284,6 +4652,20 @@ def create(
                     await sessions.record_input(
                         held, art_id_in, str(art_rec["name"]), str(art_rec["name"]), list(art_rec["label_ids"])
                     )
+                if resolved_slide_pack is not None:
+                    pack_labels_rec = sorted({int(x) for x in (resolved_slide_pack.get("label_ids") or [])})
+                    if pack_labels_rec:
+                        await core.record_reads(
+                            call.claims.task_id,
+                            SERVER,
+                            [
+                                {
+                                    "label_id": lid,
+                                    "object_ref": f"slide_pack:{resolved_slide_pack.get('pack_id')}@v{resolved_slide_pack.get('version', 1)}",
+                                }
+                                for lid in pack_labels_rec
+                            ],
+                        )
                 labels = await sessions.sync_reads(call, held)
                 created_iso = await _task_created_iso(call)
                 snap_key = (
@@ -4324,6 +4706,19 @@ def create(
                     gate_args_create["template_artifact_id"] = template_artifact_id
                 elif template_path:
                     gate_args_create["template_path"] = template_path
+                elif resolved_slide_pack is not None:
+                    gate_args_create["slide_pack"] = str(resolved_slide_pack.get("slug") or resolved_slide_pack.get("pack_id"))
+                slide_pack_summary = (
+                    {
+                        "pack_id": resolved_slide_pack.get("pack_id"),
+                        "slug": resolved_slide_pack.get("slug"),
+                        "name": resolved_slide_pack.get("name"),
+                        "scope": resolved_slide_pack.get("scope"),
+                        "version": int(resolved_slide_pack.get("version") or 1),
+                    }
+                    if resolved_slide_pack is not None
+                    else None
+                )
                 return await _finalize_office_output(
                     call,
                     held,
@@ -4341,13 +4736,21 @@ def create(
                     export_artifact=export_artifact,
                     artifact_title=title or fname,
                     parent_artifact_id=None,
-                    event_detail={"path": dest, **({"template_used": True} if template_bytes is not None else {})},
+                    event_detail={
+                        "path": dest,
+                        **({"template_used": True} if template_bytes is not None else {}),
+                        **({"slide_pack_slug": slide_pack_summary["slug"]} if slide_pack_summary else {}),
+                    },
                     ev_title=f"Created {fname} ({meta_info.get('processor')})",
                     ev_code=f"# Extend-HQ Office Create ({meta_info.get('processor')}) -> {dest}",
                     ev_stdout_prefix=f"Created {dest}",
                     ev_inputs_prefix=asset_input_names or None,
                     ev_extra=None,
-                    payload_extra={**meta_info, "path": dest},
+                    payload_extra={
+                        **meta_info,
+                        "path": dest,
+                        **({"slide_pack_used": slide_pack_summary} if slide_pack_summary else {}),
+                    },
                     object_ref=f"office:create:{fname}",
                 )
         except (PermissionError, SandboxPathError) as exc:
@@ -4380,7 +4783,7 @@ def create(
             "- duplicate_slide: {op, slide_index, insert_at?, copy_notes?, replacements?, shape_updates?, table_updates?, image_path?|image_artifact_id?, notes?}\n"
             "- replace_image: {op, slide_index, image_path?|image_artifact_id?, shape_name?|source_id?|image_index?}\n"
             "- add_image: {op, slide_index, image_path?|image_artifact_id?, x_in?, y_in?, width_in?, height_in?, fit?, name?}\n"
-            "- add_icon: {op, slide_index, icon, x_in?, y_in?, size_in?, color?, badge?, badge_color?, name?}\n"
+            "- add_icon: {op, slide_index, icon, x_in?, y_in?, size_in?, color?, badge?, badge_color?, name?} (supports corporate slide pack icons when `slide_pack` is passed or a workspace default pack provides a matching `pack:...` icon)\n"
             "- update_theme: {op, colors?: {...}, heading_font?, body_font?, theme_name?}\n"
             "- delete_slide: {op, slide_index} | reorder_slides: {op, order: [...]}"
         ),
@@ -4391,6 +4794,7 @@ def create(
         artifact_id: str | None = None,
         output_path: str | None = None,
         title: str | None = None,
+        slide_pack: str | None = None,
         export_artifact: bool = True,
         artifact_name: str | None = None,
     ) -> CallToolResult:
@@ -4499,6 +4903,54 @@ def create(
                         op_asset_digests.append(f"op{op_i}:{hashlib.sha256(ib).hexdigest()[:16]}")
                     resolved_ops.append(op_copy)
 
+                # Optional corporate slide pack icon source for PPTX mutations (`add_icon` / `add_slide`)
+                mut_pack_rec: dict[str, Any] | None = None
+                mut_pack_key: str | None = None
+                clean_mut_pack = (slide_pack or "").strip()
+                if clean_mut_pack and clean_mut_pack.lower() not in ("none", "off", "false"):
+                    mut_pack_rec = await _resolve_slide_pack_for_call(call, ref=clean_mut_pack)
+                    if mut_pack_rec is None:
+                        return await labeled_error(
+                            call,
+                            sorted(prospective_set),
+                            "office mutate failed: that corporate slide pack isn't available here",
+                        )
+                elif any(
+                    isinstance(ro, dict)
+                    and str(ro.get("op") or "").strip().lower() in ("add_icon", "add_slide")
+                    and (
+                        str(ro.get("icon") or "").strip().lower().startswith(("pack:", "corp:", "brand:"))
+                        or any(
+                            isinstance(it, dict)
+                            and str(it.get("icon") or "").strip().lower().startswith(("pack:", "corp:", "brand:"))
+                            for key in ("metrics", "columns", "icon_items", "steps")
+                            for it in (ro.get(key) or [] if isinstance(ro.get(key), list) else [])
+                        )
+                    )
+                    for ro in operations
+                ):
+                    mut_pack_rec = await _resolve_slide_pack_for_call(call, ref=None)
+
+                if mut_pack_rec is not None and mut_pack_rec.get("template_uri"):
+                    try:
+                        mp_bytes, mp_key = await _load_slide_pack_blob(
+                            str(mut_pack_rec["template_uri"]),
+                            max_bytes=MAX_PPTX_AUX_ASSETS_BYTES,
+                            kind_label="corporate slide pack template",
+                            budget=op_img_budget,
+                        )
+                    except (FileNotFoundError, ValueError) as exc:
+                        return await labeled_error(call, sorted(prospective_set), f"office mutate failed: {exc}")
+                    op_asset_blobs_b64[mp_key] = base64.b64encode(mp_bytes).decode("ascii")
+                    mut_pack_key = mp_key
+                    mp_labels = [int(x) for x in (mut_pack_rec.get("label_ids") or [])]
+                    op_extra_labels.extend(mp_labels)
+                    prospective_set.update(mp_labels)
+                    op_input_names.append(f"slide_pack:{mut_pack_rec.get('slug')}")
+                    op_asset_digests.append(
+                        f"pack:{mut_pack_rec.get('pack_id')}:v{mut_pack_rec.get('version', 1)}:{hashlib.sha256(mp_bytes).hexdigest()[:16]}"
+                    )
+
                 # Permanently record session taint & inputs BEFORE streaming labeled bytes into the live sandbox.
                 all_new_labels = sorted(set(src_art_labels) | set(op_extra_labels))
                 await sessions.taint(call, held, all_new_labels or None)
@@ -4510,6 +4962,20 @@ def create(
                     await sessions.record_input(
                         held, art_id_in, str(art_rec["name"]), str(art_rec["name"]), list(art_rec["label_ids"])
                     )
+                if mut_pack_rec is not None:
+                    mp_labels_rec = sorted({int(x) for x in (mut_pack_rec.get("label_ids") or [])})
+                    if mp_labels_rec:
+                        await core.record_reads(
+                            call.claims.task_id,
+                            SERVER,
+                            [
+                                {
+                                    "label_id": lid,
+                                    "object_ref": f"slide_pack:{mut_pack_rec.get('pack_id')}@v{mut_pack_rec.get('version', 1)}",
+                                }
+                                for lid in mp_labels_rec
+                            ],
+                        )
                 labels = await sessions.sync_reads(call, held)
 
                 created_iso = await _task_created_iso(call)
@@ -4524,6 +4990,7 @@ def create(
                     "operations": resolved_ops,
                     "title": title,
                     **({"asset_blobs_b64": op_asset_blobs_b64} if op_asset_blobs_b64 else {}),
+                    **({"pack_template_key": mut_pack_key} if mut_pack_key else {}),
                 }
                 try:
                     worker_res = await run_office_in_executor(
@@ -4623,6 +5090,8 @@ def create(
         brand: dict[str, Any] | None = None,
         template_path: str | None = None,
         template_artifact_id: str | None = None,
+        slide_pack: str | None = None,
+        use_default_slide_pack: bool = True,
         skip_cover: bool = False,
         include_provenance_slide: bool = False,
         filename: str | None = None,

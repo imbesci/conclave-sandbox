@@ -60,6 +60,7 @@ from lxml import etree as LET
 
 from .pptx_builder import BrandLogoAsset as _PptxBrandLogoAsset
 from .pptx_builder import DeckTheme as _PptxDeckTheme
+from .pptx_builder import PackIconContext as _PptxPackIconContext
 from .pptx_builder import SlideImageAsset as _PptxSlideImageAsset
 from .pptx_builder import _normalize_section as _normalize_pptx_section
 from .pptx_builder import build_cover_slide as _build_pptx_cover_slide
@@ -80,11 +81,13 @@ from .pptx_templates import _rel_target_between as _pptx_rel_target_between
 from .pptx_templates import _remove_section_lst as _remove_pptx_section_lst
 from .pptx_templates import _resolve_target as _pptx_resolve_target
 from .pptx_templates import build_ooxml_theme_xml as _build_pptx_theme_xml
+from .pptx_templates import clone_harvested_icon_xml as _clone_pptx_harvested_icon
 from .pptx_templates import clone_pptx_slide as _clone_pptx_slide
 from .pptx_templates import ensure_default_content_type as _ensure_pptx_default_ct
 from .pptx_templates import fit_image_box as _fit_pptx_image_box
 from .pptx_templates import inspect_pptx_template as _inspect_pptx_template
 from .pptx_templates import is_dark_color as _is_dark_color
+from .pptx_templates import match_harvested_icon as _match_pptx_harvested_icon
 from .pptx_templates import next_numbered_part as _next_pptx_part
 from .pptx_templates import next_rel_id as _next_pptx_rel_id
 from .pptx_templates import next_shape_id as _next_pptx_shape_id
@@ -8123,7 +8126,7 @@ def _pptx_slide_rels_xml(extra_image_rels: list[tuple[str, str]] | None = None) 
 
 
 def _ensure_pptx_media_content_types(parts: dict[str, bytes]) -> None:
-    """Register PNG/JPEG Default ContentTypes whenever corresponding media files exist in `ppt/media/`."""
+    """Register PNG/JPEG/SVG/GIF Default ContentTypes whenever corresponding media files exist in `ppt/media/`."""
     exts = {posixpath.splitext(k)[1].lstrip(".").lower() for k in parts if k.startswith("ppt/media/")}
     if "png" in exts:
         _ensure_pptx_default_ct(parts, "png", "image/png")
@@ -8131,6 +8134,25 @@ def _ensure_pptx_media_content_types(parts: dict[str, bytes]) -> None:
         _ensure_pptx_default_ct(parts, "jpg", "image/jpeg")
     if "jpeg" in exts:
         _ensure_pptx_default_ct(parts, "jpeg", "image/jpeg")
+    if "svg" in exts:
+        _ensure_pptx_default_ct(parts, "svg", "image/svg+xml")
+    if "gif" in exts:
+        _ensure_pptx_default_ct(parts, "gif", "image/gif")
+
+
+def inspect_pptx_template_bytes(data: bytes, *, filename: str | None = None) -> dict[str, Any]:
+    """Safely validate and extract a corporate `.pptx`/`.potx` template catalog (theme, layouts, sample slides,
+    and accessibility-labeled corporate icons) for slide pack indexing and inspection."""
+    validate_office_input_bounds(data)
+    if data[:4] != b"PK\x03\x04":
+        raise ValueError("slide pack template must be an OOXML .pptx or .potx file")
+    parts = _read_zip_parts(data)
+    if "ppt/presentation.xml" not in parts or "ppt/_rels/presentation.xml.rels" not in parts:
+        raise ValueError("slide pack template is missing ppt/presentation.xml")
+    _sanitize_ooxml_parts(parts)
+    _normalize_pptx_template_cts(parts)
+    cat = _inspect_pptx_template(parts)
+    return cat.to_inspect_dict(detailed=True)
 
 
 def _pick_layout_for_section(
@@ -8868,6 +8890,7 @@ def _build_content_slide(
     slide_image: _PptxSlideImageAsset | None = None,
     media_out: list[tuple[str, bytes]] | None = None,
     media_counter: list[int] | None = None,
+    pack_icon_ctx: _PptxPackIconContext | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
     sec = dict(section) if isinstance(section, dict) else {}
     if heading and not sec.get("heading") and not sec.get("title"):
@@ -8892,6 +8915,7 @@ def _build_content_slide(
             media_counter=media_counter if media_counter is not None else [0],
             slide_image=slide_image,
             styling_mode=template_catalog.styling_mode if template_catalog is not None else "theme_master",
+            pack_icon_ctx=pack_icon_ctx,
         )
     return _build_pptx_modern_slide(
         section=sec,
@@ -8903,6 +8927,7 @@ def _build_content_slide(
         media_out=media_out if media_out is not None else [],
         media_counter=media_counter if media_counter is not None else [0],
         slide_image=slide_image,
+        pack_icon_ctx=pack_icon_ctx,
     )
 
 
@@ -9010,9 +9035,14 @@ def create_pptx(
 
         logo_light, logo_dark = _prepare_logo_assets(parts, logo_bytes=logo_bytes, logo_dark_bytes=logo_dark_bytes)
         orig_ordered = _pptx_ordered_slide_parts(parts)
+        pack_icon_ctx = _PptxPackIconContext(src_parts=parts, icons=list(cat.icons)) if cat.icons else None
         media_counter = [
             max(
-                (int(m.group(1)) for p in parts if (m := re.fullmatch(r"ppt/media/(?:chart|slide_img)(\d+)\.(?:png|jpe?g)", p))),
+                (
+                    int(m.group(1))
+                    for p in parts
+                    if (m := re.fullmatch(r"ppt/media/(?:chart|slide_img|corp_icon_)(\d+)\.(?:png|jpe?g|svg|gif)", p, re.IGNORECASE))
+                ),
                 default=0,
             )
         ]
@@ -9128,6 +9158,7 @@ def create_pptx(
                 custom_fonts=custom_fonts,
                 styling_mode=cat.styling_mode,
                 warnings=build_warnings,
+                pack_icon_ctx=pack_icon_ctx,
             )
             for m_path, m_bytes in slide_media:
                 parts[m_path] = m_bytes
@@ -9167,6 +9198,7 @@ def create_pptx(
                 custom_fonts=custom_fonts,
                 styling_mode=cat.styling_mode,
                 warnings=build_warnings,
+                pack_icon_ctx=pack_icon_ctx,
             )
             for m_path, m_bytes in slide_media:
                 parts[m_path] = m_bytes
@@ -9246,6 +9278,7 @@ def create_pptx(
             "theme_applied": deck_theme.name[:64],
             "template_used": True,
             "layouts_used": [lu[:80] for lu in layouts_used[:40]],
+            **({"pack_icons_used": pack_icon_ctx.used_icons[:40]} if pack_icon_ctx and pack_icon_ctx.used_icons else {}),
             "warnings": all_warnings[:50],
         }
 
@@ -9596,6 +9629,7 @@ def mutate_pptx(
     *,
     provenance: DeliverableProvenance | None = None,
     title: str | None = None,
+    pack_template_bytes: bytes | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Mutate a `.pptx` deck with `lxml` namespace preservation (C2), run-level splicing (H6),
     clean `delete_slide` pruning (M2), proper `notesMaster`/notesSlide management (M3),
@@ -9611,6 +9645,19 @@ def mutate_pptx(
     _normalize_pptx_template_cts(parts)
     deck_cat = _inspect_pptx_template(parts)
     saved_theme = _load_saved_pptx_theme(parts, deck_cat)
+    pack_icon_ctx: _PptxPackIconContext | None = None
+    if pack_template_bytes is not None:
+        validate_office_input_bounds(pack_template_bytes)
+        if pack_template_bytes[:4] != b"PK\x03\x04":
+            raise ValueError("slide pack template must be an OOXML .pptx or .potx file")
+        pack_parts = _read_zip_parts(pack_template_bytes)
+        _sanitize_ooxml_parts(pack_parts)
+        _normalize_pptx_template_cts(pack_parts)
+        pack_cat = _inspect_pptx_template(pack_parts)
+        if pack_cat.icons:
+            pack_icon_ctx = _PptxPackIconContext(src_parts=pack_parts, icons=list(pack_cat.icons))
+    elif deck_cat.icons:
+        pack_icon_ctx = _PptxPackIconContext(src_parts=dict(parts), icons=list(deck_cat.icons))
     theme_updated = False
     watermark = provenance.watermark if provenance else ""
     applied: list[dict[str, Any]] = []
@@ -9733,7 +9780,7 @@ def mutate_pptx(
             existing_media_nums = [
                 int(m.group(1))
                 for p in parts
-                if (m := re.fullmatch(r"ppt/media/(?:chart|slide_img)(\d+)\.(?:png|jpe?g)", p))
+                if (m := re.fullmatch(r"ppt/media/(?:chart|slide_img|corp_icon_)(\d+)\.(?:png|jpe?g|svg|gif)", p, re.IGNORECASE))
             ]
             add_media: list[tuple[str, bytes]] = []
             add_counter = [max(existing_media_nums, default=0)]
@@ -9804,6 +9851,7 @@ def mutate_pptx(
                     slide_image=s_img,
                     media_out=add_media,
                     media_counter=add_counter,
+                    pack_icon_ctx=pack_icon_ctx,
                 )
             for m_path, m_bytes in add_media:
                 parts[m_path] = m_bytes
@@ -9929,8 +9977,13 @@ def mutate_pptx(
                 raise ValueError("slide_index out of range")
             _, _, spath = ordered[s_idx]
             icon_raw = str(op_spec.get("icon") or "").strip()
-            canonical_ic = _resolve_pptx_icon_name(icon_raw)
-            if not canonical_ic:
+            matched_pack_ic = (
+                _match_pptx_harvested_icon(pack_icon_ctx.icons, icon_raw)
+                if pack_icon_ctx is not None and pack_icon_ctx.icons
+                else None
+            )
+            canonical_ic = None if matched_pack_ic is not None else _resolve_pptx_icon_name(icon_raw)
+            if matched_pack_ic is None and not canonical_ic:
                 raise ValueError(f"unknown icon name: {icon_raw!r}")
             root = _parse_xml(parts[spath])
             sp_tree = root.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
@@ -9958,26 +10011,97 @@ def mutate_pptx(
                     return v
 
             mseq = _MutSeq(_next_pptx_shape_id(root))
-            ic_shapes = _render_pptx_icon_shapes(
-                mseq,
-                canonical_ic,
-                x_emu,
-                y_emu,
-                sz_emu,
-                color=ic_color,
-                badge_fill=badge_fill,
-                badge_shape=str(op_spec.get("badge_shape") or "roundRect"),
-                name_prefix=str(op_spec.get("name") or "Icon"),
-            )
-            for sxml in ic_shapes:
-                wrapped = sxml.replace(
-                    "<p:sp>",
-                    f'<p:sp xmlns:p="{_NS_P}" xmlns:a="{_NS_A}" xmlns:r="{_NS_OREL}">',
-                    1,
+            used_pack_ic = False
+            if matched_pack_ic is not None and pack_icon_ctx is not None:
+                s_rels_path = _pptx_rel_path_for(spath)
+                s_rels_root = (
+                    _parse_xml(parts[s_rels_path])
+                    if s_rels_path in parts
+                    else LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
                 )
-                _insert_into_sp_tree(sp_tree, _parse_xml(wrapped.encode()))
-            parts[spath] = _to_xml_bytes(root)
-            applied.append({"index": idx, "op": op, "slide_index": s_idx, "icon": canonical_ic})
+                used_rids = {rel.get("Id", "") for rel in s_rels_root.findall(f"{{{_NS_REL}}}Relationship")}
+
+                def _alloc_mut_rid(_used: set[str] = used_rids) -> str:
+                    n = 1
+                    while f"rId{n}" in _used:
+                        n += 1
+                    rid = f"rId{n}"
+                    _used.add(rid)
+                    return rid
+
+                existing_m_nums = [
+                    int(m.group(1))
+                    for p in parts
+                    if (m := re.fullmatch(r"ppt/media/(?:chart|slide_img|corp_icon_)(\d+)\.(?:png|jpe?g|svg|gif)", p, re.IGNORECASE))
+                ]
+                add_m: list[tuple[str, bytes]] = []
+                add_mc = [max(existing_m_nums, default=0)]
+                cloned_ic = _clone_pptx_harvested_icon(
+                    pack_icon_ctx.src_parts,
+                    matched_pack_ic,
+                    x_emu=x_emu,
+                    y_emu=y_emu,
+                    w_emu=sz_emu,
+                    h_emu=sz_emu,
+                    next_shape_id_fn=mseq.next,
+                    next_rel_id_fn=_alloc_mut_rid,
+                    media_out=add_m,
+                    media_counter=add_mc,
+                    media_cache=pack_icon_ctx.media_cache,
+                )
+                if cloned_ic is not None:
+                    ic_xml_str, added_rels = cloned_ic
+                    for mp, mb in add_m:
+                        parts[mp] = mb
+                    for new_rid, rel_tgt in added_rels:
+                        LET.SubElement(
+                            s_rels_root,
+                            f"{{{_NS_REL}}}Relationship",
+                            {"Id": new_rid, "Type": _REL_IMAGE, "Target": rel_tgt},
+                        )
+                    if added_rels:
+                        parts[s_rels_path] = _to_xml_bytes(s_rels_root)
+                        _ensure_pptx_media_content_types(parts)
+                    _insert_into_sp_tree(sp_tree, _parse_xml(ic_xml_str.encode()))
+                    parts[spath] = _to_xml_bytes(root)
+                    if matched_pack_ic.icon_id not in pack_icon_ctx.used_icons:
+                        pack_icon_ctx.used_icons.append(matched_pack_ic.icon_id)
+                    applied.append(
+                        {
+                            "index": idx,
+                            "op": op,
+                            "slide_index": s_idx,
+                            "icon": matched_pack_ic.icon_id,
+                            "icon_source": "slide_pack",
+                        }
+                    )
+                    used_pack_ic = True
+
+            if not used_pack_ic:
+                if not canonical_ic:
+                    canonical_ic = _resolve_pptx_icon_name(icon_raw)
+                if not canonical_ic:
+                    raise ValueError(f"unknown icon name: {icon_raw!r}")
+                ic_shapes = _render_pptx_icon_shapes(
+                    mseq,
+                    canonical_ic,
+                    x_emu,
+                    y_emu,
+                    sz_emu,
+                    color=ic_color,
+                    badge_fill=badge_fill,
+                    badge_shape=str(op_spec.get("badge_shape") or "roundRect"),
+                    name_prefix=str(op_spec.get("name") or "Icon"),
+                )
+                for sxml in ic_shapes:
+                    wrapped = sxml.replace(
+                        "<p:sp>",
+                        f'<p:sp xmlns:p="{_NS_P}" xmlns:a="{_NS_A}" xmlns:r="{_NS_OREL}">',
+                        1,
+                    )
+                    _insert_into_sp_tree(sp_tree, _parse_xml(wrapped.encode()))
+                parts[spath] = _to_xml_bytes(root)
+                applied.append({"index": idx, "op": op, "slide_index": s_idx, "icon": canonical_ic})
 
         elif op == "update_theme":
             tpart = _update_pptx_theme_part(
