@@ -20,6 +20,7 @@ import hashlib
 import html
 import io
 import json
+import logging
 import lzma
 import mimetypes
 import os
@@ -56,6 +57,8 @@ from conclave_mcp_kit.stores import connect_sync
 from mcp.types import CallToolResult, TextContent
 
 from .backends import Backend, SandboxPathError, backend_from_env, safe_user_path
+
+log = logging.getLogger("conclave.sandbox.server")
 from .config import Limits
 from .deliverables import (
     DeliverableProvenance,
@@ -3654,7 +3657,7 @@ def create(
         u = str(uri or "").strip()
         parsed = urlparse(u)
         base = urlparse(artifacts.base.rstrip("/"))
-        if parsed.scheme == base.scheme == "file":
+        if parsed.scheme == base.scheme == "file" and not parsed.netloc:
             resolved = Path(parsed.path).resolve()
             base_resolved = Path(base.path).resolve()
             if resolved.is_relative_to(base_resolved) and resolved != base_resolved:
@@ -3676,7 +3679,11 @@ def create(
         cache: dict[str, tuple[bytes, str]] = budget.setdefault("pack_cache", {})
         if safe_uri in cache:
             return cache[safe_uri]
-        data = await artifacts.get(safe_uri)
+        try:
+            data = await artifacts.get(safe_uri)
+        except (FileNotFoundError, OSError) as exc:
+            # H4: never leak host filesystem paths or raw OS error strings
+            raise ValueError(f"{kind_label} is unavailable in artifact storage") from exc
         if not data:
             raise ValueError(f"{kind_label} is empty")
         if len(data) > max_bytes:
@@ -3703,7 +3710,9 @@ def create(
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
                 return None
-            raise
+            raise ValueError(f"corporate slide pack registry returned HTTP {exc.response.status_code}") from exc
+        except httpx.HTTPError as exc:
+            raise ValueError("corporate slide pack registry is temporarily unavailable") from exc
         if not pack or not isinstance(pack, dict):
             return None
         pack_labels = [int(x) for x in (pack.get("label_ids") or [])]
@@ -4230,6 +4239,8 @@ def create(
             if exc.response.status_code == 404:
                 return text_result(json.dumps({"slide_packs": [], "effective_default_slug": None}))
             return text_result(f"could not list corporate slide packs: HTTP {exc.response.status_code}", is_error=True)
+        except httpx.HTTPError:
+            return text_result("could not list corporate slide packs right now", is_error=True)
 
         permitted_set = set(call.permitted)
         visible: list[dict[str, Any]] = []
@@ -4318,7 +4329,10 @@ def create(
             call = await guard.check("office_slide_pack_inspect")
         except PermissionError as exc:
             return refused(exc)
-        pack = await _resolve_slide_pack_for_call(call, ref=slide_pack.strip() if slide_pack else None)
+        try:
+            pack = await _resolve_slide_pack_for_call(call, ref=slide_pack.strip() if slide_pack else None)
+        except ValueError as exc:
+            return text_result(f"slide pack inspect failed: {exc}", is_error=True)
         if not pack:
             return text_result("no matching corporate slide pack is available here", is_error=True)
 
@@ -4383,17 +4397,32 @@ def create(
                 detail["icon_query"] = icon_query
                 detail["icon_match_count"] = len(matched_icons)
 
-        # Hard cap serialized response under MAX_INSPECT_JSON_BYTES
-        if len(json.dumps(detail, default=str).encode("utf-8")) > MAX_INSPECT_JSON_BYTES:
+        # Hard cap serialized response strictly under MAX_INSPECT_JSON_BYTES
+        def _detail_bytes() -> int:
+            return len(json.dumps(detail, default=str).encode("utf-8"))
+
+        if _detail_bytes() > MAX_INSPECT_JSON_BYTES:
             if include_icons and len(detail.get("icons", [])) > 25:
                 detail["icons"] = detail["icons"][:25]
                 detail["icons_truncated"] = True
-            if include_layouts and len(json.dumps(detail, default=str).encode("utf-8")) > MAX_INSPECT_JSON_BYTES:
+            if include_layouts and _detail_bytes() > MAX_INSPECT_JSON_BYTES:
                 detail["layouts"] = [
                     {k: ly[k] for k in ("index", "name", "role", "master") if isinstance(ly, dict) and k in ly}
                     for ly in detail.get("layouts", [])
                 ]
                 detail["layouts_compacted"] = True
+            while _detail_bytes() > MAX_INSPECT_JSON_BYTES and detail.get("icons"):
+                detail["icons"] = detail["icons"][: max(0, len(detail["icons"]) // 2)]
+                detail["icons_truncated"] = True
+            while _detail_bytes() > MAX_INSPECT_JSON_BYTES and detail.get("sample_slides"):
+                detail["sample_slides"] = detail["sample_slides"][: max(0, len(detail["sample_slides"]) // 2)]
+            while _detail_bytes() > MAX_INSPECT_JSON_BYTES and detail.get("layouts"):
+                detail["layouts"] = detail["layouts"][: max(0, len(detail["layouts"]) // 2)]
+                detail["layouts_compacted"] = True
+            if _detail_bytes() > MAX_INSPECT_JSON_BYTES:
+                for trim_k in ("description", "when_to_use"):
+                    if isinstance(detail.get(trim_k), str) and len(detail[trim_k]) > 200:
+                        detail[trim_k] = detail[trim_k][:200]
 
         return await labeled_result(
             call,
@@ -4572,6 +4601,8 @@ def create(
                 asset_input_names: list[str] = []
                 asset_digests: list[str] = []
                 resolved_slide_pack: dict[str, Any] | None = None
+                is_auto_default_pack = False
+                auto_pack_warnings: list[str] = []
 
                 create_params: dict[str, Any] = {"format": fmt, "title": title, "subtitle": subtitle}
                 if fmt == "xlsx":
@@ -4592,7 +4623,10 @@ def create(
                                 "office create failed: specify either slide_pack or template_path/template_artifact_id, not both",
                                 is_error=True,
                             )
-                        resolved_slide_pack = await _resolve_slide_pack_for_call(call, ref=clean_pack_ref)
+                        try:
+                            resolved_slide_pack = await _resolve_slide_pack_for_call(call, ref=clean_pack_ref)
+                        except ValueError as exc:
+                            return text_result(f"office create failed: {exc}", is_error=True)
                         if resolved_slide_pack is None:
                             return text_result(
                                 "office create failed: that corporate slide pack isn't available here",
@@ -4606,7 +4640,15 @@ def create(
                         and theme.strip().lower() == "institutional"
                         and not (isinstance(brand, dict) and brand.get("colors"))
                     ):
-                        resolved_slide_pack = await _resolve_slide_pack_for_call(call, ref=None)
+                        try:
+                            resolved_slide_pack = await _resolve_slide_pack_for_call(call, ref=None)
+                            is_auto_default_pack = resolved_slide_pack is not None
+                        except ValueError:
+                            log.warning("default corporate slide pack lookup failed; falling back to built-in theme")
+                            resolved_slide_pack = None
+                            auto_pack_warnings.append(
+                                "default corporate slide pack could not be resolved; used built-in theme"
+                            )
 
                     try:
                         (
@@ -4625,16 +4667,58 @@ def create(
                             sections=sections,
                             slide_pack_rec=resolved_slide_pack,
                         )
-                    except _AssetLoadError as exc:
-                        await sessions.taint(call, held, exc.labels or None)
-                        for art_id_in, art_rec in exc.art_inputs:
-                            await sessions.record_input(
-                                held, art_id_in, str(art_rec["name"]), str(art_rec["name"]), list(art_rec["label_ids"])
+                    except (_AssetLoadError, FileNotFoundError, OSError, ValueError) as exc:
+                        if is_auto_default_pack and resolved_slide_pack is not None:
+                            # H4: A broken auto-default slide pack must NEVER hard-fail default deck creation;
+                            # retry without the auto-default pack (if caller's own assets also fail, report that cleanly).
+                            log.warning(
+                                "default corporate slide pack %s failed asset loading; falling back to built-in theme",
+                                resolved_slide_pack.get("pack_id"),
                             )
-                        err_labels = await sessions.sync_reads(call, held)
-                        return await labeled_error(call, err_labels, f"office create failed: {exc}")
-                    except (FileNotFoundError, ValueError) as exc:
-                        return text_result(f"office create failed: {exc}", is_error=True)
+                            resolved_slide_pack = None
+                            is_auto_default_pack = False
+                            auto_pack_warnings.append(
+                                "default corporate slide pack could not be loaded and was skipped; used built-in theme"
+                            )
+                            try:
+                                (
+                                    pptx_extras,
+                                    template_bytes,
+                                    extra_asset_labels,
+                                    asset_art_inputs,
+                                    asset_input_names,
+                                    asset_digests,
+                                ) = await _resolve_pptx_brand_assets(
+                                    call,
+                                    held,
+                                    template_path=None,
+                                    template_artifact_id=None,
+                                    brand=brand,
+                                    sections=sections,
+                                    slide_pack_rec=None,
+                                )
+                            except _AssetLoadError as exc2:
+                                await sessions.taint(call, held, exc2.labels or None)
+                                for art_id_in, art_rec in exc2.art_inputs:
+                                    await sessions.record_input(
+                                        held, art_id_in, str(art_rec["name"]), str(art_rec["name"]), list(art_rec["label_ids"])
+                                    )
+                                err_labels = await sessions.sync_reads(call, held)
+                                return await labeled_error(call, err_labels, f"office create failed: {exc2}")
+                            except (FileNotFoundError, ValueError) as exc2:
+                                return text_result(f"office create failed: {exc2}", is_error=True)
+                        elif isinstance(exc, _AssetLoadError):
+                            await sessions.taint(call, held, exc.labels or None)
+                            for art_id_in, art_rec in exc.art_inputs:
+                                await sessions.record_input(
+                                    held, art_id_in, str(art_rec["name"]), str(art_rec["name"]), list(art_rec["label_ids"])
+                                )
+                            err_labels = await sessions.sync_reads(call, held)
+                            return await labeled_error(call, err_labels, f"office create failed: {exc}")
+                        elif isinstance(exc, OSError):
+                            return text_result("office create failed: attached asset could not be read", is_error=True)
+                        else:
+                            return text_result(f"office create failed: {exc}", is_error=True)
                     create_params.update(
                         {
                             "sections": sections,
@@ -4691,7 +4775,82 @@ def create(
                         expected_provenance=prov,
                     )
                 except (ValueError, OfficeWorkerError) as exc:
-                    return await labeled_error(call, labels, f"office create failed: {exc}")
+                    if is_auto_default_pack and fmt == "pptx" and resolved_slide_pack is not None:
+                        # H4: If an auto-default slide pack fails inside the executor (e.g. corrupt template or
+                        # oversized logo), fall back cleanly to built-in standalone rendering with a warning!
+                        log.warning(
+                            "default corporate slide pack %s failed rendering; falling back to built-in theme",
+                            resolved_slide_pack.get("pack_id"),
+                        )
+                        resolved_slide_pack = None
+                        is_auto_default_pack = False
+                        template_bytes = None
+                        auto_pack_warnings.append(
+                            "default corporate slide pack could not be applied and was skipped; used built-in theme"
+                        )
+                        try:
+                            (
+                                fb_extras,
+                                _,
+                                _,
+                                _,
+                                asset_input_names,
+                                fb_digests,
+                            ) = await _resolve_pptx_brand_assets(
+                                call,
+                                held,
+                                template_path=None,
+                                template_artifact_id=None,
+                                brand=brand,
+                                sections=sections,
+                                slide_pack_rec=None,
+                            )
+                            fb_params = {
+                                "format": fmt,
+                                "title": title,
+                                "subtitle": subtitle,
+                                "sections": sections,
+                                "tables": tables,
+                                "template": "office_create_pptx",
+                                "theme": theme,
+                                "skip_cover": skip_cover,
+                                "include_provenance_slide": include_provenance_slide,
+                                **fb_extras,
+                            }
+                            fb_snap = (
+                                f"office_create:{dest}:{hashlib.sha256(raw_blob).hexdigest()}:{fmt}:"
+                                f"{skip_cover}:{include_provenance_slide}:{','.join(fb_digests)}"
+                            )
+                            prov, _ = await _provenance_for(
+                                call, created_iso=created_iso, include_sources=True, snapshot_key=fb_snap
+                            )
+                            worker_res = await run_office_in_executor(
+                                backend,
+                                held.handle,
+                                "create",
+                                params=fb_params,
+                                provenance=prov,
+                            )
+                            data = worker_res["data"]
+                            meta_info = _whitelist_worker_meta(worker_res.get("meta"))
+                            await _run_in_fresh_thread(
+                                verify_office_output_invariants,
+                                data,
+                                original_bytes=None,
+                                fmt=fmt,
+                                expected_provenance=prov,
+                            )
+                        except (ValueError, OfficeWorkerError, _AssetLoadError, FileNotFoundError, OSError) as exc2:
+                            return await labeled_error(call, labels, f"office create failed: {exc2}")
+                    else:
+                        return await labeled_error(call, labels, f"office create failed: {exc}")
+
+                if auto_pack_warnings:
+                    existing_w = list(meta_info.get("warnings") or [])
+                    for aw in auto_pack_warnings:
+                        if aw not in existing_w:
+                            existing_w.append(aw)
+                    meta_info["warnings"] = existing_w[:50]
 
                 fname = _name(dest, artifact_name)
                 if not fname.lower().endswith(f".{fmt}"):
@@ -4906,9 +5065,13 @@ def create(
                 # Optional corporate slide pack icon source for PPTX mutations (`add_icon` / `add_slide`)
                 mut_pack_rec: dict[str, Any] | None = None
                 mut_pack_key: str | None = None
+                mut_pack_is_auto = False
                 clean_mut_pack = (slide_pack or "").strip()
                 if clean_mut_pack and clean_mut_pack.lower() not in ("none", "off", "false"):
-                    mut_pack_rec = await _resolve_slide_pack_for_call(call, ref=clean_mut_pack)
+                    try:
+                        mut_pack_rec = await _resolve_slide_pack_for_call(call, ref=clean_mut_pack)
+                    except ValueError as exc:
+                        return await labeled_error(call, sorted(prospective_set), f"office mutate failed: {exc}")
                     if mut_pack_rec is None:
                         return await labeled_error(
                             call,
@@ -4929,7 +5092,11 @@ def create(
                     )
                     for ro in operations
                 ):
-                    mut_pack_rec = await _resolve_slide_pack_for_call(call, ref=None)
+                    try:
+                        mut_pack_rec = await _resolve_slide_pack_for_call(call, ref=None)
+                        mut_pack_is_auto = mut_pack_rec is not None
+                    except ValueError:
+                        mut_pack_rec = None
 
                 if mut_pack_rec is not None and mut_pack_rec.get("template_uri"):
                     try:
@@ -4939,17 +5106,23 @@ def create(
                             kind_label="corporate slide pack template",
                             budget=op_img_budget,
                         )
-                    except (FileNotFoundError, ValueError) as exc:
-                        return await labeled_error(call, sorted(prospective_set), f"office mutate failed: {exc}")
-                    op_asset_blobs_b64[mp_key] = base64.b64encode(mp_bytes).decode("ascii")
-                    mut_pack_key = mp_key
-                    mp_labels = [int(x) for x in (mut_pack_rec.get("label_ids") or [])]
-                    op_extra_labels.extend(mp_labels)
-                    prospective_set.update(mp_labels)
-                    op_input_names.append(f"slide_pack:{mut_pack_rec.get('slug')}")
-                    op_asset_digests.append(
-                        f"pack:{mut_pack_rec.get('pack_id')}:v{mut_pack_rec.get('version', 1)}:{hashlib.sha256(mp_bytes).hexdigest()[:16]}"
-                    )
+                    except (FileNotFoundError, OSError, ValueError) as exc:
+                        if mut_pack_is_auto:
+                            mut_pack_rec = None
+                            mp_bytes = b""
+                            mp_key = ""
+                        else:
+                            return await labeled_error(call, sorted(prospective_set), f"office mutate failed: {exc}")
+                    if mut_pack_rec is not None and mp_key:
+                        op_asset_blobs_b64[mp_key] = base64.b64encode(mp_bytes).decode("ascii")
+                        mut_pack_key = mp_key
+                        mp_labels = [int(x) for x in (mut_pack_rec.get("label_ids") or [])]
+                        op_extra_labels.extend(mp_labels)
+                        prospective_set.update(mp_labels)
+                        op_input_names.append(f"slide_pack:{mut_pack_rec.get('slug')}")
+                        op_asset_digests.append(
+                            f"pack:{mut_pack_rec.get('pack_id')}:v{mut_pack_rec.get('version', 1)}:{hashlib.sha256(mp_bytes).hexdigest()[:16]}"
+                        )
 
                 # Permanently record session taint & inputs BEFORE streaming labeled bytes into the live sandbox.
                 all_new_labels = sorted(set(src_art_labels) | set(op_extra_labels))

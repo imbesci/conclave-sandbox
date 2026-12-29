@@ -5525,6 +5525,52 @@ def verify_office_output_invariants(
         ref_tag, rid = min(new_pres_bad)
         raise ValueError(f"Office output presentation.xml has dangling {ref_tag} reference: {rid}")
 
+    # 6. Verify PowerPoint slide XML structural invariants (M5):
+    #    - no empty <p:custDataLst> or <p:tags> without r:id
+    #    - no <a14:imgLayer> without r:embed
+    #    - no <c:chart> without r:id
+    #    - no <mc:Choice Requires="..."> referencing an undeclared XML namespace prefix
+    orig_struct_bad = _pptx_slide_structural_defects(orig_parts) if orig_parts is not None else set()
+    new_struct_bad = _pptx_slide_structural_defects(parts) - orig_struct_bad
+    if new_struct_bad:
+        sp, reason = min(new_struct_bad)
+        raise ValueError(f"Office output slide {sp} failed OOXML structural check: {reason}")
+
+
+def _pptx_slide_structural_defects(parts: dict[str, bytes]) -> set[tuple[str, str]]:
+    """Detect schema/markup-compatibility defects in PowerPoint slide parts (M5)."""
+    defects: set[tuple[str, str]] = set()
+    r_id_attr = f"{{{_NS_OREL}}}id"
+    r_embed_attr = f"{{{_NS_OREL}}}embed"
+    for pname, raw in parts.items():
+        if not (pname.startswith("ppt/slides/slide") and pname.endswith(".xml")):
+            continue
+        try:
+            root = _parse_xml(raw)
+        except Exception:  # noqa: BLE001
+            defects.add((pname, "unparseable slide XML"))
+            continue
+        for el in root.iter():
+            if not isinstance(el.tag, str):
+                continue
+            local = el.tag.rsplit("}", 1)[-1]
+            if local == "custDataLst" and len(el) == 0:
+                defects.add((pname, "empty custDataLst element"))
+            elif local == "tags" and not (el.get(r_id_attr) or "").strip():
+                defects.add((pname, "tags element missing r:id"))
+            elif local == "imgLayer" and not (el.get(r_embed_attr) or "").strip():
+                defects.add((pname, "imgLayer element missing r:embed"))
+            elif local == "chart" and "chart" in el.tag.lower() and not (el.get(r_id_attr) or "").strip():
+                defects.add((pname, "chart reference missing r:id"))
+            elif local == "Choice" and "markup-compatibility" in el.tag.lower():
+                req = (el.get("Requires") or "").strip()
+                if req:
+                    declared = set(el.nsmap.keys())
+                    for pref in req.split():
+                        if pref not in declared:
+                            defects.add((pname, f"mc:Choice requires undeclared prefix {pref!r}"))
+    return defects
+
 
 def _format_sheet_prefix(name: str) -> str:
     needs_quote = bool(re.search(r"[^A-Za-z0-9_]", name)) or bool(re.match(r"^[0-9]", name))
@@ -8891,6 +8937,7 @@ def _build_content_slide(
     media_out: list[tuple[str, bytes]] | None = None,
     media_counter: list[int] | None = None,
     pack_icon_ctx: _PptxPackIconContext | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
     sec = dict(section) if isinstance(section, dict) else {}
     if heading and not sec.get("heading") and not sec.get("title"):
@@ -8915,6 +8962,7 @@ def _build_content_slide(
             media_counter=media_counter if media_counter is not None else [0],
             slide_image=slide_image,
             styling_mode=template_catalog.styling_mode if template_catalog is not None else "theme_master",
+            warnings=warnings,
             pack_icon_ctx=pack_icon_ctx,
         )
     return _build_pptx_modern_slide(
@@ -8928,6 +8976,7 @@ def _build_content_slide(
         media_counter=media_counter if media_counter is not None else [0],
         slide_image=slide_image,
         pack_icon_ctx=pack_icon_ctx,
+        warnings=warnings,
     )
 
 
@@ -9356,6 +9405,7 @@ def create_pptx(
                 logo=content_logo,
                 slide_image=s_img,
                 custom_fonts=custom_fonts,
+                warnings=build_warnings,
             )
             slides.append((sxml, norm["notes"], rels))
         slide_cursor += 1
@@ -9479,6 +9529,7 @@ def create_pptx(
         extra_custom_props={"ConclaveDeckTheme": theme_meta_json},
     )
     verified = extend_slides.parse_bundle(final_bytes, {"includeNotes": True})
+    all_warnings = [*(verified.get("warnings") or []), *build_warnings]
     return final_bytes, {
         "family": "powerpoint",
         "processor": "extend-hq/extend-slides",
@@ -9488,7 +9539,7 @@ def create_pptx(
         "block_count": len(verified.get("blocks") or []),
         "theme_applied": deck_theme.name,
         "template_used": False,
-        "warnings": verified.get("warnings") or [],
+        "warnings": all_warnings[:50],
     }
 
 
@@ -9645,6 +9696,8 @@ def mutate_pptx(
     _normalize_pptx_template_cts(parts)
     deck_cat = _inspect_pptx_template(parts)
     saved_theme = _load_saved_pptx_theme(parts, deck_cat)
+    # M7: ONLY use an explicit corporate slide pack template as an icon source during mutate_pptx
+    # (never treat an ordinary deck's own slide shapes as an icon pack).
     pack_icon_ctx: _PptxPackIconContext | None = None
     if pack_template_bytes is not None:
         validate_office_input_bounds(pack_template_bytes)
@@ -9656,8 +9709,6 @@ def mutate_pptx(
         pack_cat = _inspect_pptx_template(pack_parts)
         if pack_cat.icons:
             pack_icon_ctx = _PptxPackIconContext(src_parts=pack_parts, icons=list(pack_cat.icons))
-    elif deck_cat.icons:
-        pack_icon_ctx = _PptxPackIconContext(src_parts=dict(parts), icons=list(deck_cat.icons))
     theme_updated = False
     watermark = provenance.watermark if provenance else ""
     applied: list[dict[str, Any]] = []
@@ -9852,6 +9903,7 @@ def mutate_pptx(
                     media_out=add_media,
                     media_counter=add_counter,
                     pack_icon_ctx=pack_icon_ctx,
+                    warnings=mut_warnings,
                 )
             for m_path, m_bytes in add_media:
                 parts[m_path] = m_bytes
@@ -10082,6 +10134,10 @@ def mutate_pptx(
                     canonical_ic = _resolve_pptx_icon_name(icon_raw)
                 if not canonical_ic:
                     raise ValueError(f"unknown icon name: {icon_raw!r}")
+                if icon_raw.lower().startswith(("pack:", "corp:", "brand:", "template:")):
+                    msg = f"slide pack icon {icon_raw!r} was not found in the active slide pack; fell back to built-in icon {canonical_ic!r}"
+                    if msg not in mut_warnings:
+                        mut_warnings.append(msg)
                 ic_shapes = _render_pptx_icon_shapes(
                     mseq,
                     canonical_ic,

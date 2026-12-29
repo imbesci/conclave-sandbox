@@ -2059,5 +2059,43 @@ async def test_corporate_slide_pack_discovery_auto_default_and_icons(core, stack
         mp = payload(mut)
         assert mp["operations_applied"][0]["icon"] == "cyber_shield"
         assert mp["operations_applied"][0]["icon_source"] == "slide_pack"
+
+        # 6. H4: If the auto-default slide pack's backing file disappears, office_create falls back cleanly
+        #    with a warning (no hard failure, no host path leaked); explicit slide_pack fails cleanly with no path leak.
+        Path(pack_uri.removeprefix("file://")).unlink()
+        fb_deck = await tool(
+            core,
+            stack,
+            t,
+            "office_create",
+            {
+                "format": "pptx",
+                "path": "decks/fallback_after_missing_pack.pptx",
+                "title": "Resilient Deck",
+                "sections": [{"heading": "Overview", "bullets": ["Still works when default pack blob is gone."]}],
+            },
+        )
+        assert not fb_deck.is_error, text(fb_deck)
+        fbp = payload(fb_deck)
+        assert fbp["template_used"] is False
+        assert any("default corporate slide pack" in w.lower() for w in (fbp.get("warnings") or []))
+        assert "/tmp" not in text(fb_deck) and "Errno" not in text(fb_deck)
+
+        exp_fail = await tool(
+            core,
+            stack,
+            t,
+            "office_create",
+            {
+                "format": "pptx",
+                "path": "decks/explicit_missing_pack.pptx",
+                "title": "Explicit Pack",
+                "slide_pack": "acme-global",
+                "sections": [{"heading": "Overview", "bullets": ["Explicit pack should error cleanly."]}],
+            },
+        )
+        assert exp_fail.is_error
+        exp_txt = text(exp_fail)
+        assert "Errno" not in exp_txt and "slide-packs" not in exp_txt and "file://" not in exp_txt
     finally:
         core.delete(f"{s}/v1/slide-packs/{global_pack_id}", params={"actor": "sbx_sp_admin"})

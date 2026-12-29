@@ -2015,6 +2015,7 @@ class PackIconContext:
     icons: list[HarvestedIcon]
     media_cache: dict[str, str] = field(default_factory=dict)
     used_icons: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 def _next_extra_rid(extra_rels: list[tuple[str, str]]) -> str:
@@ -2055,10 +2056,13 @@ def _emit_icon_shapes(
     extra_rels: list[tuple[str, str]] | None = None,
     media_out: list[tuple[str, bytes]] | None = None,
     media_counter: list[int] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[str]:
     """Render an icon preferring the active corporate slide pack's harvested accessible icons first,
-    then gracefully falling back to the built-in offline DrawingML vector icon library."""
+    then gracefully falling back to the built-in offline DrawingML vector icon library (emitting a warning
+    when an explicit `pack:`/`corp:`/`brand:`/`template:` icon misses, M6)."""
     raw_s = str(raw_icon).strip() if isinstance(raw_icon, str) else ""
+    explicit_pack = raw_s.lower().startswith(("pack:", "corp:", "brand:", "template:"))
     if (
         raw_s
         and pack_icon_ctx is not None
@@ -2097,6 +2101,15 @@ def _emit_icon_shapes(
     builtin_name = resolve_icon_name(raw_s) if raw_s else None
     if not builtin_name:
         builtin_name = fallback_builtin
+    if explicit_pack:
+        msg = (
+            f"slide pack icon {raw_s!r} was not found in the active slide pack; "
+            + (f"fell back to built-in icon {builtin_name!r}" if builtin_name else "omitted")
+        )
+        if warnings is not None and msg not in warnings:
+            warnings.append(msg)
+        if pack_icon_ctx is not None and msg not in pack_icon_ctx.warnings:
+            pack_icon_ctx.warnings.append(msg)
     if not builtin_name:
         return []
     return render_icon_shapes(
@@ -2124,6 +2137,7 @@ def _render_kpi_strip(
     extra_rels: list[tuple[str, str]] | None = None,
     media_out: list[tuple[str, bytes]] | None = None,
     media_counter: list[int] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[str]:
     cards = metrics[:4]
     if not cards:
@@ -2164,6 +2178,7 @@ def _render_kpi_strip(
                 extra_rels=extra_rels,
                 media_out=media_out,
                 media_counter=media_counter,
+                warnings=warnings,
             )
             if ic_shapes:
                 shapes.extend(ic_shapes)
@@ -2209,6 +2224,7 @@ def _render_column_cards(
     extra_rels: list[tuple[str, str]] | None = None,
     media_out: list[tuple[str, bytes]] | None = None,
     media_counter: list[int] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[str]:
     cols = columns[:3]
     if not cols:
@@ -2251,6 +2267,7 @@ def _render_column_cards(
                 extra_rels=extra_rels,
                 media_out=media_out,
                 media_counter=media_counter,
+                warnings=warnings,
             )
             if raw_icon
             else []
@@ -2332,6 +2349,7 @@ def _render_icon_grid(
     extra_rels: list[tuple[str, str]] | None = None,
     media_out: list[tuple[str, bytes]] | None = None,
     media_counter: list[int] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[str]:
     """Render a 2–6 card executive icon grid (2x1, 3x1, 4x1, 2x2, 3x2) with themed vector or corporate pack icons."""
     cards = items[:6]
@@ -2390,6 +2408,7 @@ def _render_icon_grid(
                 extra_rels=extra_rels,
                 media_out=media_out,
                 media_counter=media_counter,
+                warnings=warnings,
             )
         )
 
@@ -2457,6 +2476,7 @@ def _render_process_steps(
     extra_rels: list[tuple[str, str]] | None = None,
     media_out: list[tuple[str, bytes]] | None = None,
     media_counter: list[int] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[str]:
     """Render a 2–5 stage horizontal executive process or milestone timeline."""
     stages = steps[:5]
@@ -2512,6 +2532,7 @@ def _render_process_steps(
                 extra_rels=extra_rels,
                 media_out=media_out,
                 media_counter=media_counter,
+                warnings=warnings,
             )
             if raw_icon
             else []
@@ -2587,6 +2608,7 @@ def _render_callout(
     extra_rels: list[tuple[str, str]] | None = None,
     media_out: list[tuple[str, bytes]] | None = None,
     media_counter: list[int] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[str]:
     if isinstance(callout, dict):
         title = str(callout.get("title") or callout.get("label") or "").strip()
@@ -2638,6 +2660,7 @@ def _render_callout(
             extra_rels=extra_rels,
             media_out=media_out,
             media_counter=media_counter,
+            warnings=warnings,
         )
         if ic_shapes:
             shapes.extend(ic_shapes)
@@ -2718,6 +2741,7 @@ def _render_slide_body_components(
     slide_image: SlideImageAsset | None = None,
     custom_fonts: list[tuple[str, bytes]] | None = None,
     pack_icon_ctx: PackIconContext | None = None,
+    warnings: list[str] | None = None,
 ) -> list[str]:
     """Render KPI strips, charts, tables, images, column cards, icon grids, process timelines, and callouts
     strictly inside `(box_x, box_y, box_w, box_h)`."""
@@ -2744,6 +2768,7 @@ def _render_slide_body_components(
         "extra_rels": extra_rels,
         "media_out": media_out,
         "media_counter": media_counter,
+        "warnings": warnings,
     }
 
     # 1. KPI strip (or full KPI showcase if no other body)
@@ -3083,6 +3108,7 @@ def build_modern_content_slide(
     slide_image: SlideImageAsset | None = None,
     custom_fonts: list[tuple[str, bytes]] | None = None,
     pack_icon_ctx: PackIconContext | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
     """Build one standalone content slide, returning `(slide_xml, [(rel_id, media_rel_target), ...])`."""
     sec = _normalize_section(section)
@@ -3167,6 +3193,7 @@ def build_modern_content_slide(
             slide_image=slide_image,
             custom_fonts=custom_fonts,
             pack_icon_ctx=pack_icon_ctx,
+            warnings=warnings,
         )
     )
 
@@ -3535,6 +3562,7 @@ def build_template_content_slide(
                 slide_image=slide_image,
                 custom_fonts=custom_fonts,
                 pack_icon_ctx=pack_icon_ctx,
+                warnings=warnings,
             )
         )
 

@@ -25,6 +25,9 @@ from typing import Any
 
 from lxml import etree as LET
 
+from .pptx_icons import ICON_ALIASES as _BUILTIN_ICON_ALIASES
+from .pptx_icons import ICON_CATALOG as _BUILTIN_ICON_CATALOG
+
 _NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 _NS_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 _NS_OREL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -500,6 +503,7 @@ class HarvestedIcon:
     height_emu: int
     aspect_ratio: float
     tags: tuple[str, ...] = ()
+    shape_ordinal: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -612,6 +616,8 @@ class TemplateCatalog:
             "theme": {
                 "name": self.theme_name,
                 "colors": dict(self.clr_scheme),
+                "heading_font": self.major_font,
+                "body_font": self.minor_font,
                 "major_font": self.major_font,
                 "minor_font": self.minor_font,
                 **({"master_bg": self.master_bg_hex} if self.master_bg_hex else {}),
@@ -628,14 +634,14 @@ class TemplateCatalog:
         if self.sample_slides:
             out["sample_slides"] = self.sample_slides[: (30 if detailed else 10)]
         out["icon_count"] = len(self.icons)
-        if self.icons:
-            cats = list(dict.fromkeys(ic.category for ic in self.icons if ic.category))[:16]
+        cats = list(dict.fromkeys(ic.category for ic in self.icons if ic.category))[:16]
+        if detailed:
+            out["icon_categories"] = cats
+            out["icons"] = [ic.to_dict() for ic in self.icons[:200]]
+        elif self.icons:
             if cats:
                 out["icon_categories"] = cats
-            if detailed:
-                out["icons"] = [ic.to_dict() for ic in self.icons[:200]]
-            else:
-                out["sample_icons"] = [ic.label for ic in self.icons[:20]]
+            out["sample_icons"] = [ic.label for ic in self.icons[:20]]
         return out
 
 
@@ -1791,7 +1797,32 @@ def register_new_slide(
 
 _ICON_MIN_EMU = 137_160       # ~0.15 in
 _ICON_MAX_EMU = 2_286_000     # ~2.50 in
-_MAX_HARVESTED_ICONS = 250
+_MAX_HARVESTED_ICONS = 200
+_DISALLOWED_ICON_LOCAL_TAGS = frozenset(
+    {
+        "AlternateContent",
+        "graphicFrame",
+        "oleObj",
+        "chart",
+        "videoFile",
+        "audioFile",
+        "wavAudioFile",
+        "quickTimeFile",
+        "control",
+        "contentPart",
+    }
+)
+_SCRUB_ICON_LOCAL_TAGS = frozenset(
+    {
+        "hlinkClick",
+        "hlinkHover",
+        "hlinkMouseOver",
+        "custDataLst",
+        "tags",
+        "imgProps",
+        "imgLayer",
+    }
+)
 _ICON_SHEET_KEYWORDS = (
     "icon",
     "icons",
@@ -1893,6 +1924,54 @@ def _el_has_placeholder(el: LET._Element) -> bool:
     return el.find(f".//{{{_NS_P}}}ph") is not None
 
 
+def _el_has_disallowed_icon_xml(el: LET._Element) -> bool:
+    """Reject icon elements containing mc:AlternateContent, graphicFrame/chart, OLE, media, or ActiveX controls (M5)."""
+    for node in el.iter():
+        if not isinstance(node.tag, str):
+            continue
+        if node.tag.rsplit("}", 1)[-1] in _DISALLOWED_ICON_LOCAL_TAGS:
+            return True
+    return False
+
+
+def _el_icon_media_safe(
+    el: LET._Element,
+    parts: dict[str, bytes],
+    slide_part: str,
+    src_rels: dict[str, tuple[str, str, str]],
+) -> bool:
+    """Validate at harvest time that every picture/blip inside an icon resolves to a safe, bounded media part (M6)."""
+    r_embed_attr = f"{{{_NS_OREL}}}embed"
+    pic_nodes = [el] if el.tag.rsplit("}", 1)[-1] == "pic" else list(el.findall(f".//{{{_NS_P}}}pic"))
+    for pnode in pic_nodes:
+        bf = pnode.find(f"{{{_NS_P}}}blipFill")
+        blip = bf.find(f"{{{_NS_A}}}blip") if bf is not None else None
+        if blip is None or not (blip.get(r_embed_attr) or "").strip():
+            return False
+    for node in el.iter():
+        if not isinstance(node.tag, str):
+            continue
+        local = node.tag.rsplit("}", 1)[-1]
+        if local not in ("blip", "svgBlip"):
+            continue
+        rid = (node.get(r_embed_attr) or "").strip()
+        if not rid:
+            return False
+        rel_info = src_rels.get(rid)
+        if not rel_info or rel_info[2] == "external":
+            return False
+        src_media = _resolve_media_part_case_insensitive(parts, slide_part, rel_info[1])
+        if not src_media or src_media not in parts:
+            return False
+        ext = posixpath.splitext(src_media)[1].lower()
+        if ext not in _SAFE_ICON_MEDIA_EXTS:
+            return False
+        mbytes = parts[src_media]
+        if not mbytes or len(mbytes) > MAX_IMAGE_BYTES:
+            return False
+    return True
+
+
 def _extract_slide_heading(sroot: LET._Element) -> str:
     sp_tree = sroot.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
     if sp_tree is None:
@@ -1955,12 +2034,13 @@ def harvest_pptx_icons(
         slide_heading = _extract_slide_heading(sroot)
         heading_low = slide_heading.lower()
         title_hints_icons = any(kw in heading_low for kw in _ICON_SHEET_KEYWORDS)
+        slide_rels = _rel_map_for_slide(parts, spath)
 
         # Pass 1: collect icon candidates and small caption text boxes on this slide
         candidates: list[dict[str, Any]] = []
         captions: list[tuple[int, int, int, int, str]] = []  # (x, y, cx, cy, text)
 
-        for child in sp_tree:
+        for child_ord, child in enumerate(sp_tree):
             tag = child.tag.rsplit("}", 1)[-1]
             if tag not in ("sp", "grpSp", "pic"):
                 continue
@@ -1994,6 +2074,12 @@ def harvest_pptx_icons(
                 continue
             aspect = cx / float(cy)
             if not (0.35 <= aspect <= 2.85):
+                continue
+
+            # M5 / M6: reject icons containing unsafe/unclonable elements or unsupported media (EMF/WMF/TIFF/external)
+            if _el_has_disallowed_icon_xml(child):
+                continue
+            if not _el_icon_media_safe(child, parts, spath, slide_rels):
                 continue
 
             descr = _clean_icon_text(cnv.get("descr"), 200)
@@ -2054,6 +2140,7 @@ def harvest_pptx_icons(
             candidates.append(
                 {
                     "sid": sid,
+                    "ordinal": child_ord,
                     "kind": kind,
                     "box": box,
                     "aspect": aspect,
@@ -2119,7 +2206,7 @@ def harvest_pptx_icons(
             used_ids.add(icon_id)
 
             cat = slide_heading if is_icon_sheet else ""
-            tags = tuple(_icon_tokens(f"{clean_lbl} {alt_text} {cat}")[:12])
+            tags = tuple(_icon_tokens(f"{clean_lbl} {alt_text} {cat}")[:10])
             _, _, cx, cy = cand["box"]
             harvested.append(
                 HarvestedIcon(
@@ -2135,6 +2222,7 @@ def harvest_pptx_icons(
                     height_emu=cy,
                     aspect_ratio=cand["aspect"],
                     tags=tags,
+                    shape_ordinal=int(cand["ordinal"]),
                 )
             )
             slide_harvested += 1
@@ -2174,6 +2262,16 @@ def match_harvested_icon(icons: list[HarvestedIcon], query: str) -> HarvestedIco
         if ic.label.lower() == low:
             return ic
 
+    # M7: If the caller requested a standard built-in icon name/alias (without `pack:`/`corp:` prefix),
+    # do NOT fuzzy-match it onto an incidental shape from a non-icon-sheet slide (e.g. "target" -> "Target Market").
+    # Icons harvested from a dedicated Icon Library sheet (non-empty `category`) remain eligible for semantic matching.
+    is_builtin_query = (
+        low in _BUILTIN_ICON_CATALOG
+        or low in _BUILTIN_ICON_ALIASES
+        or slug_q in _BUILTIN_ICON_CATALOG
+        or slug_q in _BUILTIN_ICON_ALIASES
+    )
+
     # 2. Token scoring across label, tags, alt_text, and category
     q_toks = _icon_tokens(raw)
     if not q_toks:
@@ -2182,6 +2280,8 @@ def match_harvested_icon(icons: list[HarvestedIcon], query: str) -> HarvestedIco
     best_ic: HarvestedIcon | None = None
     best_score = 0.0
     for ic in icons:
+        if not explicit_pack and is_builtin_query and not ic.category:
+            continue
         lbl_toks = set(_icon_tokens(ic.label))
         tag_toks = set(ic.tags)
         alt_toks = set(_icon_tokens(ic.alt_text))
@@ -2326,13 +2426,20 @@ def clone_harvested_icon_xml(
     if sp_tree is None:
         return None
 
+    # Match by (shape_ordinal, shape_id) first so duplicate shape IDs never clone the wrong icon (M5).
     target_el: LET._Element | None = None
-    for child in sp_tree:
-        cnv = _el_cnvpr(child)
-        if cnv is not None and (cnv.get("id") or "").strip() == icon.shape_id:
-            target_el = child
-            break
+    if 0 <= icon.shape_ordinal < len(sp_tree):
+        cand_el = sp_tree[icon.shape_ordinal]
+        cand_cnv = _el_cnvpr(cand_el)
+        if cand_cnv is not None and (cand_cnv.get("id") or "").strip() == icon.shape_id:
+            target_el = cand_el
     if target_el is None:
+        for child in sp_tree:
+            cnv = _el_cnvpr(child)
+            if cnv is not None and (cnv.get("id") or "").strip() == icon.shape_id:
+                target_el = child
+                break
+    if target_el is None or _el_has_disallowed_icon_xml(target_el):
         return None
 
     cloned = copy.deepcopy(target_el)
@@ -2340,20 +2447,24 @@ def clone_harvested_icon_xml(
     added_rels: list[tuple[str, str]] = []
     rid_remap: dict[str, str] = {}
 
-    # 1. Re-wire all embedded media blips (<a:blip> and <asvg:svgBlip>); reject external links or unsafe extensions
+    # 1. Scrub hyperlinks, custDataLst/tags, a14:imgProps/imgLayer; re-wire embedded media blips (M5)
     r_embed_attr = f"{{{_NS_OREL}}}embed"
     r_link_attr = f"{{{_NS_OREL}}}link"
     for el in list(cloned.iter()):
+        if not isinstance(el.tag, str) or el.getparent() is None and el is not cloned:
+            continue
         local = el.tag.rsplit("}", 1)[-1]
-        if local in ("hlinkClick", "hlinkHover", "hlinkMouseOver"):
+        if local in _SCRUB_ICON_LOCAL_TAGS:
             par = el.getparent()
             if par is not None:
                 par.remove(el)
             continue
         if r_link_attr in el.attrib:
             del el.attrib[r_link_attr]
-        if local in ("blip", "svgBlip") and r_embed_attr in el.attrib:
-            old_rid = el.attrib[r_embed_attr]
+        if local in ("blip", "svgBlip"):
+            old_rid = (el.attrib.get(r_embed_attr) or "").strip()
+            if not old_rid:
+                return None
             if old_rid in rid_remap:
                 el.attrib[r_embed_attr] = rid_remap[old_rid]
                 continue
@@ -2382,12 +2493,35 @@ def clone_harvested_icon_xml(
             el.attrib[r_embed_attr] = new_rid
             added_rels.append((new_rid, f"../media/{posixpath.basename(dst_media)}"))
 
-    # 2. Scrub any remaining unmapped relationship attributes (e.g. audio/video/action r:id) so nothing dangles
+    # 2. Scrub any remaining unmapped relationship attributes and drop non-svgBlip/empty ext wrappers (M5)
     valid_new_rids = set(rid_remap.values())
     for el in list(cloned.iter()):
+        if not isinstance(el.tag, str):
+            continue
         for ak, av in list(el.attrib.items()):
             if "relationships" in ak.lower() and av not in valid_new_rids:
                 del el.attrib[ak]
+    # Remove any <a:ext>/<p:ext> inside an <extLst> that does not carry a valid remapped <asvg:svgBlip>,
+    # and prune empty extLst containers (never touch <a:xfrm>/<a:ext> geometry extents!).
+    for ext_el in list(cloned.iter()):
+        if not isinstance(ext_el.tag, str):
+            continue
+        par = ext_el.getparent()
+        if (
+            par is not None
+            and isinstance(par.tag, str)
+            and par.tag.rsplit("}", 1)[-1] == "extLst"
+            and ext_el.tag.rsplit("}", 1)[-1] == "ext"
+            and ext_el.find(f".//{{{_NS_ASVG}}}svgBlip") is None
+        ):
+            par.remove(ext_el)
+    for ext_lst in list(cloned.iter()):
+        if not isinstance(ext_lst.tag, str):
+            continue
+        if ext_lst.tag.rsplit("}", 1)[-1] == "extLst" and len(ext_lst) == 0:
+            par = ext_lst.getparent()
+            if par is not None:
+                par.remove(ext_lst)
 
     # 3. Assign fresh unique shape IDs recursively & preserve accessibility alt-text on root cNvPr
     root_cnv = _el_cnvpr(cloned)

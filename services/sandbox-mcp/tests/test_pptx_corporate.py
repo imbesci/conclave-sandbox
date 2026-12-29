@@ -1621,3 +1621,137 @@ def test_accessible_corporate_icon_harvesting_and_cloning():
     mut_parts = _unzip(mut)
     mut_slides = [sp for _, _, sp in _pptx_ordered_slide_parts(mut_parts)]
     assert "Global supply chain and logistics delivery truck" in mut_parts[mut_slides[3]].decode()
+
+
+def test_phase2_audit_m5_m6_m7_icon_safety_and_invariants():
+    """M5 (duplicate shape IDs, custDataLst/imgLayer/AlternateContent scrubbing & invariant checks),
+    M6 (EMF picture rejected at harvest time + warning on missed pack: icon), and
+    M7 (mutate_pptx add_icon('target') on ordinary deck does not hijack 'Target Market')."""
+    from sandbox_mcp.office import _pptx_ordered_slide_parts
+    from sandbox_mcp.pptx_templates import inspect_pptx_template
+
+    prov = _prov()
+    base_bytes = _build_corporate_template(is_potx=False)
+    parts = _unzip(base_bytes)
+
+    # Inject tricky icons onto slide 1:
+    # 1. TWO vector shapes with the EXACT SAME shape_id="777" ("Alpha Icon" and "Beta Icon") (M5)
+    # 2. A vector shape carrying <p:custDataLst><p:tags r:id="rId99"/></p:custDataLst> and <a:extLst><a14:imgProps/></a:extLst> (M5)
+    # 3. A shape wrapped in <mc:AlternateContent Requires="a14"> (M5 -> rejected at harvest!)
+    # 4. A <p:pic> pointing at an EMF file (M6 -> rejected at harvest!)
+    parts["ppt/media/legacy.emf"] = b"\x01\x00\x00\x00" + b"\x00" * 64
+    s1_rels = parts["ppt/slides/_rels/slide1.xml.rels"].decode()
+    s1_rels = s1_rels.replace(
+        "</Relationships>",
+        '<Relationship Id="rId80" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/legacy.emf"/>'
+        "</Relationships>",
+    )
+    parts["ppt/slides/_rels/slide1.xml.rels"] = s1_rels.encode()
+
+    dup_alpha = (
+        '<p:sp><p:nvSpPr><p:cNvPr id="777" name="Alpha Star" descr="Alpha star icon"/><p:cNvSpPr/><p:nvPr>'
+        '<p:custDataLst><p:tags r:id="rId99"/></p:custDataLst>'
+        "</p:nvPr></p:nvSpPr>"
+        '<p:spPr><a:xfrm><a:off x="600000" y="2000000"/><a:ext cx="450000" cy="450000"/></a:xfrm>'
+        '<a:prstGeom prst="star5"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="112233"/></a:solidFill>'
+        '<a:extLst><a:ext uri="{28A0092B-C50C-407E-A947-70E740481C1C}">'
+        '<a14:imgProps xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"><a14:imgLayer r:embed="rId98"/></a14:imgProps>'
+        "</a:ext></a:extLst>"
+        "</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>"
+    )
+    dup_beta = (
+        '<p:sp><p:nvSpPr><p:cNvPr id="777" name="Beta Diamond" descr="Beta diamond icon"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="1300000" y="2000000"/><a:ext cx="450000" cy="450000"/></a:xfrm>'
+        '<a:prstGeom prst="diamond"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="445566"/></a:solidFill>'
+        "</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>"
+    )
+    bad_mc = (
+        '<p:sp><p:nvSpPr><p:cNvPr id="778" name="Bad Alternate" descr="Should be skipped"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="2000000" y="2000000"/><a:ext cx="450000" cy="450000"/></a:xfrm>'
+        '<a:prstGeom prst="heart"><a:avLst/></a:prstGeom>'
+        '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+        '<mc:Choice Requires="a14"><a:solidFill><a:srgbClr val="990000"/></a:solidFill></mc:Choice>'
+        "<mc:Fallback><a:noFill/></mc:Fallback></mc:AlternateContent>"
+        "</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>"
+    )
+    bad_emf = (
+        '<p:pic><p:nvPicPr><p:cNvPr id="779" name="Legacy EMF" descr="Unsupported EMF graphic"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>'
+        '<p:blipFill><a:blip r:embed="rId80"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>'
+        '<p:spPr><a:xfrm><a:off x="2700000" y="2000000"/><a:ext cx="450000" cy="450000"/></a:xfrm>'
+        '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
+    )
+    s1_xml = parts["ppt/slides/slide1.xml"].decode().replace("</p:spTree>", dup_alpha + dup_beta + bad_mc + bad_emf + "</p:spTree>")
+    parts["ppt/slides/slide1.xml"] = s1_xml.encode()
+    pack_bytes = _rezip(parts)
+
+    cat = inspect_pptx_template(parts)
+    by_id = {ic.icon_id: ic for ic in cat.icons}
+    assert "alpha_star" in by_id
+    assert "beta_diamond" in by_id
+    # M5 & M6: AlternateContent and EMF icons MUST NOT be harvested/advertised!
+    assert "bad_alternate" not in by_id
+    assert "legacy_emf" not in by_id
+
+    # Clone BOTH duplicate-id shapes (Beta must clone diamond, NOT Alpha's star!), plus test missed pack: icon warning (M6)
+    out, meta = create_pptx(
+        title="Audit Icon Verification",
+        sections=[
+            {
+                "heading": "Icon Clone Check",
+                "icon_items": [
+                    {"icon": "pack:beta_diamond", "heading": "Beta", "text": "Should clone diamond."},
+                    {"icon": "pack:alpha_star", "heading": "Alpha", "text": "Should scrub extra metadata cleanly."},
+                    {"icon": "pack:nonexistent_bank", "heading": "Fallback", "text": "Should warn on miss."},
+                ],
+            }
+        ],
+        provenance=prov,
+        template_bytes=pack_bytes,
+    )
+    verify_office_output_invariants(out, original_bytes=pack_bytes, fmt="pptx", expected_provenance=prov)
+    out_parts = _unzip(out)
+    out_slides = [sp for _, _, sp in _pptx_ordered_slide_parts(out_parts)]
+    s2_xml = out_parts[out_slides[1]].decode()
+    assert 'prst="diamond"' in s2_xml and "Beta diamond icon" in s2_xml
+    assert 'prst="star5"' in s2_xml and "Alpha star icon" in s2_xml
+    assert "custDataLst" not in s2_xml
+    assert "imgLayer" not in s2_xml
+    assert "imgProps" not in s2_xml
+    # M6: missed pack:nonexistent_bank emits an explicit warning!
+    assert any("nonexistent_bank" in w for w in (meta.get("warnings") or []))
+
+    # M5: verify_office_output_invariants rejects broken custDataLst / imgLayer / undeclared mc:Choice
+    bad_parts = _unzip(out)
+    bad_parts[out_slides[1]] = s2_xml.replace(
+        "</p:spTree>",
+        '<p:sp><p:nvSpPr><p:cNvPr id="999" name="Bad"/><p:cNvSpPr><a:spLocks/></p:cNvSpPr><p:nvPr>'
+        "<p:custDataLst/></p:nvPr></p:nvSpPr><p:spPr/></p:sp></p:spTree>",
+    ).encode()
+    with pytest.raises(ValueError, match="custDataLst"):
+        verify_office_output_invariants(_rezip(bad_parts), fmt="pptx")
+
+    # M7: mutate_pptx add_icon('target') on an ordinary deck with a shape named 'Target Market' uses built-in 'target',
+    # NOT the deck's own shape!
+    ordinary, _ = create_pptx(
+        title="Ordinary Deck",
+        sections=[{"heading": "Market", "bullets": ["Focus on enterprise."]}],
+        provenance=prov,
+    )
+    ord_parts = _unzip(ordinary)
+    ord_slides = [sp for _, _, sp in _pptx_ordered_slide_parts(ord_parts)]
+    target_shape = (
+        '<p:sp><p:nvSpPr><p:cNvPr id="888" name="Target Market" descr="Target Market"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="600000" y="2000000"/><a:ext cx="500000" cy="500000"/></a:xfrm>'
+        '<a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
+    )
+    ord_parts[ord_slides[1]] = ord_parts[ord_slides[1]].decode().replace("</p:spTree>", target_shape + "</p:spTree>").encode()
+    ordinary2 = _rezip(ord_parts)
+
+    mut_ord, mut_meta = mutate_pptx(
+        ordinary2,
+        [{"op": "add_icon", "slide_index": 1, "icon": "target", "x_in": 9.5, "y_in": 1.4}],
+        provenance=prov,
+    )
+    verify_office_output_invariants(mut_ord, original_bytes=ordinary2, fmt="pptx", expected_provenance=prov)
+    assert mut_meta["operations_applied"][0]["icon"] == "target"
+    assert mut_meta["operations_applied"][0].get("icon_source") != "slide_pack"
