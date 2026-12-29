@@ -2119,12 +2119,16 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
         _pb, pmeta = create_pptx(title="Preset Check", subtitle="IC", sections=full_sections, theme=pname, provenance=prov)
         assert pmeta["qa"]["score"] == 100 and pmeta["qa"]["passed"] is True, (pname, pmeta["qa"])
 
-    # H2: CT_TextBodyProperties child order with prstTxWarp + scene3d + sp3d + extLst
+    # H2: CT_TextBodyProperties child order with prstTxWarp + scene3d + sp3d + extLst (non-vacuous: assert normAutofit inserted!)
     b0, _ = create_pptx(title="T", sections=[{"heading": "Short", "text": "Original short text"}], provenance=prov)
     p0 = _unzip(b0)
     s2 = LET.fromstring(p0["ppt/slides/slide2.xml"])
     for sp in s2.findall(f".//{{{_NS_P}}}sp"):
         if "Original short text" in "".join(t.text or "" for t in sp.findall(f".//{{{_NS_A}}}t")):
+            # Shrink box height so long replacement genuinely triggers autofit (Low #4)
+            ext = sp.find(f".//{{{_NS_A}}}xfrm/{{{_NS_A}}}ext")
+            assert ext is not None
+            ext.set("cy", "450000")
             bp = sp.find(f"{{{_NS_P}}}txBody/{{{_NS_A}}}bodyPr")
             assert bp is not None
             LET.SubElement(bp, f"{{{_NS_A}}}prstTxWarp", {"prst": "textNoShape"})
@@ -2134,10 +2138,11 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
     p0["ppt/slides/slide2.xml"] = LET.tostring(s2, xml_declaration=True, encoding="UTF-8", standalone=True)
     b_h2, _ = mutate_pptx(
         _rezip(p0),
-        [{"op": "replace_text", "find": "Original short text", "replace": "Very long replacement text " * 25}],
+        [{"op": "replace_text", "find": "Original short text", "replace": "Very long replacement text " * 40}],
         provenance=prov,
     )
     order_rank = {"prstTxWarp": 0, "noAutofit": 1, "normAutofit": 1, "spAutoFit": 1, "scene3d": 2, "sp3d": 3, "flatTx": 3, "extLst": 4}
+    saw_autofit_with_3d = False
     for n, raw in _unzip(b_h2).items():
         if n.startswith("ppt/") and n.endswith(".xml"):
             rt = LET.fromstring(raw)
@@ -2145,6 +2150,9 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
                 tags = [c.tag.rsplit("}", 1)[-1] for c in bp if isinstance(c.tag, str)]
                 ranks = [order_rank.get(t, 99) for t in tags]
                 assert ranks == sorted(ranks) and 99 not in ranks, (n, tags)
+                if "normAutofit" in tags and "scene3d" in tags and "prstTxWarp" in tags:
+                    saw_autofit_with_3d = True
+    assert saw_autofit_with_3d, "H2 test must trigger normAutofit alongside prstTxWarp and scene3d"
 
     # H3a + H3b + H3c + H3d: mismatched master footer idx, duplicate master text, mixed run sizes, showMasterSp="0"
     p_h3 = _unzip(b0)
@@ -2328,4 +2336,86 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
     assert cat_m4.detected_surface_hex != "2563EB"
     thm_m4 = theme_from_template_catalog(cat_m4)
     assert thm_m4.bg == "DFC7AB" and thm_m4.surface != "2563EB"
+
+    # v2 Re-audit regressions & Lows:
+    # 1. High (sibling placeholder leak): body idx="1" inheriting from master (18pt dark) MUST NOT inherit
+    #    from sibling layout body idx="14" (white centered) or idx="20" (9pt source note) or idx="15" (60pt bold)
+    from sandbox_mcp.pptx_qa import _extract_placeholder_default_style
+    from sandbox_mcp.server import _sanitize_qa_report
+
+    lay_sib = LET.fromstring(
+        f'<p:sldLayout xmlns:p="{_NS_P}" xmlns:a="{_NS_A}"><p:cSld><p:spTree>'
+        '<p:sp><p:nvSpPr><p:cNvPr id="10" name="BodyMain"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
+        '<p:sp><p:nvSpPr><p:cNvPr id="11" name="SidebarDark"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="14"/></p:nvPr></p:nvSpPr><p:spPr/>'
+        '<p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr algn="ctr"><a:defRPr sz="6000" b="1"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle><a:p/></p:txBody></p:sp>'
+        '</p:spTree></p:cSld></p:sldLayout>'.encode()
+    )
+    mas_sib = LET.fromstring(
+        f'<p:sldMaster xmlns:p="{_NS_P}" xmlns:a="{_NS_A}"><p:cSld><p:spTree>'
+        '<p:sp><p:nvSpPr><p:cNvPr id="2" name="MasterBody"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/>'
+        '<p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr algn="l"><a:defRPr sz="1800"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle><a:p/></p:txBody></p:sp>'
+        '<p:sp><p:nvSpPr><p:cNvPr id="3" name="MasterFtr"/><p:cNvSpPr/><p:nvPr><p:ph type="ftr" idx="3"/></p:nvPr></p:nvSpPr><p:spPr/>'
+        '<p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="1200"/></a:lvl1pPr></a:lstStyle><a:p/></p:txBody></p:sp>'
+        '</p:spTree></p:cSld></p:sldMaster>'.encode()
+    )
+    sz_m, b_m, algn_m, fg_m = _extract_placeholder_default_style(
+        lay_sib, mas_sib, "body", "1", scale=1.0, clr_scheme={}, clr_map={}
+    )
+    assert (sz_m, b_m, algn_m, fg_m) == (1800, False, "l", "112233")
+    # Master footer with mismatched idx ("11" on layout vs "3" on master) still resolves to 1200!
+    sz_f, _, _, _ = _extract_placeholder_default_style(
+        lay_sib, mas_sib, "ftr", "11", scale=1.0, clr_scheme={}, clr_map={}
+    )
+    assert sz_f == 1200
+
+    # 2. Medium (M2 residual): 9-row table grown by long update_table_cell text must fail QA as out_of_bounds
+    b_tbl, _ = create_pptx(
+        title="T",
+        sections=[{"heading": "Tbl", "table": {"columns": ["Col A", "Col B"], "rows": [[f"R{i}", "short"] for i in range(9)]}}],
+        provenance=prov,
+    )
+    _, m_tbl_grow = mutate_pptx(
+        b_tbl,
+        [{"op": "update_table_cell", "slide_index": 1, "row": r, "col": 1, "text": "Long cell overflow text " * 25} for r in range(1, 9)],
+        provenance=prov,
+    )
+    assert m_tbl_grow["qa"]["passed"] is False
+    assert any(i["code"] == "out_of_bounds" and i["severity"] == "high" for i in m_tbl_grow["qa"]["issues"])
+
+    # 3. Low #2 (XML comments + 400-digit int), Low #7 (5% alpha occlusion), Low #8 (NaN/Inf sanitizer)
+    p_cmt = _unzip(b0)
+    p_cmt["ppt/slideLayouts/slideLayout1.xml"] = (
+        p_cmt["ppt/slideLayouts/slideLayout1.xml"].decode().replace("</p:spTree>", "<!-- layout comment --></p:spTree>").encode()
+    )
+    p_cmt["ppt/slides/slide2.xml"] = (
+        p_cmt["ppt/slides/slide2.xml"].decode().replace("<a:p>", "<a:p><!-- para comment -->", 1).replace('lIns="91440"', f'lIns="{"9" * 400}"', 1).encode()
+    )
+    rcmt = render_pptx_slides(_rezip(p_cmt))
+    assert len(rcmt["images"]) == 2
+    assert rcmt["qa"].get("skipped") is not True
+
+    # Low #7: 5%-alpha translucent overlay MUST NOT hide a collision with master text underneath
+    p_alpha = _unzip(b0)
+    p_alpha["ppt/slideMasters/slideMaster1.xml"] = p_alpha["ppt/slideMasters/slideMaster1.xml"].decode().replace(
+        "</p:spTree>",
+        '<p:sp><p:nvSpPr><p:cNvPr id="770" name="MasterNote"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="640000" y="6400000"/><a:ext cx="3000000" cy="300000"/></a:xfrm></p:spPr>'
+        '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="1000"/><a:t>MASTER FOOTER</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>',
+    ).encode()
+    p_alpha["ppt/slides/slide2.xml"] = p_alpha["ppt/slides/slide2.xml"].decode().replace(
+        "</p:spTree>",
+        '<p:sp><p:nvSpPr><p:cNvPr id="771" name="GhostPanel"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="12192000" cy="6858000"/></a:xfrm>'
+        '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+        '<a:solidFill><a:srgbClr val="FFFFFF"><a:alpha val="5000"/></a:srgbClr></a:solidFill></p:spPr></p:sp></p:spTree>',
+    ).encode()
+    qa_alpha = audit_pptx_layout(p_alpha, slide_indices=[1])
+    assert any(i["code"] == "text_overlap" and "MasterNote" in i["shape"] for i in qa_alpha["issues"])
+
+    # Low #8: NaN / Infinity and negative slide_index safely clamped
+    san = _sanitize_qa_report(
+        {"score": float("nan"), "slide_count": float("inf"), "issues": [{"slide_index": -5, "severity": "high", "code": "x", "shape": "s", "detail": "d"}]}
+    )
+    assert san is not None and san["score"] == 100 and san["slide_count"] == 0 and san["issues"][0]["slide_index"] == 0
+
 

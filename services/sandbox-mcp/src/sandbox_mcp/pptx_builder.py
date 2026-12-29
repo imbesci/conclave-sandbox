@@ -3533,6 +3533,56 @@ def _render_slide_body_components(
     return shapes
 
 
+def _footer_rect_overlaps_any(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    boxes: tuple[tuple[int, int, int, int], ...],
+    pad: int,
+) -> bool:
+    for bx, by, bw, bh in boxes:
+        if x < bx + bw + pad and x + w > bx - pad and y < by + bh + pad and y + h > by - pad:
+            return True
+    return False
+
+
+def _choose_non_colliding_footer_span(
+    pref_x: int,
+    pref_right: int,
+    y: int,
+    h: int,
+    *,
+    sw: int,
+    mx: int,
+    master_footer_boxes: tuple[tuple[int, int, int, int], ...],
+    scale: float,
+) -> tuple[int, int, str] | None:
+    """Place a synthesized footer band `(x, w, align)` without overlapping left, center, or right
+    master footer boxes (Low #5). Returns `None` if the bottom band is occupied on both sides."""
+    pad = _sc(180_000, scale)
+    min_w = _sc(1_800_000, scale)
+    # Trim against any overlapping master box on the right or left
+    lx, rx = pref_x, pref_right
+    for mfx, mfy, mfw, mfh in master_footer_boxes:
+        if not (y < mfy + mfh + pad and y + h > mfy - pad):
+            continue
+        m_mid = mfx + mfw // 2
+        if m_mid >= sw // 2:
+            rx = min(rx, mfx - pad)
+        else:
+            lx = max(lx, mfx + mfw + pad)
+    if rx - lx >= min_w and not _footer_rect_overlaps_any(lx, y, rx - lx, h, master_footer_boxes, pad // 2):
+        algn = "r" if lx > sw * 0.45 else "l"
+        return lx, rx - lx, algn
+    # Fallback: try right-aligned slot if master occupies bottom-left/center
+    alt_x = sw // 2 + pad
+    alt_w = sw - mx - alt_x
+    if alt_w >= min_w and not _footer_rect_overlaps_any(alt_x, y, alt_w, h, master_footer_boxes, pad // 2):
+        return alt_x, alt_w, "r"
+    return None
+
+
 def build_cover_slide(
     *,
     title: str,
@@ -3583,6 +3633,19 @@ def build_cover_slide(
         extra_para_pt=0.0,
         bold=True,
     )
+    meta_y = int(sh * 0.84)
+    meta_h = _sc(600_000, s)
+    if master_footer_boxes:
+        # Lift CoverMeta cleanly above any bottom-left/center master footer band (Low #5)
+        pad = _sc(120_000, s)
+        for mfx, mfy, mfw, mfh in master_footer_boxes:
+            if (
+                mx + _sc(120_000, s) < mfx + mfw + pad
+                and mx + _sc(120_000, s) + left_w > mfx - pad
+                and meta_y < mfy + mfh + pad
+                and meta_y + meta_h > mfy - pad
+            ):
+                meta_y = min(meta_y, max(int(sh * 0.74), mfy - meta_h - pad))
     shapes.extend(
         [
             _text_shape(
@@ -3618,9 +3681,9 @@ def build_cover_slide(
                 seq,
                 "CoverMeta",
                 mx + _sc(120_000, s),
-                int(sh * 0.84),
+                meta_y,
                 left_w,
-                _sc(600_000, s),
+                meta_h,
                 [
                     _para(date_label, sz=_fs(1100, s), color=theme.cover_sub, bold=True, spc_aft=_fs(250, s), parse_bold=False, font=theme.heading_font),
                     _para(theme.footer_text or watermark, sz=_fs(850, s), color=theme.cover_meta, parse_bold=False, font=theme.body_font),
@@ -3695,23 +3758,31 @@ def build_section_divider_slide(
         )
     footer_lbl = theme.footer_text or watermark
     if footer_lbl:
-        ftr_x = mx + _sc(200_000, s)
-        ftr_right = sw - _sc(600_000, s)
-        for mfx, _mfy, _mfw, _mfh in master_footer_boxes:
-            if mfx > sw // 2:
-                ftr_right = min(ftr_right, mfx - _sc(240_000, s))
-        ftr_w = max(_sc(1_800_000, s), ftr_right - ftr_x)
-        shapes.append(
-            _text_shape(
-                seq,
-                "SecFooter",
-                ftr_x,
-                int(sh * 0.90),
-                ftr_w,
-                _sc(320_000, s),
-                [_para(footer_lbl, sz=_fs(850, s), color=theme.cover_meta, parse_bold=False, font=theme.body_font)],
-            )
+        ftr_y = int(sh * 0.90)
+        ftr_h = _sc(320_000, s)
+        span = _choose_non_colliding_footer_span(
+            mx + _sc(200_000, s),
+            sw - _sc(600_000, s),
+            ftr_y,
+            ftr_h,
+            sw=sw,
+            mx=mx,
+            master_footer_boxes=master_footer_boxes,
+            scale=s,
         )
+        if span is not None:
+            ftr_x, ftr_w, ftr_algn = span
+            shapes.append(
+                _text_shape(
+                    seq,
+                    "SecFooter",
+                    ftr_x,
+                    ftr_y,
+                    ftr_w,
+                    ftr_h,
+                    [_para(footer_lbl, sz=_fs(850, s), color=theme.cover_meta, align=ftr_algn, parse_bold=False, font=theme.body_font)],
+                )
+            )
     return _slide_shell(shapes, bg_hex=theme.cover_bg), extra_rels
 
 
@@ -4357,43 +4428,56 @@ def build_template_content_slide(
     elif footer_lbl and (theme.footer_text or title_ph is None or not layout.placeholders):
         ftr_h = _sc(240_000, s)
         fy = max(body_bottom_used + _sc(65_000, s), sh - _sc(420_000, s))
-        # Avoid overlapping any static master bottom-band text (e.g. Canva bottom-right company name)
-        right_bound = sw - mx - _sc(1_400_000, s)
         has_right_master_ftr = False
         for mfx, mfy, mfw, mfh in layout.master_footer_boxes:
-            if mfx > sw // 2:
+            if mfx + mfw // 2 >= sw // 2:
                 has_right_master_ftr = True
-                right_bound = min(right_bound, mfx - _sc(240_000, s))
-                # Vertically align our subtle left footer with the master's right footer band!
-                if mfy >= body_bottom_used + _sc(40_000, s) and mfy + ftr_h <= sh - _sc(40_000, s):
-                    fy = mfy
-        ftr_w = max(_sc(1_800_000, s), right_bound - mx)
+            if mfy >= body_bottom_used + _sc(40_000, s) and mfy + ftr_h <= sh - _sc(40_000, s):
+                fy = mfy
         if fy + ftr_h <= sh - _sc(40_000, s):
-            shapes.append(
-                _text_shape(
-                    seq,
-                    "BrandFooter",
-                    mx,
-                    fy,
-                    ftr_w,
-                    ftr_h,
-                    [_para(footer_lbl[:130], sz=_fs(850, s), color=eff_theme.footer, parse_bold=False, font=eff_theme.body_font)],
-                    anchor="ctr",
-                )
+            pref_right = sw - mx - (_sc(1_400_000, s) if (total_slides > 0 and sld_num_ph is None and not has_right_master_ftr) else 0)
+            span = _choose_non_colliding_footer_span(
+                mx,
+                pref_right,
+                fy,
+                ftr_h,
+                sw=sw,
+                mx=mx,
+                master_footer_boxes=layout.master_footer_boxes,
+                scale=s,
             )
-            if total_slides > 0 and sld_num_ph is None and not has_right_master_ftr:
+            if span is not None:
+                fx, fw, falgn = span
                 shapes.append(
                     _text_shape(
                         seq,
-                        "FooterPage",
-                        sw - mx - _sc(1_300_000, s),
+                        "BrandFooter",
+                        fx,
                         fy,
-                        _sc(1_300_000, s),
+                        fw,
                         ftr_h,
-                        [_para(f"{slide_num} / {total_slides}", sz=_fs(850, s), color=eff_theme.muted, bold=True, align="r", parse_bold=False, font=eff_theme.heading_font)],
+                        [_para(footer_lbl[:130], sz=_fs(850, s), color=eff_theme.footer, align=falgn, parse_bold=False, font=eff_theme.body_font)],
                         anchor="ctr",
                     )
                 )
+            if total_slides > 0 and sld_num_ph is None and not has_right_master_ftr:
+                pg_x = sw - mx - _sc(1_300_000, s)
+                pg_w = _sc(1_300_000, s)
+                if not _footer_rect_overlaps_any(pg_x, fy, pg_w, ftr_h, layout.master_footer_boxes, _sc(120_000, s)) and (
+                    span is None or span[0] + span[1] <= pg_x - _sc(100_000, s)
+                ):
+                    shapes.append(
+                        _text_shape(
+                            seq,
+                            "FooterPage",
+                            pg_x,
+                            fy,
+                            pg_w,
+                            ftr_h,
+                            [_para(f"{slide_num} / {total_slides}", sz=_fs(850, s), color=eff_theme.muted, bold=True, align="r", parse_bold=False, font=eff_theme.heading_font)],
+                            anchor="ctr",
+                        )
+                    )
     if sld_num_ph is not None and total_slides > 0:
         fld_para = (
             '<a:p><a:fld id="{B6F15528-F159-4107-2D04-8519D502C07D}" type="slidenum">'

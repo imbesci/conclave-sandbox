@@ -958,9 +958,9 @@ def _infer_layout_role(
         if (p.cx <= 0 or p.cy <= 0) or (p.cx >= int(slide_w * 0.25) and p.cy >= int(slide_h * 0.28))
     ]
 
-    if ltype == "title" or "ctrTitle" in ph_types or any(k in lname for k in ("title slide", "cover", "front page")):
+    if ltype in ("title", "ctrtitle") or "ctrTitle" in ph_types or any(k in lname for k in ("title slide", "cover", "front page")):
         return "cover"
-    if ltype == "sechead" or any(k in lname for k in ("section", "divider", "chapter")):
+    if ltype in ("sechead", "sechdr") or any(k in lname for k in ("section", "divider", "chapter")):
         return "section"
     if ltype == "blank" or lname == "blank" or (not content_phs and "title" not in ph_types and "ctrTitle" not in ph_types):
         return "blank"
@@ -1484,10 +1484,11 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         sr, sg, sb = int(sc[0:2], 16) / 255.0, int(sc[2:4], 16) / 255.0, int(sc[4:6], 16) / 255.0
         chroma = max(sr, sg, sb) - min(sr, sg, sb)
         sc_h, _, _ = _hex_to_hsl(sc)
-        hue_diff = min(abs(sc_h - bg_h), 1.0 - abs(sc_h - bg_h))
+        # _hex_to_hsl returns hue in degrees [0, 360)
+        hue_diff = min(abs(sc_h - bg_h), 360.0 - abs(sc_h - bg_h))
         # Card surfaces must be neutral/low-chroma or softly hue-matched — never bright saturated accents (M4).
         # Use RGB chroma (not HSL saturation, which spikes to 1.0 for near-white tints like FFFDFC).
-        if chroma > 0.22 and not (chroma <= 0.30 and hue_diff <= 0.12):
+        if chroma > 0.22 and not (chroma <= 0.30 and hue_diff <= 42.0):
             continue
         sc_lum = relative_luminance(sc)
         if not eff_bg_dark:

@@ -52,13 +52,15 @@ _MAX_CANVAS_HEIGHT = 1800
 _MAX_CANVAS_PIXELS = 1_600_000
 _MAX_EMBEDDED_IMAGE_PIXELS = 16_000_000
 _MAX_EMBEDDED_IMAGE_DIM = 10_000
-_MAX_OUTPUT_IMAGE_BYTES = 310_000  # <= ~414 KB base64, safely under server's 450 KB cap (L1)
+_MAX_OUTPUT_IMAGE_BYTES = 285_000  # 6 x 285 KB = 1.71 MB < 1.8 MB server aggregate cap (L1, Low #9)
 _MAX_NODES_PER_SLIDE = 500
 _MAX_CUST_PATHS = 64
 _MAX_CUST_CMDS = 512
 
 
-def _local(tag: str) -> str:
+def _local(tag: Any) -> str:
+    if not isinstance(tag, str):
+        return ""
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 

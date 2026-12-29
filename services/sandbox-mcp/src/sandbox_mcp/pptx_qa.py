@@ -43,19 +43,39 @@ _MAX_AUDITED_SLIDES = 80
 _WS_RE = re.compile(r"\s+")
 
 
-def _local_name(tag: str) -> str:
+def _local_name(tag: Any) -> str:
+    if not isinstance(tag, str):
+        return ""
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
 def _safe_int(val: str | int | None, default: int = 0) -> int:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return default
     if isinstance(val, int):
-        return val
+        return val if -10**12 <= val <= 10**12 else default
     try:
-        return int(val.strip())
+        s = val.strip()
+        if not s or len(s) > 18:
+            return default
+        v = int(s)
+        return v if -10**12 <= v <= 10**12 else default
     except (ValueError, TypeError, AttributeError):
         return default
+
+
+def _is_opaque_solid_fill(sp_pr: LET._Element | None) -> bool:
+    """Return False if a solidFill specifies low alpha (<75% opacity) so translucent panels never hide real collisions."""
+    if sp_pr is None:
+        return False
+    sf = sp_pr.find(f"{{{_NS_A}}}solidFill")
+    if sf is None:
+        return False
+    for alpha_el in sf.findall(f".//{{{_NS_A}}}alpha"):
+        av = _safe_int(alpha_el.get("val"), 100_000)
+        if av < 75_000:
+            return False
+    return True
 
 
 def _norm_txt(s: str) -> str:
@@ -271,11 +291,12 @@ def _extract_placeholder_default_style(
                 if hx:
                     fg_found = hx
 
-    # Pass 1: exact (type, idx) match; Pass 2: semantic type match ignoring idx (H3a)
-    for exact_idx in (True, False):
+    # Pass 1: exact (type, idx) match on layout then master;
+    # Pass 2: semantic type match ONLY on master — never bleed styles from a sibling placeholder on the layout!
+    for exact_idx, roots in ((True, (layout_root, master_root)), (False, (master_root,))):
         if sz_found is not None and algn_found is not None and fg_found is not None:
             break
-        for root in (layout_root, master_root):
+        for root in roots:
             if root is None:
                 continue
             for sp in root.findall(f".//{{{_NS_P}}}sp"):
@@ -286,7 +307,7 @@ def _extract_placeholder_default_style(
                 pidx = ph.get("idx")
                 if pt != ph_type:
                     continue
-                if exact_idx and ph_idx is not None and pidx != ph_idx:
+                if exact_idx and pidx != ph_idx:
                     continue
                 _read_sp_style(sp)
 
@@ -543,7 +564,9 @@ def audit_pptx_layout(
                 if cx <= 0 or cy <= 0:
                     continue
 
-                fill_hx = _extract_solid_fill_hex(node.find(f"{{{_NS_P}}}spPr"), clr_scheme, clr_map)
+                sp_pr_node = node.find(f"{{{_NS_P}}}spPr")
+                fill_hx = _extract_solid_fill_hex(sp_pr_node, clr_scheme, clr_map)
+                fill_opaque = bool(fill_hx) and _is_opaque_solid_fill(sp_pr_node)
                 txbody = node.find(f"{{{_NS_P}}}txBody")
                 p_els = txbody.findall(f"{{{_NS_A}}}p") if txbody is not None else []
                 full_txt = "\n".join(
@@ -582,7 +605,8 @@ def audit_pptx_layout(
                                 f"Accent fill #{fill_hx} blends into underlying surface #{under_bg} (contrast {contrast_ratio(fill_hx, under_bg):.2f}:1)",
                             )
                     bg_shapes.append((sname, (x, y, cx, cy), fill_hx, is_accent_bar))
-                    slide_occluders.append((x, y, cx, cy))
+                    if fill_opaque:
+                        slide_occluders.append((x, y, cx, cy))
                     continue
 
                 if not full_txt:
@@ -590,7 +614,8 @@ def audit_pptx_layout(
 
                 if fill_hx:
                     bg_shapes.append((sname, (x, y, cx, cy), fill_hx, False))
-                    slide_occluders.append((x, y, cx, cy))
+                    if fill_opaque:
+                        slide_occluders.append((x, y, cx, cy))
 
                 body_pr = txbody.find(f"{{{_NS_A}}}bodyPr") if txbody is not None else None
                 has_norm_autofit = body_pr is not None and body_pr.find(f"{{{_NS_A}}}normAutofit") is not None
@@ -781,7 +806,8 @@ def audit_pptx_layout(
                         row_eff_h = max(row_eff_h, need_h)
                         if tr_h > 0 and need_h > int(tr_h * 1.28):
                             row_over = True
-                    rows_h_sum += tr_h if tr_h > 0 else row_eff_h
+                    # M2: PowerPoint expands rows whose wrapped cell text exceeds declared <a:tr h>
+                    rows_h_sum += max(tr_h, row_eff_h)
                     if row_over:
                         overflow_rows += 1
 

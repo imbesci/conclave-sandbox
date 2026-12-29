@@ -8232,7 +8232,11 @@ def _safe_int_attr(val: str | None, default: int = 0) -> int:
     if not val:
         return default
     try:
-        return int(val.strip())
+        s = val.strip()
+        if not s or len(s) > 18:
+            return default
+        v = int(s)
+        return v if -10**12 <= v <= 10**12 else default
     except (ValueError, TypeError, AttributeError):
         return default
 
@@ -8260,6 +8264,8 @@ def _safe_audit_pptx_layout(
 
 def _qa_high_warnings(qa_report: dict[str, Any]) -> list[str]:
     out: list[str] = []
+    if qa_report.get("skipped"):
+        out.append("QA: layout check skipped due to malformed slide XML")
     for iss in (qa_report.get("issues") or [])[:8]:
         if isinstance(iss, dict) and iss.get("severity") == "high":
             s_num = int(iss.get("slide_index", 0)) + 1
@@ -8536,6 +8542,29 @@ def _shape_text_snapshot(sp: LET._Element) -> list[str]:
     return out
 
 
+def _collect_slide_text_boxes(slide_root: LET._Element, *, limit: int = 250) -> list[tuple[LET._Element, int, int, int]]:
+    """Precompute `(sp_el, x, y, cx)` for up to `limit` text shapes on a slide so batch `replace_text`
+    autofitting stays O(N) instead of O(N^2) on large slides (Low #3)."""
+    out: list[tuple[LET._Element, int, int, int]] = []
+    for other in slide_root.findall(f".//{{{_NS_P}}}sp")[:limit]:
+        if not any((t.text or "").strip() for t in other.findall(f".//{{{_NS_A}}}t")):
+            continue
+        oxfrm = other.find(f"{{{_NS_P}}}spPr/{{{_NS_A}}}xfrm")
+        if oxfrm is None:
+            continue
+        ooff = oxfrm.find(f"{{{_NS_A}}}off")
+        oext = oxfrm.find(f"{{{_NS_A}}}ext")
+        if ooff is None or oext is None:
+            continue
+        ox = _safe_int_attr(ooff.get("x"), -10**12 - 1)
+        oy = _safe_int_attr(ooff.get("y"), -10**12 - 1)
+        ocx = _safe_int_attr(oext.get("cx"), 0)
+        if ox < -10**12 or oy < -10**12 or ocx <= 0:
+            continue
+        out.append((other, ox, oy, ocx))
+    return out
+
+
 def _autofit_edited_pptx_shape(
     sp: LET._Element,
     *,
@@ -8543,6 +8572,7 @@ def _autofit_edited_pptx_shape(
     slide_root: LET._Element,
     slide_w: int,
     slide_h: int,
+    neighbor_boxes: list[tuple[LET._Element, int, int, int]] | None = None,
 ) -> bool:
     """Scale down explicit `<a:rPr sz=...>` when replacement text on a cloned/edited shape would overflow its
     fixed box (`cx, cy`) or wrap a single-line display headline into a neighboring shape directly below!"""
@@ -8597,23 +8627,9 @@ def _autofit_edited_pptx_shape(
     avail_w_emu = max(120_000, cx - l_ins - r_ins)
     # Clamp effective height against both shape `cy`, slide bottom edge, and any text shape immediately underneath
     eff_cy = min(cy, max(120_000, slide_h - y - 45_720))
-    for other in slide_root.findall(f".//{{{_NS_P}}}sp"):
+    boxes = neighbor_boxes if neighbor_boxes is not None else _collect_slide_text_boxes(slide_root)
+    for other, ox, oy, ocx in boxes:
         if other is sp:
-            continue
-        other_txt = "".join(t.text or "" for t in other.findall(f".//{{{_NS_A}}}t")).strip()
-        if not other_txt:
-            continue
-        oxfrm = other.find(f"{{{_NS_P}}}spPr/{{{_NS_A}}}xfrm")
-        if oxfrm is None:
-            continue
-        ooff = oxfrm.find(f"{{{_NS_A}}}off")
-        oext = oxfrm.find(f"{{{_NS_A}}}ext")
-        if ooff is None or oext is None:
-            continue
-        try:
-            ox, oy = int(ooff.get("x", "0")), int(ooff.get("y", "0"))
-            ocx = int(oext.get("cx", "0"))
-        except ValueError:
             continue
         if oy > y and oy < y + eff_cy + int(slide_h * 0.03) and (ox < x + cx and ox + ocx > x):
             eff_cy = min(eff_cy, max(120_000, oy - y - 35_000))
@@ -10058,6 +10074,7 @@ def mutate_pptx(
                 else:
                     containers = root.findall(f".//{{{_NS_P}}}sp") + root.findall(f".//{{{_NS_P}}}graphicFrame")
                 changed = False
+                cached_neighbors: list[tuple[LET._Element, int, int, int]] | None = None
                 for cont in containers:
                     snap_b = _shape_text_snapshot(cont) if cont.tag == f"{{{_NS_P}}}sp" else None
                     c_hits = 0
@@ -10067,12 +10084,15 @@ def mutate_pptx(
                             hits += 1
                             changed = True
                     if c_hits > 0 and snap_b is not None:
+                        if cached_neighbors is None:
+                            cached_neighbors = _collect_slide_text_boxes(root)
                         _autofit_edited_pptx_shape(
                             cont,
                             orig_paras=snap_b,
                             slide_root=root,
                             slide_w=deck_cat.slide_w,
                             slide_h=deck_cat.slide_h,
+                            neighbor_boxes=cached_neighbors,
                         )
                 if changed:
                     parts[spath] = _to_xml_bytes(root)

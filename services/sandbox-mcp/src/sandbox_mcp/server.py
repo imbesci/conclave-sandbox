@@ -22,6 +22,7 @@ import io
 import json
 import logging
 import lzma
+import math
 import mimetypes
 import os
 import posixpath
@@ -2621,6 +2622,14 @@ def _sanitize_qa_report(raw: Any) -> dict[str, Any] | None:
     """Strictly whitelist & clamp geometric/visual QA output returned from the isolated worker."""
     if not isinstance(raw, dict):
         return None
+
+    def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return default
+        if isinstance(val, float) and not math.isfinite(val):
+            return default
+        return max(lo, min(hi, int(val)))
+
     issues_out: list[dict[str, Any]] = []
     for iss in (raw.get("issues") or [])[:25]:
         if not isinstance(iss, dict):
@@ -2630,9 +2639,7 @@ def _sanitize_qa_report(raw: Any) -> dict[str, Any] | None:
             sev = "medium"
         issues_out.append(
             {
-                "slide_index": int(iss.get("slide_index", 0))
-                if isinstance(iss.get("slide_index"), (int, float)) and not isinstance(iss.get("slide_index"), bool)
-                else 0,
+                "slide_index": _clamp_int(iss.get("slide_index"), 0, 10_000, 0),
                 "severity": sev,
                 "code": str(iss.get("code") or "layout")[:40],
                 "shape": str(iss.get("shape") or "")[:64],
@@ -2640,27 +2647,19 @@ def _sanitize_qa_report(raw: Any) -> dict[str, Any] | None:
             }
         )
     out_qa: dict[str, Any] = {
-        "score": max(0, min(100, int(raw.get("score", 100))))
-        if isinstance(raw.get("score"), (int, float)) and not isinstance(raw.get("score"), bool)
-        else 100,
+        "score": _clamp_int(raw.get("score"), 0, 100, 100),
         "passed": bool(raw.get("passed", True)),
-        "slide_count": max(0, int(raw.get("slide_count", 0)))
-        if isinstance(raw.get("slide_count"), (int, float)) and not isinstance(raw.get("slide_count"), bool)
-        else 0,
-        "issue_count": max(0, int(raw.get("issue_count", len(issues_out))))
-        if isinstance(raw.get("issue_count"), (int, float)) and not isinstance(raw.get("issue_count"), bool)
-        else len(issues_out),
-        "high_count": max(0, int(raw.get("high_count", 0)))
-        if isinstance(raw.get("high_count"), (int, float)) and not isinstance(raw.get("high_count"), bool)
-        else 0,
-        "medium_count": max(0, int(raw.get("medium_count", 0)))
-        if isinstance(raw.get("medium_count"), (int, float)) and not isinstance(raw.get("medium_count"), bool)
-        else 0,
+        "slide_count": _clamp_int(raw.get("slide_count"), 0, 10_000, 0),
+        "issue_count": _clamp_int(raw.get("issue_count"), 0, 10_000, len(issues_out)),
+        "high_count": _clamp_int(raw.get("high_count"), 0, 10_000, 0),
+        "medium_count": _clamp_int(raw.get("medium_count"), 0, 10_000, 0),
         "issues": issues_out,
     }
     if isinstance(raw.get("audited_slides"), list):
         out_qa["audited_slides"] = [
-            int(i) for i in raw["audited_slides"][:80] if isinstance(i, int) and not isinstance(i, bool) and i >= 0
+            _clamp_int(i, 0, 10_000, 0)
+            for i in raw["audited_slides"][:80]
+            if isinstance(i, int) and not isinstance(i, bool) and i >= 0
         ]
     if raw.get("skipped") is True:
         out_qa["skipped"] = True
