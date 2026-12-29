@@ -3226,7 +3226,6 @@ def build_template_content_slide(
     col_pairs = layout.column_placeholder_pairs()
     body_phs = [b for _, b in col_pairs]
     ftr_ph = layout.find_placeholder("ftr")
-    dt_ph = layout.find_placeholder("dt")
     sld_num_ph = layout.find_placeholder("sldNum")
 
     # M5: Resolve layout's own master background, clrMapOvr, theme palette, and fonts
@@ -3253,10 +3252,11 @@ def build_template_content_slide(
             )
         )
 
-    # Optional explicit logo overlay — avoid overlapping title, content, footer/dt/sldNum placeholders & master logos (M8, N5)
+    # Optional explicit logo overlay — avoid populated placeholders (title, content, ftr, sldNum) & master logos (M8, N5)
+    # Content slides do not emit the date (`dt`) placeholder, keeping bottom_left available on standard Office layouts.
     if logo is not None:
         avoid_list: list[tuple[int, int, int, int]] = list(layout.master_pic_boxes)
-        for ph_avoid in (title_ph, ftr_ph, dt_ph, sld_num_ph):
+        for ph_avoid in (title_ph, ftr_ph, sld_num_ph):
             if ph_avoid is not None and ph_avoid.cx > 0 and ph_avoid.cy > 0:
                 avoid_list.append((ph_avoid.x, ph_avoid.y, ph_avoid.cx, ph_avoid.cy))
         if title_ph is None and synth_title_box is not None:

@@ -1149,9 +1149,11 @@ def test_audit_m5_m6_m7_m8_m9_and_low_fixes():
     assert "out of range" in warns_s
     assert "ignored non-clone fields" in warns_s
 
-    # Low: NaN geometry in add_image / add_icon is cleanly rejected; huge finite coordinates clamp without OverflowError (L3)
+    # Low: NaN geometry & huge JSON integers (10**400) rejected cleanly; finite floats clamp without OverflowError (L3)
     with pytest.raises(ValueError, match="finite number"):
         mutate_pptx(out8, [{"op": "add_icon", "slide_index": 0, "icon": "target", "x_in": float("nan")}], provenance=prov)
+    with pytest.raises(ValueError, match="finite number"):
+        mutate_pptx(out8, [{"op": "add_icon", "slide_index": 0, "icon": "target", "x_in": 10**400}], provenance=prov)
     clamped_mut, _ = mutate_pptx(
         out8,
         [{"op": "add_icon", "slide_index": 0, "icon": "target", "x_in": 1e308, "y_in": -1e308, "size_in": 1e308}],
@@ -1198,6 +1200,15 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
     cloned_e, _ = create_pptx(title="Pct", sections=[{"clone_slide": 0}], provenance=prov, template_bytes=tpl_edge)
     verify_office_output_invariants(cloned_e, original_bytes=tpl_edge, fmt="pptx", expected_provenance=prov)
     assert "ppt/media/hero%20photo.jpg" in _unzip(cloned_e)
+    # Non-cloned creation must prune orphan sample media even when named with `%20`
+    fresh_e, _ = create_pptx(
+        title="NoPctOrphan",
+        sections=[{"heading": "Fresh", "bullets": ["Clean"]}],
+        provenance=prov,
+        template_bytes=tpl_edge,
+    )
+    verify_office_output_invariants(fresh_e, original_bytes=tpl_edge, fmt="pptx", expected_provenance=prov)
+    assert "ppt/media/hero%20photo.jpg" not in _unzip(fresh_e)
 
     # N2: 30-layout template does not starve slides in default inspect, and template_only=True lists all 30 layouts
     p30 = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
@@ -1235,8 +1246,15 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
     assert insp_to["slides"] == [] and len(insp_to["template_info"]["layouts"]) == 30
     assert all("placeholders" in l for l in insp_to["template_info"]["layouts"])
 
-    # N4: Dark custom Brand Kit + midnight override preserve exact divider/table/footer colors on add_slide
-    dark_kit = {"primary": "0B1220", "accent": "F59E0B", "bg": "0B1220", "is_dark": True, "footer_text": "DARK CORP CONFIDENTIAL"}
+    # N4: Dark custom Brand Kit (with custom chart_palette!), template + Brand Kit override, AND external theme1 edit invalidation
+    dark_kit = {
+        "primary": "0B1220",
+        "accent": "F59E0B",
+        "bg": "0B1220",
+        "is_dark": True,
+        "footer_text": "DARK CORP CONFIDENTIAL",
+        "chart_palette": ["22D3EE", "F59E0B", "A78BFA", "34D399"],
+    }
     dark_deck, _ = create_pptx(
         title="Dark Brand",
         sections=[
@@ -1256,14 +1274,43 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
     )
     verify_office_output_invariants(dark_mut, original_bytes=dark_deck, fmt="pptx", expected_provenance=prov)
     dm = _unzip(dark_mut)
-    # Original divider (slide2) and added divider (slide4) share exact dark cover_bg; footer_text preserved on added table (slide5)!
+    # Original divider (slide2) and added divider (slide4) share exact dark cover_bg + accent; footer preserved on slide5!
     assert '<a:srgbClr val="070C15"/>' in dm["ppt/slides/slide2.xml"].decode()
     assert '<a:srgbClr val="070C15"/>' in dm["ppt/slides/slide4.xml"].decode()
+    assert '<a:srgbClr val="F59E0B"/>' in dm["ppt/slides/slide4.xml"].decode()
     assert "DARK CORP CONFIDENTIAL" in dm["ppt/slides/slide5.xml"].decode()
 
-    # N5: Logo avoids sldNum/ftr/dt placeholders and warns when relocated or omitted
+    # N4b: Template + Brand Kit override (accent/font/footer) persists on add_slide, and external theme1 edit invalidates it
+    tpl_brand_deck, _ = create_pptx(
+        title="Tpl + Brand",
+        sections=[{"heading": "S1", "metrics": [{"label": "ARR", "value": "$5M"}]}],
+        provenance=prov,
+        template_bytes=_build_corporate_template(),
+        brand={"accent": "#7C3AED", "heading_font": "Verdana", "footer_text": "ACME OVERRIDE FOOTER"},
+    )
+    tpl_brand_mut, _ = mutate_pptx(
+        tpl_brand_deck,
+        [{"op": "add_slide", "heading": "S2", "metrics": [{"label": "NRR", "value": "120%"}]}],
+        provenance=prov,
+    )
+    tbm = _unzip(tpl_brand_mut)
+    s_added = tbm["ppt/slides/slide4.xml"].decode()
+    assert "7C3AED" in s_added and "ACME OVERRIDE FOOTER" in s_added
+
+    # External PowerPoint edit to theme1.xml invalidates persisted ConclaveDeckTheme so new theme wins
+    ext_parts = _unzip(tpl_brand_deck)
+    ext_parts["ppt/theme/theme1.xml"] = ext_parts["ppt/theme/theme1.xml"].replace(b"C8102E", b"16A34A")
+    ext_mut, _ = mutate_pptx(
+        _rezip(ext_parts),
+        [{"op": "add_slide", "heading": "After External Edit", "metrics": [{"label": "EBITDA", "value": "$2M"}]}],
+        provenance=prov,
+    )
+    s_ext = _unzip(ext_mut)["ppt/slides/slide4.xml"].decode()
+    assert "ACME OVERRIDE FOOTER" not in s_ext
+
+    # N5: Logo avoids populated title/ftr/sldNum placeholders (relocates to free bottom_left on standard Office layout,
+    # and omits with warning when all 4 corners collide!)
     p_ms = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
-    # Give Title and Content full-width title + dt/ftr/sldNum across the bottom so all 4 corners collide
     p_ms["ppt/slideLayouts/slideLayout3.xml"] = (
         b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         b'<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
@@ -1283,11 +1330,27 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
         b'<p:spPr><a:xfrm><a:off x="8600000" y="6300000"/><a:ext cx="3000000" cy="400000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
         b"</p:spTree></p:cSld></p:sldLayout>"
     )
+    out_n5_reloc, meta_n5_reloc = create_pptx(
+        title="Logo Reloc",
+        sections=[{"heading": "Content", "bullets": ["Item 1"]}],
+        provenance=prov,
+        template_bytes=_rezip(p_ms),
+        logo_bytes=_make_png(300, 100),
+    )
+    assert any("brand logo relocated" in w and "bottom_left" in w for w in meta_n5_reloc["warnings"])
+    assert "BrandLogo" in _unzip(out_n5_reloc)["ppt/slides/slide3.xml"].decode()
+
+    # If footer spans bottom_left too, all 4 corners collide and logo is omitted with warning
+    p_ms_full = dict(p_ms)
+    p_ms_full["ppt/slideLayouts/slideLayout3.xml"] = p_ms["ppt/slideLayouts/slideLayout3.xml"].replace(
+        b'x="4000000" y="6300000"/><a:ext cx="4000000"',
+        b'x="600000" y="6300000"/><a:ext cx="7600000"',
+    )
     out_n5, meta_n5 = create_pptx(
         title="Logo Collide",
         sections=[{"heading": "Content", "bullets": ["Item 1"]}],
         provenance=prov,
-        template_bytes=_rezip(p_ms),
+        template_bytes=_rezip(p_ms_full),
         logo_bytes=_make_png(300, 100),
     )
     assert any("brand logo omitted" in w for w in meta_n5["warnings"])

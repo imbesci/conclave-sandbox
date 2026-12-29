@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import codecs
 import csv
+import hashlib
 import html as html_mod
 import io
 import json
@@ -8196,7 +8197,7 @@ def _safe_emu(
     else:
         try:
             n = float(val)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"{name} must be a finite number") from exc
     if not math.isfinite(n):
         raise ValueError(f"{name} must be a finite number")
@@ -8297,8 +8298,15 @@ def _strip_pptx_template_metadata(parts: dict[str, bytes]) -> None:
                     parts[owner] = cleaned
 
 
+def _pptx_theme_fingerprint(cat: _PptxTemplateCatalog) -> str:
+    """Stable SHA-256 fingerprint of the actual `theme1.xml` colors & fonts written into the package (N4)."""
+    payload = json.dumps([sorted(cat.clr_scheme.items()), cat.major_font, cat.minor_font], separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
 def _load_saved_pptx_theme(parts: dict[str, bytes], cat: _PptxTemplateCatalog) -> _PptxDeckTheme | None:
-    """Reload persisted `ConclaveDeckTheme` from `docProps/custom.xml` if still consistent with `theme1.xml` (N4)."""
+    """Reload persisted `ConclaveDeckTheme` from `docProps/custom.xml` if `theme1.xml` still matches the
+    fingerprint recorded at creation time (N4)."""
     raw_custom = parts.get("docProps/custom.xml")
     if not raw_custom:
         return None
@@ -8312,16 +8320,9 @@ def _load_saved_pptx_theme(parts: dict[str, bytes], cat: _PptxTemplateCatalog) -
         if not raw_json:
             return None
         parsed = json.loads(raw_json)
-        saved = _PptxDeckTheme.from_metadata_dict(parsed, slide_w=cat.slide_w, slide_h=cat.slide_h)
-        if saved is None:
+        if not isinstance(parsed, dict) or parsed.get("theme_sig") != _pptx_theme_fingerprint(cat):
             return None
-        # If theme1.xml was externally modified in PowerPoint after Conclave created it, defer to theme1.xml
-        cat_acc = cat.clr_scheme.get("accent1")
-        if cat_acc and cat_acc != saved.accent and not saved.use_scheme_clr:
-            return None
-        if cat.major_font != saved.heading_font or cat.minor_font != saved.body_font:
-            return None
-        return saved
+        return _PptxDeckTheme.from_metadata_dict(parsed, slide_w=cat.slide_w, slide_h=cat.slide_h)
     except Exception:  # noqa: BLE001
         return None
 
@@ -8741,19 +8742,21 @@ def _remove_slides_and_prune(parts: dict[str, bytes], entries: list[tuple[str, s
             rels_root.remove(rel)
     parts["ppt/_rels/presentation.xml.rels"] = _to_xml_bytes(rels_root)
 
-    owned_prefixes = (
-        "ppt/notesSlides/",
+    owned_prefixes_low = (
+        "ppt/notesslides/",
         "ppt/comments/",
         "ppt/media/",
         "ppt/charts/",
         "ppt/diagrams/",
         "ppt/embeddings/",
     )
+    del_spaths_low = {sp.lower() for sp in del_spaths}
 
     def _rels_targets_of(part_path: str) -> list[str]:
         r_path = f"{posixpath.dirname(part_path)}/_rels/{posixpath.basename(part_path)}.rels"
         if r_path not in parts:
             return []
+        lower_to_key = {k.lower(): k for k in parts}
         out_t: list[str] = []
         for rel in _parse_xml(parts[r_path]).findall(f"{{{_NS_REL}}}Relationship"):
             if (rel.get("TargetMode") or "").lower() == "external":
@@ -8762,9 +8765,12 @@ def _remove_slides_and_prune(parts: dict[str, bytes], entries: list[tuple[str, s
             tgt = (rel.get("Target") or "").split("#", 1)[0]
             if not tgt or rtype in (_REL_SLIDE_LAYOUT, _REL_SLIDE_MASTER, _REL_NOTES_MASTER, _REL_THEME):
                 continue
-            resolved = _resolve_ooxml_rel_target(part_path, tgt)
-            if resolved and resolved.startswith(owned_prefixes):
-                out_t.append(resolved)
+            for cand in _resolve_ooxml_rel_target_candidates(part_path, tgt):
+                actual = cand if cand in parts else lower_to_key.get(cand.lower())
+                if actual and actual.lower().startswith(owned_prefixes_low):
+                    if actual not in out_t:
+                        out_t.append(actual)
+                    break
         return out_t
 
     # 3. Collect owned sub-parts and delete the removed slides
@@ -8791,8 +8797,8 @@ def _remove_slides_and_prune(parts: dict[str, bytes], entries: list[tuple[str, s
         for rel in list(rroot.findall(f"{{{_NS_REL}}}Relationship")):
             if (rel.get("TargetMode") or "").lower() == "external":
                 continue
-            resolved = _resolve_ooxml_rel_target(owner, (rel.get("Target") or "").split("#", 1)[0])
-            if resolved in del_spaths:
+            cands = _resolve_ooxml_rel_target_candidates(owner, rel.get("Target") or "")
+            if any(c.lower() in del_spaths_low for c in cands):
                 rid_val = rel.get("Id")
                 if rid_val:
                     bad_rids.add(rid_val)
@@ -9211,7 +9217,11 @@ def create_pptx(
                 f"generated presentation ({len(raw_bytes)} bytes) exceeds maximum Office package size "
                 f"({MAX_OFFICE_INPUT_BYTES} bytes); reduce attached image count or resolution"
             )
-        theme_meta_json = json.dumps(deck_theme.to_metadata_dict(), separators=(",", ":"), sort_keys=True)
+        theme_meta_dict = {
+            **deck_theme.to_metadata_dict(),
+            "theme_sig": _pptx_theme_fingerprint(_inspect_pptx_template(parts)),
+        }
+        theme_meta_json = json.dumps(theme_meta_dict, separators=(",", ":"), sort_keys=True)
         final_bytes = canonicalize_ooxml_zip(
             raw_bytes,
             title=title,
@@ -9420,7 +9430,11 @@ def create_pptx(
             f"generated presentation ({len(raw_bytes)} bytes) exceeds maximum Office package size "
             f"({MAX_OFFICE_INPUT_BYTES} bytes); reduce attached image count or resolution"
         )
-    theme_meta_json = json.dumps(deck_theme.to_metadata_dict(), separators=(",", ":"), sort_keys=True)
+    theme_meta_dict = {
+        **deck_theme.to_metadata_dict(),
+        "theme_sig": _pptx_theme_fingerprint(_inspect_pptx_template(parts)),
+    }
+    theme_meta_json = json.dumps(theme_meta_dict, separators=(",", ":"), sort_keys=True)
     final_bytes = canonicalize_ooxml_zip(
         raw_bytes,
         title=title,

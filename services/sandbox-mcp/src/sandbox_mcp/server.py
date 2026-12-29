@@ -3712,7 +3712,7 @@ def create(
                     held,
                     path=template_path,
                     artifact_id=template_artifact_id,
-                    max_bytes=MAX_OFFICE_INPUT_BYTES,
+                    max_bytes=MAX_PPTX_AUX_ASSETS_BYTES,
                     kind_label="PowerPoint template",
                     budget=budget,
                 )
