@@ -136,6 +136,21 @@ def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
         elif fmt == "docx":
             out_bytes, meta = create_docx(provenance=prov, **params)
         elif fmt == "pptx":
+            tpl_b64 = params.pop("template_b64", None)
+            if tpl_b64 is not None:
+                params["template_bytes"] = base64.b64decode(tpl_b64)
+            logo_b64 = params.pop("logo_b64", None)
+            if logo_b64 is not None:
+                params["logo_bytes"] = base64.b64decode(logo_b64)
+            logo_dark_b64 = params.pop("logo_dark_b64", None)
+            if logo_dark_b64 is not None:
+                params["logo_dark_bytes"] = base64.b64decode(logo_dark_b64)
+            simgs_b64 = params.pop("slide_images_b64", None)
+            if isinstance(simgs_b64, dict):
+                params["slide_images"] = {int(k): base64.b64decode(v) for k, v in simgs_b64.items()}
+            cfonts_b64 = params.pop("custom_fonts_b64", None)
+            if isinstance(cfonts_b64, list):
+                params["custom_fonts"] = [(str(fn), base64.b64decode(fb)) for fn, fb in cfonts_b64]
             out_bytes, meta = create_pptx(provenance=prov, **params)
         else:
             raise ValueError("unsupported format")
@@ -218,10 +233,13 @@ def _prov_to_dict(prov: DeliverableProvenance | None) -> dict[str, Any] | None:
 
 @functools.lru_cache(maxsize=1)
 def _runtime_bundle_b64() -> str:
-    """Package `pptx_builder.py`, `sandbox_helpers.py`, `office.py`, and `office_worker.py` in memory for zero-disk execution inside executor sandboxes."""
+    """Package `pptx_icons.py`, `pptx_templates.py`, `pptx_builder.py`, `sandbox_helpers.py`, `office.py`, and
+    `office_worker.py` in memory for zero-disk execution inside executor sandboxes."""
     here = Path(__file__).resolve().parent
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("pptx_icons.py", (here / "pptx_icons.py").read_bytes())
+        zf.writestr("pptx_templates.py", (here / "pptx_templates.py").read_bytes())
         zf.writestr("pptx_builder.py", (here / "pptx_builder.py").read_bytes())
         zf.writestr("sandbox_helpers.py", (here / "sandbox_helpers.py").read_bytes())
         zf.writestr("office.py", (here / "office.py").read_bytes())
@@ -240,6 +258,12 @@ _EXECUTOR_BOOTSTRAP = (
     "env=json.loads(raw.decode('utf-8')); "
     "z=zipfile.ZipFile(io.BytesIO(base64.b64decode(env['code_b64']))); "
     "pkg=types.ModuleType('sandbox_mcp'); pkg.__path__=[]; sys.modules['sandbox_mcp']=pkg; "
+    "m_pi=types.ModuleType('sandbox_mcp.pptx_icons'); m_pi.__package__='sandbox_mcp'; "
+    "sys.modules['sandbox_mcp.pptx_icons']=m_pi; "
+    "exec(compile(z.read('pptx_icons.py'), 'pptx_icons.py', 'exec'), m_pi.__dict__); "
+    "m_pt=types.ModuleType('sandbox_mcp.pptx_templates'); m_pt.__package__='sandbox_mcp'; "
+    "sys.modules['sandbox_mcp.pptx_templates']=m_pt; "
+    "exec(compile(z.read('pptx_templates.py'), 'pptx_templates.py', 'exec'), m_pt.__dict__); "
     "m_pb=types.ModuleType('sandbox_mcp.pptx_builder'); m_pb.__package__='sandbox_mcp'; "
     "sys.modules['sandbox_mcp.pptx_builder']=m_pb; "
     "exec(compile(z.read('pptx_builder.py'), 'pptx_builder.py', 'exec'), m_pb.__dict__); "

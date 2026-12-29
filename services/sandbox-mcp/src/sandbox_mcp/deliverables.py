@@ -87,6 +87,11 @@ def build_ic_memo_pptx(
     sections: list[dict[str, Any]] | None = None,
     tables: list[dict[str, Any]] | None = None,
     provenance: DeliverableProvenance,
+    theme: str | dict[str, Any] | None = None,
+    brand: dict[str, Any] | None = None,
+    template_bytes: bytes | None = None,
+    logo_bytes: bytes | None = None,
+    logo_dark_bytes: bytes | None = None,
 ) -> bytes:
     """Generate a standards-compliant, byte-deterministic OOXML .pptx IC Memo deck verified via Extend-HQ extend-slides."""
     data, _ = create_pptx(
@@ -96,6 +101,11 @@ def build_ic_memo_pptx(
         tables=tables,
         provenance=provenance,
         template="ic_memo_pptx",
+        theme=theme,
+        brand=brand,
+        template_bytes=template_bytes,
+        logo_bytes=logo_bytes,
+        logo_dark_bytes=logo_dark_bytes,
     )
     return data
 

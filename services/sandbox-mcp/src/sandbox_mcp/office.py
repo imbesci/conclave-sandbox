@@ -57,15 +57,37 @@ import extend_pages
 import extend_slides
 from lxml import etree as LET
 
-from .pptx_builder import SLIDE_H as _PPTX_SLIDE_H
-from .pptx_builder import SLIDE_W as _PPTX_SLIDE_W
+from .pptx_builder import BrandLogoAsset as _PptxBrandLogoAsset
+from .pptx_builder import SlideImageAsset as _PptxSlideImageAsset
 from .pptx_builder import _normalize_section as _normalize_pptx_section
 from .pptx_builder import build_cover_slide as _build_pptx_cover_slide
 from .pptx_builder import build_modern_content_slide as _build_pptx_modern_slide
 from .pptx_builder import build_provenance_appendix_slide as _build_pptx_prov_slide
 from .pptx_builder import build_section_divider_slide as _build_pptx_divider_slide
+from .pptx_builder import build_template_content_slide as _build_pptx_tpl_content_slide
+from .pptx_builder import build_template_cover_slide as _build_pptx_tpl_cover_slide
+from .pptx_builder import build_template_divider_slide as _build_pptx_tpl_divider_slide
 from .pptx_builder import resolve_theme as _resolve_pptx_theme
 from .pptx_builder import shown_decimals
+from .pptx_icons import render_icon_shapes as _render_pptx_icon_shapes
+from .pptx_icons import resolve_icon_name as _resolve_pptx_icon_name
+from .pptx_templates import LayoutSpec as _PptxLayoutSpec
+from .pptx_templates import TemplateCatalog as _PptxTemplateCatalog
+from .pptx_templates import _rel_path_for as _pptx_rel_path_for
+from .pptx_templates import _rel_target_between as _pptx_rel_target_between
+from .pptx_templates import _resolve_target as _pptx_resolve_target
+from .pptx_templates import build_ooxml_theme_xml as _build_pptx_theme_xml
+from .pptx_templates import clone_pptx_slide as _clone_pptx_slide
+from .pptx_templates import ensure_default_content_type as _ensure_pptx_default_ct
+from .pptx_templates import fit_image_box as _fit_pptx_image_box
+from .pptx_templates import inspect_pptx_template as _inspect_pptx_template
+from .pptx_templates import next_numbered_part as _next_pptx_part
+from .pptx_templates import next_rel_id as _next_pptx_rel_id
+from .pptx_templates import next_shape_id as _next_pptx_shape_id
+from .pptx_templates import normalize_template_content_types as _normalize_pptx_template_cts
+from .pptx_templates import register_new_slide as _register_pptx_slide
+from .pptx_templates import update_pptx_theme_part as _update_pptx_theme_part
+from .pptx_templates import validate_and_measure_image as _validate_pptx_image
 from .sandbox_helpers import CSV_SAMPLE_CHARS, adds_up, csv_separator
 
 # Aligned archive & input bounds shared between office.py and server.py (H1, M8).
@@ -2373,7 +2395,7 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embedding
                 ov.set("ContentType", _CT_WORD_MAIN)
                 ct_changed = True
                 removed.append(f"ct:{ov.get('PartName', '')}")
-            elif "presentation.macroenabled" in ct_low:
+            elif "presentation.macroenabled" in ct_low or "template.macroenabled" in ct_low:
                 ov.set("ContentType", _CT_PPTX_MAIN)
                 ct_changed = True
                 removed.append(f"ct:{ov.get('PartName', '')}")
@@ -6797,6 +6819,23 @@ def _enforce_inspect_total_budget(
         out["file_custom_properties"] = trimmed_fcp
         if len(json.dumps(out, default=str)) <= max_bytes:
             return out
+    # 2b. Trim PowerPoint template_info details if bloated so inspect output stays under budget
+    tinfo = out.get("template_info")
+    if isinstance(tinfo, dict) and len(json.dumps(out, default=str)) > max_bytes:
+        tinfo = dict(tinfo)
+        tinfo.pop("sample_slides", None)
+        if isinstance(tinfo.get("layouts"), list) and len(tinfo["layouts"]) > 8:
+            tinfo["layouts"] = tinfo["layouts"][:8]
+        out["template_info"] = tinfo
+        if len(json.dumps(out, default=str)) > max_bytes:
+            out["template_info"] = {
+                "slide_size": tinfo.get("slide_size"),
+                "is_template": tinfo.get("is_template"),
+                "styling_mode": tinfo.get("styling_mode"),
+                "layout_count": tinfo.get("layout_count"),
+            }
+        if len(json.dumps(out, default=str)) <= max_bytes:
+            return out
     # 3. Pop trailing items from the primary list (`blocks` / `slides` / `sheets`) until strictly under budget
     items = out.get(list_key)
     if isinstance(items, list):
@@ -7873,6 +7912,11 @@ def inspect_pptx(
         "file_custom_properties": _extract_file_custom_properties(data, max_items=40),
         "truncated": truncated,
     }
+    if data[:4] == b"PK\x03\x04":
+        try:
+            out["template_info"] = _inspect_pptx_template(_read_zip_parts(data)).to_inspect_dict()
+        except Exception:  # noqa: BLE001, S110
+            pass
     if export_html:
         exported = extend_slides.export(
             {
@@ -7937,6 +7981,383 @@ def _pptx_slide_rels_xml(extra_image_rels: list[tuple[str, str]] | None = None) 
     )
 
 
+def _ensure_pptx_media_content_types(parts: dict[str, bytes]) -> None:
+    """Register PNG/JPEG Default ContentTypes whenever corresponding media files exist in `ppt/media/`."""
+    exts = {posixpath.splitext(k)[1].lstrip(".").lower() for k in parts if k.startswith("ppt/media/")}
+    if "png" in exts:
+        _ensure_pptx_default_ct(parts, "png", "image/png")
+    if "jpg" in exts:
+        _ensure_pptx_default_ct(parts, "jpg", "image/jpeg")
+    if "jpeg" in exts:
+        _ensure_pptx_default_ct(parts, "jpeg", "image/jpeg")
+
+
+def _pick_layout_for_section(
+    cat: _PptxTemplateCatalog,
+    norm: dict[str, Any],
+    *,
+    has_image: bool = False,
+) -> _PptxLayoutSpec | None:
+    """Select the best corporate Slide Layout for a content section."""
+    explicit = norm.get("layout")
+    if isinstance(explicit, int) or (isinstance(explicit, str) and explicit.strip() and explicit.strip().lower() not in ("", "icon_grid", "process", "timeline")):
+        lay = cat.pick_layout(name_or_role=explicit)
+        if lay is not None:
+            return lay
+
+    has_rich = bool(
+        norm.get("metrics")
+        or norm.get("chart")
+        or norm.get("table")
+        or norm.get("icon_items")
+        or norm.get("steps")
+        or norm.get("callout")
+        or has_image
+    )
+    cols = norm.get("columns") or []
+    has_col_icons = any(isinstance(c, dict) and c.get("icon") for c in cols)
+    if (not has_rich) and len(cols) == 2 and (not has_col_icons) and not norm.get("subtitle"):
+        return cat.pick_layout(prefer_roles=("two_column", "content", "title_only", "blank"))
+    if (not has_rich) and (not cols) and bool(norm.get("bullets") or norm.get("text")) and not norm.get("subtitle"):
+        return cat.pick_layout(prefer_roles=("content", "title_only", "blank"))
+    return cat.pick_layout(prefer_roles=("title_only", "content", "blank"))
+
+
+def _prepare_logo_assets(
+    parts: dict[str, bytes],
+    *,
+    logo_bytes: bytes | None,
+    logo_dark_bytes: bytes | None,
+) -> tuple[_PptxBrandLogoAsset | None, _PptxBrandLogoAsset | None]:
+    """Validate and deduplicate brand logo binaries into `ppt/media/` once per presentation."""
+    light_asset: _PptxBrandLogoAsset | None = None
+    dark_asset: _PptxBrandLogoAsset | None = None
+    if logo_bytes:
+        w, h, ext = _validate_pptx_image(logo_bytes)
+        fext = "jpg" if ext == "jpeg" else "png"
+        mpath = _next_pptx_part(parts, "ppt/media/brand_logo", f".{fext}")
+        parts[mpath] = logo_bytes
+        light_asset = _PptxBrandLogoAsset(
+            media_path=mpath,
+            rel_target=f"../media/{posixpath.basename(mpath)}",
+            width_px=w,
+            height_px=h,
+            ext=ext,
+        )
+    if logo_dark_bytes:
+        w, h, ext = _validate_pptx_image(logo_dark_bytes)
+        fext = "jpg" if ext == "jpeg" else "png"
+        mpath = _next_pptx_part(parts, "ppt/media/brand_logo_dark", f".{fext}")
+        parts[mpath] = logo_dark_bytes
+        dark_asset = _PptxBrandLogoAsset(
+            media_path=mpath,
+            rel_target=f"../media/{posixpath.basename(mpath)}",
+            width_px=w,
+            height_px=h,
+            ext=ext,
+        )
+    return light_asset, dark_asset
+
+
+def _make_slide_image_asset(raw_bytes: bytes | None, img_spec: dict[str, Any] | None) -> _PptxSlideImageAsset | None:
+    if not raw_bytes:
+        return None
+    w, h, ext = _validate_pptx_image(raw_bytes)
+    spec = img_spec if isinstance(img_spec, dict) else {}
+    return _PptxSlideImageAsset(
+        data=raw_bytes,
+        width_px=w,
+        height_px=h,
+        ext=ext,
+        caption=str(spec.get("caption") or "").strip()[:160],
+        position=str(spec.get("position") or "right").strip().lower(),
+        fit=str(spec.get("fit") or "contain").strip().lower(),
+    )
+
+
+def _apply_inline_slide_edits(
+    parts: dict[str, bytes],
+    slide_part: str,
+    *,
+    replacements: Any = None,
+    shape_updates: Any = None,
+    table_updates: Any = None,
+    replace_image_bytes: bytes | None = None,
+) -> None:
+    """Apply text replacements, shape updates, table updates, and optional image swap directly on `slide_part`."""
+    if slide_part not in parts:
+        return
+    root = _parse_xml(parts[slide_part])
+    changed = False
+
+    # 1. Text replacements: supports {find: replace} dict or [{find, replace, source_id?}] list
+    rep_items: list[tuple[str, str, str | None]] = []
+    if isinstance(replacements, dict):
+        for k, v in replacements.items():
+            if str(k):
+                rep_items.append((str(k), strip_xml_ctrl(v), None))
+    elif isinstance(replacements, list):
+        for item in replacements:
+            if isinstance(item, dict) and str(item.get("find") or ""):
+                sid = str(item["source_id"]) if item.get("source_id") is not None else None
+                rep_items.append((str(item["find"]), strip_xml_ctrl(item.get("replace", "")), sid))
+
+    for find_s, repl_s, src_filter in rep_items:
+        if src_filter is not None:
+            containers = [
+                node
+                for node in (root.findall(f".//{{{_NS_P}}}sp") + root.findall(f".//{{{_NS_P}}}graphicFrame"))
+                if (cnv := node.find(f".//{{{_NS_P}}}cNvPr")) is not None and cnv.get("id") == src_filter
+            ]
+        else:
+            containers = [root]
+        for cont in containers:
+            for p_el in cont.findall(f".//{{{_NS_A}}}p"):
+                if _splice_pptx_paragraph_replace(p_el, find_s, repl_s) > 0:
+                    changed = True
+
+    # 2. Targeted shape updates: [{source_id|shape_name, text|paragraphs}]
+    if isinstance(shape_updates, list):
+        for su in shape_updates:
+            if not isinstance(su, dict):
+                continue
+            src_id = str(su["source_id"]) if su.get("source_id") is not None else None
+            sname = str(su["shape_name"]) if su.get("shape_name") is not None else None
+            target_sp = None
+            for sp in root.findall(f".//{{{_NS_P}}}sp"):
+                cnv = sp.find(f".//{{{_NS_P}}}cNvPr")
+                if cnv is None:
+                    continue
+                if src_id is not None and cnv.get("id") == src_id:
+                    target_sp = sp
+                    break
+                if sname is not None and cnv.get("name") == sname:
+                    target_sp = sp
+                    break
+            if target_sp is None:
+                continue
+            txbody = target_sp.find(f"{{{_NS_P}}}txBody")
+            if txbody is None:
+                txbody = LET.Element(f"{{{_NS_P}}}txBody")
+                ext_lst = target_sp.find(f"{{{_NS_P}}}extLst")
+                if ext_lst is not None:
+                    target_sp.insert(target_sp.index(ext_lst), txbody)
+                else:
+                    target_sp.append(txbody)
+            if isinstance(su.get("paragraphs"), list):
+                paras = [str(x) for x in su["paragraphs"]]
+            else:
+                paras = str(su.get("text") or "").splitlines() or [""]
+            _pptx_replace_txbody(txbody, paras)
+            changed = True
+
+    # 3. Table cell updates: [{table_index?, row, col, text}]
+    if isinstance(table_updates, list):
+        tbls = root.findall(f".//{{{_NS_A}}}tbl")
+        for tu in table_updates:
+            if not isinstance(tu, dict):
+                continue
+            ti = int(tu.get("table_index", 0))
+            if not (0 <= ti < len(tbls)):
+                continue
+            trs = tbls[ti].findall(f"{{{_NS_A}}}tr")
+            ri, ci = int(tu["row"]), int(tu["col"])
+            if not (0 <= ri < len(trs)):
+                continue
+            tcs = trs[ri].findall(f"{{{_NS_A}}}tc")
+            if not (0 <= ci < len(tcs)):
+                continue
+            tc = tcs[ci]
+            txbody = tc.find(f"{{{_NS_A}}}txBody")
+            if txbody is None:
+                txbody = LET.Element(f"{{{_NS_A}}}txBody")
+                tc.insert(0, txbody)
+            _pptx_replace_txbody(txbody, [str(tu.get("text", ""))])
+            changed = True
+
+    if changed:
+        parts[slide_part] = _to_xml_bytes(root)
+
+    if replace_image_bytes:
+        _replace_slide_picture(parts, slide_part, replace_image_bytes, image_index=0)
+
+
+def _replace_slide_picture(
+    parts: dict[str, bytes],
+    slide_part: str,
+    image_bytes: bytes,
+    *,
+    source_id: str | None = None,
+    shape_name: str | None = None,
+    image_index: int | None = None,
+) -> str:
+    """Replace an existing `<p:pic>` blip on `slide_part` with validated PNG/JPEG bytes."""
+    _, _, ext = _validate_pptx_image(image_bytes)
+    root = _parse_xml(parts[slide_part])
+    pics = root.findall(f".//{{{_NS_P}}}pic")
+    if not pics:
+        raise ValueError("no picture shape found on slide")
+    target_pic = None
+    if source_id is not None or shape_name is not None:
+        for pic in pics:
+            cnv = pic.find(f".//{{{_NS_P}}}cNvPr")
+            if cnv is None:
+                continue
+            if source_id is not None and cnv.get("id") == source_id:
+                target_pic = pic
+                break
+            if shape_name is not None and cnv.get("name") == shape_name:
+                target_pic = pic
+                break
+    else:
+        idx = int(image_index or 0)
+        if 0 <= idx < len(pics):
+            target_pic = pics[idx]
+    if target_pic is None:
+        raise ValueError("target picture shape not found on slide")
+
+    blip = target_pic.find(f".//{{{_NS_A}}}blip")
+    if blip is None:
+        raise ValueError("picture shape has no blip element")
+
+    fext = "jpg" if ext == "jpeg" else "png"
+    new_media = _next_pptx_part(parts, "ppt/media/image", f".{fext}")
+    parts[new_media] = image_bytes
+    _ensure_pptx_media_content_types(parts)
+
+    s_rels_path = _pptx_rel_path_for(slide_part)
+    s_rels_root = _parse_xml(parts.get(s_rels_path, _PPTX_SLIDE_RELS.encode()))
+    new_rid = _next_pptx_rel_id(s_rels_root)
+    LET.SubElement(
+        s_rels_root,
+        f"{{{_NS_REL}}}Relationship",
+        {"Id": new_rid, "Type": _REL_IMAGE, "Target": _pptx_rel_target_between(slide_part, new_media)},
+    )
+    parts[s_rels_path] = _to_xml_bytes(s_rels_root)
+
+    blip.set(f"{{{_NS_OREL}}}embed", new_rid)
+    parts[slide_part] = _to_xml_bytes(root)
+    return new_media
+
+
+def _add_slide_picture(
+    parts: dict[str, bytes],
+    slide_part: str,
+    image_bytes: bytes,
+    *,
+    x_emu: int,
+    y_emu: int,
+    w_emu: int,
+    h_emu: int,
+    fit: str = "contain",
+    name: str = "Picture",
+) -> str:
+    """Append a validated PNG/JPEG `<p:pic>` onto `slide_part` with aspect-ratio protection."""
+    iw, ih, ext = _validate_pptx_image(image_bytes)
+    root = _parse_xml(parts[slide_part])
+    sp_tree = root.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
+    if sp_tree is None:
+        raise ValueError("malformed slide XML: missing spTree")
+
+    fext = "jpg" if ext == "jpeg" else "png"
+    new_media = _next_pptx_part(parts, "ppt/media/image", f".{fext}")
+    parts[new_media] = image_bytes
+    _ensure_pptx_media_content_types(parts)
+
+    s_rels_path = _pptx_rel_path_for(slide_part)
+    s_rels_root = _parse_xml(parts.get(s_rels_path, _PPTX_SLIDE_RELS.encode()))
+    new_rid = _next_pptx_rel_id(s_rels_root)
+    LET.SubElement(
+        s_rels_root,
+        f"{{{_NS_REL}}}Relationship",
+        {"Id": new_rid, "Type": _REL_IMAGE, "Target": _pptx_rel_target_between(slide_part, new_media)},
+    )
+    parts[s_rels_path] = _to_xml_bytes(s_rels_root)
+
+    px, py, pw, ph, srect = _fit_pptx_image_box(iw, ih, x_emu, y_emu, w_emu, h_emu, fit=fit)
+    crop_xml = f'<a:srcRect l="{srect[0]}" t="{srect[1]}" r="{srect[2]}" b="{srect[3]}"/>' if srect else ""
+    sid = _next_pptx_shape_id(root)
+    pic_xml = (
+        f'<p:pic xmlns:p="{_NS_P}" xmlns:a="{_NS_A}" xmlns:r="{_NS_OREL}">'
+        f'<p:nvPicPr><p:cNvPr id="{sid}" name="{_xml_esc_attr(name)}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>'
+        f'<p:blipFill><a:blip r:embed="{new_rid}"/>{crop_xml}<a:stretch><a:fillRect/></a:stretch></p:blipFill>'
+        f'<p:spPr><a:xfrm><a:off x="{px}" y="{py}"/><a:ext cx="{pw}" cy="{ph}"/></a:xfrm>'
+        '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>'
+        "</p:pic>"
+    )
+    sp_tree.append(_parse_xml(pic_xml.encode()))
+    parts[slide_part] = _to_xml_bytes(root)
+    return new_media
+
+
+def _remove_slide_and_prune(parts: dict[str, bytes], sid: str, rid: str, spath: str) -> None:
+    """Remove a slide from `presentation.xml` + `.rels` and transitively prune orphaned slide-only parts (M2)."""
+    pres_root = _parse_xml(parts["ppt/presentation.xml"])
+    sld_lst = pres_root.find(f"{{{_NS_P}}}sldIdLst")
+    if sld_lst is not None:
+        for el in list(sld_lst.findall(f"{{{_NS_P}}}sldId")):
+            if el.get("id") == sid:
+                sld_lst.remove(el)
+    for sec_sid in list(pres_root.findall(f".//{{{_NS_P14}}}sldId")):
+        if sec_sid.get("id") == sid:
+            parent = sec_sid.getparent()
+            if parent is not None:
+                parent.remove(sec_sid)
+    parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
+
+    rels_root = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
+    for rel in list(rels_root.findall(f"{{{_NS_REL}}}Relationship")):
+        if rel.get("Id") == rid:
+            rels_root.remove(rel)
+    parts["ppt/_rels/presentation.xml.rels"] = _to_xml_bytes(rels_root)
+
+    s_rels_path = f"ppt/slides/_rels/{posixpath.basename(spath)}.rels"
+    owned_prefixes = (
+        "ppt/notesSlides/",
+        "ppt/comments/",
+        "ppt/media/",
+        "ppt/charts/",
+        "ppt/diagrams/",
+        "ppt/embeddings/",
+    )
+
+    def _rels_targets_of(part_path: str, prefixes: tuple[str, ...] = owned_prefixes) -> list[str]:
+        r_path = f"{posixpath.dirname(part_path)}/_rels/{posixpath.basename(part_path)}.rels"
+        if r_path not in parts:
+            return []
+        out_t: list[str] = []
+        for rel in _parse_xml(parts[r_path]).findall(f"{{{_NS_REL}}}Relationship"):
+            if (rel.get("TargetMode") or "").lower() == "external":
+                continue
+            rtype = rel.get("Type", "")
+            tgt = rel.get("Target", "")
+            if not tgt or rtype in (_REL_SLIDE_LAYOUT, _REL_SLIDE_MASTER, _REL_NOTES_MASTER, _REL_THEME):
+                continue
+            resolved = _resolve_ooxml_rel_target(part_path, tgt)
+            if resolved and resolved.startswith(prefixes):
+                out_t.append(resolved)
+        return out_t
+
+    queue = _rels_targets_of(spath)
+    parts.pop(spath, None)
+    parts.pop(s_rels_path, None)
+    parts["[Content_Types].xml"] = _remove_content_type_override(parts["[Content_Types].xml"], f"/{spath}")
+
+    seen_checked: set[str] = set()
+    while queue:
+        cand = queue.pop(0)
+        if cand in seen_checked or cand not in parts:
+            continue
+        seen_checked.add(cand)
+        cand_rels = f"{posixpath.dirname(cand)}/_rels/{posixpath.basename(cand)}.rels"
+        still_ref = _referenced_targets_across_rels(parts, exclude_rels={cand_rels})
+        if cand not in still_ref:
+            queue.extend(_rels_targets_of(cand))
+            parts.pop(cand, None)
+            parts.pop(cand_rels, None)
+            parts["[Content_Types].xml"] = _remove_content_type_override(parts["[Content_Types].xml"], f"/{cand}")
+
+
 def _build_content_slide(
     *,
     heading: str,
@@ -7948,7 +8369,11 @@ def _build_content_slide(
     deck_title: str = "",
     slide_num: int = 0,
     total_slides: int = 0,
-    theme_name: str | None = None,
+    theme_name: str | dict[str, Any] | None = None,
+    brand: dict[str, Any] | None = None,
+    template_catalog: _PptxTemplateCatalog | None = None,
+    template_layout: _PptxLayoutSpec | None = None,
+    slide_image: _PptxSlideImageAsset | None = None,
     media_out: list[tuple[str, bytes]] | None = None,
     media_counter: list[int] | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
@@ -7961,15 +8386,30 @@ def _build_content_slide(
         sec["bullets"] = list(bullets)
     if table is not None and not sec.get("table"):
         sec["table"] = table
+    resolved = _resolve_pptx_theme(theme_name, brand=brand, template_catalog=template_catalog)
+    if template_layout is not None:
+        return _build_pptx_tpl_content_slide(
+            layout=template_layout,
+            section=sec,
+            deck_title=deck_title or heading,
+            slide_num=slide_num,
+            total_slides=total_slides,
+            watermark=watermark,
+            theme=resolved,
+            media_out=media_out if media_out is not None else [],
+            media_counter=media_counter if media_counter is not None else [0],
+            slide_image=slide_image,
+        )
     return _build_pptx_modern_slide(
         section=sec,
         deck_title=deck_title or heading,
         slide_num=slide_num,
         total_slides=total_slides,
         watermark=watermark,
-        theme=_resolve_pptx_theme(theme_name),
+        theme=resolved,
         media_out=media_out if media_out is not None else [],
         media_counter=media_counter if media_counter is not None else [0],
+        slide_image=slide_image,
     )
 
 
@@ -7981,13 +8421,19 @@ def create_pptx(
     tables: list[dict[str, Any]] | None = None,
     provenance: DeliverableProvenance,
     template: str = "ic_memo_pptx",
-    theme: str | None = None,
+    theme: str | dict[str, Any] | None = None,
+    brand: dict[str, Any] | None = None,
+    template_bytes: bytes | None = None,
+    logo_bytes: bytes | None = None,
+    logo_dark_bytes: bytes | None = None,
+    slide_images: dict[int, bytes] | None = None,
+    custom_fonts: list[tuple[str, bytes]] | None = None,
     include_provenance_slide: bool = False,
     kicker: str | None = None,
+    skip_cover: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Create a modern 16:9 widescreen OOXML `.pptx` deck with KPI cards, high-DPI charts,
-    auto-proportioned native DrawingML tables, speaker notes, and Extend-HQ `extend_slides` verification."""
-    deck_theme = _resolve_pptx_theme(theme)
+    """Create a corporate or executive OOXML `.pptx` deck supporting corporate `.pptx`/`.potx` template
+    inheritance, custom Brand Kits, vector icons, logos, images, charts, tables, and Extend-HQ verification."""
     raw_sections = (
         list(sections)
         if sections is not None
@@ -7997,28 +8443,36 @@ def create_pptx(
             else [{"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}]
         )
     )
+    img_map = slide_images or {}
     norm_sections: list[dict[str, Any]] = []
     for i, raw_sec in enumerate(raw_sections):
         norm = _normalize_pptx_section(raw_sec)
         has_any = (
-            norm["layout"] == "section"
+            norm["layout_low"] == "section"
+            or norm["clone_slide"] is not None
             or bool(norm["bullets"])
             or bool(norm["text"])
             or bool(norm["metrics"])
             or bool(norm["table"])
             or bool(norm["chart"])
             or bool(norm["columns"])
+            or bool(norm["icon_items"])
+            or bool(norm["steps"])
             or bool(norm["callout"])
+            or (i in img_map)
         )
         if not has_any:
             raise ValueError(
                 f"slide section {i + 1} ('{norm['heading']}') has no content; provide at least one of: "
-                "bullets, text, metrics, table, chart, columns, callout, or layout='section'"
+                "bullets, text, metrics, table, chart, columns, icon_items, steps, image, callout, clone_slide, or layout='section'"
             )
         norm_sections.append(norm)
 
     extra_tables = list(tables or [])
-    total_slides = 1 + len(norm_sections) + len(extra_tables) + (1 if include_provenance_slide else 0)
+    omit_cover = bool(skip_cover) or (bool(norm_sections) and norm_sections[0]["clone_slide"] == 0)
+    total_slides = (0 if omit_cover else 1) + len(norm_sections) + len(extra_tables) + (1 if include_provenance_slide else 0)
+    if total_slides <= 0:
+        raise ValueError("presentation must contain at least one slide")
     date_label = str(provenance.generated_at or "").split("T")[0] or "Conclave"
     slide_footer_wm = f"CONCLAVE VERIFIED · {date_label}"
     cover_kicker = (kicker or ("INVESTMENT COMMITTEE MEMORANDUM" if template == "ic_memo_pptx" else "EXECUTIVE BRIEFING")).strip()
@@ -8032,37 +8486,302 @@ def create_pptx(
         ]
     )
 
-    media_parts: list[tuple[str, bytes]] = []
-    media_counter = [0]
-    slides: list[tuple[str, str | None, list[tuple[str, str]]]] = [
-        (
-            _build_pptx_cover_slide(
+    layouts_used: list[str] = []
+
+    # ------------------------------------------------------------------
+    # PATH A: Corporate Template-Backed Creation (.pptx / .potx)
+    # ------------------------------------------------------------------
+    if template_bytes is not None:
+        validate_office_input_bounds(template_bytes)
+        if template_bytes[:4] != b"PK\x03\x04":
+            raise ValueError("corporate template must be an OOXML .pptx or .potx file")
+        parts = _read_zip_parts(template_bytes)
+        if "ppt/presentation.xml" not in parts or "ppt/_rels/presentation.xml.rels" not in parts:
+            raise ValueError("corporate template is missing ppt/presentation.xml")
+        _sanitize_ooxml_parts(parts)
+        _normalize_pptx_template_cts(parts)
+
+        cat = _inspect_pptx_template(parts)
+        if not cat.layouts:
+            raise ValueError("corporate template contains no slide layouts")
+        deck_theme = _resolve_pptx_theme(theme, brand=brand, template_catalog=cat)
+        if isinstance(brand, dict) and brand.get("update_template_theme"):
+            _update_pptx_theme_part(
+                parts,
+                colors=brand.get("colors") if isinstance(brand.get("colors"), dict) else None,
+                heading_font=deck_theme.heading_font,
+                body_font=deck_theme.body_font,
+                theme_name=deck_theme.brand_name or deck_theme.name,
+            )
+
+        logo_light, logo_dark = _prepare_logo_assets(parts, logo_bytes=logo_bytes, logo_dark_bytes=logo_dark_bytes)
+        orig_ordered = _pptx_ordered_slide_parts(parts)
+        media_counter = [
+            max(
+                (int(m.group(1)) for p in parts if (m := re.fullmatch(r"ppt/media/(?:chart|slide_img)(\d+)\.(?:png|jpe?g)", p))),
+                default=0,
+            )
+        ]
+
+        slide_cursor = 1
+        if not omit_cover:
+            cov_lay = cat.pick_layout(prefer_roles=("cover", "title_only", "blank"))
+            assert cov_lay is not None
+            cov_dark = (cov_lay.bg_hex is not None and cov_lay.bg_hex != deck_theme.bg) or deck_theme.is_dark
+            cov_logo = (logo_dark or logo_light) if cov_dark else (logo_light or logo_dark)
+            sxml, rels = _build_pptx_tpl_cover_slide(
+                layout=cov_lay,
                 title=title,
                 subtitle=subtitle,
                 date_label=date_label,
                 watermark=slide_footer_wm,
                 theme=deck_theme,
                 kicker=cover_kicker,
-            ),
-            cover_notes,
-            [],
+                logo=cov_logo,
+            )
+            spart, _ = _register_pptx_slide(
+                parts,
+                sxml.encode(),
+                layout_part=cov_lay.part,
+                extra_rels=[(rid, _REL_IMAGE, tgt) for rid, tgt in rels],
+            )
+            _write_notes_slide(parts, spart, cover_notes)
+            layouts_used.append(cov_lay.name)
+            slide_cursor += 1
+
+        sec_divider_idx = 0
+        for sec_idx, norm in enumerate(norm_sections):
+            if norm["clone_slide"] is not None:
+                c_idx = int(norm["clone_slide"])
+                if not (0 <= c_idx < len(orig_ordered)):
+                    raise ValueError(f"clone_slide index {c_idx} out of range (template has {len(orig_ordered)} slide(s))")
+                src_part = orig_ordered[c_idx][2]
+                spart, _ = _clone_pptx_slide(parts, src_part, copy_notes=(norm["notes"] is None))
+                _apply_inline_slide_edits(
+                    parts,
+                    spart,
+                    replacements=norm["replacements"],
+                    shape_updates=norm["shape_updates"],
+                    table_updates=norm["table_updates"],
+                    replace_image_bytes=img_map.get(sec_idx),
+                )
+                if norm["notes"]:
+                    _write_notes_slide(parts, spart, norm["notes"])
+                elif sec_idx == 0 and omit_cover:
+                    _write_notes_slide(parts, spart, cover_notes)
+                layouts_used.append(f"clone:{c_idx}")
+                slide_cursor += 1
+                continue
+
+            if norm["layout_low"] == "section":
+                sec_divider_idx += 1
+                div_lay = cat.pick_layout(name_or_role=norm["layout"], prefer_roles=("section", "cover", "title_only", "blank"))
+                assert div_lay is not None
+                div_logo = (logo_dark or logo_light) if deck_theme.is_dark else (logo_light or logo_dark)
+                sxml, rels = _build_pptx_tpl_divider_slide(
+                    layout=div_lay,
+                    section_num=sec_divider_idx,
+                    heading=norm["heading"],
+                    subtitle=norm["subtitle"] or norm["text"],
+                    watermark=slide_footer_wm,
+                    theme=deck_theme,
+                    logo=div_logo,
+                )
+                spart, _ = _register_pptx_slide(
+                    parts,
+                    sxml.encode(),
+                    layout_part=div_lay.part,
+                    extra_rels=[(rid, _REL_IMAGE, tgt) for rid, tgt in rels],
+                )
+                if norm["notes"]:
+                    _write_notes_slide(parts, spart, norm["notes"])
+                layouts_used.append(div_lay.name)
+                slide_cursor += 1
+                continue
+
+            s_img = _make_slide_image_asset(img_map.get(sec_idx), norm["image"])
+            clay = _pick_layout_for_section(cat, norm, has_image=(s_img is not None))
+            assert clay is not None
+            slide_media: list[tuple[str, bytes]] = []
+            c_logo = (logo_dark or logo_light) if deck_theme.is_dark else (logo_light or logo_dark)
+            sxml, rels = _build_pptx_tpl_content_slide(
+                layout=clay,
+                section=norm,
+                deck_title=title,
+                slide_num=slide_cursor,
+                total_slides=total_slides,
+                watermark=slide_footer_wm,
+                theme=deck_theme,
+                media_out=slide_media,
+                media_counter=media_counter,
+                logo=c_logo,
+                slide_image=s_img,
+                custom_fonts=custom_fonts,
+            )
+            for m_path, m_bytes in slide_media:
+                parts[m_path] = m_bytes
+            spart, _ = _register_pptx_slide(
+                parts,
+                sxml.encode(),
+                layout_part=clay.part,
+                extra_rels=[(rid, _REL_IMAGE, tgt) for rid, tgt in rels],
+            )
+            if norm["notes"]:
+                _write_notes_slide(parts, spart, norm["notes"])
+            layouts_used.append(clay.name)
+            slide_cursor += 1
+
+        for tbl in extra_tables:
+            tname = str(tbl.get("name") or tbl.get("heading") or tbl.get("title") or "Key Metrics")
+            tlay = cat.pick_layout(prefer_roles=("title_only", "content", "blank"))
+            assert tlay is not None
+            slide_media = []
+            sxml, rels = _build_pptx_tpl_content_slide(
+                layout=tlay,
+                section={
+                    "heading": tname,
+                    "kicker": str(tbl.get("kicker") or "DATA SUMMARY"),
+                    "subtitle": str(tbl.get("subtitle") or ""),
+                    "table": tbl,
+                },
+                deck_title=title,
+                slide_num=slide_cursor,
+                total_slides=total_slides,
+                watermark=slide_footer_wm,
+                theme=deck_theme,
+                media_out=slide_media,
+                media_counter=media_counter,
+                logo=(logo_dark or logo_light) if deck_theme.is_dark else (logo_light or logo_dark),
+                custom_fonts=custom_fonts,
+            )
+            for m_path, m_bytes in slide_media:
+                parts[m_path] = m_bytes
+            spart, _ = _register_pptx_slide(
+                parts,
+                sxml.encode(),
+                layout_part=tlay.part,
+                extra_rels=[(rid, _REL_IMAGE, tgt) for rid, tgt in rels],
+            )
+            if tbl.get("notes"):
+                _write_notes_slide(parts, spart, str(tbl["notes"]))
+            layouts_used.append(tlay.name)
+            slide_cursor += 1
+
+        if include_provenance_slide:
+            play = cat.pick_layout(prefer_roles=("title_only", "content", "blank"))
+            assert play is not None
+            prov_xml, prov_rels = _build_pptx_prov_slide(
+                space_id=provenance.space_id,
+                epoch=provenance.epoch,
+                task_id=provenance.task_id,
+                root_task_id=provenance.root_task_id,
+                generated_at=provenance.generated_at,
+                sources=list(provenance.sources or []),
+                deck_title=title,
+                slide_num=slide_cursor,
+                total_slides=total_slides,
+                watermark=slide_footer_wm,
+                theme=deck_theme,
+                template_layout=play,
+            )
+            _register_pptx_slide(
+                parts,
+                prov_xml.encode(),
+                layout_part=play.part,
+                extra_rels=[(rid, _REL_IMAGE, tgt) for rid, tgt in prov_rels],
+            )
+            layouts_used.append(play.name)
+
+        # Remove original template sample slides now that all clones & new slides are registered
+        for orig_sid, orig_rid, orig_spath in orig_ordered:
+            _remove_slide_and_prune(parts, orig_sid, orig_rid, orig_spath)
+
+        _ensure_pptx_media_content_types(parts)
+        raw_bytes = _write_zip_parts(parts)
+        final_bytes = canonicalize_ooxml_zip(
+            raw_bytes,
+            title=title,
+            provenance=provenance,
+            template=template,
+            processor="extend-hq/extend-slides",
+            preserve_from_original=template_bytes,
         )
-    ]
+        verified = extend_slides.parse_bundle(final_bytes, {"includeNotes": True})
+        return final_bytes, {
+            "family": "powerpoint",
+            "processor": "extend-hq/extend-slides",
+            "parser_version": verified.get("parserVersion"),
+            "document_id": verified.get("documentId"),
+            "slide_count": len(verified.get("slides") or []),
+            "block_count": len(verified.get("blocks") or []),
+            "theme_applied": deck_theme.name,
+            "template_used": True,
+            "layouts_used": layouts_used[:40],
+            "warnings": verified.get("warnings") or [],
+        }
+
+    # ------------------------------------------------------------------
+    # PATH B: Standalone Branded Creation (Presets or Custom Brand Kit)
+    # ------------------------------------------------------------------
+    if any(norm["clone_slide"] is not None for norm in norm_sections):
+        raise ValueError("clone_slide requires template_path or template_artifact_id")
+
+    deck_theme = _resolve_pptx_theme(theme, brand=brand)
+    theme_xml = _build_pptx_theme_xml(
+        name=deck_theme.brand_name or deck_theme.name,
+        dk1=deck_theme.title if not deck_theme.is_dark else "0F172A",
+        lt1=deck_theme.bg if not deck_theme.is_dark else "FFFFFF",
+        dk2=deck_theme.table_hdr_bg,
+        lt2=deck_theme.surface,
+        accents=deck_theme.chart_palette,
+        major_font=deck_theme.heading_font,
+        minor_font=deck_theme.body_font,
+    )
+
+    parts = {
+        "ppt/slideMasters/slideMaster1.xml": _PPTX_SLIDE_MASTER_XML.encode(),
+        "ppt/slideMasters/_rels/slideMaster1.xml.rels": _PPTX_SLIDE_MASTER_RELS.encode(),
+        "ppt/slideLayouts/slideLayout1.xml": _PPTX_SLIDE_LAYOUT_XML.encode(),
+        "ppt/slideLayouts/_rels/slideLayout1.xml.rels": _PPTX_SLIDE_LAYOUT_RELS.encode(),
+        "ppt/theme/theme1.xml": theme_xml.encode(),
+    }
+    logo_light, logo_dark = _prepare_logo_assets(parts, logo_bytes=logo_bytes, logo_dark_bytes=logo_dark_bytes)
+    cover_logo = logo_dark or logo_light
+    content_logo = (logo_dark or logo_light) if deck_theme.is_dark else (logo_light or logo_dark)
+
+    media_parts: list[tuple[str, bytes]] = []
+    media_counter = [0]
+    slides: list[tuple[str, str | None, list[tuple[str, str]]]] = []
+
+    slide_cursor = 1
+    if not omit_cover:
+        cov_xml, cov_rels = _build_pptx_cover_slide(
+            title=title,
+            subtitle=subtitle,
+            date_label=date_label,
+            watermark=slide_footer_wm,
+            theme=deck_theme,
+            kicker=cover_kicker,
+            logo=cover_logo,
+        )
+        slides.append((cov_xml, cover_notes, cov_rels))
+        slide_cursor += 1
 
     sec_divider_idx = 0
-    slide_cursor = 2
-    for norm in norm_sections:
-        if norm["layout"] == "section":
+    for sec_idx, norm in enumerate(norm_sections):
+        if norm["layout_low"] == "section":
             sec_divider_idx += 1
-            sxml = _build_pptx_divider_slide(
+            sxml, rels = _build_pptx_divider_slide(
                 section_num=sec_divider_idx,
                 heading=norm["heading"],
                 subtitle=norm["subtitle"] or norm["text"],
                 watermark=slide_footer_wm,
                 theme=deck_theme,
+                logo=cover_logo,
             )
-            slides.append((sxml, norm["notes"], []))
+            slides.append((sxml, norm["notes"], rels))
         else:
+            s_img = _make_slide_image_asset(img_map.get(sec_idx), norm["image"])
             sxml, rels = _build_pptx_modern_slide(
                 section=norm,
                 deck_title=title,
@@ -8072,6 +8791,9 @@ def create_pptx(
                 theme=deck_theme,
                 media_out=media_parts,
                 media_counter=media_counter,
+                logo=content_logo,
+                slide_image=s_img,
+                custom_fonts=custom_fonts,
             )
             slides.append((sxml, norm["notes"], rels))
         slide_cursor += 1
@@ -8092,12 +8814,14 @@ def create_pptx(
             theme=deck_theme,
             media_out=media_parts,
             media_counter=media_counter,
+            logo=content_logo,
+            custom_fonts=custom_fonts,
         )
         slides.append((sxml, str(tbl["notes"]) if tbl.get("notes") else None, rels))
         slide_cursor += 1
 
     if include_provenance_slide:
-        prov_xml = _build_pptx_prov_slide(
+        prov_xml, prov_rels = _build_pptx_prov_slide(
             space_id=provenance.space_id,
             epoch=provenance.epoch,
             task_id=provenance.task_id,
@@ -8110,7 +8834,7 @@ def create_pptx(
             watermark=slide_footer_wm,
             theme=deck_theme,
         )
-        slides.append((prov_xml, None, []))
+        slides.append((prov_xml, None, prov_rels))
 
     overrides = [
         f'<Override PartName="/ppt/presentation.xml" ContentType="{_CT_PPTX_MAIN}"/>',
@@ -8118,13 +8842,6 @@ def create_pptx(
         '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>',
         '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>',
     ]
-    parts: dict[str, bytes] = {
-        "ppt/slideMasters/slideMaster1.xml": _PPTX_SLIDE_MASTER_XML.encode(),
-        "ppt/slideMasters/_rels/slideMaster1.xml.rels": _PPTX_SLIDE_MASTER_RELS.encode(),
-        "ppt/slideLayouts/slideLayout1.xml": _PPTX_SLIDE_LAYOUT_XML.encode(),
-        "ppt/slideLayouts/_rels/slideLayout1.xml.rels": _PPTX_SLIDE_LAYOUT_RELS.encode(),
-        "ppt/theme/theme1.xml": _PPTX_THEME_XML.encode(),
-    }
     for m_path, m_bytes in media_parts:
         parts[m_path] = m_bytes
     for i, (sxml, _, extra_rels) in enumerate(slides, start=1):
@@ -8132,13 +8849,11 @@ def create_pptx(
         parts[f"ppt/slides/slide{i}.xml"] = sxml.encode()
         parts[f"ppt/slides/_rels/slide{i}.xml.rels"] = _pptx_slide_rels_xml(extra_rels).encode()
 
-    png_default = '<Default Extension="png" ContentType="image/png"/>' if media_parts else ""
     content_types = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
         '<Default Extension="xml" ContentType="application/xml"/>'
-        f"{png_default}"
         + "".join(overrides)
         + "</Types>"
     )
@@ -8156,7 +8871,7 @@ def create_pptx(
         'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
         '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>'
         f"<p:sldIdLst>{sld_ids}</p:sldIdLst>"
-        f'<p:sldSz cx="{_PPTX_SLIDE_W}" cy="{_PPTX_SLIDE_H}" type="screen16x9"/>'
+        f'<p:sldSz cx="{deck_theme.slide_w}" cy="{deck_theme.slide_h}" type="screen16x9"/>'
         '<p:notesSz cx="6858000" cy="9144000"/>'
         "</p:presentation>"
     )
@@ -8174,6 +8889,7 @@ def create_pptx(
     parts["_rels/.rels"] = root_rels.encode()
     parts["ppt/presentation.xml"] = pres_xml.encode()
     parts["ppt/_rels/presentation.xml.rels"] = pres_rels.encode()
+    _ensure_pptx_media_content_types(parts)
 
     # Write any speaker notes with proper notesMaster wiring (M3).
     for i, (_, notes_txt, _) in enumerate(slides, start=1):
@@ -8196,6 +8912,8 @@ def create_pptx(
         "document_id": verified.get("documentId"),
         "slide_count": len(verified.get("slides") or []),
         "block_count": len(verified.get("blocks") or []),
+        "theme_applied": deck_theme.name,
+        "template_used": False,
         "warnings": verified.get("warnings") or [],
     }
 
@@ -8325,6 +9043,8 @@ def mutate_pptx(
     extend_slides.parse_bundle(data, {"includeNotes": True})
 
     parts = _read_zip_parts(data)
+    _normalize_pptx_template_cts(parts)
+    deck_cat = _inspect_pptx_template(parts)
     watermark = provenance.watermark if provenance else ""
     applied: list[dict[str, Any]] = []
 
@@ -8442,93 +9162,262 @@ def mutate_pptx(
             applied.append({"index": idx, "op": op, "slide_index": s_idx})
 
         elif op == "add_slide":
-            existing_nums = [
-                int(m.group(1))
-                for p in parts
-                if (m := re.fullmatch(r"ppt/slides/slide(\d+)\.xml", p))
-            ]
-            next_num = (max(existing_nums) + 1) if existing_nums else 1
-            new_part = f"ppt/slides/slide{next_num}.xml"
             existing_media_nums = [
                 int(m.group(1))
                 for p in parts
-                if (m := re.fullmatch(r"ppt/media/chart(\d+)\.png", p))
+                if (m := re.fullmatch(r"ppt/media/(?:chart|slide_img)(\d+)\.(?:png|jpe?g)", p))
             ]
             add_media: list[tuple[str, bytes]] = []
             add_counter = [max(existing_media_nums, default=0)]
-            new_xml, extra_img_rels = _build_content_slide(
-                heading=str(op_spec.get("heading") or op_spec.get("title") or "New Slide"),
-                text=op_spec.get("text"),
-                bullets=list(op_spec.get("bullets") or []) if op_spec.get("bullets") is not None else None,
-                table=op_spec.get("table"),
-                watermark=watermark,
-                section=op_spec,
-                deck_title=title or "",
-                slide_num=len(ordered) + 1,
-                total_slides=len(ordered) + 1,
-                theme_name=op_spec.get("theme"),
-                media_out=add_media,
-                media_counter=add_counter,
+            raw_img_b = op_spec.get("image_bytes")
+            if raw_img_b is None and isinstance(op_spec.get("image_b64"), str):
+                import base64
+
+                raw_img_b = base64.b64decode(op_spec["image_b64"])
+            s_img = _make_slide_image_asset(raw_img_b, op_spec.get("image") if isinstance(op_spec.get("image"), dict) else None)
+            norm_op = _normalize_pptx_section(dict(op_spec))
+
+            use_tpl_layout: _PptxLayoutSpec | None = None
+            has_explicit_layout = (
+                op_spec.get("layout") is not None
+                or op_spec.get("layout_name") is not None
+                or op_spec.get("layout_index") is not None
             )
-            parts[new_part] = new_xml.encode()
+            if has_explicit_layout or (deck_cat.styling_mode == "theme_master" and any(l.placeholders for l in deck_cat.layouts)):
+                if norm_op["layout_low"] == "section":
+                    use_tpl_layout = deck_cat.pick_layout(
+                        name_or_role=norm_op["layout"],
+                        prefer_roles=("section", "cover", "title_only", "blank"),
+                    )
+                else:
+                    use_tpl_layout = _pick_layout_for_section(deck_cat, norm_op, has_image=(s_img is not None))
+
+            if norm_op["layout_low"] == "section":
+                div_theme = _resolve_pptx_theme(
+                    op_spec.get("theme"),
+                    brand=op_spec.get("brand") if isinstance(op_spec.get("brand"), dict) else None,
+                    template_catalog=deck_cat,
+                )
+                sec_num = int(op_spec.get("section_num", 1))
+                if use_tpl_layout is not None:
+                    new_xml, extra_img_rels = _build_pptx_tpl_divider_slide(
+                        layout=use_tpl_layout,
+                        section_num=sec_num,
+                        heading=norm_op["heading"],
+                        subtitle=norm_op["subtitle"] or norm_op["text"],
+                        watermark=watermark,
+                        theme=div_theme,
+                    )
+                else:
+                    new_xml, extra_img_rels = _build_pptx_divider_slide(
+                        section_num=sec_num,
+                        heading=norm_op["heading"],
+                        subtitle=norm_op["subtitle"] or norm_op["text"],
+                        watermark=watermark,
+                        theme=div_theme,
+                    )
+            else:
+                new_xml, extra_img_rels = _build_content_slide(
+                    heading=str(op_spec.get("heading") or op_spec.get("title") or "New Slide"),
+                    text=op_spec.get("text"),
+                    bullets=list(op_spec.get("bullets") or []) if op_spec.get("bullets") is not None else None,
+                    table=op_spec.get("table"),
+                    watermark=watermark,
+                    section=dict(op_spec),
+                    deck_title=title or "",
+                    slide_num=len(ordered) + 1,
+                    total_slides=len(ordered) + 1,
+                    theme_name=op_spec.get("theme"),
+                    brand=op_spec.get("brand") if isinstance(op_spec.get("brand"), dict) else None,
+                    template_catalog=deck_cat,
+                    template_layout=use_tpl_layout,
+                    slide_image=s_img,
+                    media_out=add_media,
+                    media_counter=add_counter,
+                )
             for m_path, m_bytes in add_media:
                 parts[m_path] = m_bytes
-            if add_media and "[Content_Types].xml" in parts:
-                ct_root = _parse_xml(parts["[Content_Types].xml"])
-                has_png = any(
-                    el.get("Extension", "").lower() == "png"
-                    for el in ct_root.findall(f"{{{_NS_CT}}}Default")
-                )
-                if not has_png:
-                    LET.SubElement(
-                        ct_root,
-                        f"{{{_NS_CT}}}Default",
-                        {"Extension": "png", "ContentType": "image/png"},
-                    )
-                    parts["[Content_Types].xml"] = _to_xml_bytes(ct_root)
-            layout_target = "../slideLayouts/slideLayout1.xml"
-            if ordered:
-                first_rels_path = f"ppt/slides/_rels/{posixpath.basename(ordered[0][2])}.rels"
-                if first_rels_path in parts:
-                    for rel in _parse_xml(parts[first_rels_path]).findall(f"{{{_NS_REL}}}Relationship"):
-                        if rel.get("Type") == _REL_SLIDE_LAYOUT and rel.get("Target"):
-                            layout_target = rel.get("Target", layout_target)
-                            break
-            new_rels_root = LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
-            LET.SubElement(
-                new_rels_root,
-                f"{{{_NS_REL}}}Relationship",
-                {"Id": "rId1", "Type": _REL_SLIDE_LAYOUT, "Target": layout_target},
-            )
-            for rid, tgt in extra_img_rels:
-                LET.SubElement(
-                    new_rels_root,
-                    f"{{{_NS_REL}}}Relationship",
-                    {"Id": rid, "Type": _REL_IMAGE, "Target": tgt},
-                )
-            parts[f"ppt/slides/_rels/slide{next_num}.xml.rels"] = _to_xml_bytes(new_rels_root)
-            parts["[Content_Types].xml"] = _ensure_content_type_override(
-                parts["[Content_Types].xml"], f"/{new_part}", _CT_SLIDE
-            )
-            parts["ppt/_rels/presentation.xml.rels"], new_rid = _ensure_relationship(
-                parts["ppt/_rels/presentation.xml.rels"], _REL_SLIDE, f"slides/slide{next_num}.xml"
-            )
-            pres_root = _parse_xml(parts["ppt/presentation.xml"])
-            sld_lst = pres_root.find(f"{{{_NS_P}}}sldIdLst")
-            if sld_lst is None:
-                sld_lst = LET.SubElement(pres_root, f"{{{_NS_P}}}sldIdLst")
-            existing_sids = [int(el.get("id", "0")) for el in sld_lst.findall(f"{{{_NS_P}}}sldId") if str(el.get("id", "")).isdigit()]
-            next_sid = max(existing_sids, default=255) + 1
-            new_sid_el = LET.Element(f"{{{_NS_P}}}sldId", {"id": str(next_sid), f"{{{_NS_OREL}}}id": new_rid})
-            insert_at = op_spec.get("insert_at")
-            if insert_at is not None:
-                sld_lst.insert(max(0, min(int(insert_at), len(sld_lst))), new_sid_el)
+            _ensure_pptx_media_content_types(parts)
+
+            if use_tpl_layout is not None:
+                layout_part = use_tpl_layout.part
             else:
-                sld_lst.append(new_sid_el)
-            parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
+                layout_part = "ppt/slideLayouts/slideLayout1.xml"
+                if ordered:
+                    first_rels_path = f"ppt/slides/_rels/{posixpath.basename(ordered[0][2])}.rels"
+                    if first_rels_path in parts:
+                        for rel in _parse_xml(parts[first_rels_path]).findall(f"{{{_NS_REL}}}Relationship"):
+                            if rel.get("Type") == _REL_SLIDE_LAYOUT and rel.get("Target"):
+                                resolved_lp = _pptx_resolve_target(ordered[0][2], rel.get("Target", ""))
+                                if resolved_lp and resolved_lp in parts:
+                                    layout_part = resolved_lp
+                                break
+
+            insert_at = op_spec.get("insert_at")
+            new_part, _ = _register_pptx_slide(
+                parts,
+                new_xml.encode(),
+                layout_part=layout_part,
+                extra_rels=[(rid, _REL_IMAGE, tgt) for rid, tgt in extra_img_rels],
+                insert_at=int(insert_at) if insert_at is not None else None,
+            )
             if op_spec.get("notes"):
                 _write_notes_slide(parts, new_part, str(op_spec["notes"]))
-            applied.append({"index": idx, "op": op, "slide_part": new_part})
+            applied.append(
+                {
+                    "index": idx,
+                    "op": op,
+                    "slide_part": new_part,
+                    **({"layout": use_tpl_layout.name} if use_tpl_layout is not None else {}),
+                }
+            )
+
+        elif op == "duplicate_slide":
+            s_idx = int(op_spec["slide_index"])
+            if s_idx < 0 or s_idx >= len(ordered):
+                raise ValueError("slide_index out of range")
+            _, _, src_spath = ordered[s_idx]
+            ins = op_spec.get("insert_at")
+            copy_notes = bool(op_spec.get("copy_notes", op_spec.get("notes") is None))
+            new_part, _ = _clone_pptx_slide(
+                parts,
+                src_spath,
+                insert_at=int(ins) if ins is not None else (s_idx + 1),
+                copy_notes=copy_notes,
+            )
+            raw_img_b = op_spec.get("image_bytes")
+            if raw_img_b is None and isinstance(op_spec.get("image_b64"), str):
+                import base64
+
+                raw_img_b = base64.b64decode(op_spec["image_b64"])
+            _apply_inline_slide_edits(
+                parts,
+                new_part,
+                replacements=op_spec.get("replacements"),
+                shape_updates=op_spec.get("shape_updates"),
+                table_updates=op_spec.get("table_updates"),
+                replace_image_bytes=raw_img_b,
+            )
+            if op_spec.get("notes") is not None:
+                _write_notes_slide(parts, new_part, str(op_spec["notes"]))
+            applied.append({"index": idx, "op": op, "source_slide_index": s_idx, "slide_part": new_part})
+
+        elif op == "replace_image":
+            s_idx = int(op_spec["slide_index"])
+            if s_idx < 0 or s_idx >= len(ordered):
+                raise ValueError("slide_index out of range")
+            _, _, spath = ordered[s_idx]
+            raw_img_b = op_spec.get("image_bytes")
+            if raw_img_b is None and isinstance(op_spec.get("image_b64"), str):
+                import base64
+
+                raw_img_b = base64.b64decode(op_spec["image_b64"])
+            if not isinstance(raw_img_b, (bytes, bytearray)):
+                raise ValueError("replace_image requires image_bytes or image_b64 (resolved from path or artifact_id)")
+            media_p = _replace_slide_picture(
+                parts,
+                spath,
+                bytes(raw_img_b),
+                source_id=str(op_spec["source_id"]) if op_spec.get("source_id") is not None else None,
+                shape_name=str(op_spec["shape_name"]) if op_spec.get("shape_name") is not None else None,
+                image_index=int(op_spec["image_index"]) if op_spec.get("image_index") is not None else None,
+            )
+            applied.append({"index": idx, "op": op, "slide_index": s_idx, "media_part": media_p})
+
+        elif op == "add_image":
+            s_idx = int(op_spec["slide_index"])
+            if s_idx < 0 or s_idx >= len(ordered):
+                raise ValueError("slide_index out of range")
+            _, _, spath = ordered[s_idx]
+            raw_img_b = op_spec.get("image_bytes")
+            if raw_img_b is None and isinstance(op_spec.get("image_b64"), str):
+                import base64
+
+                raw_img_b = base64.b64decode(op_spec["image_b64"])
+            if not isinstance(raw_img_b, (bytes, bytearray)):
+                raise ValueError("add_image requires image_bytes or image_b64 (resolved from path or artifact_id)")
+            x_emu = max(0, int(float(op_spec.get("x_in", 0.7)) * 914_400))
+            y_emu = max(0, int(float(op_spec.get("y_in", 1.5)) * 914_400))
+            w_emu = max(91_440, int(float(op_spec.get("width_in", 4.5)) * 914_400))
+            h_emu = max(91_440, int(float(op_spec.get("height_in", 3.5)) * 914_400))
+            media_p = _add_slide_picture(
+                parts,
+                spath,
+                bytes(raw_img_b),
+                x_emu=x_emu,
+                y_emu=y_emu,
+                w_emu=w_emu,
+                h_emu=h_emu,
+                fit=str(op_spec.get("fit") or "contain"),
+                name=str(op_spec.get("name") or "Image"),
+            )
+            applied.append({"index": idx, "op": op, "slide_index": s_idx, "media_part": media_p})
+
+        elif op == "add_icon":
+            s_idx = int(op_spec["slide_index"])
+            if s_idx < 0 or s_idx >= len(ordered):
+                raise ValueError("slide_index out of range")
+            _, _, spath = ordered[s_idx]
+            icon_raw = str(op_spec.get("icon") or "").strip()
+            canonical_ic = _resolve_pptx_icon_name(icon_raw)
+            if not canonical_ic:
+                raise ValueError(f"unknown icon name: {icon_raw!r}")
+            root = _parse_xml(parts[spath])
+            sp_tree = root.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
+            if sp_tree is None:
+                raise ValueError("malformed slide XML: missing spTree")
+            deck_t = _resolve_pptx_theme(None, template_catalog=deck_cat)
+            ic_color = str(op_spec.get("color") or ("scheme:accent1" if deck_t.use_scheme_clr else deck_t.accent))
+            x_emu = max(0, int(float(op_spec.get("x_in", 0.7)) * 914_400))
+            y_emu = max(0, int(float(op_spec.get("y_in", 1.5)) * 914_400))
+            sz_emu = max(120_000, min(3_657_600, int(float(op_spec.get("size_in", 0.55)) * 914_400)))
+            badge_fill = (
+                str(op_spec.get("badge_color") or deck_t.accent_soft)
+                if op_spec.get("badge", True)
+                else None
+            )
+
+            class _MutSeq:
+                def __init__(self, start: int) -> None:
+                    self._n = start
+
+                def next(self) -> int:
+                    v = self._n
+                    self._n += 1
+                    return v
+
+            mseq = _MutSeq(_next_pptx_shape_id(root))
+            ic_shapes = _render_pptx_icon_shapes(
+                mseq,
+                canonical_ic,
+                x_emu,
+                y_emu,
+                sz_emu,
+                color=ic_color,
+                badge_fill=badge_fill,
+                badge_shape=str(op_spec.get("badge_shape") or "roundRect"),
+                name_prefix=str(op_spec.get("name") or "Icon"),
+            )
+            for sxml in ic_shapes:
+                wrapped = sxml.replace(
+                    "<p:sp>",
+                    f'<p:sp xmlns:p="{_NS_P}" xmlns:a="{_NS_A}" xmlns:r="{_NS_OREL}">',
+                    1,
+                )
+                sp_tree.append(_parse_xml(wrapped.encode()))
+            parts[spath] = _to_xml_bytes(root)
+            applied.append({"index": idx, "op": op, "slide_index": s_idx, "icon": canonical_ic})
+
+        elif op == "update_theme":
+            tpart = _update_pptx_theme_part(
+                parts,
+                colors=op_spec.get("colors") if isinstance(op_spec.get("colors"), dict) else None,
+                heading_font=str(op_spec["heading_font"]) if op_spec.get("heading_font") else None,
+                body_font=str(op_spec["body_font"]) if op_spec.get("body_font") else None,
+                theme_name=str(op_spec["theme_name"]) if op_spec.get("theme_name") else None,
+            )
+            deck_cat = _inspect_pptx_template(parts)
+            applied.append({"index": idx, "op": op, "theme_part": tpart})
 
         elif op == "delete_slide":
             s_idx = int(op_spec["slide_index"])
@@ -8537,75 +9426,7 @@ def mutate_pptx(
             if len(ordered) <= 1:
                 raise ValueError("cannot delete the last remaining slide")
             sid, rid, spath = ordered[s_idx]
-            pres_root = _parse_xml(parts["ppt/presentation.xml"])
-            sld_lst = pres_root.find(f"{{{_NS_P}}}sldIdLst")
-            if sld_lst is not None:
-                for el in list(sld_lst.findall(f"{{{_NS_P}}}sldId")):
-                    if el.get("id") == sid:
-                        sld_lst.remove(el)
-            # M2: Also remove deleted slide id from any PowerPoint 2010+ `<p14:sectionLst>`!
-            for sec_sid in list(pres_root.findall(f".//{{{_NS_P14}}}sldId")):
-                if sec_sid.get("id") == sid:
-                    parent = sec_sid.getparent()
-                    if parent is not None:
-                        parent.remove(sec_sid)
-            parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
-
-            rels_root = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
-            for rel in list(rels_root.findall(f"{{{_NS_REL}}}Relationship")):
-                if rel.get("Id") == rid:
-                    rels_root.remove(rel)
-            parts["ppt/_rels/presentation.xml.rels"] = _to_xml_bytes(rels_root)
-
-            # M2: Transitively prune deleted slide's notesSlide, comments, charts, diagrams, embeddings & media!
-            s_rels_path = f"ppt/slides/_rels/{posixpath.basename(spath)}.rels"
-            owned_prefixes = (
-                "ppt/notesSlides/",
-                "ppt/comments/",
-                "ppt/media/",
-                "ppt/charts/",
-                "ppt/diagrams/",
-                "ppt/embeddings/",
-            )
-
-            def _rels_targets_of(part_path: str, prefixes: tuple[str, ...] = owned_prefixes) -> list[str]:
-                r_path = f"{posixpath.dirname(part_path)}/_rels/{posixpath.basename(part_path)}.rels"
-                if r_path not in parts:
-                    return []
-                out_t: list[str] = []
-                for rel in _parse_xml(parts[r_path]).findall(f"{{{_NS_REL}}}Relationship"):
-                    if (rel.get("TargetMode") or "").lower() == "external":
-                        continue
-                    rtype = rel.get("Type", "")
-                    tgt = rel.get("Target", "")
-                    if not tgt or rtype in (_REL_SLIDE_LAYOUT, _REL_SLIDE_MASTER, _REL_NOTES_MASTER, _REL_THEME):
-                        continue
-                    resolved = _resolve_ooxml_rel_target(part_path, tgt)
-                    if resolved and resolved.startswith(prefixes):
-                        out_t.append(resolved)
-                return out_t
-
-            queue = _rels_targets_of(spath)
-            parts.pop(spath, None)
-            parts.pop(s_rels_path, None)
-            parts["[Content_Types].xml"] = _remove_content_type_override(parts["[Content_Types].xml"], f"/{spath}")
-
-            seen_checked: set[str] = set()
-            while queue:
-                cand = queue.pop(0)
-                if cand in seen_checked or cand not in parts:
-                    continue
-                seen_checked.add(cand)
-                cand_rels = f"{posixpath.dirname(cand)}/_rels/{posixpath.basename(cand)}.rels"
-                still_ref = _referenced_targets_across_rels(parts, exclude_rels={cand_rels})
-                if cand not in still_ref:
-                    # Collect transitive dependencies of this orphaned chart/diagram/notesSlide before removing it!
-                    queue.extend(_rels_targets_of(cand))
-                    parts.pop(cand, None)
-                    parts.pop(cand_rels, None)
-                    parts["[Content_Types].xml"] = _remove_content_type_override(
-                        parts["[Content_Types].xml"], f"/{cand}"
-                    )
+            _remove_slide_and_prune(parts, sid, rid, spath)
             applied.append({"index": idx, "op": op, "deleted_slide_index": s_idx})
 
         elif op == "reorder_slides":
@@ -8632,7 +9453,8 @@ def mutate_pptx(
             raise ValueError(
                 f"unsupported PowerPoint mutation op: {op}. Supported ops: "
                 "replace_text, update_shape_text, update_table_cell, set_speaker_notes, "
-                "add_slide, delete_slide, reorder_slides"
+                "add_slide, duplicate_slide, delete_slide, reorder_slides, "
+                "replace_image, add_image, add_icon, update_theme"
             )
 
     raw_bytes = _write_zip_parts(parts)

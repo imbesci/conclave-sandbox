@@ -159,7 +159,7 @@ _DISALLOWED_BINARY_EXCEL_EXTS = frozenset({".xlsb", ".xls", ".xlt", ".xla"})
 _OOXML_EXPORT_EXTS = frozenset({
     ".xlsx", ".xlsm", ".xltx", ".xltm", ".xlsb",
     ".ods", ".odt", ".odp", ".odg", ".fods", ".fodt", ".fodp", ".fodg",
-    ".docx", ".docm", ".pptx", ".pptm",
+    ".docx", ".docm", ".pptx", ".pptm", ".potx", ".potm",
 })
 _ARCHIVE_EXPORT_EXTS = frozenset({".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz"})
 
@@ -2597,6 +2597,9 @@ _ALLOWED_WORKER_META_KEYS = frozenset(
         "slide_count",
         "parser_version",
         "document_id",
+        "theme_applied",
+        "template_used",
+        "layouts_used",
         "warnings",
     }
 )
@@ -2623,6 +2626,7 @@ _ALLOWED_INSPECT_KEYS = frozenset(
         "revisions",
         "slide_count",
         "slides",
+        "template_info",
         "sheet_names",
         "named_ranges",
         "calculation",
@@ -2653,6 +2657,14 @@ def _cap_server_inspect_payload(obj: Any) -> dict[str, Any]:
         clipped["content"] = clipped["content"][: max(0, MAX_INSPECT_JSON_BYTES - 1024)]
     if isinstance(clipped.get("file_custom_properties"), dict) and len(json.dumps(clipped["file_custom_properties"], default=str)) > 4_000:
         clipped["file_custom_properties"] = {}
+    if isinstance(clipped.get("template_info"), dict) and len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
+        ti = dict(clipped["template_info"])
+        ti.pop("sample_slides", None)
+        if isinstance(ti.get("layouts"), list) and len(ti["layouts"]) > 6:
+            ti["layouts"] = ti["layouts"][:6]
+        clipped["template_info"] = ti
+        if len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
+            clipped.pop("template_info", None)
     for key in ("slides", "blocks", "sheets", "comments", "revisions", "warnings"):
         lst = clipped.get(key)
         if isinstance(lst, list):
@@ -3506,6 +3518,159 @@ def create(
         labels = list(held.session["label_ids"])
         return data, src, labels, None
 
+    async def _load_optional_asset(
+        call: Call,
+        held: SessionLease,
+        *,
+        path: str | None = None,
+        artifact_id: str | None = None,
+        max_bytes: int = 5_000_000,
+        kind_label: str = "asset",
+    ) -> tuple[bytes, str, list[int], dict | None]:
+        """Load an auxiliary template, logo, image, or font from `/work` or a permitted space artifact_id."""
+        if bool(path) == bool(artifact_id):
+            raise ValueError(f"{kind_label} requires exactly one of path or artifact_id")
+        if artifact_id:
+            art = await loadable(call, artifact_id)
+            if not art:
+                raise FileNotFoundError(f"{kind_label} artifact isn't available here")
+            declared_size = art.get("size_bytes")
+            if isinstance(declared_size, int) and declared_size > max_bytes:
+                raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
+            data = await artifacts.get(art["uri"])
+            if len(data) > max_bytes:
+                raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
+            return data, str(art["name"]), list(art["label_ids"]), art
+        src = safe_user_path(path or "")
+        data = await backend.get_file(held.handle, src, max_bytes=max_bytes)
+        if len(data) > max_bytes:
+            raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
+        return data, src, [], None
+
+    async def _resolve_pptx_brand_assets(
+        call: Call,
+        held: SessionLease,
+        *,
+        template_path: str | None,
+        template_artifact_id: str | None,
+        brand: dict[str, Any] | None,
+        sections: list[dict[str, Any]] | None,
+    ) -> tuple[dict[str, Any], bytes | None, list[int], list[tuple[str, dict]], list[str], list[str]]:
+        """Load corporate template, brand logos, custom fonts, and per-section images with full IFC label tracking.
+
+        Returns `(worker_extras, template_bytes, extra_labels, artifact_inputs, input_names, asset_digests)`.
+        """
+        import base64
+
+        worker_extras: dict[str, Any] = {}
+        template_bytes: bytes | None = None
+        extra_labels: list[int] = []
+        art_inputs: list[tuple[str, dict]] = []
+        input_names: list[str] = []
+        digests: list[str] = []
+
+        if template_path or template_artifact_id:
+            t_bytes, t_name, t_labels, t_art = await _load_optional_asset(
+                call,
+                held,
+                path=template_path,
+                artifact_id=template_artifact_id,
+                max_bytes=MAX_OFFICE_INPUT_BYTES,
+                kind_label="PowerPoint template",
+            )
+            await _run_in_fresh_thread(validate_office_input_bounds, t_bytes)
+            template_bytes = t_bytes
+            worker_extras["template_b64"] = base64.b64encode(t_bytes).decode("ascii")
+            extra_labels.extend(t_labels)
+            if t_art and template_artifact_id:
+                art_inputs.append((template_artifact_id, t_art))
+            input_names.append(t_name)
+            digests.append(f"tpl:{hashlib.sha256(t_bytes).hexdigest()[:16]}")
+
+        if isinstance(brand, dict):
+            clean_brand = {
+                k: v
+                for k, v in brand.items()
+                if k not in ("logo_path", "logo_artifact_id", "logo_dark_path", "logo_dark_artifact_id", "font_paths", "font_artifact_ids")
+            }
+            if clean_brand:
+                worker_extras["brand"] = clean_brand
+            if brand.get("logo_path") or brand.get("logo_artifact_id"):
+                lb, ln, ll, la = await _load_optional_asset(
+                    call,
+                    held,
+                    path=brand.get("logo_path"),
+                    artifact_id=brand.get("logo_artifact_id"),
+                    max_bytes=5_000_000,
+                    kind_label="brand logo",
+                )
+                worker_extras["logo_b64"] = base64.b64encode(lb).decode("ascii")
+                extra_labels.extend(ll)
+                if la and brand.get("logo_artifact_id"):
+                    art_inputs.append((str(brand["logo_artifact_id"]), la))
+                input_names.append(ln)
+                digests.append(f"logo:{hashlib.sha256(lb).hexdigest()[:16]}")
+            if brand.get("logo_dark_path") or brand.get("logo_dark_artifact_id"):
+                ldb, ldn, ldl, lda = await _load_optional_asset(
+                    call,
+                    held,
+                    path=brand.get("logo_dark_path"),
+                    artifact_id=brand.get("logo_dark_artifact_id"),
+                    max_bytes=5_000_000,
+                    kind_label="dark brand logo",
+                )
+                worker_extras["logo_dark_b64"] = base64.b64encode(ldb).decode("ascii")
+                extra_labels.extend(ldl)
+                if lda and brand.get("logo_dark_artifact_id"):
+                    art_inputs.append((str(brand["logo_dark_artifact_id"]), lda))
+                input_names.append(ldn)
+                digests.append(f"logo_dark:{hashlib.sha256(ldb).hexdigest()[:16]}")
+
+            custom_fonts_b64: list[list[str]] = []
+            for fp in (brand.get("font_paths") or [])[:4]:
+                if isinstance(fp, str) and fp.strip():
+                    fb, fn, fl, _ = await _load_optional_asset(call, held, path=fp, max_bytes=4_000_000, kind_label="font")
+                    custom_fonts_b64.append([posixpath.basename(fn), base64.b64encode(fb).decode("ascii")])
+                    extra_labels.extend(fl)
+                    input_names.append(fn)
+                    digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
+            for fa_id in (brand.get("font_artifact_ids") or [])[:4]:
+                if isinstance(fa_id, str) and fa_id.strip():
+                    fb, fn, fl, fa = await _load_optional_asset(call, held, artifact_id=fa_id, max_bytes=4_000_000, kind_label="font")
+                    custom_fonts_b64.append([posixpath.basename(fn), base64.b64encode(fb).decode("ascii")])
+                    extra_labels.extend(fl)
+                    if fa:
+                        art_inputs.append((fa_id, fa))
+                    input_names.append(fn)
+                    digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
+            if custom_fonts_b64:
+                worker_extras["custom_fonts_b64"] = custom_fonts_b64
+
+        slide_images_b64: dict[str, str] = {}
+        for idx, sec in enumerate(sections or []):
+            if not isinstance(sec, dict):
+                continue
+            img_spec = sec.get("image")
+            if isinstance(img_spec, dict) and (img_spec.get("path") or img_spec.get("artifact_id")):
+                ib, iname, ilabels, iart = await _load_optional_asset(
+                    call,
+                    held,
+                    path=img_spec.get("path"),
+                    artifact_id=img_spec.get("artifact_id"),
+                    max_bytes=5_000_000,
+                    kind_label=f"slide {idx + 1} image",
+                )
+                slide_images_b64[str(idx)] = base64.b64encode(ib).decode("ascii")
+                extra_labels.extend(ilabels)
+                if iart and img_spec.get("artifact_id"):
+                    art_inputs.append((str(img_spec["artifact_id"]), iart))
+                input_names.append(iname)
+                digests.append(f"img{idx}:{hashlib.sha256(ib).hexdigest()[:16]}")
+        if slide_images_b64:
+            worker_extras["slide_images_b64"] = slide_images_b64
+
+        return worker_extras, template_bytes, sorted(set(extra_labels)), art_inputs, input_names, digests
+
     async def _check_gate(
         call: Call,
         tool_name: str,
@@ -3749,9 +3914,10 @@ def create(
         name="office_inspect",
         description=(
             "Inspect a Word (.docx/.doc/.odt), Excel (.xlsx/.xlsm/.xlsb/.xls/.csv), or PowerPoint "
-            "(.pptx/.ppt/.odp/.odg) file using Extend-HQ's Rust processors (extend-pages, duke-sheets, "
+            "(.pptx/.potx/.ppt/.odp/.odg) file using Extend-HQ's Rust processors (extend-pages, duke-sheets, "
             "extend-slides). Returns structured blocks/sheets/slides, evaluated Excel formulas, comments, "
-            "tracked revisions, and citation sourceRefs."
+            "tracked revisions, citation sourceRefs, and for PowerPoint files `template_info` (slide dimensions, "
+            "corporate theme colors & fonts, named Slide Layouts with placeholders/roles, styling mode, and sample slides)."
         ),
     )
     async def office_inspect(
@@ -3813,21 +3979,35 @@ def create(
         name="office_create",
         description=(
             "Create an executive-grade Word (.docx), Excel (.xlsx with live evaluated formulas via DukeSheets), or "
-            "16:9 widescreen PowerPoint (.pptx with KPI cards, high-DPI charts, styled tables, multi-column cards, "
+            "corporate-branded PowerPoint (.pptx with corporate template inheritance, custom Brand Kits, vector icons, "
+            "logos, images, KPI cards, high-DPI charts, styled tables, multi-column cards, icon grids, process timelines, "
             "callouts, and speaker notes) file using Extend-HQ processors, with embedded provenance and DLP scanning.\n"
             "For XLSX `tables`: `{name?, columns: [...], rows: [[...]], total_row?: bool}`; `total_row` (off by default) adds a "
             "Total row. Give percentages as fractions (0.25) under a header with '%'.\n"
+            "For PPTX corporate templates & branding:\n"
+            "- Pass `template_artifact_id` or `template_path` (a corporate `.pptx` or `.potx` file) to inherit its real Slide "
+            "Master, named Slide Layouts, placeholders, slide dimensions, logos, theme colors, and fonts. Inspect the template "
+            "first with `office_inspect` to see its `template_info` layouts and sample slides.\n"
+            "- Pass `theme` as a preset ('institutional', 'midnight', 'forest', 'executive_slate', 'burgundy', 'warm_sand', "
+            "'cobalt_dark') OR a custom Brand Kit dict (`{primary, accent, bg?, is_dark?, heading_font?, body_font?, chart_palette?, ...}`), "
+            "and/or `brand`: `{brand_name?, footer_text?, colors?: {...}, heading_font?, body_font?, logo_path?|logo_artifact_id?, "
+            "logo_dark_path?|logo_dark_artifact_id?, logo_position?, logo_width_in?, font_paths?, use_theme_colors?}`.\n"
             "For PPTX, each item in `sections` is one slide and supports:\n"
-            "- `heading` (str, required): slide title; optional `kicker` (short category tag), `subtitle` (takeaway line), "
-            "`layout` ('section' for a dark divider slide), `notes` (speaker notes)\n"
-            "- `metrics` (list of 2-4 KPI cards): `{label, value, delta?, tone?: 'positive'|'negative'|'warning'}`\n"
+            "- `heading` (str), optional `kicker`, `subtitle`, `layout` ('section' for divider, 'icon_grid', 'process', OR a template "
+            "layout name/index/role like 'Two Content' or 'Title Only'), `notes` (speaker notes)\n"
+            "- `clone_slide` (int, with template): clone a specific sample slide from the template intact, with optional "
+            "`replacements` (`{find: replace}` or `[{find, replace, source_id?}]`), `shape_updates`, `table_updates`, and `image`\n"
+            "- `metrics` (2-4 KPI cards): `{label, value, delta?, tone?: 'positive'|'negative'|'warning', icon?}`\n"
             "- `chart`: `{type: 'bar'|'horizontal_bar'|'grouped_bar'|'stacked_bar'|'line'|'area'|'donut'|'waterfall', "
-            "title?, labels: [...], series: [{name, values: [...]}], value_prefix?, value_suffix?, totals?: [...]}` (auto-splits side-by-side with bullets/text). For a waterfall, `totals` "
-            "gives the indexes of the bars that are totals and not changes: [0, -1] for an opening and a closing figure, [] if none.\n"
-            "- `table`: `{columns: [...], rows: [[...]], total_row?: bool, footnote?: str}` (auto-proportioned, numeric right-aligned)\n"
-            "- `columns` (list of 2-3 cards): `{heading, bullets?: [...], text?, tone?}`\n"
-            "- `bullets` (list[str], supports `**Bold lead:** text`), `text` (str), `callout`: `{title?, text, tone?}`.\n"
-            "Pass `theme`: 'institutional' (crisp light + navy, default), 'midnight' (dark executive), or 'forest' (emerald)."
+            "title?, labels: [...], series: [{name, values: [...]}], value_prefix?, value_suffix?, totals?: [...]}` (auto-colored from brand/template)\n"
+            "- `table`: `{columns: [...], rows: [[...]], total_row?: bool, footnote?: str}`\n"
+            "- `columns` (2-3 cards): `{heading, icon?, bullets?: [...], text?, tone?}`\n"
+            "- `icon_items` (or `items` with `icon`, 2-6 executive capability cards): `{icon, heading, text?, bullets?, tone?}`\n"
+            "- `steps` (2-5 horizontal process/timeline stages): `{number?, date?, icon?, heading, text?, bullets?, tone?}`\n"
+            "- `image`: `{path?|artifact_id?, caption?, position?: 'right'|'left'|'top'|'full', fit?: 'contain'|'cover'}`\n"
+            "- `bullets` (supports `**Bold lead:** text`), `text`, `callout`: `{title?, text, tone?, icon?}`.\n"
+            "Icons are offline vector shapes (e.g. dollar, trending_up, shield_check, users, building, globe, target, rocket, "
+            "layers, lightbulb, clock, calendar, cpu, database, cloud, leaf, gavel, alert_triangle, check_circle — semantic aliases auto-resolve)."
         ),
     )
     async def office_create(
@@ -3840,7 +4020,11 @@ def create(
         assumptions: list[dict[str, Any]] | None = None,
         sheets: list[dict[str, Any]] | None = None,
         comments: list[dict[str, Any]] | None = None,
-        theme: Literal["institutional", "midnight", "forest"] = "institutional",
+        theme: str | dict[str, Any] = "institutional",
+        brand: dict[str, Any] | None = None,
+        template_path: str | None = None,
+        template_artifact_id: str | None = None,
+        skip_cover: bool = False,
         include_provenance_slide: bool = False,
         export_artifact: bool = True,
         artifact_name: str | None = None,
@@ -3866,12 +4050,20 @@ def create(
                         "assumptions": assumptions or [],
                         "sheets": sheets or [],
                         "comments": comments or [],
+                        "theme": theme,
+                        "brand": brand or {},
                     },
                     default=str,
                 ).encode("utf-8", errors="replace")
                 raw_blocked = await asyncio.to_thread(_scan_export_normalized, raw_blob, extra_regex=extra_rx)
                 if raw_blocked:
                     return text_result(raw_blocked, is_error=True)
+
+                template_bytes: bytes | None = None
+                extra_asset_labels: list[int] = []
+                asset_art_inputs: list[tuple[str, dict]] = []
+                asset_input_names: list[str] = []
+                asset_digests: list[str] = []
 
                 create_params: dict[str, Any] = {"format": fmt, "title": title, "subtitle": subtitle}
                 if fmt == "xlsx":
@@ -3883,20 +4075,47 @@ def create(
                         {"sections": sections, "tables": tables, "comments": comments, "template": "office_create_docx"}
                     )
                 else:
+                    try:
+                        (
+                            pptx_extras,
+                            template_bytes,
+                            extra_asset_labels,
+                            asset_art_inputs,
+                            asset_input_names,
+                            asset_digests,
+                        ) = await _resolve_pptx_brand_assets(
+                            call,
+                            held,
+                            template_path=template_path,
+                            template_artifact_id=template_artifact_id,
+                            brand=brand,
+                            sections=sections,
+                        )
+                    except (FileNotFoundError, ValueError) as exc:
+                        return text_result(f"office create failed: {exc}", is_error=True)
                     create_params.update(
                         {
                             "sections": sections,
                             "tables": tables,
                             "template": "office_create_pptx",
                             "theme": theme,
+                            "skip_cover": skip_cover,
                             "include_provenance_slide": include_provenance_slide,
+                            **pptx_extras,
                         }
                     )
 
-                await sessions.taint(call, held)
+                await sessions.taint(call, held, extra_asset_labels or None)
+                for art_id_in, art_rec in asset_art_inputs:
+                    await sessions.record_input(
+                        held, art_id_in, str(art_rec["name"]), str(art_rec["name"]), list(art_rec["label_ids"])
+                    )
                 labels = await sessions.sync_reads(call, held)
                 created_iso = await _task_created_iso(call)
-                snap_key = f"office_create:{dest}:{hashlib.sha256(raw_blob).hexdigest()}:{fmt}:{theme}:{include_provenance_slide}"
+                snap_key = (
+                    f"office_create:{dest}:{hashlib.sha256(raw_blob).hexdigest()}:{fmt}:"
+                    f"{skip_cover}:{include_provenance_slide}:{','.join(asset_digests)}"
+                )
                 prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
                 try:
                     worker_res = await run_office_in_executor(
@@ -3909,7 +4128,11 @@ def create(
                     data: bytes = worker_res["data"]
                     meta_info: dict[str, Any] = _whitelist_worker_meta(worker_res.get("meta"))
                     await _run_in_fresh_thread(
-                        verify_office_output_invariants, data, fmt=fmt, expected_provenance=prov
+                        verify_office_output_invariants,
+                        data,
+                        original_bytes=template_bytes,
+                        fmt=fmt,
+                        expected_provenance=prov,
                     )
                 except (ValueError, OfficeWorkerError) as exc:
                     return await labeled_error(call, labels, f"office create failed: {exc}")
@@ -3917,6 +4140,16 @@ def create(
                 fname = _name(dest, artifact_name)
                 if not fname.lower().endswith(f".{fmt}"):
                     fname = f"{fname}.{fmt}"
+                gate_args_create: dict[str, Any] = {
+                    "path": dest,
+                    "name": fname,
+                    "format": fmt,
+                    "export_artifact": bool(export_artifact),
+                }
+                if template_artifact_id:
+                    gate_args_create["template_artifact_id"] = template_artifact_id
+                elif template_path:
+                    gate_args_create["template_path"] = template_path
                 return await _finalize_office_output(
                     call,
                     held,
@@ -3930,15 +4163,15 @@ def create(
                     extra_rx=extra_rx,
                     created_iso=created_iso,
                     prov=prov,
-                    gate_args={"path": dest, "name": fname, "format": fmt, "export_artifact": bool(export_artifact)},
+                    gate_args=gate_args_create,
                     export_artifact=export_artifact,
                     artifact_title=title or fname,
                     parent_artifact_id=None,
-                    event_detail={"path": dest},
+                    event_detail={"path": dest, **({"template_used": True} if template_bytes is not None else {})},
                     ev_title=f"Created {fname} ({meta_info.get('processor')})",
                     ev_code=f"# Extend-HQ Office Create ({meta_info.get('processor')}) -> {dest}",
                     ev_stdout_prefix=f"Created {dest}",
-                    ev_inputs_prefix=None,
+                    ev_inputs_prefix=asset_input_names or None,
                     ev_extra=None,
                     payload_extra={**meta_info, "path": dest},
                     object_ref=f"office:create:{fname}",
@@ -3952,7 +4185,7 @@ def create(
         name="office_mutate",
         description=(
             "Edit, update, or modify an existing Word document (.docx), Excel workbook (.xlsx/.xlsm/.xlsb/.xls), or PowerPoint "
-            "deck (.pptx) in /work or by artifact_id using Extend-HQ processors (extend-pages, duke-sheets, "
+            "deck/template (.pptx/.potx) in /work or by artifact_id using Extend-HQ processors (extend-pages, duke-sheets, "
             "extend-slides). Preserves formatting, recalculates Excel formulas, enforces formula & DLP guards, "
             "updates Conclave provenance, verifies round-trip integrity, and optionally exports as a new artifact.\n"
             "Excel operations (each item in `operations` has `op` and optional `sheet`):\n"
@@ -3964,7 +4197,18 @@ def create(
             "- set_cell_style / set_range_style: {op, sheet?, cell|range, style: {font?, fill?, border?, alignment?, number_format?}} (fill: null or {fill_type:'none'} clears fill)\n"
             "- set_column_width / set_row_height / merge_cells / unmerge_cells / freeze_panes / add_sheet / remove_sheet / rename_sheet / define_name\n"
             "Word operations: replace_text, insert_paragraph, update_paragraph, delete_block, append_section, append_table, update_table_cell, add_tracked_insertion, add_tracked_deletion, add_comment.\n"
-            "PowerPoint operations: replace_text, update_shape_text, update_table_cell, set_speaker_notes, add_slide, delete_slide, reorder_slides."
+            "PowerPoint operations:\n"
+            "- replace_text: {op, find, replace, slide_index?, source_id?}\n"
+            "- update_shape_text: {op, slide_index, source_id?|shape_name?, text?|paragraphs?}\n"
+            "- update_table_cell: {op, slide_index, table_index?, row, col, text}\n"
+            "- set_speaker_notes: {op, slide_index, notes}\n"
+            "- add_slide: {op, heading, layout?, bullets?, text?, metrics?, chart?, table?, columns?, icon_items?, steps?, callout?, image?: {path?|artifact_id?}, insert_at?, theme?, brand?, notes?} (automatically inherits deck theme & Slide Layouts)\n"
+            "- duplicate_slide: {op, slide_index, insert_at?, copy_notes?, replacements?, shape_updates?, table_updates?, image_path?|image_artifact_id?, notes?}\n"
+            "- replace_image: {op, slide_index, image_path?|image_artifact_id?, shape_name?|source_id?|image_index?}\n"
+            "- add_image: {op, slide_index, image_path?|image_artifact_id?, x_in?, y_in?, width_in?, height_in?, fit?, name?}\n"
+            "- add_icon: {op, slide_index, icon, x_in?, y_in?, size_in?, color?, badge?, badge_color?, name?}\n"
+            "- update_theme: {op, colors?: {...}, heading_font?, body_font?, theme_name?}\n"
+            "- delete_slide: {op, slide_index} | reorder_slides: {op, order: [...]}"
         ),
     )
     async def office_mutate(
@@ -3979,6 +4223,8 @@ def create(
         try:
             call = await guard.check("office_mutate")
             async with sessions.use(call, "office_mutate") as held:
+                import base64
+
                 src_bytes, src_name, pre_labels, src_art = await _load_office_input(
                     call, held, path, artifact_id, taint_now=False
                 )
@@ -4003,21 +4249,73 @@ def create(
                 except ValueError as exc:
                     return await labeled_error(call, prospective_labels, f"office mutate failed: {exc}")
 
-                # Permanently record session taint & input BEFORE streaming labeled bytes into the live sandbox.
-                await sessions.taint(call, held, src_art_labels or None)
+                # Pre-resolve any image assets referenced in PowerPoint mutation ops with full IFC label tracking!
+                resolved_ops: list[dict[str, Any]] = []
+                op_extra_labels: list[int] = []
+                op_art_inputs: list[tuple[str, dict]] = []
+                op_input_names: list[str] = []
+                op_asset_digests: list[str] = []
+                for op_i, raw_op in enumerate(operations):
+                    if not isinstance(raw_op, dict):
+                        resolved_ops.append(raw_op)
+                        continue
+                    op_copy = dict(raw_op)
+                    op_name = str(op_copy.get("op") or "").strip().lower()
+                    img_p = op_copy.pop("image_path", None)
+                    img_aid = op_copy.pop("image_artifact_id", None)
+                    if img_p is None and img_aid is None and isinstance(op_copy.get("image"), dict):
+                        img_spec = op_copy["image"]
+                        if img_spec.get("path") or img_spec.get("artifact_id"):
+                            img_p = img_spec.get("path")
+                            img_aid = img_spec.get("artifact_id")
+                    if img_p is None and img_aid is None and op_name in ("replace_image", "add_image") and (
+                        op_copy.get("path") or op_copy.get("artifact_id")
+                    ):
+                        img_p = op_copy.pop("path", None)
+                        img_aid = op_copy.pop("artifact_id", None)
+                    if img_p or img_aid:
+                        try:
+                            ib, iname, ilabels, iart = await _load_optional_asset(
+                                call,
+                                held,
+                                path=img_p,
+                                artifact_id=img_aid,
+                                max_bytes=5_000_000,
+                                kind_label=f"operation {op_i} image",
+                            )
+                        except (FileNotFoundError, ValueError) as exc:
+                            return await labeled_error(call, prospective_labels, f"office mutate failed: {exc}")
+                        op_copy["image_b64"] = base64.b64encode(ib).decode("ascii")
+                        op_extra_labels.extend(ilabels)
+                        if iart and img_aid:
+                            op_art_inputs.append((str(img_aid), iart))
+                        op_input_names.append(iname)
+                        op_asset_digests.append(f"op{op_i}:{hashlib.sha256(ib).hexdigest()[:16]}")
+                    resolved_ops.append(op_copy)
+
+                # Permanently record session taint & inputs BEFORE streaming labeled bytes into the live sandbox.
+                all_new_labels = sorted(set(src_art_labels) | set(op_extra_labels))
+                await sessions.taint(call, held, all_new_labels or None)
                 if src_art and artifact_id:
                     await sessions.record_input(
                         held, artifact_id, str(src_art["name"]), str(src_art["name"]), src_art_labels
+                    )
+                for art_id_in, art_rec in op_art_inputs:
+                    await sessions.record_input(
+                        held, art_id_in, str(art_rec["name"]), str(art_rec["name"]), list(art_rec["label_ids"])
                     )
                 labels = await sessions.sync_reads(call, held)
 
                 created_iso = await _task_created_iso(call)
                 src_sha = hashlib.sha256(src_bytes).hexdigest()[:24]
-                snap_key = f"office_mutate:{src_name}:{src_sha}:{dest}:{hashlib.sha256(raw_ops_blob).hexdigest()}"
+                snap_key = (
+                    f"office_mutate:{src_name}:{src_sha}:{dest}:{hashlib.sha256(raw_ops_blob).hexdigest()}:"
+                    f"{','.join(op_asset_digests)}"
+                )
                 prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
                 mutate_params: dict[str, Any] = {
                     "filename": src_name,
-                    "operations": operations,
+                    "operations": resolved_ops,
                     "title": title,
                 }
                 try:
@@ -4080,7 +4378,7 @@ def create(
                     ev_title=f"Mutated {fname} ({meta_info.get('processor')})",
                     ev_code=f"# Extend-HQ Office Mutate ({meta_info.get('processor')}) {src_name} -> {dest}\n# {len(operations)} operation(s)",
                     ev_stdout_prefix=f"Mutated {dest}",
-                    ev_inputs_prefix=[src_name],
+                    ev_inputs_prefix=[src_name, *op_input_names],
                     ev_extra=None,
                     payload_extra={**meta_info, "source": src_name, "output_path": dest},
                     object_ref=f"office:mutate:{fname}",
@@ -4096,11 +4394,14 @@ def create(
         name="render_deliverable",
         description=(
             "Generate a board-ready deliverable (.docx Word memo via extend-pages, .xlsx financial model with live "
-            "evaluated Excel formulas via DukeSheets, 16:9 widescreen .pptx IC deck with KPI cards, high-DPI charts, "
-            "styled tables & callouts via extend-slides, or .pdf IC memo) carrying embedded Conclave provenance, and export it as an artifact.\n"
+            "evaluated Excel formulas via DukeSheets, corporate-branded .pptx IC deck with template inheritance, Brand Kits, "
+            "vector icons, logos, KPI cards, high-DPI charts, styled tables & callouts via extend-slides, or .pdf IC memo) "
+            "carrying embedded Conclave provenance, and export it as an artifact.\n"
             "For XLSX `tables`: `{name?, columns: [...], rows: [[...]], total_row?: bool}`; `total_row` (off by default) adds a "
             "Total row. Give percentages as fractions (0.25) under a header with '%'.\n"
-            "For PPTX `sections`, pass `{heading, kicker?, subtitle?, layout?, metrics?, chart?, table?, columns?, bullets?, text?, callout?, notes?}`."
+            "For PPTX, pass `template_artifact_id`/`template_path` (corporate `.pptx`/`.potx`), `theme` (preset or Brand Kit dict), "
+            "`brand` (colors, fonts, logos, footer), and `sections`: `{heading, kicker?, subtitle?, layout?, clone_slide?, metrics?, "
+            "chart?, table?, columns?, icon_items?, steps?, image?, bullets?, text?, callout?, notes?}`."
         ),
     )
     async def render_deliverable(
@@ -4111,7 +4412,11 @@ def create(
         sections: list[dict[str, Any]] | None = None,
         tables: list[dict[str, Any]] | None = None,
         assumptions: list[dict[str, Any]] | None = None,
-        theme: Literal["institutional", "midnight", "forest"] = "institutional",
+        theme: str | dict[str, Any] = "institutional",
+        brand: dict[str, Any] | None = None,
+        template_path: str | None = None,
+        template_artifact_id: str | None = None,
+        skip_cover: bool = False,
         include_provenance_slide: bool = False,
         filename: str | None = None,
     ) -> CallToolResult:
@@ -4131,6 +4436,8 @@ def create(
                         "sections": sections or [],
                         "tables": tables or [],
                         "assumptions": assumptions or [],
+                        "theme": theme,
+                        "brand": brand or {},
                     },
                     default=str,
                 ).encode("utf-8", errors="replace")
@@ -4142,6 +4449,32 @@ def create(
                 fname = _name(filename or default_name, None)
                 if not fname.lower().endswith(f".{fmt}"):
                     fname = f"{fname}.{fmt}"
+
+                pptx_extras: dict[str, Any] = {}
+                template_bytes: bytes | None = None
+                extra_asset_labels: list[int] = []
+                asset_art_inputs: list[tuple[str, dict]] = []
+                asset_input_names: list[str] = []
+                asset_digests: list[str] = []
+                if fmt == "pptx":
+                    try:
+                        (
+                            pptx_extras,
+                            template_bytes,
+                            extra_asset_labels,
+                            asset_art_inputs,
+                            asset_input_names,
+                            asset_digests,
+                        ) = await _resolve_pptx_brand_assets(
+                            call,
+                            held,
+                            template_path=template_path,
+                            template_artifact_id=template_artifact_id,
+                            brand=brand,
+                            sections=sections,
+                        )
+                    except (FileNotFoundError, ValueError) as exc:
+                        return text_result(f"deliverable render failed: {exc}", is_error=True)
 
                 async def _build_bytes(prov_obj: DeliverableProvenance) -> bytes:
                     if fmt == "pdf":
@@ -4165,20 +4498,33 @@ def create(
                                 "tables": tables,
                                 "template": "ic_memo_pptx",
                                 "theme": theme,
+                                "skip_cover": skip_cover,
                                 "include_provenance_slide": include_provenance_slide,
+                                **pptx_extras,
                             }
                         )
                     res = await run_office_in_executor(backend, held.handle, "create", params=w_params, provenance=prov_obj)
                     out_b: bytes = res["data"]
                     await _run_in_fresh_thread(
-                        verify_office_output_invariants, out_b, fmt=fmt, expected_provenance=prov_obj
+                        verify_office_output_invariants,
+                        out_b,
+                        original_bytes=template_bytes,
+                        fmt=fmt,
+                        expected_provenance=prov_obj,
                     )
                     return out_b
 
-                await sessions.taint(call, held)
+                await sessions.taint(call, held, extra_asset_labels or None)
+                for art_id_in, art_rec in asset_art_inputs:
+                    await sessions.record_input(
+                        held, art_id_in, str(art_rec["name"]), str(art_rec["name"]), list(art_rec["label_ids"])
+                    )
                 labels = await sessions.sync_reads(call, held)
                 created_iso = await _task_created_iso(call)
-                snap_key = f"render_deliverable:{fname}:{fmt}:{template}:{theme}:{include_provenance_slide}:{hashlib.sha256(raw_input_blob).hexdigest()}"
+                snap_key = (
+                    f"render_deliverable:{fname}:{fmt}:{template}:{skip_cover}:{include_provenance_slide}:"
+                    f"{hashlib.sha256(raw_input_blob).hexdigest()}:{','.join(asset_digests)}"
+                )
                 prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
                 try:
                     data = await _build_bytes(prov)
@@ -4205,6 +4551,7 @@ def create(
                         "format": fmt,
                         "template": template,
                         "export_artifact": True,
+                        **({"template_artifact_id": template_artifact_id} if template_artifact_id else {}),
                     },
                     export_artifact=True,
                     artifact_title=title or fname,
@@ -4213,12 +4560,12 @@ def create(
                     ev_title=f"Deliverable {fname} ({fmt.upper()})",
                     ev_code=f"# Conclave Deliverable Generator ({template} -> {fname})\n# Embedded watermark: {prov.watermark}",
                     ev_stdout_prefix=f"Generated {fname}",
-                    ev_inputs_prefix=None,
+                    ev_inputs_prefix=asset_input_names or None,
                     ev_extra={"template": template},
                     payload_extra={},
                     object_ref=f"deliverable:{fname}",
                 )
-        except PermissionError as exc:
+        except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
         except SessionBusy as exc:
             return text_result(str(exc), is_error=True)

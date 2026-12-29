@@ -1,0 +1,1439 @@
+"""Corporate PowerPoint (.pptx / .potx) template inspection, theme derivation, layout binding,
+image validation, and deep slide cloning for Conclave sandbox deliverables.
+
+Design invariants:
+- Safe XML parsing (`resolve_entities=False, no_network=True, huge_tree=False`) on all template parts.
+- Supports both standard corporate PowerPoint templates (Slide Master + Slide Layouts + Theme clrScheme/fontScheme)
+  and shape-styled exports (e.g., Canva decks) via slide palette/font extraction and lossless slide cloning.
+- Handles `.potx` / `.potm` / `.pptm` template packages cleanly, upgrading the presentation main ContentType
+  to standard `.pptx` on output while keeping master/layout/theme/media assets intact.
+- Never shares `notesSlide`, `comments`, or mutable `chart` parts across cloned slides.
+- Deterministic part naming, relationship IDs, and WCAG-verified contrast ratios.
+"""
+
+from __future__ import annotations
+
+import io
+import posixpath
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any
+
+from lxml import etree as LET
+
+_NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
+_NS_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+_NS_OREL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+_NS_P14 = "http://schemas.microsoft.com/office/powerpoint/2010/main"
+_NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+_REL_SLIDE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
+_REL_SLIDE_LAYOUT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout"
+_REL_SLIDE_MASTER = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster"
+_REL_NOTES_SLIDE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide"
+_REL_NOTES_MASTER = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster"
+_REL_COMMENTS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
+_REL_CHART = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart"
+_REL_THEME = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme"
+_REL_IMAGE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+
+_CT_PPTX_MAIN = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+_CT_SLIDE = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"
+_CT_NOTES_SLIDE = "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"
+_CT_CHART = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
+
+_TEMPLATE_MAIN_CTS = frozenset(
+    {
+        "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
+        "application/vnd.ms-powerpoint.template.macroenabled.main+xml",
+        "application/vnd.ms-powerpoint.presentation.macroenabled.main+xml",
+        "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
+        "application/vnd.ms-powerpoint.slideshow.macroenabled.main+xml",
+    }
+)
+
+_XML_PARSER = LET.XMLParser(resolve_entities=False, no_network=True, huge_tree=False, recover=False)
+_HEX6_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
+_HEX3_RE = re.compile(r"^[0-9A-Fa-f]{3}$")
+
+MAX_IMAGE_BYTES = 5_000_000
+MAX_IMAGE_PIXELS = 25_000_000
+
+# PowerPoint's built-in Office default accent hexes (used to detect un-themed Canva/default decks)
+_DEFAULT_OFFICE_ACCENTS = frozenset({"4472C4", "5B9BD5", "ED7D31", "A5A5A5", "FFC000", "70AD47", "156082", "E97132"})
+
+_SYS_CLR_DEFAULTS = {
+    "window": "FFFFFF",
+    "windowtext": "000000",
+    "btnface": "F0F0F0",
+    "btntext": "000000",
+    "highlight": "2563EB",
+    "highlighttext": "FFFFFF",
+}
+
+_CLR_SCHEME_SLOTS = (
+    "dk1",
+    "lt1",
+    "dk2",
+    "lt2",
+    "accent1",
+    "accent2",
+    "accent3",
+    "accent4",
+    "accent5",
+    "accent6",
+    "hlink",
+    "folHlink",
+)
+
+
+def _parse_xml(raw: bytes) -> LET._Element:
+    return LET.fromstring(raw, parser=_XML_PARSER)
+
+
+def _to_xml_bytes(root: LET._Element) -> bytes:
+    return LET.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
+
+
+def _resolve_target(owner_part: str, target: str) -> str:
+    tgt = (target or "").split("#", 1)[0].strip()
+    if not tgt:
+        return ""
+    if tgt.startswith("/"):
+        norm = posixpath.normpath(tgt.lstrip("/"))
+    else:
+        norm = posixpath.normpath(posixpath.join(posixpath.dirname(owner_part), tgt))
+    if norm.startswith("..") or norm == ".":
+        return ""
+    return norm
+
+
+def _rel_path_for(part_path: str) -> str:
+    return f"{posixpath.dirname(part_path)}/_rels/{posixpath.basename(part_path)}.rels"
+
+
+def _rel_target_between(from_part: str, to_part: str) -> str:
+    return posixpath.relpath(to_part, posixpath.dirname(from_part))
+
+
+# ==============================================================================
+# COLOR SCIENCE & WCAG CONTRAST HELPERS
+# ==============================================================================
+
+
+def normalize_hex(val: Any) -> str | None:
+    if not isinstance(val, str):
+        return None
+    s = val.strip().lstrip("#")
+    if _HEX6_RE.fullmatch(s):
+        return s.upper()
+    if _HEX3_RE.fullmatch(s):
+        return "".join(c * 2 for c in s).upper()
+    return None
+
+
+def _hex_to_rgb(h: str) -> tuple[int, int, int]:
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def _rgb_to_hex(r: float, g: float, b: float) -> str:
+    return f"{max(0, min(255, round(r))):02X}{max(0, min(255, round(g))):02X}{max(0, min(255, round(b))):02X}"
+
+
+def relative_luminance(hex_rgb: str) -> float:
+    r, g, b = _hex_to_rgb(hex_rgb)
+    chans = []
+    for c in (r / 255.0, g / 255.0, b / 255.0):
+        chans.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * chans[0] + 0.7152 * chans[1] + 0.0722 * chans[2]
+
+
+def contrast_ratio(hex1: str, hex2: str) -> float:
+    l1 = relative_luminance(hex1)
+    l2 = relative_luminance(hex2)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def is_dark_color(hex_rgb: str) -> bool:
+    return relative_luminance(hex_rgb) < 0.22
+
+
+def blend_hex(hex1: str, hex2: str, t: float) -> str:
+    t = max(0.0, min(1.0, float(t)))
+    r1, g1, b1 = _hex_to_rgb(hex1)
+    r2, g2, b2 = _hex_to_rgb(hex2)
+    return _rgb_to_hex(r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t)
+
+
+def ensure_contrast(
+    fg: str,
+    bg: str,
+    min_ratio: float = 4.5,
+    *,
+    prefer_light: str = "F8FAFC",
+    prefer_dark: str = "0F172A",
+) -> str:
+    """Adjust `fg` toward light or dark if needed so contrast against `bg` meets WCAG `min_ratio`."""
+    if contrast_ratio(fg, bg) >= min_ratio:
+        return fg
+    target = prefer_light if contrast_ratio(prefer_light, bg) >= contrast_ratio(prefer_dark, bg) else prefer_dark
+    for step in range(1, 11):
+        cand = blend_hex(fg, target, step / 10.0)
+        if contrast_ratio(cand, bg) >= min_ratio:
+            return cand
+    return target
+
+
+# ==============================================================================
+# IMAGE VALIDATION & ASPECT-RATIO MEASUREMENT
+# ==============================================================================
+
+
+def _parse_png_dims_pure(raw: bytes) -> tuple[int, int]:
+    """Parse PNG IHDR dimensions without Pillow (and verify IHDR chunk type & bounds)."""
+    import struct
+
+    if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n" or raw[12:16] != b"IHDR":
+        raise ValueError("invalid PNG header")
+    w, h = struct.unpack(">II", raw[16:24])
+    if w <= 0 or h <= 0 or w * h > MAX_IMAGE_PIXELS:
+        raise ValueError("PNG dimensions out of safe bounds")
+    return w, h
+
+
+def _parse_jpeg_dims_pure(raw: bytes) -> tuple[int, int]:
+    """Parse JPEG SOF marker dimensions without Pillow."""
+    import struct
+
+    if len(raw) < 4 or raw[:2] != b"\xff\xd8":
+        raise ValueError("invalid JPEG header")
+    i = 2
+    n = len(raw)
+    sof_markers = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+    while i < n:
+        while i < n and raw[i] != 0xFF:
+            i += 1
+        while i < n and raw[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = raw[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            continue
+        if i + 2 > n:
+            break
+        seg_len = struct.unpack(">H", raw[i : i + 2])[0]
+        if seg_len < 2 or i + seg_len > n:
+            raise ValueError("truncated JPEG segment")
+        if marker in sof_markers:
+            if seg_len < 7:
+                raise ValueError("invalid JPEG SOF segment")
+            h, w = struct.unpack(">HH", raw[i + 3 : i + 7])
+            if w <= 0 or h <= 0 or w * h > MAX_IMAGE_PIXELS:
+                raise ValueError("JPEG dimensions out of safe bounds")
+            return w, h
+        i += seg_len
+    raise ValueError("JPEG image missing SOF dimensions")
+
+
+def validate_and_measure_image(raw: bytes) -> tuple[int, int, str]:
+    """Validate a PNG or JPEG image (magic bytes, size, decompression bomb guard) and return `(w_px, h_px, ext)`."""
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError(f"image must be non-empty and at most {MAX_IMAGE_BYTES // 1_000_000} MB")
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        ext = "png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        ext = "jpeg"
+    else:
+        raise ValueError("unsupported image format; provide a PNG or JPEG image")
+
+    try:
+        from PIL import Image
+    except ImportError:
+        w, h = _parse_png_dims_pure(raw) if ext == "png" else _parse_jpeg_dims_pure(raw)
+        return int(w), int(h), ext
+
+    prev_max = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            w, h = img.size
+            fmt = (img.format or "").upper()
+            img.verify()
+    except Exception as exc:
+        raise ValueError(f"invalid or unsafe image file: {exc}") from exc
+    finally:
+        Image.MAX_IMAGE_PIXELS = prev_max
+
+    if w <= 0 or h <= 0 or w * h > MAX_IMAGE_PIXELS:
+        raise ValueError("image dimensions out of safe bounds")
+    if ext == "png" and fmt != "PNG":
+        raise ValueError("image header does not match PNG format")
+    if ext == "jpeg" and fmt != "JPEG":
+        raise ValueError("image header does not match JPEG format")
+    return int(w), int(h), ext
+
+
+def fit_image_box(
+    img_w: int,
+    img_h: int,
+    box_x: int,
+    box_y: int,
+    box_w: int,
+    box_h: int,
+    *,
+    fit: str = "contain",
+    align_x: str = "ctr",
+    align_y: str = "ctr",
+) -> tuple[int, int, int, int, tuple[int, int, int, int] | None]:
+    """Compute `(x, y, cx, cy, src_rect_100k)` preserving aspect ratio.
+
+    For `fit="contain"`, fits cleanly inside `(box_x, box_y, box_w, box_h)` with `src_rect=None`.
+    For `fit="cover"`, fills the entire box and returns DrawingML `<a:srcRect>` crop percentages
+    in 1/1000th-percent units (`(l, t, r, b)`).
+    """
+    if img_w <= 0 or img_h <= 0 or box_w <= 0 or box_h <= 0:
+        return box_x, box_y, max(1, box_w), max(1, box_h), None
+    img_ar = img_w / img_h
+    box_ar = box_w / box_h
+
+    if (fit or "contain").strip().lower() == "cover":
+        if abs(img_ar - box_ar) < 1e-3:
+            return box_x, box_y, box_w, box_h, None
+        if img_ar > box_ar:
+            # Image wider than box -> crop left & right
+            keep = box_ar / img_ar
+            crop = round((1.0 - keep) * 50_000)
+            return box_x, box_y, box_w, box_h, (crop, 0, crop, 0)
+        # Image taller than box -> crop top & bottom
+        keep = img_ar / box_ar
+        crop = round((1.0 - keep) * 50_000)
+        return box_x, box_y, box_w, box_h, (0, crop, 0, crop)
+
+    # Contain: shrink to fit without distortion
+    if img_ar >= box_ar:
+        out_w = box_w
+        out_h = max(1, round(box_w / img_ar))
+    else:
+        out_h = box_h
+        out_w = max(1, round(box_h * img_ar))
+
+    if align_x == "l":
+        out_x = box_x
+    elif align_x == "r":
+        out_x = box_x + (box_w - out_w)
+    else:
+        out_x = box_x + (box_w - out_w) // 2
+
+    if align_y == "t":
+        out_y = box_y
+    elif align_y == "b":
+        out_y = box_y + (box_h - out_h)
+    else:
+        out_y = box_y + (box_h - out_h) // 2
+
+    return out_x, out_y, out_w, out_h, None
+
+
+# ==============================================================================
+# TEMPLATE & LAYOUT INSPECTION DATA STRUCTURES
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class PlaceholderSpec:
+    ph_type: str  # ctrTitle, title, subTitle, body, obj, pic, tbl, chart, dt, ftr, sldNum
+    idx: str | None
+    name: str
+    x: int
+    y: int
+    cx: int
+    cy: int
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"type": self.ph_type, "name": self.name}
+        if self.idx is not None:
+            d["idx"] = self.idx
+        if self.cx > 0 and self.cy > 0:
+            d["bounds"] = {"x": self.x, "y": self.y, "cx": self.cx, "cy": self.cy}
+        return d
+
+
+@dataclass(frozen=True)
+class LayoutSpec:
+    index: int
+    name: str
+    layout_type: str
+    role: str
+    part: str
+    master_part: str
+    bg_hex: str | None
+    placeholders: tuple[PlaceholderSpec, ...]
+    content_box: tuple[int, int, int, int]
+
+    def find_placeholder(self, *types: str, exclude_idx: set[str | None] | None = None) -> PlaceholderSpec | None:
+        skip = exclude_idx or set()
+        for t in types:
+            for ph in self.placeholders:
+                if ph.ph_type == t and (ph.ph_type, ph.idx) not in skip:
+                    return ph
+        return None
+
+    def body_placeholders(self) -> list[PlaceholderSpec]:
+        bodies = [ph for ph in self.placeholders if ph.ph_type in ("body", "obj", "tbl", "chart", "pic")]
+        bodies.sort(key=lambda p: (p.x, p.y, int(p.idx) if (p.idx and p.idx.isdigit()) else 999))
+        return bodies
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "name": self.name,
+            "type": self.layout_type,
+            "role": self.role,
+            "placeholders": [p.to_dict() for p in self.placeholders[:12]],
+        }
+
+
+@dataclass
+class TemplateCatalog:
+    slide_w: int
+    slide_h: int
+    aspect: str
+    is_template: bool
+    theme_name: str
+    theme_part: str | None
+    master_part: str | None
+    clr_scheme: dict[str, str]
+    clr_map: dict[str, str]
+    major_font: str
+    minor_font: str
+    master_bg_hex: str | None
+    styling_mode: str  # "theme_master" | "slide_shapes"
+    detected_slide_palette: list[str] = field(default_factory=list)
+    detected_slide_bg: str | None = None
+    detected_fonts: list[str] = field(default_factory=list)
+    layouts: list[LayoutSpec] = field(default_factory=list)
+    sample_slides: list[dict[str, Any]] = field(default_factory=list)
+
+    def resolve_scheme_hex(self, slot: str) -> str | None:
+        mapped = self.clr_map.get(slot, slot)
+        return self.clr_scheme.get(mapped) or self.clr_scheme.get(slot)
+
+    def pick_layout(
+        self,
+        *,
+        name_or_role: str | int | None = None,
+        prefer_roles: tuple[str, ...] = ("content", "title_only", "blank"),
+    ) -> LayoutSpec | None:
+        if not self.layouts:
+            return None
+        if isinstance(name_or_role, int):
+            if 0 <= name_or_role < len(self.layouts):
+                return self.layouts[name_or_role]
+        elif isinstance(name_or_role, str) and name_or_role.strip():
+            raw = name_or_role.strip()
+            if raw.isdigit():
+                idx = int(raw)
+                if 0 <= idx < len(self.layouts):
+                    return self.layouts[idx]
+            low = raw.lower()
+            # 1. Exact layout name match
+            for lay in self.layouts:
+                if lay.name.strip().lower() == low:
+                    return lay
+            # 2. Exact role or OOXML layout_type match
+            norm_role = {
+                "title": "cover",
+                "title_slide": "cover",
+                "cover": "cover",
+                "divider": "section",
+                "section": "section",
+                "section_header": "section",
+                "section_divider": "section",
+                "two_col": "two_column",
+                "two_column": "two_column",
+                "two_content": "two_column",
+                "comparison": "two_column",
+                "title_only": "title_only",
+                "blank": "blank",
+                "content": "content",
+                "picture": "picture",
+            }.get(low.replace(" ", "_").replace("-", "_"), low)
+            for lay in self.layouts:
+                if lay.role == norm_role or lay.layout_type.lower() == low:
+                    return lay
+            # 3. Substring layout name match
+            for lay in self.layouts:
+                if low in lay.name.strip().lower():
+                    return lay
+
+        for role in prefer_roles:
+            for lay in self.layouts:
+                if lay.role == role:
+                    return lay
+        return self.layouts[0]
+
+    def to_inspect_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "slide_size": {"width_emu": self.slide_w, "height_emu": self.slide_h, "aspect": self.aspect},
+            "is_template": self.is_template,
+            "styling_mode": self.styling_mode,
+            "theme": {
+                "name": self.theme_name,
+                "colors": dict(self.clr_scheme),
+                "major_font": self.major_font,
+                "minor_font": self.minor_font,
+                **({"master_bg": self.master_bg_hex} if self.master_bg_hex else {}),
+            },
+            "layout_count": len(self.layouts),
+            "layouts": [lay.to_dict() for lay in self.layouts[:24]],
+        }
+        if self.detected_slide_palette:
+            out["detected_slide_palette"] = self.detected_slide_palette[:10]
+        if self.detected_slide_bg:
+            out["detected_slide_bg"] = self.detected_slide_bg
+        if self.detected_fonts:
+            out["detected_fonts"] = self.detected_fonts[:8]
+        if self.sample_slides:
+            out["sample_slides"] = self.sample_slides[:20]
+        return out
+
+
+def _extract_solid_fill_hex(
+    el: LET._Element | None,
+    clr_scheme: dict[str, str],
+    clr_map: dict[str, str],
+) -> str | None:
+    if el is None:
+        return None
+    sf = el.find(f"{{{_NS_A}}}solidFill")
+    if sf is None:
+        return None
+    srgb = sf.find(f"{{{_NS_A}}}srgbClr")
+    if srgb is not None:
+        return normalize_hex(srgb.get("val"))
+    sch = sf.find(f"{{{_NS_A}}}schemeClr")
+    if sch is not None:
+        val = (sch.get("val") or "").strip()
+        mapped = clr_map.get(val, val)
+        return clr_scheme.get(mapped) or clr_scheme.get(val)
+    sysc = sf.find(f"{{{_NS_A}}}sysClr")
+    if sysc is not None:
+        return normalize_hex(sysc.get("lastClr")) or _SYS_CLR_DEFAULTS.get((sysc.get("val") or "").lower())
+    return None
+
+
+def _extract_bg_hex(root: LET._Element, clr_scheme: dict[str, str], clr_map: dict[str, str]) -> str | None:
+    bg = root.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}bg")
+    if bg is None:
+        return None
+    bg_pr = bg.find(f"{{{_NS_P}}}bgPr")
+    if bg_pr is not None:
+        h = _extract_solid_fill_hex(bg_pr, clr_scheme, clr_map)
+        if h:
+            return h
+    bg_ref = bg.find(f"{{{_NS_P}}}bgRef")
+    if bg_ref is not None:
+        srgb = bg_ref.find(f"{{{_NS_A}}}srgbClr")
+        if srgb is not None:
+            return normalize_hex(srgb.get("val"))
+        sch = bg_ref.find(f"{{{_NS_A}}}schemeClr")
+        if sch is not None:
+            val = (sch.get("val") or "").strip()
+            mapped = clr_map.get(val, val)
+            return clr_scheme.get(mapped) or clr_scheme.get(val)
+    return None
+
+
+def _extract_xfrm_bounds(sp: LET._Element) -> tuple[int, int, int, int]:
+    xfrm = sp.find(f"{{{_NS_P}}}spPr/{{{_NS_A}}}xfrm")
+    if xfrm is None:
+        xfrm = sp.find(f"{{{_NS_P}}}xfrm")
+    if xfrm is None:
+        return 0, 0, 0, 0
+    off = xfrm.find(f"{{{_NS_A}}}off")
+    ext = xfrm.find(f"{{{_NS_A}}}ext")
+    if off is None or ext is None:
+        return 0, 0, 0, 0
+    try:
+        return int(off.get("x", "0")), int(off.get("y", "0")), int(ext.get("cx", "0")), int(ext.get("cy", "0"))
+    except ValueError:
+        return 0, 0, 0, 0
+
+
+def _extract_placeholders(
+    root: LET._Element,
+    master_ph_bounds: dict[tuple[str, str | None], tuple[int, int, int, int]] | None = None,
+) -> list[PlaceholderSpec]:
+    out: list[PlaceholderSpec] = []
+    sp_tree = root.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
+    if sp_tree is None:
+        return out
+    for node in sp_tree:
+        tag = node.tag
+        if tag not in (f"{{{_NS_P}}}sp", f"{{{_NS_P}}}graphicFrame", f"{{{_NS_P}}}pic"):
+            continue
+        nv_pr = node.find(f".//{{{_NS_P}}}nvPr")
+        if nv_pr is None:
+            continue
+        ph = nv_pr.find(f"{{{_NS_P}}}ph")
+        if ph is None:
+            continue
+        ph_type = (ph.get("type") or "obj").strip()
+        idx = ph.get("idx")
+        cnv = node.find(f".//{{{_NS_P}}}cNvPr")
+        name = (cnv.get("name") or ph_type) if cnv is not None else ph_type
+        x, y, cx, cy = _extract_xfrm_bounds(node)
+        if (cx <= 0 or cy <= 0) and master_ph_bounds:
+            inherited = (
+                master_ph_bounds.get((ph_type, idx))
+                or master_ph_bounds.get((ph_type, None))
+                or (master_ph_bounds.get(("body", None)) if ph_type == "obj" else None)
+            )
+            if inherited:
+                x, y, cx, cy = inherited
+        out.append(PlaceholderSpec(ph_type=ph_type, idx=idx, name=name, x=x, y=y, cx=cx, cy=cy))
+    return out
+
+
+def _infer_layout_role(layout_type: str, layout_name: str, phs: list[PlaceholderSpec]) -> str:
+    ltype = (layout_type or "").strip().lower()
+    lname = (layout_name or "").strip().lower()
+    ph_types = {p.ph_type for p in phs}
+    content_phs = [p for p in phs if p.ph_type in ("body", "obj", "tbl", "chart", "pic")]
+
+    if ltype == "title" or "ctrTitle" in ph_types or any(k in lname for k in ("title slide", "cover", "front page")):
+        return "cover"
+    if ltype == "sechead" or any(k in lname for k in ("section", "divider", "chapter")):
+        return "section"
+    if ltype == "blank" or lname == "blank" or (not content_phs and "title" not in ph_types and "ctrTitle" not in ph_types):
+        return "blank"
+    if (
+        ltype in ("twoobj", "twotxtwoobj", "objtx", "txandobj", "objandtwoobj", "twoobjandobj")
+        or len(content_phs) >= 2
+    ) and (len(content_phs) >= 2 or any(k in lname for k in ("two", "2 col", "comparison", "split"))):
+        return "two_column"
+    if ltype == "titleonly" or ("title" in ph_types and not content_phs) or "title only" in lname:
+        return "title_only"
+    if ltype in ("pictx", "txandmedia") or ("pic" in ph_types and len(content_phs) == 1):
+        return "picture"
+    if ltype in ("obj", "tx", "chart", "tbl", "dgm", "chartandtx") or ("title" in ph_types and content_phs):
+        return "content"
+    return "custom"
+
+
+def _compute_content_box(
+    slide_w: int,
+    slide_h: int,
+    phs: list[PlaceholderSpec],
+) -> tuple[int, int, int, int]:
+    """Compute a safe `(x, y, w, h)` body region that avoids title, logo, and footer placeholders."""
+    margin_x = max(457_200, int(slide_w * 0.052))  # ~0.5"-0.7"
+    default_top = int(slide_h * 0.19)
+    default_bot = int(slide_h * 0.90)
+
+    content_phs = [
+        p
+        for p in phs
+        if p.ph_type in ("body", "obj", "tbl", "chart", "pic")
+        and p.cx >= int(slide_w * 0.20)
+        and p.cy >= int(slide_h * 0.25)
+    ]
+    if content_phs:
+        min_x = min(p.x for p in content_phs)
+        min_y = min(p.y for p in content_phs)
+        max_x = max(p.x + p.cx for p in content_phs)
+        max_y = max(p.y + p.cy for p in content_phs)
+        min_x = max(0, min(min_x, slide_w - 1_000_000))
+        min_y = max(0, min(min_y, slide_h - 1_000_000))
+        w = min(slide_w - min_x, max(1_000_000, max_x - min_x))
+        h = min(slide_h - min_y, max(1_000_000, max_y - min_y))
+        return min_x, min_y, w, h
+
+    top = default_top
+    for p in phs:
+        if p.ph_type in ("title", "ctrTitle") and p.cy > 0 and p.y + p.cy < int(slide_h * 0.45):
+            top = max(top, p.y + p.cy + int(slide_h * 0.025))
+    bot = default_bot
+    for p in phs:
+        if p.ph_type in ("ftr", "dt", "sldNum") and p.y > int(slide_h * 0.78):
+            bot = min(bot, p.y - int(slide_h * 0.02))
+    if bot - top < int(slide_h * 0.35):
+        top, bot = default_top, default_bot
+    return margin_x, top, max(1_000_000, slide_w - 2 * margin_x), max(1_000_000, bot - top)
+
+
+def _aspect_label(w: int, h: int) -> str:
+    if h <= 0:
+        return "16:9"
+    ratio = w / h
+    if abs(ratio - 16 / 9) < 0.04:
+        return "16:9"
+    if abs(ratio - 4 / 3) < 0.04:
+        return "4:3"
+    if abs(ratio - 16 / 10) < 0.04:
+        return "16:10"
+    return f"{w / 914_400:.2f}x{h / 914_400:.2f}in"
+
+
+def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
+    """Inspect a `.pptx`/`.potx` archive's parts to extract its Slide Master, Theme, Layouts, and styling signals."""
+    slide_w, slide_h = 12_192_000, 6_858_000
+    is_template = False
+
+    if "[Content_Types].xml" in parts:
+        try:
+            ct_root = _parse_xml(parts["[Content_Types].xml"])
+            for ov in ct_root.findall(f"{{{_NS_CT}}}Override"):
+                if (ov.get("ContentType") or "").lower() in _TEMPLATE_MAIN_CTS:
+                    is_template = True
+                    break
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    pres_root: LET._Element | None = None
+    pres_rels: dict[str, tuple[str, str]] = {}
+    if "ppt/presentation.xml" in parts:
+        try:
+            pres_root = _parse_xml(parts["ppt/presentation.xml"])
+            sld_sz = pres_root.find(f"{{{_NS_P}}}sldSz")
+            if sld_sz is not None:
+                cw = int(sld_sz.get("cx", str(slide_w)))
+                ch = int(sld_sz.get("cy", str(slide_h)))
+                if 1_000_000 <= cw <= 50_000_000 and 1_000_000 <= ch <= 50_000_000:
+                    slide_w, slide_h = cw, ch
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    if "ppt/_rels/presentation.xml.rels" in parts:
+        try:
+            rroot = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
+            for rel in rroot.findall(f"{{{_NS_REL}}}Relationship"):
+                rid = rel.get("Id", "")
+                rtype = rel.get("Type", "")
+                tgt = _resolve_target("ppt/presentation.xml", rel.get("Target", ""))
+                if rid and tgt:
+                    pres_rels[rid] = (rtype, tgt)
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    # Locate primary Slide Master
+    master_part: str | None = None
+    if pres_root is not None:
+        sm_id = pres_root.find(f"{{{_NS_P}}}sldMasterIdLst/{{{_NS_P}}}sldMasterId")
+        if sm_id is not None:
+            rid = sm_id.get(f"{{{_NS_OREL}}}id", "")
+            if rid in pres_rels and pres_rels[rid][1] in parts:
+                master_part = pres_rels[rid][1]
+    if not master_part:
+        masters = sorted(k for k in parts if re.fullmatch(r"ppt/slideMasters/slideMaster\d+\.xml", k))
+        master_part = masters[0] if masters else None
+
+    # Locate Theme linked to primary Slide Master (or fallback ppt/theme/theme1.xml)
+    theme_part: str | None = None
+    master_rels: dict[str, tuple[str, str]] = {}
+    if master_part:
+        mr_path = _rel_path_for(master_part)
+        if mr_path in parts:
+            try:
+                mrr = _parse_xml(parts[mr_path])
+                for rel in mrr.findall(f"{{{_NS_REL}}}Relationship"):
+                    rid = rel.get("Id", "")
+                    rtype = rel.get("Type", "")
+                    tgt = _resolve_target(master_part, rel.get("Target", ""))
+                    if rid and tgt:
+                        master_rels[rid] = (rtype, tgt)
+                        if rtype.endswith("/theme") and tgt in parts and theme_part is None:
+                            theme_part = tgt
+            except Exception:  # noqa: BLE001, S110
+                pass
+    if not theme_part:
+        themes = sorted(k for k in parts if re.fullmatch(r"ppt/theme/theme\d+\.xml", k))
+        theme_part = themes[0] if themes else None
+
+    # Parse Theme Color Scheme & Font Scheme
+    theme_name = "Office"
+    clr_scheme: dict[str, str] = {}
+    major_font = "Calibri"
+    minor_font = "Calibri"
+    if theme_part and theme_part in parts:
+        try:
+            troot = _parse_xml(parts[theme_part])
+            theme_name = (troot.get("name") or "Theme").strip() or "Theme"
+            cs = troot.find(f"{{{_NS_A}}}themeElements/{{{_NS_A}}}clrScheme")
+            if cs is not None:
+                for slot in _CLR_SCHEME_SLOTS:
+                    el = cs.find(f"{{{_NS_A}}}{slot}")
+                    if el is None:
+                        continue
+                    srgb = el.find(f"{{{_NS_A}}}srgbClr")
+                    if srgb is not None and (h := normalize_hex(srgb.get("val"))):
+                        clr_scheme[slot] = h
+                        continue
+                    sysc = el.find(f"{{{_NS_A}}}sysClr")
+                    if sysc is not None:
+                        h = normalize_hex(sysc.get("lastClr")) or _SYS_CLR_DEFAULTS.get((sysc.get("val") or "").lower())
+                        if h:
+                            clr_scheme[slot] = h
+            fs = troot.find(f"{{{_NS_A}}}themeElements/{{{_NS_A}}}fontScheme")
+            if fs is not None:
+                maj = fs.find(f"{{{_NS_A}}}majorFont/{{{_NS_A}}}latin")
+                minf = fs.find(f"{{{_NS_A}}}minorFont/{{{_NS_A}}}latin")
+                if maj is not None:
+                    tf = (maj.get("typeface") or "").strip()
+                    if tf and not tf.startswith("+"):
+                        major_font = tf
+                if minf is not None:
+                    tf = (minf.get("typeface") or "").strip()
+                    if tf and not tf.startswith("+"):
+                        minor_font = tf
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    # Parse Master clrMap, bg, and placeholder bounds
+    clr_map: dict[str, str] = {
+        "bg1": "lt1",
+        "tx1": "dk1",
+        "bg2": "lt2",
+        "tx2": "dk2",
+        "accent1": "accent1",
+        "accent2": "accent2",
+        "accent3": "accent3",
+        "accent4": "accent4",
+        "accent5": "accent5",
+        "accent6": "accent6",
+        "hlink": "hlink",
+        "folHlink": "folHlink",
+    }
+    master_bg_hex: str | None = None
+    master_ph_bounds: dict[tuple[str, str | None], tuple[int, int, int, int]] = {}
+    ordered_layout_parts: list[str] = []
+
+    if master_part and master_part in parts:
+        try:
+            mroot = _parse_xml(parts[master_part])
+            cm = mroot.find(f"{{{_NS_P}}}clrMap")
+            if cm is not None:
+                for k in list(clr_map.keys()):
+                    v = cm.get(k)
+                    if v:
+                        clr_map[k] = v
+            master_bg_hex = _extract_bg_hex(mroot, clr_scheme, clr_map)
+            for mph in _extract_placeholders(mroot):
+                if mph.cx > 0 and mph.cy > 0:
+                    master_ph_bounds[(mph.ph_type, mph.idx)] = (mph.x, mph.y, mph.cx, mph.cy)
+                    master_ph_bounds.setdefault((mph.ph_type, None), (mph.x, mph.y, mph.cx, mph.cy))
+            for lid in mroot.findall(f"{{{_NS_P}}}sldLayoutIdLst/{{{_NS_P}}}sldLayoutId"):
+                rid = lid.get(f"{{{_NS_OREL}}}id", "")
+                if rid in master_rels and master_rels[rid][1] in parts:
+                    lpart = master_rels[rid][1]
+                    if lpart not in ordered_layout_parts:
+                        ordered_layout_parts.append(lpart)
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    # Include any extra slideLayout XMLs not listed in primary master
+    for k in sorted(parts.keys()):
+        if re.fullmatch(r"ppt/slideLayouts/slideLayout\d+\.xml", k) and k not in ordered_layout_parts:
+            ordered_layout_parts.append(k)
+
+    # Parse every Slide Layout
+    layouts: list[LayoutSpec] = []
+    layout_by_part: dict[str, LayoutSpec] = {}
+    for idx, lpart in enumerate(ordered_layout_parts):
+        try:
+            lroot = _parse_xml(parts[lpart])
+            csld = lroot.find(f"{{{_NS_P}}}cSld")
+            lname = (csld.get("name") if csld is not None else "") or f"Layout {idx + 1}"
+            ltype = (lroot.get("type") or "").strip()
+            lbg = _extract_bg_hex(lroot, clr_scheme, clr_map) or master_bg_hex
+            phs = _extract_placeholders(lroot, master_ph_bounds)
+            role = _infer_layout_role(ltype, lname, phs)
+            cbox = _compute_content_box(slide_w, slide_h, phs)
+            spec = LayoutSpec(
+                index=idx,
+                name=lname.strip() or f"Layout {idx + 1}",
+                layout_type=ltype,
+                role=role,
+                part=lpart,
+                master_part=master_part or "",
+                bg_hex=lbg,
+                placeholders=tuple(phs),
+                content_box=cbox,
+            )
+            layouts.append(spec)
+            layout_by_part[lpart] = spec
+        except Exception:  # noqa: BLE001, S112
+            continue
+
+    # Inspect existing sample slides (bounded to first 20 slides)
+    ordered_slides: list[str] = []
+    if pres_root is not None:
+        for sid_el in pres_root.findall(f"{{{_NS_P}}}sldIdLst/{{{_NS_P}}}sldId"):
+            rid = sid_el.get(f"{{{_NS_OREL}}}id", "")
+            if rid in pres_rels and pres_rels[rid][1] in parts:
+                ordered_slides.append(pres_rels[rid][1])
+
+    sample_slides: list[dict[str, Any]] = []
+    bg_counter: Counter[str] = Counter()
+    fill_counter: Counter[str] = Counter()
+    font_counter: Counter[str] = Counter()
+    blank_slide_count = 0
+
+    for si, spath in enumerate(ordered_slides[:20]):
+        try:
+            sroot = _parse_xml(parts[spath])
+        except Exception:  # noqa: BLE001, S112
+            continue
+        # Resolve slide's layout
+        slayout: LayoutSpec | None = None
+        sr_path = _rel_path_for(spath)
+        if sr_path in parts:
+            try:
+                for rel in _parse_xml(parts[sr_path]).findall(f"{{{_NS_REL}}}Relationship"):
+                    if rel.get("Type") == _REL_SLIDE_LAYOUT:
+                        ltgt = _resolve_target(spath, rel.get("Target", ""))
+                        slayout = layout_by_part.get(ltgt)
+                        break
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if slayout is None or slayout.role == "blank":
+            blank_slide_count += 1
+
+        sp_tree = sroot.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
+        shapes_n = len(sp_tree.findall(f".//{{{_NS_P}}}sp")) if sp_tree is not None else 0
+        tables_n = len(sroot.findall(f".//{{{_NS_A}}}tbl"))
+        pics_n = len(sroot.findall(f".//{{{_NS_P}}}pic"))
+
+        # Grab a short title preview from first non-empty text shape
+        title_preview = ""
+        for t_el in sroot.findall(f".//{{{_NS_A}}}t"):
+            txt = (t_el.text or "").strip()
+            if txt:
+                title_preview = txt[:80]
+                break
+
+        sample_slides.append(
+            {
+                "slide_index": si,
+                "layout_name": slayout.name if slayout else "Unknown",
+                "layout_role": slayout.role if slayout else "blank",
+                "title": title_preview,
+                "shape_count": shapes_n,
+                "table_count": tables_n,
+                "image_count": pics_n,
+            }
+        )
+
+        # Sample explicit slide fills & fonts from first 10 slides for Canva/shape-styled detection
+        if si < 10:
+            sbg = _extract_bg_hex(sroot, clr_scheme, clr_map)
+            if sbg:
+                bg_counter[sbg] += 1
+            for srgb in sroot.findall(f".//{{{_NS_A}}}solidFill/{{{_NS_A}}}srgbClr")[:120]:
+                h = normalize_hex(srgb.get("val"))
+                if h and h not in ("FFFFFF", "000000"):
+                    fill_counter[h] += 1
+            for lat in sroot.findall(f".//{{{_NS_A}}}latin")[:120]:
+                tf = (lat.get("typeface") or "").strip()
+                if tf and not tf.startswith("+"):
+                    font_counter[tf] += 1
+
+    # Detect whether styling lives in Theme/Master or flat per-slide shapes (e.g. Canva)
+    has_typed_layouts = any(l.role in ("cover", "content", "section", "two_column", "title_only") and l.placeholders for l in layouts)
+    accents_set = {clr_scheme.get(f"accent{i}") for i in range(1, 7) if clr_scheme.get(f"accent{i}")}
+    looks_default_office = bool(accents_set) and accents_set.issubset(_DEFAULT_OFFICE_ACCENTS) and major_font.lower() in (
+        "calibri",
+        "calibri light",
+        "aptos display",
+        "aptos",
+    )
+    if (not has_typed_layouts or (ordered_slides and blank_slide_count == len(ordered_slides[:20]) and looks_default_office)) and fill_counter:
+        styling_mode = "slide_shapes"
+    else:
+        styling_mode = "theme_master"
+
+    detected_palette = [c for c, _ in fill_counter.most_common(10)]
+    detected_bg = bg_counter.most_common(1)[0][0] if bg_counter else None
+    detected_fonts = [f for f, _ in font_counter.most_common(8)]
+
+    return TemplateCatalog(
+        slide_w=slide_w,
+        slide_h=slide_h,
+        aspect=_aspect_label(slide_w, slide_h),
+        is_template=is_template,
+        theme_name=theme_name,
+        theme_part=theme_part,
+        master_part=master_part,
+        clr_scheme=clr_scheme,
+        clr_map=clr_map,
+        major_font=major_font,
+        minor_font=minor_font,
+        master_bg_hex=master_bg_hex,
+        styling_mode=styling_mode,
+        detected_slide_palette=detected_palette,
+        detected_slide_bg=detected_bg,
+        detected_fonts=detected_fonts,
+        layouts=layouts,
+        sample_slides=sample_slides,
+    )
+
+
+# ==============================================================================
+# OOXML THEME GENERATION & UPDATE
+# ==============================================================================
+
+
+def build_ooxml_theme_xml(
+    *,
+    name: str,
+    dk1: str,
+    lt1: str,
+    dk2: str,
+    lt2: str,
+    accents: tuple[str, ...],
+    major_font: str,
+    minor_font: str,
+) -> str:
+    """Emit a valid OOXML `ppt/theme/theme1.xml` matching the active corporate Brand Kit or preset."""
+    import html as html_mod
+
+    def _esc(s: str) -> str:
+        return html_mod.escape(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(s)), quote=True)
+
+    pad_acc = list(accents) + ["2563EB", "0F172A", "059669", "D97706", "7C3AED", "0891B2"]
+    a1, a2, a3, a4, a5, a6 = [normalize_hex(c) or "2563EB" for c in pad_acc[:6]]
+    c_dk1 = normalize_hex(dk1) or "0F172A"
+    c_lt1 = normalize_hex(lt1) or "FFFFFF"
+    c_dk2 = normalize_hex(dk2) or a1
+    c_lt2 = normalize_hex(lt2) or "F1F5F9"
+    maj = _esc(major_font or "Calibri")
+    minf = _esc(minor_font or "Calibri")
+    tname = _esc(name or "CorporateTheme")
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<a:theme xmlns:a="{_NS_A}" name="{tname}">'
+        "<a:themeElements>"
+        f'<a:clrScheme name="{tname}">'
+        f'<a:dk1><a:srgbClr val="{c_dk1}"/></a:dk1><a:lt1><a:srgbClr val="{c_lt1}"/></a:lt1>'
+        f'<a:dk2><a:srgbClr val="{c_dk2}"/></a:dk2><a:lt2><a:srgbClr val="{c_lt2}"/></a:lt2>'
+        f'<a:accent1><a:srgbClr val="{a1}"/></a:accent1><a:accent2><a:srgbClr val="{a2}"/></a:accent2>'
+        f'<a:accent3><a:srgbClr val="{a3}"/></a:accent3><a:accent4><a:srgbClr val="{a4}"/></a:accent4>'
+        f'<a:accent5><a:srgbClr val="{a5}"/></a:accent5><a:accent6><a:srgbClr val="{a6}"/></a:accent6>'
+        f'<a:hlink><a:srgbClr val="{a1}"/></a:hlink><a:folHlink><a:srgbClr val="{c_dk2}"/></a:folHlink>'
+        "</a:clrScheme>"
+        f'<a:fontScheme name="{tname}">'
+        f'<a:majorFont><a:latin typeface="{maj}"/><a:ea typeface=""/><a:cs typeface="{maj}"/></a:majorFont>'
+        f'<a:minorFont><a:latin typeface="{minf}"/><a:ea typeface=""/><a:cs typeface="{minf}"/></a:minorFont>'
+        "</a:fontScheme>"
+        '<a:fmtScheme name="Corporate">'
+        '<a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
+        '<a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="25400"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>'
+        '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>'
+        '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>'
+        "</a:fmtScheme>"
+        "</a:themeElements>"
+        "</a:theme>"
+    )
+
+
+def update_pptx_theme_part(
+    parts: dict[str, bytes],
+    *,
+    colors: dict[str, str] | None = None,
+    heading_font: str | None = None,
+    body_font: str | None = None,
+    theme_name: str | None = None,
+) -> str:
+    """Update `<a:clrScheme>` and `<a:fontScheme>` in the deck's primary `ppt/theme/theme*.xml`."""
+    cat = inspect_pptx_template(parts)
+    tpart = cat.theme_part or "ppt/theme/theme1.xml"
+    if tpart not in parts:
+        raise ValueError("presentation has no theme XML part to update")
+    root = _parse_xml(parts[tpart])
+    if theme_name:
+        root.set("name", re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(theme_name)).strip()[:64] or "Theme")
+    te = root.find(f"{{{_NS_A}}}themeElements")
+    if te is None:
+        raise ValueError("malformed theme XML: missing themeElements")
+
+    if colors:
+        cs = te.find(f"{{{_NS_A}}}clrScheme")
+        if cs is not None:
+            alias_map = {
+                "primary": "dk2",
+                "accent": "accent1",
+                "background": "lt1",
+                "bg": "lt1",
+                "text": "dk1",
+            }
+            for raw_k, raw_v in colors.items():
+                slot = alias_map.get(raw_k.strip().lower(), raw_k.strip())
+                if slot not in _CLR_SCHEME_SLOTS:
+                    continue
+                hx = normalize_hex(raw_v)
+                if not hx:
+                    continue
+                slot_el = cs.find(f"{{{_NS_A}}}{slot}")
+                if slot_el is None:
+                    slot_el = LET.SubElement(cs, f"{{{_NS_A}}}{slot}")
+                for ch in list(slot_el):
+                    slot_el.remove(ch)
+                LET.SubElement(slot_el, f"{{{_NS_A}}}srgbClr", {"val": hx})
+
+    if heading_font or body_font:
+        fs = te.find(f"{{{_NS_A}}}fontScheme")
+        if fs is not None:
+            if heading_font:
+                hf = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(heading_font)).strip()[:64]
+                if hf:
+                    mf = fs.find(f"{{{_NS_A}}}majorFont")
+                    if mf is not None:
+                        lat = mf.find(f"{{{_NS_A}}}latin")
+                        if lat is None:
+                            lat = LET.SubElement(mf, f"{{{_NS_A}}}latin")
+                        lat.set("typeface", hf)
+            if body_font:
+                bf = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(body_font)).strip()[:64]
+                if bf:
+                    mnf = fs.find(f"{{{_NS_A}}}minorFont")
+                    if mnf is not None:
+                        lat = mnf.find(f"{{{_NS_A}}}latin")
+                        if lat is None:
+                            lat = LET.SubElement(mnf, f"{{{_NS_A}}}latin")
+                        lat.set("typeface", bf)
+
+    parts[tpart] = _to_xml_bytes(root)
+    return tpart
+
+
+# ==============================================================================
+# CONTENT-TYPE & RELATIONSHIP HELPERS FOR TEMPLATE PACKAGES & CLONING
+# ==============================================================================
+
+
+def normalize_template_content_types(parts: dict[str, bytes]) -> None:
+    """Convert `.potx` / `.potm` / `.pptm` / `.ppsx` main presentation ContentType to standard `.pptx`."""
+    if "[Content_Types].xml" not in parts:
+        return
+    ct_root = _parse_xml(parts["[Content_Types].xml"])
+    changed = False
+    for ov in ct_root.findall(f"{{{_NS_CT}}}Override"):
+        ct_low = (ov.get("ContentType") or "").lower()
+        if ct_low in _TEMPLATE_MAIN_CTS:
+            ov.set("ContentType", _CT_PPTX_MAIN)
+            changed = True
+    if changed:
+        parts["[Content_Types].xml"] = _to_xml_bytes(ct_root)
+
+
+def ensure_default_content_type(parts: dict[str, bytes], ext: str, content_type: str) -> None:
+    if "[Content_Types].xml" not in parts:
+        return
+    ext_l = ext.lstrip(".").lower()
+    ct_root = _parse_xml(parts["[Content_Types].xml"])
+    for el in ct_root.findall(f"{{{_NS_CT}}}Default"):
+        if (el.get("Extension") or "").lower() == ext_l:
+            return
+    LET.SubElement(ct_root, f"{{{_NS_CT}}}Default", {"Extension": ext_l, "ContentType": content_type})
+    parts["[Content_Types].xml"] = _to_xml_bytes(ct_root)
+
+
+def ensure_override_content_type(parts: dict[str, bytes], part_name: str, content_type: str) -> None:
+    if "[Content_Types].xml" not in parts:
+        return
+    pn = part_name if part_name.startswith("/") else f"/{part_name}"
+    ct_root = _parse_xml(parts["[Content_Types].xml"])
+    for el in ct_root.findall(f"{{{_NS_CT}}}Override"):
+        if el.get("PartName") == pn:
+            el.set("ContentType", content_type)
+            parts["[Content_Types].xml"] = _to_xml_bytes(ct_root)
+            return
+    LET.SubElement(ct_root, f"{{{_NS_CT}}}Override", {"PartName": pn, "ContentType": content_type})
+    parts["[Content_Types].xml"] = _to_xml_bytes(ct_root)
+
+
+def next_numbered_part(parts: dict[str, bytes], prefix: str, suffix: str) -> str:
+    pat = re.compile(rf"^{re.escape(prefix)}(\d+){re.escape(suffix)}$")
+    used = [int(m.group(1)) for k in parts if (m := pat.fullmatch(k))]
+    return f"{prefix}{(max(used, default=0) + 1)}{suffix}"
+
+
+def next_rel_id(rels_root: LET._Element) -> str:
+    used = []
+    for rel in rels_root.findall(f"{{{_NS_REL}}}Relationship"):
+        rid = rel.get("Id", "")
+        if rid.startswith("rId") and rid[3:].isdigit():
+            used.append(int(rid[3:]))
+    return f"rId{(max(used, default=0) + 1)}"
+
+
+def next_shape_id(slide_root: LET._Element) -> int:
+    used = []
+    for cnv in slide_root.findall(f".//{{{_NS_P}}}cNvPr"):
+        v = cnv.get("id", "")
+        if v.isdigit():
+            used.append(int(v))
+    return max(used, default=1) + 1
+
+
+def _clone_part_tree(
+    parts: dict[str, bytes],
+    src_part: str,
+    prefix: str,
+    suffix: str,
+    override_ct: str | None = None,
+) -> str:
+    """Clone a slide-owned sub-part (such as a chart XML and its colors/styles) to fresh part names."""
+    dst_part = next_numbered_part(parts, prefix, suffix)
+    parts[dst_part] = parts[src_part]
+    if override_ct:
+        ensure_override_content_type(parts, dst_part, override_ct)
+    src_rels_path = _rel_path_for(src_part)
+    if src_rels_path in parts:
+        # Preserve chart sub-relationships (e.g. chartStyle/chartColorStyle/embeddings) safely
+        src_rroot = _parse_xml(parts[src_rels_path])
+        dst_rroot = LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
+        for rel in src_rroot.findall(f"{{{_NS_REL}}}Relationship"):
+            tmode = (rel.get("TargetMode") or "").lower()
+            tgt = rel.get("Target", "")
+            rtype = rel.get("Type", "")
+            rid = rel.get("Id", "")
+            if tmode == "external":
+                LET.SubElement(
+                    dst_rroot,
+                    f"{{{_NS_REL}}}Relationship",
+                    {"Id": rid, "Type": rtype, "Target": tgt, "TargetMode": "External"},
+                )
+                continue
+            resolved = _resolve_target(src_part, tgt)
+            if not resolved or resolved not in parts:
+                continue
+            # Clone chart style/color XML parts cleanly; share immutable resources otherwise
+            if resolved.startswith("ppt/charts/") and resolved.endswith(".xml"):
+                base_stem = re.sub(r"\d+\.xml$", "", resolved)
+                sub_ct = None
+                if "[Content_Types].xml" in parts:
+                    for ov in _parse_xml(parts["[Content_Types].xml"]).findall(f"{{{_NS_CT}}}Override"):
+                        if ov.get("PartName") == f"/{resolved}":
+                            sub_ct = ov.get("ContentType")
+                            break
+                cloned_sub = next_numbered_part(parts, base_stem, ".xml")
+                parts[cloned_sub] = parts[resolved]
+                if sub_ct:
+                    ensure_override_content_type(parts, cloned_sub, sub_ct)
+                new_tgt = _rel_target_between(dst_part, cloned_sub)
+            else:
+                new_tgt = _rel_target_between(dst_part, resolved)
+            LET.SubElement(
+                dst_rroot,
+                f"{{{_NS_REL}}}Relationship",
+                {"Id": rid, "Type": rtype, "Target": new_tgt},
+            )
+        parts[_rel_path_for(dst_part)] = _to_xml_bytes(dst_rroot)
+    return dst_part
+
+
+def clone_pptx_slide(
+    parts: dict[str, bytes],
+    source_slide_part: str,
+    *,
+    insert_at: int | None = None,
+    copy_notes: bool = True,
+) -> tuple[str, str]:
+    """Deeply clone `source_slide_part` into a new slide part registered in `presentation.xml`.
+
+    - Shares immutable slideLayout, media, and safe external hyperlinks cleanly.
+    - Clones `notesSlide` (if `copy_notes=True`) and `chart` parts into unique targets so slides never collide.
+    - Never duplicates `comments` relationships across slides.
+    Returns `(new_slide_part, new_presentation_rid)`.
+    """
+    if source_slide_part not in parts:
+        raise ValueError(f"source slide part not found: {source_slide_part}")
+    new_slide_part = next_numbered_part(parts, "ppt/slides/slide", ".xml")
+    parts[new_slide_part] = parts[source_slide_part]
+    ensure_override_content_type(parts, new_slide_part, _CT_SLIDE)
+
+    src_rels_path = _rel_path_for(source_slide_part)
+    new_rels_root = LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
+    if src_rels_path in parts:
+        src_rroot = _parse_xml(parts[src_rels_path])
+        for rel in src_rroot.findall(f"{{{_NS_REL}}}Relationship"):
+            rid = rel.get("Id", "")
+            rtype = rel.get("Type", "")
+            tgt = rel.get("Target", "")
+            tmode = (rel.get("TargetMode") or "").lower()
+            if not rid or not rtype or not tgt:
+                continue
+            if rtype == _REL_COMMENTS or rtype.lower().endswith("/comments"):
+                # Never share comment parts across two slides
+                continue
+            if tmode == "external":
+                LET.SubElement(
+                    new_rels_root,
+                    f"{{{_NS_REL}}}Relationship",
+                    {"Id": rid, "Type": rtype, "Target": tgt, "TargetMode": "External"},
+                )
+                continue
+            resolved = _resolve_target(source_slide_part, tgt)
+            if not resolved or resolved not in parts:
+                continue
+            if rtype == _REL_NOTES_SLIDE:
+                if not copy_notes:
+                    continue
+                new_notes = next_numbered_part(parts, "ppt/notesSlides/notesSlide", ".xml")
+                parts[new_notes] = parts[resolved]
+                ensure_override_content_type(parts, new_notes, _CT_NOTES_SLIDE)
+                # Wire new notesSlide's rels to point back to `new_slide_part` and existing notesMaster
+                old_nr_path = _rel_path_for(resolved)
+                n_rels = LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
+                if old_nr_path in parts:
+                    for nrel in _parse_xml(parts[old_nr_path]).findall(f"{{{_NS_REL}}}Relationship"):
+                        n_rid = nrel.get("Id", "")
+                        n_type = nrel.get("Type", "")
+                        n_tgt = nrel.get("Target", "")
+                        if n_type == _REL_SLIDE:
+                            n_tgt = _rel_target_between(new_notes, new_slide_part)
+                        elif (nrel.get("TargetMode") or "").lower() != "external":
+                            n_res = _resolve_target(resolved, n_tgt)
+                            if n_res:
+                                n_tgt = _rel_target_between(new_notes, n_res)
+                        attrs = {"Id": n_rid, "Type": n_type, "Target": n_tgt}
+                        if (nrel.get("TargetMode") or "").lower() == "external":
+                            attrs["TargetMode"] = "External"
+                        LET.SubElement(n_rels, f"{{{_NS_REL}}}Relationship", attrs)
+                else:
+                    LET.SubElement(
+                        n_rels,
+                        f"{{{_NS_REL}}}Relationship",
+                        {"Id": "rId1", "Type": _REL_SLIDE, "Target": _rel_target_between(new_notes, new_slide_part)},
+                    )
+                parts[_rel_path_for(new_notes)] = _to_xml_bytes(n_rels)
+                new_tgt = _rel_target_between(new_slide_part, new_notes)
+                LET.SubElement(
+                    new_rels_root,
+                    f"{{{_NS_REL}}}Relationship",
+                    {"Id": rid, "Type": rtype, "Target": new_tgt},
+                )
+            elif rtype == _REL_CHART:
+                cloned_chart = _clone_part_tree(parts, resolved, "ppt/charts/chart", ".xml", _CT_CHART)
+                new_tgt = _rel_target_between(new_slide_part, cloned_chart)
+                LET.SubElement(
+                    new_rels_root,
+                    f"{{{_NS_REL}}}Relationship",
+                    {"Id": rid, "Type": rtype, "Target": new_tgt},
+                )
+            else:
+                # Shared slideLayout, media, diagrams, etc.
+                new_tgt = _rel_target_between(new_slide_part, resolved)
+                LET.SubElement(
+                    new_rels_root,
+                    f"{{{_NS_REL}}}Relationship",
+                    {"Id": rid, "Type": rtype, "Target": new_tgt},
+                )
+    parts[_rel_path_for(new_slide_part)] = _to_xml_bytes(new_rels_root)
+
+    # Register relationship in ppt/_rels/presentation.xml.rels
+    pres_rels_root = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
+    new_rid = next_rel_id(pres_rels_root)
+    LET.SubElement(
+        pres_rels_root,
+        f"{{{_NS_REL}}}Relationship",
+        {"Id": new_rid, "Type": _REL_SLIDE, "Target": _rel_target_between("ppt/presentation.xml", new_slide_part)},
+    )
+    parts["ppt/_rels/presentation.xml.rels"] = _to_xml_bytes(pres_rels_root)
+
+    # Insert <p:sldId> into ppt/presentation.xml
+    pres_root = _parse_xml(parts["ppt/presentation.xml"])
+    sld_lst = pres_root.find(f"{{{_NS_P}}}sldIdLst")
+    if sld_lst is None:
+        sld_lst = LET.Element(f"{{{_NS_P}}}sldIdLst")
+        sld_sz = pres_root.find(f"{{{_NS_P}}}sldSz")
+        if sld_sz is not None:
+            pres_root.insert(pres_root.index(sld_sz), sld_lst)
+        else:
+            pres_root.append(sld_lst)
+    existing_sids = [
+        int(el.get("id", "0"))
+        for el in sld_lst.findall(f"{{{_NS_P}}}sldId")
+        if str(el.get("id", "")).isdigit()
+    ]
+    next_sid = max(existing_sids, default=255) + 1
+    new_sid_el = LET.Element(f"{{{_NS_P}}}sldId", {"id": str(next_sid), f"{{{_NS_OREL}}}id": new_rid})
+    if insert_at is not None:
+        sld_lst.insert(max(0, min(int(insert_at), len(sld_lst))), new_sid_el)
+    else:
+        sld_lst.append(new_sid_el)
+    # Drop stale PowerPoint 2010+ <p14:sectionLst> so PowerPoint never warns about unsectioned slide IDs
+    for sec_lst in list(pres_root.findall(f".//{{{_NS_P14}}}sectionLst")):
+        parent = sec_lst.getparent()
+        if parent is not None:
+            parent.remove(sec_lst)
+    parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
+    return new_slide_part, new_rid
+
+
+def register_new_slide(
+    parts: dict[str, bytes],
+    slide_xml: bytes,
+    *,
+    layout_part: str,
+    extra_rels: list[tuple[str, str, str]] | None = None,
+    insert_at: int | None = None,
+) -> tuple[str, str]:
+    """Add a newly rendered slide XML into `parts`, wired to `layout_part` and `extra_rels` (`(rid, rtype, target_part)`)."""
+    new_slide_part = next_numbered_part(parts, "ppt/slides/slide", ".xml")
+    parts[new_slide_part] = slide_xml
+    ensure_override_content_type(parts, new_slide_part, _CT_SLIDE)
+
+    rels_root = LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
+    LET.SubElement(
+        rels_root,
+        f"{{{_NS_REL}}}Relationship",
+        {"Id": "rId1", "Type": _REL_SLIDE_LAYOUT, "Target": _rel_target_between(new_slide_part, layout_part)},
+    )
+    for rid, rtype, target_part in extra_rels or []:
+        tgt = target_part if target_part.startswith("../") else _rel_target_between(new_slide_part, target_part)
+        LET.SubElement(rels_root, f"{{{_NS_REL}}}Relationship", {"Id": rid, "Type": rtype, "Target": tgt})
+    parts[_rel_path_for(new_slide_part)] = _to_xml_bytes(rels_root)
+
+    pres_rels_root = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
+    new_rid = next_rel_id(pres_rels_root)
+    LET.SubElement(
+        pres_rels_root,
+        f"{{{_NS_REL}}}Relationship",
+        {"Id": new_rid, "Type": _REL_SLIDE, "Target": _rel_target_between("ppt/presentation.xml", new_slide_part)},
+    )
+    parts["ppt/_rels/presentation.xml.rels"] = _to_xml_bytes(pres_rels_root)
+
+    pres_root = _parse_xml(parts["ppt/presentation.xml"])
+    sld_lst = pres_root.find(f"{{{_NS_P}}}sldIdLst")
+    if sld_lst is None:
+        sld_lst = LET.Element(f"{{{_NS_P}}}sldIdLst")
+        # OOXML schema order: sldMasterIdLst -> notesMasterIdLst -> handoutMasterIdLst -> sldIdLst -> sldSz
+        sld_sz = pres_root.find(f"{{{_NS_P}}}sldSz")
+        if sld_sz is not None:
+            pres_root.insert(pres_root.index(sld_sz), sld_lst)
+        else:
+            pres_root.append(sld_lst)
+    existing_sids = [
+        int(el.get("id", "0"))
+        for el in sld_lst.findall(f"{{{_NS_P}}}sldId")
+        if str(el.get("id", "")).isdigit()
+    ]
+    next_sid = max(existing_sids, default=255) + 1
+    new_sid_el = LET.Element(f"{{{_NS_P}}}sldId", {"id": str(next_sid), f"{{{_NS_OREL}}}id": new_rid})
+    if insert_at is not None:
+        sld_lst.insert(max(0, min(int(insert_at), len(sld_lst))), new_sid_el)
+    else:
+        sld_lst.append(new_sid_el)
+    for sec_lst in list(pres_root.findall(f".//{{{_NS_P14}}}sectionLst")):
+        parent = sec_lst.getparent()
+        if parent is not None:
+            parent.remove(sec_lst)
+    parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
+    return new_slide_part, new_rid
