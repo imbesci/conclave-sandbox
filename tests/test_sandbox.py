@@ -1719,3 +1719,148 @@ async def test_an_edit_of_an_older_version_never_replaces_what_somebody_saved_si
     # An edit that isn't saved as a file has nothing to replace.
     draft = await edit({"artifact_id": v1}, "$15M", "$18M", output_path="draft.docx", export_artifact=False)
     assert not draft.is_error, text(draft)
+
+
+async def test_corporate_pptx_audit_h1_caps_dedup_m1_labeled_errors_and_potx_export(core, stack, world, task):
+    """Audit regression coverage for H1 (asset count/aggregate caps + dedup), M1 (labeled errors when labeled
+    template/asset validation fails), M6 (template_only inspect), M7 (font cap & sfnt check), and .potx export."""
+    import base64
+    import io
+
+    from PIL import Image
+    from sandbox_mcp.office import DeliverableProvenance, create_pptx
+    from sandbox_mcp.server import _whitelist_worker_meta
+
+    s = stack["session"].url
+    t = task(space="personal_ana")
+    ep = epoch_of(core, stack, "personal_ana")
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (80, 60), (0, 58, 112)).save(img_buf, format="PNG")
+    img_bytes = img_buf.getvalue()
+    img_art = await artifact(core, stack, "personal_ana", ep, [world["credit"]], "chart_img.png", img_bytes)
+    falcon_img = await artifact(core, stack, "personal_ana", ep, [world["falcon"]], "secret_img.png", img_bytes)
+
+    # 1. H1: >20 section images rejected before fetching
+    too_many = await tool(
+        core,
+        stack,
+        t,
+        "office_create",
+        {
+            "format": "pptx",
+            "path": "decks/too_many.pptx",
+            "title": "Too Many",
+            "sections": [{"heading": f"S{i}", "image": {"artifact_id": img_art}} for i in range(21)],
+        },
+    )
+    assert too_many.is_error and "at most 20" in text(too_many)
+
+    # 1b. H1: repeated references to the same artifact are deduplicated cleanly
+    dedup_ok = await tool(
+        core,
+        stack,
+        t,
+        "office_create",
+        {
+            "format": "pptx",
+            "path": "decks/dedup.pptx",
+            "title": "Dedup",
+            "sections": [{"heading": f"S{i}", "image": {"artifact_id": img_art}} for i in range(5)],
+        },
+    )
+    assert not dedup_ok.is_error, text(dedup_ok)
+    assert payload(dedup_ok)["slide_count"] == 6
+
+    # 2. H1 / M7: >4 combined custom fonts rejected
+    too_many_fonts = await tool(
+        core,
+        stack,
+        t,
+        "office_create",
+        {
+            "format": "pptx",
+            "path": "decks/too_many_fonts.pptx",
+            "title": "Too Many Fonts",
+            "brand": {"font_paths": ["a.ttf", "b.ttf", "c.ttf"], "font_artifact_ids": [img_art, falcon_img]},
+            "sections": [{"heading": "S1", "bullets": ["x"]}],
+        },
+    )
+    assert too_many_fonts.is_error and "at most 4 custom fonts" in text(too_many_fonts)
+
+    # 3. M1: Corrupted ZIP template with `falcon` label fails WITH `falcon` label on error & core read log!
+    bad_zip = b"PK\x03\x04corrupted-not-a-valid-zip-archive"
+    bad_tpl_art = await artifact(core, stack, "personal_ana", ep, [world["falcon"]], "bad_tpl.potx", bad_zip)
+    t_m1 = task(space="personal_ana")
+    bad_res = await tool(
+        core,
+        stack,
+        t_m1,
+        "office_create",
+        {
+            "format": "pptx",
+            "path": "decks/bad_tpl.pptx",
+            "title": "Bad Tpl",
+            "template_artifact_id": bad_tpl_art,
+            "sections": [{"heading": "One", "bullets": ["a"]}],
+        },
+    )
+    assert bad_res.is_error, text(bad_res)
+    assert world["falcon"] in labels(bad_res), f"expected falcon label on template error, got {labels(bad_res)}"
+
+    # 4. M1 (mutate): op 0 loads labeled `falcon` image, op 1 references missing image -> error carries `falcon` label!
+    t_m1_mut = task(space="personal_ana")
+    base_deck, _ = create_pptx(
+        title="Base",
+        sections=[{"heading": "S1", "bullets": ["hello"]}],
+        provenance=DeliverableProvenance(space_id="sp", epoch=1, task_id="t0", root_task_id="r0", sources=[]),
+    )
+    base_art = await artifact(core, stack, "personal_ana", ep, [world["credit"]], "base_deck.pptx", base_deck)
+    mut_err = await tool(
+        core,
+        stack,
+        t_m1_mut,
+        "office_mutate",
+        {
+            "artifact_id": base_art,
+            "operations": [
+                {"op": "add_image", "slide_index": 0, "image_artifact_id": falcon_img},
+                {"op": "add_image", "slide_index": 0, "image_path": "nonexistent_img.png"},
+            ],
+        },
+    )
+    assert mut_err.is_error
+    assert world["credit"] in labels(mut_err) and world["falcon"] in labels(mut_err)
+
+    # 5. M6: template_only=True on office_inspect + .potx export sets kind='pptx' and render_mode='pptx'
+    insp_only = await tool(core, stack, t, "office_inspect", {"artifact_id": base_art, "template_only": True})
+    assert not insp_only.is_error, text(insp_only)
+    insp_p = payload(insp_only)
+    assert insp_p["slides"] == [] and "template_info" in insp_p
+
+    # Write a .potx in /work and export it
+    put = await tool(
+        core,
+        stack,
+        t,
+        "python",
+        {"code": f"import base64; open('corp.potx','wb').write(base64.b64decode({base64.b64encode(base_deck).decode()!r}))"},
+    )
+    assert not put.is_error, text(put)
+    exp = await tool(core, stack, t, "export", {"path": "corp.potx"})
+    assert not exp.is_error, text(exp)
+    exp_art_id = payload(exp)["artifact_id"]
+    rec = core.get(f"{s}/v1/artifacts/{exp_art_id}").json()
+    assert rec["kind"] == "pptx" and rec["render_mode"] == "pptx"
+
+    # 6. Low: _whitelist_worker_meta clamps template-controlled strings
+    clamped = _whitelist_worker_meta(
+        {
+            "theme_applied": "T" * 500,
+            "layouts_used": ["L" * 500 for _ in range(60)],
+            "warnings": ["W" * 1000 for _ in range(70)],
+        }
+    )
+    assert len(clamped["theme_applied"]) == 64
+    assert len(clamped["layouts_used"]) == 40 and all(len(x) == 80 for x in clamped["layouts_used"])
+    assert len(clamped["warnings"]) == 50 and all(len(x) == 300 for x in clamped["warnings"])

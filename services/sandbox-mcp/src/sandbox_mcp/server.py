@@ -80,6 +80,7 @@ from .office import (
     verify_office_output_invariants,
 )
 from .office_worker import OfficeWorkerError, disable_process_dumpable, run_office_in_executor
+from .pptx_templates import validate_font_bytes
 from .sessions import MAX_SEED_PATHS, SaveReport, SessionBusy, SessionLease, SessionManager
 from .snapshots import SnapshotStore
 from .store import SandboxStore
@@ -87,6 +88,9 @@ from .store import SandboxStore
 SERVER = "sandbox"
 TEMPLATES = {"python"}
 MAX_TIMEOUT = 900
+MAX_PPTX_AUX_ASSETS_BYTES = 25_000_000
+MAX_PPTX_IMAGES = 20
+MAX_PPTX_CUSTOM_FONTS = 4
 
 _CREDENTIAL_PATTERNS = [
     re.compile(rb"(?:AKIA|ASIA)[0-9A-Z]{16}"),
@@ -2606,10 +2610,31 @@ _ALLOWED_WORKER_META_KEYS = frozenset(
 
 
 def _whitelist_worker_meta(meta_info: Any) -> dict[str, Any]:
-    """Whitelist safe worker metadata keys so an executor can NEVER overwrite server-authoritative fields (N6, Issue 3)."""
+    """Whitelist & clamp safe worker metadata keys so an executor or template-controlled string can NEVER
+    overwrite server-authoritative fields or bloat tool responses (N6, Issue 3)."""
     if not isinstance(meta_info, dict):
         return {}
-    return {k: v for k, v in meta_info.items() if k in _ALLOWED_WORKER_META_KEYS}
+    out: dict[str, Any] = {}
+    for k, v in meta_info.items():
+        if k not in _ALLOWED_WORKER_META_KEYS:
+            continue
+        if k in ("family", "processor", "parser_version", "document_id"):
+            out[k] = str(v)[:120] if v is not None else None
+        elif k == "theme_applied":
+            out[k] = str(v)[:64] if v is not None else None
+        elif k == "template_used":
+            out[k] = bool(v)
+        elif k == "layouts_used":
+            out[k] = [str(x)[:80] for x in v[:40]] if isinstance(v, list) else []
+        elif k == "warnings":
+            out[k] = [str(x)[:300] for x in v[:50]] if isinstance(v, list) else []
+        elif k == "sheet_names":
+            out[k] = [str(x)[:64] for x in v[:100]] if isinstance(v, list) else []
+        elif k in ("block_count", "comment_count", "revision_count", "slide_count"):
+            out[k] = int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+        else:
+            out[k] = v
+    return out
 
 
 _ALLOWED_INSPECT_KEYS = frozenset(
@@ -2657,21 +2682,31 @@ def _cap_server_inspect_payload(obj: Any) -> dict[str, Any]:
         clipped["content"] = clipped["content"][: max(0, MAX_INSPECT_JSON_BYTES - 1024)]
     if isinstance(clipped.get("file_custom_properties"), dict) and len(json.dumps(clipped["file_custom_properties"], default=str)) > 4_000:
         clipped["file_custom_properties"] = {}
-    if isinstance(clipped.get("template_info"), dict) and len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
-        ti = dict(clipped["template_info"])
-        ti.pop("sample_slides", None)
-        if isinstance(ti.get("layouts"), list) and len(ti["layouts"]) > 6:
-            ti["layouts"] = ti["layouts"][:6]
-        clipped["template_info"] = ti
-        if len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
-            clipped.pop("template_info", None)
+    # Trim slide/block lists FIRST so PowerPoint `template_info` survives budget enforcement (M6)
     for key in ("slides", "blocks", "sheets", "comments", "revisions", "warnings"):
         lst = clipped.get(key)
         if isinstance(lst, list):
             lst = list(lst)
             clipped[key] = lst
-            while len(lst) > 1 and len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
+            min_len = 0 if (key == "slides" and isinstance(clipped.get("template_info"), dict)) else 1
+            while len(lst) > min_len and len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
                 lst.pop()
+    if isinstance(clipped.get("template_info"), dict) and len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
+        ti = dict(clipped["template_info"])
+        ti.pop("sample_slides", None)
+        if isinstance(ti.get("layouts"), list) and len(ti["layouts"]) > 12:
+            ti["layouts"] = ti["layouts"][:12]
+        clipped["template_info"] = ti
+        if len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
+            clipped["template_info"] = {
+                "slide_size": ti.get("slide_size"),
+                "is_template": ti.get("is_template"),
+                "styling_mode": ti.get("styling_mode"),
+                "layout_count": ti.get("layout_count"),
+                "theme": ti.get("theme"),
+            }
+        if len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
+            clipped.pop("template_info", None)
     # Hard final fallback: if a single oversized block/field still exceeds budget, return a tiny bounded summary!
     if len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
         fam = clipped.get("family")
@@ -3269,6 +3304,7 @@ def create(
                 uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
                 _EXT_KINDS = {
                     ".pptx": "pptx",
+                    ".potx": "pptx",
                     ".docx": "docx",
                     ".xlsx": "xlsx",
                     ".pdf": "pdf",
@@ -3518,6 +3554,14 @@ def create(
         labels = list(held.session["label_ids"])
         return data, src, labels, None
 
+    class _AssetLoadError(Exception):
+        """Raised when loading/validating auxiliary PPTX assets fails after reading one or more labeled artifacts (M1)."""
+
+        def __init__(self, message: str, labels: list[int], art_inputs: list[tuple[str, dict]]) -> None:
+            super().__init__(message)
+            self.labels = sorted(set(labels))
+            self.art_inputs = list(art_inputs)
+
     async def _load_optional_asset(
         call: Call,
         held: SessionLease,
@@ -3526,26 +3570,71 @@ def create(
         artifact_id: str | None = None,
         max_bytes: int = 5_000_000,
         kind_label: str = "asset",
-    ) -> tuple[bytes, str, list[int], dict | None]:
-        """Load an auxiliary template, logo, image, or font from `/work` or a permitted space artifact_id."""
+        budget: dict[str, Any] | None = None,
+    ) -> tuple[bytes, str, list[int], dict | None, str]:
+        """Load an auxiliary template, logo, image, or font from `/work` or a permitted space artifact_id
+        with strict aggregate byte budgeting and reference deduplication (H1)."""
         if bool(path) == bool(artifact_id):
             raise ValueError(f"{kind_label} requires exactly one of path or artifact_id")
+        cache: dict[tuple[str, str], tuple[bytes, str, list[int], dict | None, str]] | None = (
+            budget.get("cache") if isinstance(budget, dict) else None
+        )
         if artifact_id:
+            cache_key = ("art", str(artifact_id))
+            if cache is not None and cache_key in cache:
+                return cache[cache_key]
             art = await loadable(call, artifact_id)
             if not art:
                 raise FileNotFoundError(f"{kind_label} artifact isn't available here")
             declared_size = art.get("size_bytes")
-            if isinstance(declared_size, int) and declared_size > max_bytes:
-                raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
+            if isinstance(declared_size, int):
+                if declared_size > max_bytes:
+                    raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
+                if budget is not None and budget["total_bytes"] + declared_size > budget["max_total_bytes"]:
+                    raise ValueError(
+                        f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
+                    )
             data = await artifacts.get(art["uri"])
             if len(data) > max_bytes:
                 raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
-            return data, str(art["name"]), list(art["label_ids"]), art
+            if budget is not None:
+                if budget["total_bytes"] + len(data) > budget["max_total_bytes"]:
+                    raise ValueError(
+                        f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
+                    )
+                budget["total_bytes"] += len(data)
+            blob_key = f"b{len(cache) if cache is not None else 0}"
+            res = (data, str(art["name"]), list(art["label_ids"]), art, blob_key)
+            if cache is not None:
+                cache[cache_key] = res
+            return res
+
         src = safe_user_path(path or "")
-        data = await backend.get_file(held.handle, src, max_bytes=max_bytes)
+        cache_key = ("path", src)
+        if cache is not None and cache_key in cache:
+            return cache[cache_key]
+        eff_max = max_bytes
+        if budget is not None:
+            rem = budget["max_total_bytes"] - budget["total_bytes"]
+            if rem <= 0:
+                raise ValueError(
+                    f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
+                )
+            eff_max = min(max_bytes, rem)
+        data = await backend.get_file(held.handle, src, max_bytes=eff_max)
         if len(data) > max_bytes:
             raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
-        return data, src, [], None
+        if budget is not None:
+            if budget["total_bytes"] + len(data) > budget["max_total_bytes"]:
+                raise ValueError(
+                    f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
+                )
+            budget["total_bytes"] += len(data)
+        blob_key = f"b{len(cache) if cache is not None else 0}"
+        res = (data, src, [], None, blob_key)
+        if cache is not None:
+            cache[cache_key] = res
+        return res
 
     async def _resolve_pptx_brand_assets(
         call: Call,
@@ -3556,118 +3645,182 @@ def create(
         brand: dict[str, Any] | None,
         sections: list[dict[str, Any]] | None,
     ) -> tuple[dict[str, Any], bytes | None, list[int], list[tuple[str, dict]], list[str], list[str]]:
-        """Load corporate template, brand logos, custom fonts, and per-section images with full IFC label tracking.
+        """Load corporate template, brand logos, custom fonts, and per-section images with strict H1 caps,
+        blob deduplication, and full incremental IFC label tracking on both success and error paths (H1, M1, M7)."""
+        # Pre-check counts BEFORE reading any bytes (H1, M7)
+        img_sections = [
+            (idx, sec["image"])
+            for idx, sec in enumerate(sections or [])
+            if isinstance(sec, dict)
+            and isinstance(sec.get("image"), dict)
+            and (sec["image"].get("path") or sec["image"].get("artifact_id"))
+        ]
+        if len(img_sections) > MAX_PPTX_IMAGES:
+            raise ValueError(f"at most {MAX_PPTX_IMAGES} slide images may be attached per deck")
 
-        Returns `(worker_extras, template_bytes, extra_labels, artifact_inputs, input_names, asset_digests)`.
-        """
-        import base64
+        raw_font_paths = [
+            fp.strip()
+            for fp in (brand.get("font_paths") or [] if isinstance(brand, dict) else [])
+            if isinstance(fp, str) and fp.strip()
+        ]
+        raw_font_aids = [
+            fa.strip()
+            for fa in (brand.get("font_artifact_ids") or [] if isinstance(brand, dict) else [])
+            if isinstance(fa, str) and fa.strip()
+        ]
+        if len(raw_font_paths) + len(raw_font_aids) > MAX_PPTX_CUSTOM_FONTS:
+            raise ValueError(f"at most {MAX_PPTX_CUSTOM_FONTS} custom fonts may be attached per deck")
 
+        budget: dict[str, Any] = {
+            "total_bytes": 0,
+            "max_total_bytes": MAX_PPTX_AUX_ASSETS_BYTES,
+            "cache": {},
+        }
         worker_extras: dict[str, Any] = {}
+        asset_blobs_b64: dict[str, str] = {}
         template_bytes: bytes | None = None
         extra_labels: list[int] = []
         art_inputs: list[tuple[str, dict]] = []
+        seen_art_ids: set[str] = set()
         input_names: list[str] = []
         digests: list[str] = []
 
-        if template_path or template_artifact_id:
-            t_bytes, t_name, t_labels, t_art = await _load_optional_asset(
-                call,
-                held,
-                path=template_path,
-                artifact_id=template_artifact_id,
-                max_bytes=MAX_OFFICE_INPUT_BYTES,
-                kind_label="PowerPoint template",
-            )
-            await _run_in_fresh_thread(validate_office_input_bounds, t_bytes)
-            template_bytes = t_bytes
-            worker_extras["template_b64"] = base64.b64encode(t_bytes).decode("ascii")
-            extra_labels.extend(t_labels)
-            if t_art and template_artifact_id:
-                art_inputs.append((template_artifact_id, t_art))
-            input_names.append(t_name)
-            digests.append(f"tpl:{hashlib.sha256(t_bytes).hexdigest()[:16]}")
+        def _track_loaded(
+            raw_b: bytes, name: str, lbls: list[int], art_rec: dict | None, art_id: str | None, bkey: str
+        ) -> None:
+            if bkey not in asset_blobs_b64:
+                asset_blobs_b64[bkey] = base64.b64encode(raw_b).decode("ascii")
+            extra_labels.extend(lbls)
+            if art_rec and art_id and art_id not in seen_art_ids:
+                seen_art_ids.add(art_id)
+                art_inputs.append((art_id, art_rec))
+            if name not in input_names:
+                input_names.append(name)
 
-        if isinstance(brand, dict):
-            clean_brand = {
-                k: v
-                for k, v in brand.items()
-                if k not in ("logo_path", "logo_artifact_id", "logo_dark_path", "logo_dark_artifact_id", "font_paths", "font_artifact_ids")
-            }
-            if clean_brand:
-                worker_extras["brand"] = clean_brand
-            if brand.get("logo_path") or brand.get("logo_artifact_id"):
-                lb, ln, ll, la = await _load_optional_asset(
+        try:
+            if template_path or template_artifact_id:
+                t_bytes, t_name, t_labels, t_art, t_key = await _load_optional_asset(
                     call,
                     held,
-                    path=brand.get("logo_path"),
-                    artifact_id=brand.get("logo_artifact_id"),
-                    max_bytes=5_000_000,
-                    kind_label="brand logo",
+                    path=template_path,
+                    artifact_id=template_artifact_id,
+                    max_bytes=MAX_OFFICE_INPUT_BYTES,
+                    kind_label="PowerPoint template",
+                    budget=budget,
                 )
-                worker_extras["logo_b64"] = base64.b64encode(lb).decode("ascii")
-                extra_labels.extend(ll)
-                if la and brand.get("logo_artifact_id"):
-                    art_inputs.append((str(brand["logo_artifact_id"]), la))
-                input_names.append(ln)
-                digests.append(f"logo:{hashlib.sha256(lb).hexdigest()[:16]}")
-            if brand.get("logo_dark_path") or brand.get("logo_dark_artifact_id"):
-                ldb, ldn, ldl, lda = await _load_optional_asset(
-                    call,
-                    held,
-                    path=brand.get("logo_dark_path"),
-                    artifact_id=brand.get("logo_dark_artifact_id"),
-                    max_bytes=5_000_000,
-                    kind_label="dark brand logo",
-                )
-                worker_extras["logo_dark_b64"] = base64.b64encode(ldb).decode("ascii")
-                extra_labels.extend(ldl)
-                if lda and brand.get("logo_dark_artifact_id"):
-                    art_inputs.append((str(brand["logo_dark_artifact_id"]), lda))
-                input_names.append(ldn)
-                digests.append(f"logo_dark:{hashlib.sha256(ldb).hexdigest()[:16]}")
+                # Track loaded template labels BEFORE running zip/structure validation (M1)!
+                _track_loaded(t_bytes, t_name, t_labels, t_art, template_artifact_id, t_key)
+                await _run_in_fresh_thread(validate_office_input_bounds, t_bytes)
+                template_bytes = t_bytes
+                worker_extras["template_key"] = t_key
+                digests.append(f"tpl:{hashlib.sha256(t_bytes).hexdigest()[:16]}")
 
-            custom_fonts_b64: list[list[str]] = []
-            for fp in (brand.get("font_paths") or [])[:4]:
-                if isinstance(fp, str) and fp.strip():
-                    fb, fn, fl, _ = await _load_optional_asset(call, held, path=fp, max_bytes=4_000_000, kind_label="font")
-                    custom_fonts_b64.append([posixpath.basename(fn), base64.b64encode(fb).decode("ascii")])
-                    extra_labels.extend(fl)
-                    input_names.append(fn)
-                    digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
-            for fa_id in (brand.get("font_artifact_ids") or [])[:4]:
-                if isinstance(fa_id, str) and fa_id.strip():
-                    fb, fn, fl, fa = await _load_optional_asset(call, held, artifact_id=fa_id, max_bytes=4_000_000, kind_label="font")
-                    custom_fonts_b64.append([posixpath.basename(fn), base64.b64encode(fb).decode("ascii")])
-                    extra_labels.extend(fl)
-                    if fa:
-                        art_inputs.append((fa_id, fa))
-                    input_names.append(fn)
-                    digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
-            if custom_fonts_b64:
-                worker_extras["custom_fonts_b64"] = custom_fonts_b64
+            if isinstance(brand, dict):
+                clean_brand = {
+                    k: v
+                    for k, v in brand.items()
+                    if k
+                    not in (
+                        "logo_path",
+                        "logo_artifact_id",
+                        "logo_dark_path",
+                        "logo_dark_artifact_id",
+                        "font_paths",
+                        "font_artifact_ids",
+                    )
+                }
+                if clean_brand:
+                    worker_extras["brand"] = clean_brand
+                if brand.get("logo_path") or brand.get("logo_artifact_id"):
+                    lb, ln, ll, la, lk = await _load_optional_asset(
+                        call,
+                        held,
+                        path=brand.get("logo_path"),
+                        artifact_id=brand.get("logo_artifact_id"),
+                        max_bytes=5_000_000,
+                        kind_label="brand logo",
+                        budget=budget,
+                    )
+                    _track_loaded(
+                        lb,
+                        ln,
+                        ll,
+                        la,
+                        str(brand["logo_artifact_id"]) if brand.get("logo_artifact_id") else None,
+                        lk,
+                    )
+                    worker_extras["logo_key"] = lk
+                    digests.append(f"logo:{hashlib.sha256(lb).hexdigest()[:16]}")
+                if brand.get("logo_dark_path") or brand.get("logo_dark_artifact_id"):
+                    ldb, ldn, ldl, lda, ldk = await _load_optional_asset(
+                        call,
+                        held,
+                        path=brand.get("logo_dark_path"),
+                        artifact_id=brand.get("logo_dark_artifact_id"),
+                        max_bytes=5_000_000,
+                        kind_label="dark brand logo",
+                        budget=budget,
+                    )
+                    _track_loaded(
+                        ldb,
+                        ldn,
+                        ldl,
+                        lda,
+                        str(brand["logo_dark_artifact_id"]) if brand.get("logo_dark_artifact_id") else None,
+                        ldk,
+                    )
+                    worker_extras["logo_dark_key"] = ldk
+                    digests.append(f"logo_dark:{hashlib.sha256(ldb).hexdigest()[:16]}")
 
-        slide_images_b64: dict[str, str] = {}
-        for idx, sec in enumerate(sections or []):
-            if not isinstance(sec, dict):
-                continue
-            img_spec = sec.get("image")
-            if isinstance(img_spec, dict) and (img_spec.get("path") or img_spec.get("artifact_id")):
-                ib, iname, ilabels, iart = await _load_optional_asset(
+                custom_font_keys: list[list[str]] = []
+                for fp in raw_font_paths:
+                    fb, fn, fl, _, fk = await _load_optional_asset(
+                        call, held, path=fp, max_bytes=4_000_000, kind_label="font", budget=budget
+                    )
+                    _track_loaded(fb, fn, fl, None, None, fk)
+                    validate_font_bytes(fb)
+                    custom_font_keys.append([posixpath.basename(fn), fk])
+                    digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
+                for fa_id in raw_font_aids:
+                    fb, fn, fl, fa, fk = await _load_optional_asset(
+                        call, held, artifact_id=fa_id, max_bytes=4_000_000, kind_label="font", budget=budget
+                    )
+                    _track_loaded(fb, fn, fl, fa, fa_id, fk)
+                    validate_font_bytes(fb)
+                    custom_font_keys.append([posixpath.basename(fn), fk])
+                    digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
+                if custom_font_keys:
+                    worker_extras["custom_font_keys"] = custom_font_keys
+
+            slide_image_keys: dict[str, str] = {}
+            for idx, img_spec in img_sections:
+                ib, iname, ilabels, iart, ikey = await _load_optional_asset(
                     call,
                     held,
                     path=img_spec.get("path"),
                     artifact_id=img_spec.get("artifact_id"),
                     max_bytes=5_000_000,
                     kind_label=f"slide {idx + 1} image",
+                    budget=budget,
                 )
-                slide_images_b64[str(idx)] = base64.b64encode(ib).decode("ascii")
-                extra_labels.extend(ilabels)
-                if iart and img_spec.get("artifact_id"):
-                    art_inputs.append((str(img_spec["artifact_id"]), iart))
-                input_names.append(iname)
+                _track_loaded(
+                    ib,
+                    iname,
+                    ilabels,
+                    iart,
+                    str(img_spec["artifact_id"]) if img_spec.get("artifact_id") else None,
+                    ikey,
+                )
+                slide_image_keys[str(idx)] = ikey
                 digests.append(f"img{idx}:{hashlib.sha256(ib).hexdigest()[:16]}")
-        if slide_images_b64:
-            worker_extras["slide_images_b64"] = slide_images_b64
+            if slide_image_keys:
+                worker_extras["slide_image_keys"] = slide_image_keys
+            if asset_blobs_b64:
+                worker_extras["asset_blobs_b64"] = asset_blobs_b64
+        except (FileNotFoundError, ValueError) as exc:
+            if extra_labels or art_inputs:
+                raise _AssetLoadError(str(exc), extra_labels, art_inputs) from exc
+            raise
 
         return worker_extras, template_bytes, sorted(set(extra_labels)), art_inputs, input_names, digests
 
@@ -3917,7 +4070,8 @@ def create(
             "(.pptx/.potx/.ppt/.odp/.odg) file using Extend-HQ's Rust processors (extend-pages, duke-sheets, "
             "extend-slides). Returns structured blocks/sheets/slides, evaluated Excel formulas, comments, "
             "tracked revisions, citation sourceRefs, and for PowerPoint files `template_info` (slide dimensions, "
-            "corporate theme colors & fonts, named Slide Layouts with placeholders/roles, styling mode, and sample slides)."
+            "corporate theme colors & fonts, named Slide Layouts with placeholders/roles, styling mode, and sample slides). "
+            "Pass `template_only=True` on large PowerPoint templates to return full `template_info` without slide text blocks."
         ),
     )
     async def office_inspect(
@@ -3928,6 +4082,7 @@ def create(
         include_notes: bool = True,
         export_html: bool = False,
         table_format: Literal["html", "markdown", "csv"] = "markdown",
+        template_only: bool = False,
     ) -> CallToolResult:
         return await _run_office_read(
             "office_inspect",
@@ -3941,6 +4096,7 @@ def create(
                 "include_notes": include_notes,
                 "export_html": export_html,
                 "table_format": table_format,
+                "template_only": template_only,
             },
             with_evidence=True,
         )
@@ -3991,7 +4147,9 @@ def create(
             "- Pass `theme` as a preset ('institutional', 'midnight', 'forest', 'executive_slate', 'burgundy', 'warm_sand', "
             "'cobalt_dark') OR a custom Brand Kit dict (`{primary, accent, bg?, is_dark?, heading_font?, body_font?, chart_palette?, ...}`), "
             "and/or `brand`: `{brand_name?, footer_text?, colors?: {...}, heading_font?, body_font?, logo_path?|logo_artifact_id?, "
-            "logo_dark_path?|logo_dark_artifact_id?, logo_position?, logo_width_in?, font_paths?, use_theme_colors?}`.\n"
+            "logo_dark_path?|logo_dark_artifact_id?, logo_position?, logo_width_in?, font_paths?, font_artifact_ids?, "
+            "use_theme_colors?, update_template_theme?: bool}` (set `update_template_theme: true` to also rewrite the template's "
+            "`theme1.xml` color/font scheme).\n"
             "For PPTX, each item in `sections` is one slide and supports:\n"
             "- `heading` (str), optional `kicker`, `subtitle`, `layout` ('section' for divider, 'icon_grid', 'process', OR a template "
             "layout name/index/role like 'Two Content' or 'Title Only'), `notes` (speaker notes)\n"
@@ -4091,6 +4249,14 @@ def create(
                             brand=brand,
                             sections=sections,
                         )
+                    except _AssetLoadError as exc:
+                        await sessions.taint(call, held, exc.labels or None)
+                        for art_id_in, art_rec in exc.art_inputs:
+                            await sessions.record_input(
+                                held, art_id_in, str(art_rec["name"]), str(art_rec["name"]), list(art_rec["label_ids"])
+                            )
+                        err_labels = await sessions.sync_reads(call, held)
+                        return await labeled_error(call, err_labels, f"office create failed: {exc}")
                     except (FileNotFoundError, ValueError) as exc:
                         return text_result(f"office create failed: {exc}", is_error=True)
                     create_params.update(
@@ -4185,7 +4351,7 @@ def create(
         name="office_mutate",
         description=(
             "Edit, update, or modify an existing Word document (.docx), Excel workbook (.xlsx/.xlsm/.xlsb/.xls), or PowerPoint "
-            "deck/template (.pptx/.potx) in /work or by artifact_id using Extend-HQ processors (extend-pages, duke-sheets, "
+            "deck/template (.pptx/.potx; mutating a .potx emits a .pptx deck) in /work or by artifact_id using Extend-HQ processors (extend-pages, duke-sheets, "
             "extend-slides). Preserves formatting, recalculates Excel formulas, enforces formula & DLP guards, "
             "updates Conclave provenance, verifies round-trip integrity, and optionally exports as a new artifact.\n"
             "Excel operations (each item in `operations` has `op` and optional `sheet`):\n"
@@ -4249,12 +4415,21 @@ def create(
                 except ValueError as exc:
                     return await labeled_error(call, prospective_labels, f"office mutate failed: {exc}")
 
-                # Pre-resolve any image assets referenced in PowerPoint mutation ops with full IFC label tracking!
+                # Pre-resolve any image assets referenced in PowerPoint mutation ops with H1 caps, deduplication & M1 IFC tracking
+                op_img_budget: dict[str, Any] = {
+                    "total_bytes": 0,
+                    "max_total_bytes": MAX_PPTX_AUX_ASSETS_BYTES,
+                    "cache": {},
+                }
+                op_asset_blobs_b64: dict[str, str] = {}
                 resolved_ops: list[dict[str, Any]] = []
                 op_extra_labels: list[int] = []
                 op_art_inputs: list[tuple[str, dict]] = []
+                seen_op_aids: set[str] = set()
                 op_input_names: list[str] = []
                 op_asset_digests: list[str] = []
+                op_img_count = 0
+                prospective_set = set(prospective_labels)
                 for op_i, raw_op in enumerate(operations):
                     if not isinstance(raw_op, dict):
                         resolved_ops.append(raw_op)
@@ -4274,22 +4449,35 @@ def create(
                         img_p = op_copy.pop("path", None)
                         img_aid = op_copy.pop("artifact_id", None)
                     if img_p or img_aid:
+                        op_img_count += 1
+                        if op_img_count > MAX_PPTX_IMAGES:
+                            return await labeled_error(
+                                call,
+                                sorted(prospective_set),
+                                f"office mutate failed: at most {MAX_PPTX_IMAGES} images may be attached per call",
+                            )
                         try:
-                            ib, iname, ilabels, iart = await _load_optional_asset(
+                            ib, iname, ilabels, iart, ikey = await _load_optional_asset(
                                 call,
                                 held,
                                 path=img_p,
                                 artifact_id=img_aid,
                                 max_bytes=5_000_000,
                                 kind_label=f"operation {op_i} image",
+                                budget=op_img_budget,
                             )
                         except (FileNotFoundError, ValueError) as exc:
-                            return await labeled_error(call, prospective_labels, f"office mutate failed: {exc}")
-                        op_copy["image_b64"] = base64.b64encode(ib).decode("ascii")
+                            return await labeled_error(call, sorted(prospective_set), f"office mutate failed: {exc}")
+                        if ikey not in op_asset_blobs_b64:
+                            op_asset_blobs_b64[ikey] = base64.b64encode(ib).decode("ascii")
+                        op_copy["image_key"] = ikey
                         op_extra_labels.extend(ilabels)
-                        if iart and img_aid:
+                        prospective_set.update(ilabels)
+                        if iart and img_aid and str(img_aid) not in seen_op_aids:
+                            seen_op_aids.add(str(img_aid))
                             op_art_inputs.append((str(img_aid), iart))
-                        op_input_names.append(iname)
+                        if iname not in op_input_names:
+                            op_input_names.append(iname)
                         op_asset_digests.append(f"op{op_i}:{hashlib.sha256(ib).hexdigest()[:16]}")
                     resolved_ops.append(op_copy)
 
@@ -4317,6 +4505,7 @@ def create(
                     "filename": src_name,
                     "operations": resolved_ops,
                     "title": title,
+                    **({"asset_blobs_b64": op_asset_blobs_b64} if op_asset_blobs_b64 else {}),
                 }
                 try:
                     worker_res = await run_office_in_executor(
@@ -4473,6 +4662,14 @@ def create(
                             brand=brand,
                             sections=sections,
                         )
+                    except _AssetLoadError as exc:
+                        await sessions.taint(call, held, exc.labels or None)
+                        for art_id_in, art_rec in exc.art_inputs:
+                            await sessions.record_input(
+                                held, art_id_in, str(art_rec["name"]), str(art_rec["name"]), list(art_rec["label_ids"])
+                            )
+                        err_labels = await sessions.sync_reads(call, held)
+                        return await labeled_error(call, err_labels, f"deliverable render failed: {exc}")
                     except (FileNotFoundError, ValueError) as exc:
                         return text_result(f"deliverable render failed: {exc}", is_error=True)
 

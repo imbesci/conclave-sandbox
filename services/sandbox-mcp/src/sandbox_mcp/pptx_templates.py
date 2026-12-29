@@ -60,6 +60,23 @@ _HEX3_RE = re.compile(r"^[0-9A-Fa-f]{3}$")
 
 MAX_IMAGE_BYTES = 5_000_000
 MAX_IMAGE_PIXELS = 25_000_000
+MAX_FONT_BYTES = 4_000_000
+
+_SFNT_MAGICS = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf")
+
+
+def validate_font_bytes(raw: bytes) -> str:
+    """Validate an uploaded TrueType/OpenType (.ttf/.otf/.ttc) font file by size and sfnt magic.
+    Returns the canonical file extension ('.ttf', '.otf', or '.ttc')."""
+    if not raw or len(raw) > MAX_FONT_BYTES:
+        raise ValueError(f"font file must be non-empty and at most {MAX_FONT_BYTES // 1_000_000} MB")
+    if len(raw) < 12 or raw[:4] not in _SFNT_MAGICS:
+        raise ValueError("unsupported font file; provide a valid TrueType (.ttf) or OpenType (.otf) font")
+    if raw[:4] == b"OTTO":
+        return ".otf"
+    if raw[:4] == b"ttcf":
+        return ".ttc"
+    return ".ttf"
 
 # PowerPoint's built-in Office default accent hexes (used to detect un-themed Canva/default decks)
 _DEFAULT_OFFICE_ACCENTS = frozenset({"4472C4", "5B9BD5", "ED7D31", "A5A5A5", "FFC000", "70AD47", "156082", "E97132"})
@@ -273,7 +290,7 @@ def validate_and_measure_image(raw: bytes) -> tuple[int, int, str]:
         raise ValueError("image dimensions out of safe bounds")
     if ext == "png" and fmt != "PNG":
         raise ValueError("image header does not match PNG format")
-    if ext == "jpeg" and fmt != "JPEG":
+    if ext == "jpeg" and fmt not in ("JPEG", "MPO"):
         raise ValueError("image header does not match JPEG format")
     return int(w), int(h), ext
 
@@ -374,6 +391,15 @@ class LayoutSpec:
     bg_hex: str | None
     placeholders: tuple[PlaceholderSpec, ...]
     content_box: tuple[int, int, int, int]
+    clr_scheme: dict[str, str] = field(default_factory=dict)
+    clr_map: dict[str, str] = field(default_factory=dict)
+    major_font: str = "Calibri"
+    minor_font: str = "Calibri"
+    master_pic_boxes: tuple[tuple[int, int, int, int], ...] = ()
+
+    def resolve_scheme_hex(self, slot: str) -> str | None:
+        mapped = self.clr_map.get(slot, slot)
+        return self.clr_scheme.get(mapped) or self.clr_scheme.get(slot)
 
     def find_placeholder(self, *types: str, exclude_idx: set[str | None] | None = None) -> PlaceholderSpec | None:
         skip = exclude_idx or set()
@@ -383,16 +409,44 @@ class LayoutSpec:
                     return ph
         return None
 
+    def column_placeholder_pairs(self) -> list[tuple[PlaceholderSpec | None, PlaceholderSpec]]:
+        """Return left-to-right `(optional_header_ph, body_ph)` pairs for two-column and Comparison layouts."""
+        bodies = [ph for ph in self.placeholders if ph.ph_type in ("body", "obj", "tbl", "chart")]
+        if len(bodies) <= 1:
+            return [(None, b) for b in bodies]
+        sorted_by_x = sorted(
+            bodies,
+            key=lambda p: (p.x, p.y, int(p.idx) if (p.idx and p.idx.isdigit()) else 999),
+        )
+        col_groups: list[list[PlaceholderSpec]] = []
+        for ph in sorted_by_x:
+            if col_groups and abs(ph.x - col_groups[-1][0].x) <= 900_000 and ph.cx > 0 and col_groups[-1][0].cx > 0:
+                col_groups[-1].append(ph)
+            else:
+                col_groups.append([ph])
+        if len(col_groups) >= 2 and any(len(g) > 1 for g in col_groups):
+            pairs: list[tuple[PlaceholderSpec | None, PlaceholderSpec]] = []
+            for grp in col_groups:
+                by_y = sorted(grp, key=lambda p: p.y)
+                body_ph = max(grp, key=lambda p: (p.cy, p.cx))
+                hdr_cands = [p for p in by_y if p is not body_ph and p.y < body_ph.y]
+                pairs.append((hdr_cands[0] if hdr_cands else None, body_ph))
+            return pairs
+        return [(None, b) for b in sorted_by_x]
+
     def body_placeholders(self) -> list[PlaceholderSpec]:
-        bodies = [ph for ph in self.placeholders if ph.ph_type in ("body", "obj", "tbl", "chart", "pic")]
-        bodies.sort(key=lambda p: (p.x, p.y, int(p.idx) if (p.idx and p.idx.isdigit()) else 999))
-        return bodies
+        """Return text/content placeholders (`body`/`obj`, never `pic`), collapsing stacked header+body
+        columns (e.g., PowerPoint's Comparison layout) to one primary body slot per left-to-right column."""
+        return [body for _, body in self.column_placeholder_pairs()]
+
+    def picture_placeholders(self) -> list[PlaceholderSpec]:
+        return [ph for ph in self.placeholders if ph.ph_type == "pic"]
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "index": self.index,
-            "name": self.name,
-            "type": self.layout_type,
+            "name": self.name[:80],
+            "type": self.layout_type[:32],
             "role": self.role,
             "placeholders": [p.to_dict() for p in self.placeholders[:12]],
         }
@@ -428,18 +482,23 @@ class TemplateCatalog:
         *,
         name_or_role: str | int | None = None,
         prefer_roles: tuple[str, ...] = ("content", "title_only", "blank"),
+        allow_fallback: bool = True,
     ) -> LayoutSpec | None:
         if not self.layouts:
             return None
         if isinstance(name_or_role, int):
             if 0 <= name_or_role < len(self.layouts):
                 return self.layouts[name_or_role]
+            if not allow_fallback:
+                return None
         elif isinstance(name_or_role, str) and name_or_role.strip():
             raw = name_or_role.strip()
             if raw.isdigit():
                 idx = int(raw)
                 if 0 <= idx < len(self.layouts):
                     return self.layouts[idx]
+                if not allow_fallback:
+                    return None
             low = raw.lower()
             # 1. Exact layout name match
             for lay in self.layouts:
@@ -470,6 +529,8 @@ class TemplateCatalog:
             for lay in self.layouts:
                 if low in lay.name.strip().lower():
                     return lay
+            if not allow_fallback:
+                return None
 
         for role in prefer_roles:
             for lay in self.layouts:
@@ -586,7 +647,7 @@ def _extract_placeholders(
         ph_type = (ph.get("type") or "obj").strip()
         idx = ph.get("idx")
         cnv = node.find(f".//{{{_NS_P}}}cNvPr")
-        name = (cnv.get("name") or ph_type) if cnv is not None else ph_type
+        name = ((cnv.get("name") or ph_type) if cnv is not None else ph_type).strip()[:64]
         x, y, cx, cy = _extract_xfrm_bounds(node)
         if (cx <= 0 or cy <= 0) and master_ph_bounds:
             inherited = (
@@ -600,11 +661,28 @@ def _extract_placeholders(
     return out
 
 
+def _extract_pic_boxes(root: LET._Element) -> tuple[tuple[int, int, int, int], ...]:
+    """Return `(x, y, cx, cy)` boxes for non-placeholder `<p:pic>` elements on a master or layout."""
+    out: list[tuple[int, int, int, int]] = []
+    sp_tree = root.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
+    if sp_tree is None:
+        return ()
+    for pic in sp_tree.findall(f".//{{{_NS_P}}}pic"):
+        if pic.find(f".//{{{_NS_P}}}ph") is not None:
+            continue
+        x, y, cx, cy = _extract_xfrm_bounds(pic)
+        if cx > 0 and cy > 0:
+            out.append((x, y, cx, cy))
+    return tuple(out)
+
+
 def _infer_layout_role(layout_type: str, layout_name: str, phs: list[PlaceholderSpec]) -> str:
     ltype = (layout_type or "").strip().lower()
     lname = (layout_name or "").strip().lower()
     ph_types = {p.ph_type for p in phs}
-    content_phs = [p for p in phs if p.ph_type in ("body", "obj", "tbl", "chart", "pic")]
+    text_phs = [p for p in phs if p.ph_type in ("body", "obj", "tbl", "chart")]
+    pic_phs = [p for p in phs if p.ph_type == "pic"]
+    content_phs = text_phs + pic_phs
 
     if ltype == "title" or "ctrTitle" in ph_types or any(k in lname for k in ("title slide", "cover", "front page")):
         return "cover"
@@ -612,16 +690,16 @@ def _infer_layout_role(layout_type: str, layout_name: str, phs: list[Placeholder
         return "section"
     if ltype == "blank" or lname == "blank" or (not content_phs and "title" not in ph_types and "ctrTitle" not in ph_types):
         return "blank"
+    if ltype in ("pictx", "txandmedia") or (pic_phs and len(text_phs) <= 1):
+        return "picture"
     if (
         ltype in ("twoobj", "twotxtwoobj", "objtx", "txandobj", "objandtwoobj", "twoobjandobj")
-        or len(content_phs) >= 2
-    ) and (len(content_phs) >= 2 or any(k in lname for k in ("two", "2 col", "comparison", "split"))):
+        or len(text_phs) >= 2
+    ) and (len(text_phs) >= 2 or any(k in lname for k in ("two", "2 col", "comparison", "split"))):
         return "two_column"
     if ltype == "titleonly" or ("title" in ph_types and not content_phs) or "title only" in lname:
         return "title_only"
-    if ltype in ("pictx", "txandmedia") or ("pic" in ph_types and len(content_phs) == 1):
-        return "picture"
-    if ltype in ("obj", "tx", "chart", "tbl", "dgm", "chartandtx") or ("title" in ph_types and content_phs):
+    if ltype in ("obj", "tx", "chart", "tbl", "dgm", "chartandtx") or ("title" in ph_types and text_phs):
         return "content"
     return "custom"
 
@@ -680,8 +758,93 @@ def _aspect_label(w: int, h: int) -> str:
     return f"{w / 914_400:.2f}x{h / 914_400:.2f}in"
 
 
+def _parse_theme_xml(raw: bytes) -> tuple[str, dict[str, str], str, str]:
+    """Parse `<a:theme>` into `(theme_name, clr_scheme, major_font, minor_font)`."""
+    theme_name = "Office"
+    clr_scheme: dict[str, str] = {}
+    major_font = "Calibri"
+    minor_font = "Calibri"
+    try:
+        troot = _parse_xml(raw)
+        theme_name = (troot.get("name") or "Theme").strip()[:64] or "Theme"
+        cs = troot.find(f"{{{_NS_A}}}themeElements/{{{_NS_A}}}clrScheme")
+        if cs is not None:
+            for slot in _CLR_SCHEME_SLOTS:
+                el = cs.find(f"{{{_NS_A}}}{slot}")
+                if el is None:
+                    continue
+                srgb = el.find(f"{{{_NS_A}}}srgbClr")
+                if srgb is not None and (h := normalize_hex(srgb.get("val"))):
+                    clr_scheme[slot] = h
+                    continue
+                sysc = el.find(f"{{{_NS_A}}}sysClr")
+                if sysc is not None:
+                    h = normalize_hex(sysc.get("lastClr")) or _SYS_CLR_DEFAULTS.get((sysc.get("val") or "").lower())
+                    if h:
+                        clr_scheme[slot] = h
+        fs = troot.find(f"{{{_NS_A}}}themeElements/{{{_NS_A}}}fontScheme")
+        if fs is not None:
+            maj = fs.find(f"{{{_NS_A}}}majorFont/{{{_NS_A}}}latin")
+            minf = fs.find(f"{{{_NS_A}}}minorFont/{{{_NS_A}}}latin")
+            if maj is not None:
+                tf = (maj.get("typeface") or "").strip()[:64]
+                if tf and not tf.startswith("+"):
+                    major_font = tf
+            if minf is not None:
+                tf = (minf.get("typeface") or "").strip()[:64]
+                if tf and not tf.startswith("+"):
+                    minor_font = tf
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return theme_name, clr_scheme, major_font, minor_font
+
+
+def _default_clr_map() -> dict[str, str]:
+    return {
+        "bg1": "lt1",
+        "tx1": "dk1",
+        "bg2": "lt2",
+        "tx2": "dk2",
+        "accent1": "accent1",
+        "accent2": "accent2",
+        "accent3": "accent3",
+        "accent4": "accent4",
+        "accent5": "accent5",
+        "accent6": "accent6",
+        "hlink": "hlink",
+        "folHlink": "folHlink",
+    }
+
+
+def _apply_clr_map_override(base_map: dict[str, str], root: LET._Element) -> dict[str, str]:
+    """Honor `<p:clrMapOvr><a:overrideClrMapping .../>` on a Slide Layout or Slide."""
+    out = dict(base_map)
+    ovr = root.find(f"{{{_NS_P}}}clrMapOvr/{{{_NS_A}}}overrideClrMapping")
+    if ovr is not None:
+        for k in list(out.keys()):
+            v = ovr.get(k)
+            if v:
+                out[k] = v
+    return out
+
+
+def _remove_section_lst(pres_root: LET._Element) -> None:
+    """Remove stale `<p14:sectionLst>` along with its enclosing `<p:ext>` (and empty `<p:extLst>`)."""
+    for sec_lst in list(pres_root.findall(f".//{{{_NS_P14}}}sectionLst")):
+        ext_el = sec_lst.getparent()
+        if ext_el is None:
+            continue
+        ext_lst = ext_el.getparent()
+        if ext_el.tag == f"{{{_NS_P}}}ext" and ext_lst is not None:
+            ext_lst.remove(ext_el)
+            if len(ext_lst) == 0 and ext_lst.getparent() is not None:
+                ext_lst.getparent().remove(ext_lst)
+        else:
+            ext_el.remove(sec_lst)
+
+
 def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
-    """Inspect a `.pptx`/`.potx` archive's parts to extract its Slide Master, Theme, Layouts, and styling signals."""
+    """Inspect a `.pptx`/`.potx` archive's parts to extract all Slide Masters, Themes, Layouts, and styling signals."""
     slide_w, slide_h = 12_192_000, 6_858_000
     is_template = False
 
@@ -721,156 +884,171 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         except Exception:  # noqa: BLE001, S110
             pass
 
-    # Locate primary Slide Master
-    master_part: str | None = None
+    # Collect ALL Slide Masters in presentation order (M5: multi-master corporate decks)
+    ordered_masters: list[str] = []
     if pres_root is not None:
-        sm_id = pres_root.find(f"{{{_NS_P}}}sldMasterIdLst/{{{_NS_P}}}sldMasterId")
-        if sm_id is not None:
+        for sm_id in pres_root.findall(f"{{{_NS_P}}}sldMasterIdLst/{{{_NS_P}}}sldMasterId"):
             rid = sm_id.get(f"{{{_NS_OREL}}}id", "")
-            if rid in pres_rels and pres_rels[rid][1] in parts:
-                master_part = pres_rels[rid][1]
-    if not master_part:
-        masters = sorted(k for k in parts if re.fullmatch(r"ppt/slideMasters/slideMaster\d+\.xml", k))
-        master_part = masters[0] if masters else None
+            if rid in pres_rels and pres_rels[rid][1] in parts and pres_rels[rid][1] not in ordered_masters:
+                ordered_masters.append(pres_rels[rid][1])
+    for k in sorted(parts):
+        if re.fullmatch(r"ppt/slideMasters/slideMaster\d+\.xml", k) and k not in ordered_masters:
+            ordered_masters.append(k)
 
-    # Locate Theme linked to primary Slide Master (or fallback ppt/theme/theme1.xml)
-    theme_part: str | None = None
-    master_rels: dict[str, tuple[str, str]] = {}
-    if master_part:
-        mr_path = _rel_path_for(master_part)
+    fallback_themes = sorted(k for k in parts if re.fullmatch(r"ppt/theme/theme\d+\.xml", k))
+    default_theme_part = fallback_themes[0] if fallback_themes else None
+
+    master_info: dict[str, dict[str, Any]] = {}
+    ordered_layout_parts: list[tuple[str, str]] = []
+    seen_layouts: set[str] = set()
+
+    for mpart in ordered_masters:
+        m_rels: dict[str, tuple[str, str]] = {}
+        m_theme_part: str | None = None
+        mr_path = _rel_path_for(mpart)
         if mr_path in parts:
             try:
-                mrr = _parse_xml(parts[mr_path])
-                for rel in mrr.findall(f"{{{_NS_REL}}}Relationship"):
+                for rel in _parse_xml(parts[mr_path]).findall(f"{{{_NS_REL}}}Relationship"):
                     rid = rel.get("Id", "")
                     rtype = rel.get("Type", "")
-                    tgt = _resolve_target(master_part, rel.get("Target", ""))
+                    tgt = _resolve_target(mpart, rel.get("Target", ""))
                     if rid and tgt:
-                        master_rels[rid] = (rtype, tgt)
-                        if rtype.endswith("/theme") and tgt in parts and theme_part is None:
-                            theme_part = tgt
+                        m_rels[rid] = (rtype, tgt)
+                        if rtype.endswith("/theme") and tgt in parts and m_theme_part is None:
+                            m_theme_part = tgt
             except Exception:  # noqa: BLE001, S110
                 pass
-    if not theme_part:
-        themes = sorted(k for k in parts if re.fullmatch(r"ppt/theme/theme\d+\.xml", k))
-        theme_part = themes[0] if themes else None
+        if m_theme_part is None:
+            m_theme_part = default_theme_part
+        if m_theme_part and m_theme_part in parts:
+            t_name, c_scheme, maj_f, min_f = _parse_theme_xml(parts[m_theme_part])
+        else:
+            t_name, c_scheme, maj_f, min_f = "Office", {}, "Calibri", "Calibri"
 
-    # Parse Theme Color Scheme & Font Scheme
-    theme_name = "Office"
-    clr_scheme: dict[str, str] = {}
-    major_font = "Calibri"
-    minor_font = "Calibri"
-    if theme_part and theme_part in parts:
+        c_map = _default_clr_map()
+        m_bg: str | None = None
+        m_ph_bounds: dict[tuple[str, str | None], tuple[int, int, int, int]] = {}
+        m_pic_boxes: tuple[tuple[int, int, int, int], ...] = ()
         try:
-            troot = _parse_xml(parts[theme_part])
-            theme_name = (troot.get("name") or "Theme").strip() or "Theme"
-            cs = troot.find(f"{{{_NS_A}}}themeElements/{{{_NS_A}}}clrScheme")
-            if cs is not None:
-                for slot in _CLR_SCHEME_SLOTS:
-                    el = cs.find(f"{{{_NS_A}}}{slot}")
-                    if el is None:
-                        continue
-                    srgb = el.find(f"{{{_NS_A}}}srgbClr")
-                    if srgb is not None and (h := normalize_hex(srgb.get("val"))):
-                        clr_scheme[slot] = h
-                        continue
-                    sysc = el.find(f"{{{_NS_A}}}sysClr")
-                    if sysc is not None:
-                        h = normalize_hex(sysc.get("lastClr")) or _SYS_CLR_DEFAULTS.get((sysc.get("val") or "").lower())
-                        if h:
-                            clr_scheme[slot] = h
-            fs = troot.find(f"{{{_NS_A}}}themeElements/{{{_NS_A}}}fontScheme")
-            if fs is not None:
-                maj = fs.find(f"{{{_NS_A}}}majorFont/{{{_NS_A}}}latin")
-                minf = fs.find(f"{{{_NS_A}}}minorFont/{{{_NS_A}}}latin")
-                if maj is not None:
-                    tf = (maj.get("typeface") or "").strip()
-                    if tf and not tf.startswith("+"):
-                        major_font = tf
-                if minf is not None:
-                    tf = (minf.get("typeface") or "").strip()
-                    if tf and not tf.startswith("+"):
-                        minor_font = tf
-        except Exception:  # noqa: BLE001, S110
-            pass
-
-    # Parse Master clrMap, bg, and placeholder bounds
-    clr_map: dict[str, str] = {
-        "bg1": "lt1",
-        "tx1": "dk1",
-        "bg2": "lt2",
-        "tx2": "dk2",
-        "accent1": "accent1",
-        "accent2": "accent2",
-        "accent3": "accent3",
-        "accent4": "accent4",
-        "accent5": "accent5",
-        "accent6": "accent6",
-        "hlink": "hlink",
-        "folHlink": "folHlink",
-    }
-    master_bg_hex: str | None = None
-    master_ph_bounds: dict[tuple[str, str | None], tuple[int, int, int, int]] = {}
-    ordered_layout_parts: list[str] = []
-
-    if master_part and master_part in parts:
-        try:
-            mroot = _parse_xml(parts[master_part])
+            mroot = _parse_xml(parts[mpart])
             cm = mroot.find(f"{{{_NS_P}}}clrMap")
             if cm is not None:
-                for k in list(clr_map.keys()):
+                for k in list(c_map.keys()):
                     v = cm.get(k)
                     if v:
-                        clr_map[k] = v
-            master_bg_hex = _extract_bg_hex(mroot, clr_scheme, clr_map)
+                        c_map[k] = v
+            m_bg = _extract_bg_hex(mroot, c_scheme, c_map)
             for mph in _extract_placeholders(mroot):
                 if mph.cx > 0 and mph.cy > 0:
-                    master_ph_bounds[(mph.ph_type, mph.idx)] = (mph.x, mph.y, mph.cx, mph.cy)
-                    master_ph_bounds.setdefault((mph.ph_type, None), (mph.x, mph.y, mph.cx, mph.cy))
+                    m_ph_bounds[(mph.ph_type, mph.idx)] = (mph.x, mph.y, mph.cx, mph.cy)
+                    m_ph_bounds.setdefault((mph.ph_type, None), (mph.x, mph.y, mph.cx, mph.cy))
+            m_pic_boxes = _extract_pic_boxes(mroot)
             for lid in mroot.findall(f"{{{_NS_P}}}sldLayoutIdLst/{{{_NS_P}}}sldLayoutId"):
                 rid = lid.get(f"{{{_NS_OREL}}}id", "")
-                if rid in master_rels and master_rels[rid][1] in parts:
-                    lpart = master_rels[rid][1]
-                    if lpart not in ordered_layout_parts:
-                        ordered_layout_parts.append(lpart)
+                if rid in m_rels and m_rels[rid][1] in parts:
+                    lpart = m_rels[rid][1]
+                    if lpart not in seen_layouts:
+                        seen_layouts.add(lpart)
+                        ordered_layout_parts.append((lpart, mpart))
         except Exception:  # noqa: BLE001, S110
             pass
 
-    # Include any extra slideLayout XMLs not listed in primary master
-    for k in sorted(parts.keys()):
-        if re.fullmatch(r"ppt/slideLayouts/slideLayout\d+\.xml", k) and k not in ordered_layout_parts:
-            ordered_layout_parts.append(k)
+        master_info[mpart] = {
+            "theme_part": m_theme_part,
+            "theme_name": t_name,
+            "clr_scheme": c_scheme,
+            "clr_map": c_map,
+            "major_font": maj_f,
+            "minor_font": min_f,
+            "bg_hex": m_bg,
+            "ph_bounds": m_ph_bounds,
+            "pic_boxes": m_pic_boxes,
+        }
 
-    # Parse every Slide Layout
+    master_part = ordered_masters[0] if ordered_masters else None
+    primary_m = master_info.get(master_part or "", {})
+    theme_part = primary_m.get("theme_part") or default_theme_part
+    if primary_m:
+        theme_name = primary_m["theme_name"]
+        clr_scheme = primary_m["clr_scheme"]
+        clr_map = primary_m["clr_map"]
+        major_font = primary_m["major_font"]
+        minor_font = primary_m["minor_font"]
+        master_bg_hex = primary_m["bg_hex"]
+    elif theme_part and theme_part in parts:
+        theme_name, clr_scheme, major_font, minor_font = _parse_theme_xml(parts[theme_part])
+        clr_map = _default_clr_map()
+        master_bg_hex = None
+    else:
+        theme_name, clr_scheme, major_font, minor_font = "Office", {}, "Calibri", "Calibri"
+        clr_map = _default_clr_map()
+        master_bg_hex = None
+
+    extra_layouts = sorted(
+        (k for k in parts if re.fullmatch(r"ppt/slideLayouts/slideLayout\d+\.xml", k) and k not in seen_layouts),
+        key=lambda p: int(re.search(r"(\d+)\.xml$", p).group(1)),  # type: ignore[union-attr]
+    )
+    for k in extra_layouts:
+        seen_layouts.add(k)
+        ordered_layout_parts.append((k, master_part or ""))
+
     layouts: list[LayoutSpec] = []
     layout_by_part: dict[str, LayoutSpec] = {}
-    for idx, lpart in enumerate(ordered_layout_parts):
+    for idx, (lpart, hint_master) in enumerate(ordered_layout_parts):
         try:
+            owner_master = hint_master
+            lr_path = _rel_path_for(lpart)
+            if lr_path in parts:
+                try:
+                    for rel in _parse_xml(parts[lr_path]).findall(f"{{{_NS_REL}}}Relationship"):
+                        if rel.get("Type") == _REL_SLIDE_MASTER:
+                            mtgt = _resolve_target(lpart, rel.get("Target", ""))
+                            if mtgt in master_info:
+                                owner_master = mtgt
+                            break
+                except Exception:  # noqa: BLE001, S110
+                    pass
+
+            minfo = master_info.get(owner_master) or primary_m
+            l_clr_scheme = minfo.get("clr_scheme", clr_scheme)
+            l_base_map = minfo.get("clr_map", clr_map)
+            l_maj_font = minfo.get("major_font", major_font)
+            l_min_font = minfo.get("minor_font", minor_font)
+            l_m_bg = minfo.get("bg_hex", master_bg_hex)
+            l_m_ph_bounds = minfo.get("ph_bounds", {})
+            l_m_pics = minfo.get("pic_boxes", ())
+
             lroot = _parse_xml(parts[lpart])
+            l_clr_map = _apply_clr_map_override(l_base_map, lroot)
             csld = lroot.find(f"{{{_NS_P}}}cSld")
-            lname = (csld.get("name") if csld is not None else "") or f"Layout {idx + 1}"
-            ltype = (lroot.get("type") or "").strip()
-            lbg = _extract_bg_hex(lroot, clr_scheme, clr_map) or master_bg_hex
-            phs = _extract_placeholders(lroot, master_ph_bounds)
+            lname = ((csld.get("name") if csld is not None else "") or f"Layout {idx + 1}").strip()[:80] or f"Layout {idx + 1}"
+            ltype = (lroot.get("type") or "").strip()[:32]
+            lbg = _extract_bg_hex(lroot, l_clr_scheme, l_clr_map) or l_m_bg
+            phs = _extract_placeholders(lroot, l_m_ph_bounds)
             role = _infer_layout_role(ltype, lname, phs)
             cbox = _compute_content_box(slide_w, slide_h, phs)
+            l_pics = tuple(list(l_m_pics) + list(_extract_pic_boxes(lroot)))
             spec = LayoutSpec(
                 index=idx,
-                name=lname.strip() or f"Layout {idx + 1}",
+                name=lname,
                 layout_type=ltype,
                 role=role,
                 part=lpart,
-                master_part=master_part or "",
+                master_part=owner_master,
                 bg_hex=lbg,
                 placeholders=tuple(phs),
                 content_box=cbox,
+                clr_scheme=dict(l_clr_scheme),
+                clr_map=dict(l_clr_map),
+                major_font=l_maj_font,
+                minor_font=l_min_font,
+                master_pic_boxes=l_pics,
             )
             layouts.append(spec)
             layout_by_part[lpart] = spec
         except Exception:  # noqa: BLE001, S112
             continue
 
-    # Inspect existing sample slides (bounded to first 20 slides)
     ordered_slides: list[str] = []
     if pres_root is not None:
         for sid_el in pres_root.findall(f"{{{_NS_P}}}sldIdLst/{{{_NS_P}}}sldId"):
@@ -889,7 +1067,6 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
             sroot = _parse_xml(parts[spath])
         except Exception:  # noqa: BLE001, S112
             continue
-        # Resolve slide's layout
         slayout: LayoutSpec | None = None
         sr_path = _rel_path_for(spath)
         if sr_path in parts:
@@ -909,7 +1086,6 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         tables_n = len(sroot.findall(f".//{{{_NS_A}}}tbl"))
         pics_n = len(sroot.findall(f".//{{{_NS_P}}}pic"))
 
-        # Grab a short title preview from first non-empty text shape
         title_preview = ""
         for t_el in sroot.findall(f".//{{{_NS_A}}}t"):
             txt = (t_el.text or "").strip()
@@ -920,7 +1096,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         sample_slides.append(
             {
                 "slide_index": si,
-                "layout_name": slayout.name if slayout else "Unknown",
+                "layout_name": (slayout.name if slayout else "Unknown")[:80],
                 "layout_role": slayout.role if slayout else "blank",
                 "title": title_preview,
                 "shape_count": shapes_n,
@@ -929,7 +1105,6 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
             }
         )
 
-        # Sample explicit slide fills & fonts from first 10 slides for Canva/shape-styled detection
         if si < 10:
             sbg = _extract_bg_hex(sroot, clr_scheme, clr_map)
             if sbg:
@@ -939,27 +1114,40 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                 if h and h not in ("FFFFFF", "000000"):
                     fill_counter[h] += 1
             for lat in sroot.findall(f".//{{{_NS_A}}}latin")[:120]:
-                tf = (lat.get("typeface") or "").strip()
+                tf = (lat.get("typeface") or "").strip()[:64]
                 if tf and not tf.startswith("+"):
                     font_counter[tf] += 1
 
-    # Detect whether styling lives in Theme/Master or flat per-slide shapes (e.g. Canva)
-    has_typed_layouts = any(l.role in ("cover", "content", "section", "two_column", "title_only") and l.placeholders for l in layouts)
+    detected_palette = [c for c, _ in fill_counter.most_common(10)]
+    detected_bg = bg_counter.most_common(1)[0][0] if bg_counter else None
+    detected_fonts = [f for f, _ in font_counter.most_common(8)]
+
+    # H3: Trust a real non-default clrScheme (including Conclave's own decks) before falling back to
+    # Canva/shape heuristics; still detect shape-styled decks when all layouts are blank and slides paint
+    # custom backgrounds/fonts unrelated to the theme.
+    has_typed_layouts = any(
+        l.role in ("cover", "content", "section", "two_column", "title_only") and l.placeholders for l in layouts
+    )
     accents_set = {clr_scheme.get(f"accent{i}") for i in range(1, 7) if clr_scheme.get(f"accent{i}")}
-    looks_default_office = bool(accents_set) and accents_set.issubset(_DEFAULT_OFFICE_ACCENTS) and major_font.lower() in (
+    looks_default_office = (not accents_set or accents_set.issubset(_DEFAULT_OFFICE_ACCENTS)) and major_font.lower() in (
         "calibri",
         "calibri light",
         "aptos display",
         "aptos",
     )
-    if (not has_typed_layouts or (ordered_slides and blank_slide_count == len(ordered_slides[:20]) and looks_default_office)) and fill_counter:
+    all_blank_slides = bool(ordered_slides) and blank_slide_count == len(ordered_slides[:20])
+    theme_bg1 = master_bg_hex or clr_scheme.get(clr_map.get("bg1", "lt1")) or "FFFFFF"
+    theme_font_set = {major_font.lower(), minor_font.lower()}
+    diverges_from_theme = (
+        not has_typed_layouts
+        and detected_bg is not None
+        and detected_bg != theme_bg1
+        and (not detected_fonts or detected_fonts[0].lower() not in theme_font_set)
+    )
+    if (not has_typed_layouts or all_blank_slides) and fill_counter and (looks_default_office or diverges_from_theme):
         styling_mode = "slide_shapes"
     else:
         styling_mode = "theme_master"
-
-    detected_palette = [c for c, _ in fill_counter.most_common(10)]
-    detected_bg = bg_counter.most_common(1)[0][0] if bg_counter else None
-    detected_fonts = [f for f, _ in font_counter.most_common(8)]
 
     return TemplateCatalog(
         slide_w=slide_w,
@@ -1260,6 +1448,7 @@ def clone_pptx_slide(
 
     src_rels_path = _rel_path_for(source_slide_part)
     new_rels_root = LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
+    dropped_rids: set[str] = set()
     if src_rels_path in parts:
         src_rroot = _parse_xml(parts[src_rels_path])
         for rel in src_rroot.findall(f"{{{_NS_REL}}}Relationship"):
@@ -1270,7 +1459,11 @@ def clone_pptx_slide(
             if not rid or not rtype or not tgt:
                 continue
             if rtype == _REL_COMMENTS or rtype.lower().endswith("/comments"):
-                # Never share comment parts across two slides
+                dropped_rids.add(rid)
+                continue
+            if rtype == _REL_SLIDE or rtype.lower().endswith("/slide"):
+                # H2: Never copy internal slide-to-slide links that would dangle when sample slides are pruned
+                dropped_rids.add(rid)
                 continue
             if tmode == "external":
                 LET.SubElement(
@@ -1281,9 +1474,11 @@ def clone_pptx_slide(
                 continue
             resolved = _resolve_target(source_slide_part, tgt)
             if not resolved or resolved not in parts:
+                dropped_rids.add(rid)
                 continue
             if rtype == _REL_NOTES_SLIDE:
                 if not copy_notes:
+                    dropped_rids.add(rid)
                     continue
                 new_notes = next_numbered_part(parts, "ppt/notesSlides/notesSlide", ".xml")
                 parts[new_notes] = parts[resolved]
@@ -1336,6 +1531,17 @@ def clone_pptx_slide(
                     {"Id": rid, "Type": rtype, "Target": new_tgt},
                 )
     parts[_rel_path_for(new_slide_part)] = _to_xml_bytes(new_rels_root)
+    if dropped_rids:
+        s_root = _parse_xml(parts[new_slide_part])
+        s_changed = False
+        for el in list(s_root.iter()):
+            if any(av in dropped_rids and "relationships" in ak.lower() for ak, av in el.attrib.items()):
+                par = el.getparent()
+                if par is not None:
+                    par.remove(el)
+                    s_changed = True
+        if s_changed:
+            parts[new_slide_part] = _to_xml_bytes(s_root)
 
     # Register relationship in ppt/_rels/presentation.xml.rels
     pres_rels_root = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
@@ -1368,11 +1574,8 @@ def clone_pptx_slide(
         sld_lst.insert(max(0, min(int(insert_at), len(sld_lst))), new_sid_el)
     else:
         sld_lst.append(new_sid_el)
-    # Drop stale PowerPoint 2010+ <p14:sectionLst> so PowerPoint never warns about unsectioned slide IDs
-    for sec_lst in list(pres_root.findall(f".//{{{_NS_P14}}}sectionLst")):
-        parent = sec_lst.getparent()
-        if parent is not None:
-            parent.remove(sec_lst)
+    # Drop stale PowerPoint 2010+ <p14:sectionLst> and its enclosing <p:ext> cleanly
+    _remove_section_lst(pres_root)
     parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
     return new_slide_part, new_rid
 
@@ -1431,9 +1634,6 @@ def register_new_slide(
         sld_lst.insert(max(0, min(int(insert_at), len(sld_lst))), new_sid_el)
     else:
         sld_lst.append(new_sid_el)
-    for sec_lst in list(pres_root.findall(f".//{{{_NS_P14}}}sectionLst")):
-        parent = sec_lst.getparent()
-        if parent is not None:
-            parent.remove(sec_lst)
+    _remove_section_lst(pres_root)
     parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
     return new_slide_part, new_rid

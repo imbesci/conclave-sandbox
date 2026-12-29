@@ -15,11 +15,14 @@ Supports:
 
 from __future__ import annotations
 
+import atexit
+import hashlib
 import html as html_mod
 import io
 import math
 import os
 import re
+import shutil
 import tempfile
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -36,6 +39,7 @@ from .pptx_templates import (
     fit_image_box,
     is_dark_color,
     normalize_hex,
+    validate_font_bytes,
 )
 
 # Default 16:9 widescreen dimensions in EMU (1 inch = 914,400 EMU)
@@ -478,6 +482,20 @@ def _synthesize_theme_from_colors(
 
 def theme_from_template_catalog(cat: TemplateCatalog) -> DeckTheme:
     """Derive a WCAG-safe `DeckTheme` directly from an inspected corporate PowerPoint template."""
+    # H3: Exact round-trip for Conclave's own built-in presets when theme XML matches the preset unchanged
+    preset_key = (cat.theme_name or "").strip().lower()
+    if preset_key in THEMES:
+        p = THEMES[preset_key]
+        cat_bg = cat.master_bg_hex or cat.resolve_scheme_hex("bg1")
+        cat_acc = cat.clr_scheme.get("accent1")
+        if (
+            (cat_acc is None or cat_acc == p.accent)
+            and (cat_bg is None or cat_bg == p.bg)
+            and cat.major_font == p.heading_font
+            and cat.minor_font == p.body_font
+        ):
+            return replace(p, slide_w=cat.slide_w, slide_h=cat.slide_h)
+
     if cat.styling_mode == "slide_shapes" and cat.detected_slide_palette:
         bg = cat.detected_slide_bg or cat.master_bg_hex or cat.resolve_scheme_hex("bg1") or "FFFFFF"
         pal = [c for c in cat.detected_slide_palette if contrast_ratio(c, bg) >= 1.8]
@@ -499,21 +517,26 @@ def theme_from_template_catalog(cat: TemplateCatalog) -> DeckTheme:
         )
 
     bg = cat.master_bg_hex or cat.resolve_scheme_hex("bg1") or "FFFFFF"
-    tx1 = cat.resolve_scheme_hex("tx1") or ("F8FAFC" if is_dark_color(bg) else "0F172A")
-    dk2 = cat.clr_scheme.get("dk2") or cat.resolve_scheme_hex("tx2") or tx1
+    dark_bg = is_dark_color(bg)
+    tx1 = cat.resolve_scheme_hex("tx1") or ("F8FAFC" if dark_bg else "0F172A")
+    tx2 = cat.resolve_scheme_hex("tx2") or cat.clr_scheme.get("dk2") or tx1
+    bg2 = cat.resolve_scheme_hex("bg2")
     accents = [
         cat.clr_scheme[k]
         for k in ("accent1", "accent2", "accent3", "accent4", "accent5", "accent6")
         if k in cat.clr_scheme
     ]
     accent = accents[0] if accents else "2563EB"
-    primary = dk2 if (dk2 and contrast_ratio(dk2, bg) >= 2.5) else (tx1 if not is_dark_color(bg) else accent)
+    primary = tx2 if (tx2 and contrast_ratio(tx2, bg) >= 2.5) else (tx1 if not dark_bg else accent)
     # Check if the cover layout has an explicit dark brand background
     cover_layout = cat.pick_layout(prefer_roles=("cover",))
     cover_bg = cover_layout.bg_hex if (cover_layout and cover_layout.bg_hex) else None
-    ov: dict[str, Any] = {"text": tx1}
+    ov: dict[str, Any] = {"title": tx1, "text": tx2 if (dark_bg and tx2 and contrast_ratio(tx2, bg) >= 4.5) else tx1}
+    if bg2 and bg2 != bg and is_dark_color(bg2) == dark_bg:
+        ov["surface"] = bg2
     if cover_bg:
         ov["cover_bg"] = cover_bg
+    has_tpl_placeholders = any(l.placeholders for l in cat.layouts)
     return _synthesize_theme_from_colors(
         name=cat.theme_name or "CorporateTemplate",
         primary=primary,
@@ -523,7 +546,7 @@ def theme_from_template_catalog(cat: TemplateCatalog) -> DeckTheme:
         body_font=cat.minor_font,
         chart_palette=tuple(accents[:6]) if accents else None,
         overrides=ov,
-        use_scheme_clr=True,
+        use_scheme_clr=has_tpl_placeholders,
         slide_w=cat.slide_w,
         slide_h=cat.slide_h,
     )
@@ -1073,6 +1096,23 @@ def _pic_shape(
     )
 
 
+def _boxes_overlap(
+    a: tuple[int, int, int, int],
+    b: tuple[int, int, int, int],
+    pad: int = 30_000,
+) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    if aw <= 0 or ah <= 0 or bw <= 0 or bh <= 0:
+        return False
+    return not (
+        ax + aw + pad <= bx
+        or bx + bw + pad <= ax
+        or ay + ah + pad <= by
+        or by + bh + pad <= ay
+    )
+
+
 def _place_logo(
     seq: _ShapeSeq,
     logo: BrandLogoAsset | None,
@@ -1083,8 +1123,9 @@ def _place_logo(
     position: str,
     width_in: float,
     is_cover: bool = False,
+    avoid_boxes: tuple[tuple[int, int, int, int], ...] = (),
 ) -> tuple[str | None, int]:
-    """Place a corporate logo cleanly inside safe margins; returns `(pic_xml, reserved_top_right_emu)`."""
+    """Place a corporate logo cleanly inside safe margins; avoids overlapping master logos or placeholders (M8)."""
     if logo is None:
         return None, 0
     max_w = int(width_in * 914_400)
@@ -1092,29 +1133,42 @@ def _place_logo(
     margin_x = max(457_200, int(slide_w * 0.052))
     pos = (position or "top_right").strip().lower()
 
-    if is_cover:
-        bx, by = margin_x + 120_000, 420_000
-        ax, ay = "l", "t"
-    elif pos == "bottom_right":
-        bx, by = slide_w - margin_x - max_w, slide_h - max_h - 140_000
-        ax, ay = "r", "b"
-    elif pos == "bottom_left":
-        bx, by = margin_x, slide_h - max_h - 140_000
-        ax, ay = "l", "b"
-    elif pos == "top_left":
-        bx, by = margin_x, 180_000
-        ax, ay = "l", "t"
-    else:
-        bx, by = slide_w - margin_x - max_w, 220_000
-        ax, ay = "r", "ctr"
+    def _slot_rect(p_key: str) -> tuple[int, int, int, int, str, str]:
+        if is_cover and p_key == "cover_default":
+            return margin_x + 120_000, 420_000, max_w, max_h, "l", "t"
+        if p_key == "bottom_right":
+            return slide_w - margin_x - max_w, slide_h - max_h - 140_000, max_w, max_h, "r", "b"
+        if p_key == "bottom_left":
+            return margin_x, slide_h - max_h - 140_000, max_w, max_h, "l", "b"
+        if p_key == "top_left":
+            return margin_x, 180_000, max_w, max_h, "l", "t"
+        return slide_w - margin_x - max_w, 220_000, max_w, max_h, "r", "ctr"
 
-    lx, ly, lw, lh, _ = fit_image_box(
-        logo.width_px, logo.height_px, bx, by, max_w, max_h, fit="contain", align_x=ax, align_y=ay
-    )
+    if is_cover:
+        candidates = ["cover_default", "top_right", "bottom_right", "bottom_left"]
+    else:
+        candidates = [pos]
+        for fb in ("bottom_right", "bottom_left", "top_right", "top_left"):
+            if fb not in candidates:
+                candidates.append(fb)
+
+    chosen: tuple[str, int, int, int, int] | None = None
+    for cand in candidates:
+        bx, by, bw, bh, ax, ay = _slot_rect(cand)
+        lx, ly, lw, lh, _ = fit_image_box(
+            logo.width_px, logo.height_px, bx, by, bw, bh, fit="contain", align_x=ax, align_y=ay
+        )
+        if not avoid_boxes or not any(_boxes_overlap((lx, ly, lw, lh), ab) for ab in avoid_boxes):
+            chosen = (cand, lx, ly, lw, lh)
+            break
+    if chosen is None:
+        return None, 0
+
+    cand_pos, lx, ly, lw, lh = chosen
     rid = f"rId{10 + len(extra_rels)}"
     extra_rels.append((rid, logo.rel_target))
     xml = _pic_shape(seq, "BrandLogo", rid, lx, ly, lw, lh)
-    reserved_right = (lw + 220_000) if (not is_cover and pos == "top_right") else 0
+    reserved_right = (lw + 220_000) if (not is_cover and cand_pos == "top_right") else 0
     return xml, reserved_right
 
 
@@ -1363,6 +1417,46 @@ def _chart_number(v: Any) -> float | None:
     return n if math.isfinite(n) else None
 
 
+_BRAND_FONT_DIR: str | None = None
+_BRAND_FONT_FAMILIES: dict[str, str] = {}
+
+
+def _register_brand_fonts(custom_fonts: list[tuple[str, bytes]] | None, fm: Any) -> list[str]:
+    """Register validated TTF/OTF brand fonts once per process in a persistent temp dir so matplotlib never
+    hits missing files or rebuilds its font cache between charts (M7)."""
+    global _BRAND_FONT_DIR
+    if not custom_fonts:
+        return []
+    font_chain: list[str] = []
+    if _BRAND_FONT_DIR is None or not os.path.isdir(_BRAND_FONT_DIR):
+        _BRAND_FONT_DIR = tempfile.mkdtemp(prefix="conclave-brand-fonts-")
+        atexit.register(shutil.rmtree, _BRAND_FONT_DIR, True)
+    for _fname, fbytes in custom_fonts[:4]:
+        if not isinstance(fbytes, (bytes, bytearray)) or not fbytes:
+            continue
+        raw = bytes(fbytes)
+        digest = hashlib.sha256(raw).hexdigest()[:24]
+        cached = _BRAND_FONT_FAMILIES.get(digest)
+        if cached is not None:
+            if cached and cached not in font_chain:
+                font_chain.append(cached)
+            continue
+        try:
+            ext = validate_font_bytes(raw)
+            fp = os.path.join(_BRAND_FONT_DIR, f"brand_{digest}{ext}")
+            if not os.path.exists(fp):
+                with open(fp, "wb") as fh:
+                    fh.write(raw)
+            fm.fontManager.addfont(fp)
+            fam = fm.FontProperties(fname=fp).get_name() or ""
+            _BRAND_FONT_FAMILIES[digest] = fam
+            if fam and fam not in font_chain:
+                font_chain.append(fam)
+        except Exception:  # noqa: BLE001
+            _BRAND_FONT_FAMILIES[digest] = ""
+    return font_chain
+
+
 def _render_chart_png(
     chart: dict[str, Any],
     width_emu: int,
@@ -1426,23 +1520,7 @@ def _render_chart_png(
     grid_c = f"#{theme.border}"
     palette = [f"#{c}" for c in theme.chart_palette]
 
-    tmp_font_dir = None
-    font_chain: list[str] = []
-    if custom_fonts:
-        try:
-            tmp_font_dir = tempfile.TemporaryDirectory(prefix="conclave-fonts-")
-            for idx_f, (fname, fbytes) in enumerate(custom_fonts[:4]):
-                ext = ".otf" if fname.lower().endswith(".otf") else ".ttf"
-                fp = os.path.join(tmp_font_dir.name, f"brand_{idx_f}{ext}")
-                with open(fp, "wb") as fh:
-                    fh.write(fbytes)
-                fm.fontManager.addfont(fp)
-                prop = fm.FontProperties(fname=fp)
-                fam = prop.get_name()
-                if fam and fam not in font_chain:
-                    font_chain.append(fam)
-        except Exception:  # noqa: BLE001, S110
-            pass
+    font_chain = _register_brand_fonts(custom_fonts, fm)
 
     for f_cand in (theme.body_font, theme.heading_font, "DejaVu Sans", "Arial", "Helvetica"):
         if f_cand and f_cand not in font_chain:
@@ -1674,8 +1752,6 @@ def _render_chart_png(
         return None
     finally:
         plt.close(fig)
-        if tmp_font_dir is not None:
-            tmp_font_dir.cleanup()
 
 
 def _normalize_section(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1686,6 +1762,8 @@ def _normalize_section(raw: dict[str, Any]) -> dict[str, Any]:
             "subtitle": "",
             "kicker": "",
             "layout": "",
+            "layout_low": "",
+            "override_bg": None,
             "text": "",
             "bullets": [str(raw)],
             "metrics": [],
@@ -2875,8 +2953,20 @@ def build_template_cover_slide(
     if ftr_ph is not None and footer_lbl:
         shapes.append(_placeholder_shape(seq, ftr_ph, [_inherited_para(footer_lbl)]))
     if logo is not None:
+        avoid = tuple(
+            list(layout.master_pic_boxes)
+            + [(p.x, p.y, p.cx, p.cy) for p in (title_ph, sub_ph, dt_ph, ftr_ph) if p and p.cx > 0 and p.cy > 0]
+        )
         logo_xml, _ = _place_logo(
-            seq, logo, extra_rels, slide_w=theme.slide_w, slide_h=theme.slide_h, position=theme.logo_position, width_in=theme.logo_width_in, is_cover=True
+            seq,
+            logo,
+            extra_rels,
+            slide_w=theme.slide_w,
+            slide_h=theme.slide_h,
+            position=theme.logo_position,
+            width_in=theme.logo_width_in,
+            is_cover=True,
+            avoid_boxes=avoid,
         )
         if logo_xml:
             shapes.append(logo_xml)
@@ -2910,12 +3000,78 @@ def build_template_divider_slide(
     if ftr_ph is not None and footer_lbl:
         shapes.append(_placeholder_shape(seq, ftr_ph, [_inherited_para(footer_lbl)]))
     if logo is not None:
+        avoid = tuple(
+            list(layout.master_pic_boxes)
+            + [(p.x, p.y, p.cx, p.cy) for p in (title_ph, sub_ph, ftr_ph) if p and p.cx > 0 and p.cy > 0]
+        )
         logo_xml, _ = _place_logo(
-            seq, logo, extra_rels, slide_w=theme.slide_w, slide_h=theme.slide_h, position=theme.logo_position, width_in=theme.logo_width_in, is_cover=True
+            seq,
+            logo,
+            extra_rels,
+            slide_w=theme.slide_w,
+            slide_h=theme.slide_h,
+            position=theme.logo_position,
+            width_in=theme.logo_width_in,
+            is_cover=True,
+            avoid_boxes=avoid,
         )
         if logo_xml:
             shapes.append(logo_xml)
     return _slide_shell(shapes, bg_hex=None), extra_rels
+
+
+def _effective_layout_theme(layout: LayoutSpec, theme: DeckTheme) -> DeckTheme:
+    """Resolve effective slide theme from `layout`'s own slide master, `clrMapOvr`, and background (M5)."""
+    lay_bg = layout.bg_hex or layout.resolve_scheme_hex("bg1")
+    lay_tx1 = layout.resolve_scheme_hex("tx1")
+    lay_tx2 = layout.resolve_scheme_hex("tx2")
+    lay_bg2 = layout.resolve_scheme_hex("bg2")
+    lay_acc = layout.clr_scheme.get("accent1") if layout.clr_scheme else None
+    lay_accents = tuple(
+        layout.clr_scheme[k]
+        for k in ("accent1", "accent2", "accent3", "accent4", "accent5", "accent6")
+        if k in layout.clr_scheme
+    )
+    needs_lay_theme = (
+        (lay_bg is not None and lay_bg != theme.bg)
+        or (lay_acc is not None and lay_acc != theme.accent and theme.use_scheme_clr)
+        or (layout.major_font and layout.major_font != theme.heading_font and theme.use_scheme_clr)
+    )
+    if not needs_lay_theme:
+        return theme
+
+    eff_bg_use = lay_bg or theme.bg
+    eff_dark_use = is_dark_color(eff_bg_use)
+    eff_pri = (
+        (lay_tx2 or lay_tx1 or theme.table_hdr_bg)
+        if not eff_dark_use
+        else (lay_acc or theme.accent)
+    )
+    ov_lay: dict[str, Any] = {
+        "brand_name": theme.brand_name,
+        "footer_text": theme.footer_text,
+        "logo_position": theme.logo_position,
+        "logo_width_in": theme.logo_width_in,
+    }
+    if lay_tx1 and contrast_ratio(lay_tx1, eff_bg_use) >= 4.5:
+        ov_lay["title"] = lay_tx1
+        ov_lay["text"] = lay_tx2 if (eff_dark_use and lay_tx2 and contrast_ratio(lay_tx2, eff_bg_use) >= 4.5) else lay_tx1
+    if lay_bg2 and lay_bg2 != eff_bg_use and is_dark_color(lay_bg2) == eff_dark_use:
+        ov_lay["surface"] = lay_bg2
+    return _synthesize_theme_from_colors(
+        name=theme.name,
+        primary=eff_pri,
+        accent=(lay_acc if (lay_acc and theme.use_scheme_clr) else theme.accent),
+        bg=eff_bg_use,
+        heading_font=(layout.major_font if (layout.major_font and theme.use_scheme_clr) else theme.heading_font),
+        body_font=(layout.minor_font if (layout.minor_font and theme.use_scheme_clr) else theme.body_font),
+        mono_font=theme.mono_font,
+        chart_palette=(lay_accents if (lay_accents and theme.use_scheme_clr) else theme.chart_palette),
+        overrides=ov_lay,
+        use_scheme_clr=theme.use_scheme_clr,
+        slide_w=theme.slide_w,
+        slide_h=theme.slide_h,
+    )
 
 
 def build_template_content_slide(
@@ -2932,6 +3088,7 @@ def build_template_content_slide(
     logo: BrandLogoAsset | None = None,
     slide_image: SlideImageAsset | None = None,
     custom_fonts: list[tuple[str, bytes]] | None = None,
+    styling_mode: str = "theme_master",
 ) -> tuple[str, list[tuple[str, str]]]:
     """Build a content slide inheriting the corporate Slide Layout's master chrome, placeholders, and safe content box."""
     sec = _normalize_section(section)
@@ -2940,49 +3097,54 @@ def build_template_content_slide(
     shapes: list[str] = []
 
     title_ph = layout.find_placeholder("title", "ctrTitle")
-    body_phs = layout.body_placeholders()
+    col_pairs = layout.column_placeholder_pairs()
+    body_phs = [b for _, b in col_pairs]
     ftr_ph = layout.find_placeholder("ftr")
     sld_num_ph = layout.find_placeholder("sldNum")
 
-    # Slide-specific effective theme if layout defines an explicit dark/light background
-    eff_theme = theme
-    if layout.bg_hex and layout.bg_hex != theme.bg:
-        eff_theme = _synthesize_theme_from_colors(
-            name=theme.name,
-            primary=theme.table_hdr_bg,
-            accent=theme.accent,
-            bg=layout.bg_hex,
-            heading_font=theme.heading_font,
-            body_font=theme.body_font,
-            mono_font=theme.mono_font,
-            chart_palette=theme.chart_palette,
-            use_scheme_clr=theme.use_scheme_clr,
-            slide_w=theme.slide_w,
-            slide_h=theme.slide_h,
-        )
+    # M5: Resolve layout's own master background, clrMapOvr, theme palette, and fonts
+    # (Skip for shape-styled decks like Canva exports where the master is a blank white shell)
+    eff_theme = theme if styling_mode == "slide_shapes" else _effective_layout_theme(layout, theme)
 
     # 1. Populate native title placeholder (or draw a clean header if using a Blank layout)
     heading_text = f"{sec['kicker'].upper()} — {sec['heading']}" if sec["kicker"] else sec["heading"]
+    synth_title_box: tuple[int, int, int, int] | None = None
     if title_ph is not None:
         shapes.append(_placeholder_shape(seq, title_ph, [_inherited_para(heading_text)]))
     else:
         mx = max(457_200, int(theme.slide_w * 0.052))
+        synth_title_box = (mx, int(theme.slide_h * 0.04), theme.slide_w - 2 * mx, int(theme.slide_h * 0.09))
         shapes.append(
             _text_shape(
                 seq,
                 "SlideTitle",
-                mx,
-                int(theme.slide_h * 0.04),
-                theme.slide_w - 2 * mx,
-                int(theme.slide_h * 0.09),
+                synth_title_box[0],
+                synth_title_box[1],
+                synth_title_box[2],
+                synth_title_box[3],
                 [_para(heading_text, sz=2200, color=eff_theme.title, bold=True, parse_bold=False, font=eff_theme.heading_font)],
             )
         )
 
-    # Optional explicit logo overlay (only if user explicitly passed a logo asset)
+    # Optional explicit logo overlay — avoid overlapping title placeholder or master's own logo (M8)
     if logo is not None:
+        avoid_list: list[tuple[int, int, int, int]] = list(layout.master_pic_boxes)
+        if title_ph is not None and title_ph.cx > 0 and title_ph.cy > 0:
+            avoid_list.append((title_ph.x, title_ph.y, title_ph.cx, title_ph.cy))
+        elif synth_title_box is not None:
+            avoid_list.append(synth_title_box)
+        if layout.content_box[2] > 0 and layout.content_box[3] > 0:
+            avoid_list.append(layout.content_box)
         logo_xml, _ = _place_logo(
-            seq, logo, extra_rels, slide_w=theme.slide_w, slide_h=theme.slide_h, position=theme.logo_position, width_in=theme.logo_width_in, is_cover=False
+            seq,
+            logo,
+            extra_rels,
+            slide_w=theme.slide_w,
+            slide_h=theme.slide_h,
+            position=theme.logo_position,
+            width_in=theme.logo_width_in,
+            is_cover=False,
+            avoid_boxes=tuple(avoid_list),
         )
         if logo_xml:
             shapes.append(logo_xml)
@@ -2993,7 +3155,7 @@ def build_template_content_slide(
     )
     has_col_icons = any(isinstance(c, dict) and c.get("icon") for c in sec["columns"])
     pure_bullets_or_text = (not has_rich) and (not sec["columns"]) and bool(sec["bullets"] or sec["text"])
-    pure_two_col = (not has_rich) and len(sec["columns"]) == 2 and (not has_col_icons) and len(body_phs) >= 2
+    pure_two_col = (not has_rich) and len(sec["columns"]) == 2 and (not has_col_icons) and len(col_pairs) >= 2
 
     if pure_bullets_or_text and len(body_phs) >= 1 and not sec["subtitle"]:
         paras: list[str] = []
@@ -3003,20 +3165,32 @@ def build_template_content_slide(
             paras.append(_inherited_para(b, bold_lead=True))
         shapes.append(_placeholder_shape(seq, body_phs[0], paras))
     elif pure_two_col and not sec["subtitle"]:
+        # M8: Pair each column left-to-right; on Comparison layouts populate separate header & body placeholders
         for ci in range(2):
             col = sec["columns"][ci]
-            c_paras: list[str] = []
+            hdr_ph, bdy_ph = col_pairs[ci]
             chdr = str(col.get("heading") or col.get("title") or "").strip()
-            if chdr:
-                c_paras.append(_inherited_para(f"**{chdr}**", bold_lead=True))
             ctxt = str(col.get("text") or col.get("body") or "").strip()
-            if ctxt:
-                c_paras.append(_inherited_para(ctxt, bold_lead=True))
-            for b in col.get("bullets") or col.get("items") or []:
-                bs = str(b).strip()
-                if bs:
-                    c_paras.append(_inherited_para(bs, bold_lead=True, level=1 if chdr else 0))
-            shapes.append(_placeholder_shape(seq, body_phs[ci], c_paras))
+            c_paras: list[str] = []
+            if hdr_ph is not None:
+                if chdr:
+                    shapes.append(_placeholder_shape(seq, hdr_ph, [_inherited_para(chdr)]))
+                if ctxt:
+                    c_paras.append(_inherited_para(ctxt, bold_lead=True))
+                for b in col.get("bullets") or col.get("items") or []:
+                    bs = str(b).strip()
+                    if bs:
+                        c_paras.append(_inherited_para(bs, bold_lead=True))
+            else:
+                if chdr:
+                    c_paras.append(_inherited_para(f"**{chdr}**", bold_lead=True))
+                if ctxt:
+                    c_paras.append(_inherited_para(ctxt, bold_lead=True))
+                for b in col.get("bullets") or col.get("items") or []:
+                    bs = str(b).strip()
+                    if bs:
+                        c_paras.append(_inherited_para(bs, bold_lead=True, level=1 if chdr else 0))
+            shapes.append(_placeholder_shape(seq, bdy_ph, c_paras))
     else:
         # Render rich components strictly inside the corporate layout's safe content box!
         bx, by, bw, bh = layout.content_box
@@ -3053,15 +3227,38 @@ def build_template_content_slide(
             )
         )
 
-    # 3. Populate native corporate footer / slide number placeholders if present on layout
+    # 3. Populate native corporate footer / slide number placeholders (using real PowerPoint slidenum field)
     footer_lbl = theme.footer_text or (f"{deck_title}  ·  {watermark}" if watermark else deck_title)
     if ftr_ph is not None and footer_lbl:
         shapes.append(_placeholder_shape(seq, ftr_ph, [_inherited_para(footer_lbl[:130])]))
+    elif footer_lbl and (theme.footer_text or not layout.placeholders):
+        mx = max(457_200, int(theme.slide_w * 0.052))
+        fy = max(layout.content_box[1] + layout.content_box[3] + 40_000, theme.slide_h - 330_000)
+        if fy + 200_000 <= theme.slide_h - 40_000:
+            shapes.append(
+                _text_shape(
+                    seq,
+                    "BrandFooter",
+                    mx,
+                    fy,
+                    theme.slide_w - 2 * mx - 1_400_000,
+                    200_000,
+                    [_para(footer_lbl[:130], sz=850, color=eff_theme.footer, parse_bold=False, font=eff_theme.body_font)],
+                    anchor="ctr",
+                )
+            )
     if sld_num_ph is not None and total_slides > 0:
-        shapes.append(_placeholder_shape(seq, sld_num_ph, [_inherited_para(str(slide_num))]))
+        fld_para = (
+            '<a:p><a:fld id="{B6F15528-F159-4107-2D04-8519D502C07D}" type="slidenum">'
+            f'<a:rPr lang="en-US" smtClean="0"/><a:t>{slide_num}</a:t></a:fld></a:p>'
+        )
+        shapes.append(_placeholder_shape(seq, sld_num_ph, [fld_para]))
 
-    # Never cover up the corporate master/layout background unless caller explicitly passed override_bg
-    return _slide_shell(shapes, bg_hex=sec["override_bg"]), extra_rels
+    # Apply shape-styled deck background when template paints slides directly (e.g. dark Canva export)
+    final_bg = sec["override_bg"]
+    if final_bg is None and styling_mode == "slide_shapes" and eff_theme.bg.upper() != (layout.bg_hex or "FFFFFF").upper():
+        final_bg = eff_theme.bg
+    return _slide_shell(shapes, bg_hex=final_bg), extra_rels
 
 
 def build_provenance_appendix_slide(
@@ -3078,6 +3275,7 @@ def build_provenance_appendix_slide(
     watermark: str,
     theme: DeckTheme,
     template_layout: LayoutSpec | None = None,
+    styling_mode: str = "theme_master",
 ) -> tuple[str, list[tuple[str, str]]]:
     sec = {
         "kicker": "GOVERNANCE & AUDIT",
@@ -3119,6 +3317,7 @@ def build_provenance_appendix_slide(
             theme=theme,
             media_out=[],
             media_counter=[0],
+            styling_mode=styling_mode,
         )
     return build_modern_content_slide(
         section=sec,

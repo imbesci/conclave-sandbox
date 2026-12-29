@@ -75,12 +75,14 @@ from .pptx_templates import LayoutSpec as _PptxLayoutSpec
 from .pptx_templates import TemplateCatalog as _PptxTemplateCatalog
 from .pptx_templates import _rel_path_for as _pptx_rel_path_for
 from .pptx_templates import _rel_target_between as _pptx_rel_target_between
+from .pptx_templates import _remove_section_lst as _remove_pptx_section_lst
 from .pptx_templates import _resolve_target as _pptx_resolve_target
 from .pptx_templates import build_ooxml_theme_xml as _build_pptx_theme_xml
 from .pptx_templates import clone_pptx_slide as _clone_pptx_slide
 from .pptx_templates import ensure_default_content_type as _ensure_pptx_default_ct
 from .pptx_templates import fit_image_box as _fit_pptx_image_box
 from .pptx_templates import inspect_pptx_template as _inspect_pptx_template
+from .pptx_templates import is_dark_color as _is_dark_color
 from .pptx_templates import next_numbered_part as _next_pptx_part
 from .pptx_templates import next_rel_id as _next_pptx_rel_id
 from .pptx_templates import next_shape_id as _next_pptx_shape_id
@@ -1794,9 +1796,12 @@ def _merge_custom_props_xml(
     prov: DeliverableProvenance,
     template: str,
     processor: str,
+    *,
+    preserve_mip_only: bool = False,
 ) -> bytes:
     """Merge Conclave provenance properties into existing `docProps/custom.xml` WITHOUT deleting MIP/Purview
-    `MSIP_Label_*` sensitivity labels or customer metadata (H5)."""
+    `MSIP_Label_*` sensitivity labels or customer metadata (H5). When `preserve_mip_only=True` (template-backed
+    creation), only `MSIP_Label_*` sensitivity labels are carried forward from the source template (M2)."""
     conclave_props = [
         ("ConclaveSpaceId", prov.space_id),
         ("ConclaveEpoch", str(prov.epoch)),
@@ -1818,11 +1823,11 @@ def _merge_custom_props_xml(
     else:
         root = LET.Element(f"{{{_NS_CUSTOM}}}Properties", nsmap={None: _NS_CUSTOM, "vt": _NS_VT})
 
-    # Remove only stale Conclave* entries; preserve MSIP_Label_* and all customer custom properties!
+    # Remove stale Conclave* entries (and non-MIP props when creating a fresh deliverable from a template)
     max_pid = 1
     for prop in list(root):
-        pname = prop.get("name")
-        if pname in conclave_names:
+        pname = prop.get("name") or ""
+        if pname in conclave_names or (preserve_mip_only and not pname.startswith("MSIP_Label_")):
             root.remove(prop)
             continue
         pid_s = prop.get("pid", "")
@@ -2391,15 +2396,19 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embedding
         for ov in list(ct_root.findall(f"{{{_NS_CT}}}Override")):
             ct = ov.get("ContentType", "")
             ct_low = ct.lower()
-            if "word.document.macroenabled" in ct_low:
+            if "word.document.macroenabled" in ct_low or "word.template.macroenabled" in ct_low:
                 ov.set("ContentType", _CT_WORD_MAIN)
                 ct_changed = True
                 removed.append(f"ct:{ov.get('PartName', '')}")
-            elif "presentation.macroenabled" in ct_low or "template.macroenabled" in ct_low:
+            elif (
+                "powerpoint.presentation.macroenabled" in ct_low
+                or "powerpoint.template.macroenabled" in ct_low
+                or "powerpoint.slideshow.macroenabled" in ct_low
+            ):
                 ov.set("ContentType", _CT_PPTX_MAIN)
                 ct_changed = True
                 removed.append(f"ct:{ov.get('PartName', '')}")
-            elif "excel.sheet.macroenabled" in ct_low:
+            elif "excel.sheet.macroenabled" in ct_low or "excel.template.macroenabled" in ct_low:
                 ov.set("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
                 ct_changed = True
                 removed.append(f"ct:{ov.get('PartName', '')}")
@@ -2421,21 +2430,22 @@ def canonicalize_ooxml_zip(
     processor: str = "extend-hq",
     ensure_calc_on_load: bool = False,
     preserve_from_original: bytes | None = None,
+    strip_source_metadata: bool = False,
 ) -> bytes:
     """Repackage an OOXML archive deterministically (fixed timestamps, sorted entries, merged Conclave + MIP
     provenance, proper lxml `calcPr` handling, and dangerous macro/OLE stripping)."""
     parts = _read_zip_parts(data)
 
-    # Carry forward Purview/MIP `docMetadata/*`, `docProps/custom.xml`, and `docProps/app.xml` from original (H5).
+    # Carry forward Purview/MIP `docMetadata/*` and `docProps/custom.xml` (plus `core`/`app` when mutating in-place).
     orig_custom: bytes | None = parts.get("docProps/custom.xml")
-    orig_core: bytes | None = parts.get("docProps/core.xml")
+    orig_core: bytes | None = None if strip_source_metadata else parts.get("docProps/core.xml")
     if preserve_from_original and preserve_from_original[:4] == b"PK\x03\x04":
         orig_parts = _read_zip_parts(preserve_from_original)
         if orig_custom is None and "docProps/custom.xml" in orig_parts:
             orig_custom = orig_parts["docProps/custom.xml"]
-        if orig_core is None and "docProps/core.xml" in orig_parts:
+        if not strip_source_metadata and orig_core is None and "docProps/core.xml" in orig_parts:
             orig_core = orig_parts["docProps/core.xml"]
-        if "docProps/app.xml" not in parts and "docProps/app.xml" in orig_parts:
+        if not strip_source_metadata and "docProps/app.xml" not in parts and "docProps/app.xml" in orig_parts:
             parts["docProps/app.xml"] = orig_parts["docProps/app.xml"]
             if "[Content_Types].xml" in parts:
                 parts["[Content_Types].xml"] = _ensure_content_type_override(
@@ -2465,7 +2475,7 @@ def canonicalize_ooxml_zip(
                 if (
                     tgt.startswith("docMetadata/")
                     or "classificationlabels" in rtype.lower()
-                    or "extended-properties" in rtype.lower()
+                    or (not strip_source_metadata and "extended-properties" in rtype.lower())
                 ) and tgt in parts:
                     parts["_rels/.rels"], _ = _ensure_relationship(parts["_rels/.rels"], rtype, tgt)
 
@@ -2476,7 +2486,11 @@ def canonicalize_ooxml_zip(
             orig_core, title, provenance.watermark, ", ".join(provenance.sources), provenance.generated_at
         )
         parts["docProps/custom.xml"] = _merge_custom_props_xml(
-            orig_custom, provenance, template, processor=processor
+            orig_custom,
+            provenance,
+            template,
+            processor=processor,
+            preserve_mip_only=strip_source_metadata,
         )
         if "[Content_Types].xml" in parts:
             ct = _ensure_content_type_override(parts["[Content_Types].xml"], "/docProps/core.xml", _CT_CORE_PROPS)
@@ -2509,11 +2523,11 @@ def detect_office_family(data: bytes, filename: str | None = None) -> Literal["w
     """Detect whether an Office file belongs to Word, Excel, or PowerPoint."""
     validate_office_input_bounds(data)
     ext = posixpath.splitext((filename or "").lower())[1]
-    if ext in (".docx", ".docm", ".doc", ".odt", ".fodt", ".dotx"):
+    if ext in (".docx", ".docm", ".doc", ".odt", ".fodt", ".dotx", ".dotm"):
         return "word"
-    if ext in (".xlsx", ".xlsm", ".xlsb", ".xls", ".csv", ".xltx"):
+    if ext in (".xlsx", ".xlsm", ".xlsb", ".xls", ".csv", ".xltx", ".xltm"):
         return "excel"
-    if ext in (".pptx", ".pptm", ".ppt", ".odp", ".odg", ".potx"):
+    if ext in (".pptx", ".pptm", ".ppt", ".odp", ".odg", ".potx", ".potm"):
         return "powerpoint"
 
     if data[:4] == b"PK\x03\x04":
@@ -5409,6 +5423,45 @@ def verify_office_output_invariants(
             if pk.startswith("MSIP_Label_") and out_props.get(pk) != pv:
                 raise ValueError("Office output stripped sensitivity label metadata")
 
+    # 5. Verify zero dangling internal relationships or broken presentation slide/show references (H2)
+    for rpath, rbytes in parts.items():
+        if not rpath.endswith(".rels"):
+            continue
+        owner = _owner_part_from_rels_path(rpath) or "_"
+        try:
+            rroot = _parse_xml(rbytes)
+        except Exception as exc:
+            raise ValueError(f"Office output has unreadable relationship part: {rpath}") from exc
+        for rel in rroot.findall(f"{{{_NS_REL}}}Relationship"):
+            if (rel.get("TargetMode") or "").lower() == "external":
+                continue
+            raw_tgt = (rel.get("Target") or "").strip()
+            if not raw_tgt or raw_tgt.startswith("#"):
+                continue
+            tgt_no_frag = raw_tgt.split("#", 1)[0]
+            if not tgt_no_frag:
+                continue
+            resolved = _resolve_ooxml_rel_target(owner, tgt_no_frag)
+            if not resolved or resolved not in parts:
+                raise ValueError(f"Office output contains dangling relationship: {rpath} -> {raw_tgt}")
+
+    if "ppt/presentation.xml" in parts and "ppt/_rels/presentation.xml.rels" in parts:
+        pres_root = _parse_xml(parts["ppt/presentation.xml"])
+        pres_rids = {
+            rel.get("Id", "")
+            for rel in _parse_xml(parts["ppt/_rels/presentation.xml.rels"]).findall(f"{{{_NS_REL}}}Relationship")
+            if rel.get("Id")
+        }
+        for ref_tag in ("sldId", "sldMasterId", "notesMasterId", "handoutMasterId"):
+            for el in pres_root.findall(f".//{{{_NS_P}}}{ref_tag}"):
+                rid = el.get(f"{{{_NS_OREL}}}id", "")
+                if rid and rid not in pres_rids:
+                    raise ValueError(f"Office output presentation.xml has dangling {ref_tag} reference: {rid}")
+        for el in pres_root.findall(f".//{{{_NS_P}}}custShowLst//{{{_NS_P}}}sld"):
+            rid = el.get(f"{{{_NS_OREL}}}id", "")
+            if rid and rid not in pres_rids:
+                raise ValueError(f"Office output custShowLst has dangling slide reference: {rid}")
+
 
 def _format_sheet_prefix(name: str) -> str:
     needs_quote = bool(re.search(r"[^A-Za-z0-9_]", name)) or bool(re.match(r"^[0-9]", name))
@@ -6819,27 +6872,11 @@ def _enforce_inspect_total_budget(
         out["file_custom_properties"] = trimmed_fcp
         if len(json.dumps(out, default=str)) <= max_bytes:
             return out
-    # 2b. Trim PowerPoint template_info details if bloated so inspect output stays under budget
-    tinfo = out.get("template_info")
-    if isinstance(tinfo, dict) and len(json.dumps(out, default=str)) > max_bytes:
-        tinfo = dict(tinfo)
-        tinfo.pop("sample_slides", None)
-        if isinstance(tinfo.get("layouts"), list) and len(tinfo["layouts"]) > 8:
-            tinfo["layouts"] = tinfo["layouts"][:8]
-        out["template_info"] = tinfo
-        if len(json.dumps(out, default=str)) > max_bytes:
-            out["template_info"] = {
-                "slide_size": tinfo.get("slide_size"),
-                "is_template": tinfo.get("is_template"),
-                "styling_mode": tinfo.get("styling_mode"),
-                "layout_count": tinfo.get("layout_count"),
-            }
-        if len(json.dumps(out, default=str)) <= max_bytes:
-            return out
-    # 3. Pop trailing items from the primary list (`blocks` / `slides` / `sheets`) until strictly under budget
+    # 3. Trim primary list (`blocks` / `slides` / `sheets`) FIRST so PowerPoint `template_info` stays intact (M6)
     items = out.get(list_key)
+    min_keep = 0 if (list_key == "slides" and isinstance(out.get("template_info"), dict)) else 1
     if isinstance(items, list):
-        while len(items) > 1 and len(json.dumps(out, default=str)) > max_bytes:
+        while len(items) > min_keep and len(json.dumps(out, default=str)) > max_bytes:
             items.pop()
         if len(items) == 1 and isinstance(items[0], dict):
             for sub_key in ("rows", "blocks"):
@@ -6847,6 +6884,27 @@ def _enforce_inspect_total_budget(
                 if isinstance(sub, list):
                     while len(sub) > 1 and len(json.dumps(out, default=str)) > max_bytes:
                         sub.pop()
+    if len(json.dumps(out, default=str)) <= max_bytes:
+        return out
+    # 4. Only trim `template_info` if it alone still exceeds budget after trimming slides
+    tinfo = out.get("template_info")
+    if isinstance(tinfo, dict):
+        tinfo = dict(tinfo)
+        tinfo.pop("sample_slides", None)
+        out["template_info"] = tinfo
+        if len(json.dumps(out, default=str)) <= max_bytes:
+            return out
+        if isinstance(tinfo.get("layouts"), list) and len(tinfo["layouts"]) > 16:
+            tinfo["layouts"] = tinfo["layouts"][:16]
+            out["template_info"] = tinfo
+        if len(json.dumps(out, default=str)) > max_bytes:
+            out["template_info"] = {
+                "slide_size": tinfo.get("slide_size"),
+                "is_template": tinfo.get("is_template"),
+                "styling_mode": tinfo.get("styling_mode"),
+                "layout_count": tinfo.get("layout_count"),
+                "theme": tinfo.get("theme"),
+            }
     return out
 
 
@@ -7573,20 +7631,30 @@ _PPTX_THEME_XML = (
     "</a:theme>"
 )
 
-_PPTX_SLIDE_MASTER_XML = (
-    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-    '<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
-    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
-    'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
-    "<p:cSld><p:spTree>"
-    '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
-    '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
-    "</p:spTree></p:cSld>"
-    '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" '
-    'accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
-    '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>'
-    "</p:sldMaster>"
-)
+def _pptx_slide_master_xml(*, is_dark: bool = False) -> str:
+    clr_map = (
+        '<p:clrMap bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2" '
+        'accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
+        if is_dark
+        else '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" '
+        'accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        "<p:cSld><p:spTree>"
+        '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+        "</p:spTree></p:cSld>"
+        f"{clr_map}"
+        '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>'
+        "</p:sldMaster>"
+    )
+
+
+_PPTX_SLIDE_MASTER_XML = _pptx_slide_master_xml(is_dark=False)
 
 _PPTX_SLIDE_MASTER_RELS = (
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -7839,65 +7907,78 @@ def inspect_pptx(
     export_html: bool = False,
     table_format: Literal["html", "markdown", "csv"] = "markdown",
     max_slides: int = MAX_INSPECT_SLIDES,
+    template_only: bool = False,
 ) -> dict[str, Any]:
-    """Inspect a PowerPoint (`.pptx`/`.ppt`/`.odp`/`.odg`) deck using Extend-HQ `extend_slides` with strict
-    total-output budget (M7)."""
+    """Inspect a PowerPoint (`.pptx`/`.potx`/`.ppt`/`.odp`/`.odg`) deck using Extend-HQ `extend_slides`
+    with strict total-output budget while preserving `template_info` (M6, M7)."""
     validate_office_input_bounds(data)
     fmt = extend_slides.detect_format(data)
     bundle = extend_slides.parse_bundle(data, {"includeNotes": include_notes, "includeCharts": include_charts})
 
-    eff_max_slides = min(max_slides, MAX_INSPECT_SLIDES)
-    by_slide: dict[int, list[dict[str, Any]]] = {}
-    truncated = False
-    for blk in bundle.get("blocks") or []:
-        srefs = blk.get("sourceRefs") or [{}]
-        sref = srefs[0] if srefs else {}
-        s_idx = int(sref.get("slideIndex", 0))
-        if s_idx >= eff_max_slides:
-            truncated = True
-            continue
-        lst = by_slide.setdefault(s_idx, [])
-        if len(lst) >= 50:
-            truncated = True
-            continue
-        content_s = str(blk.get("content", ""))
-        if len(content_s) > 1_000:
-            content_s = content_s[:1_000]
-            truncated = True
-        lst.append(
-            {
-                "id": blk.get("id"),
-                "type": blk.get("type"),
-                "source_id": sref.get("sourceId"),
-                "part_name": sref.get("partName"),
-                "story": sref.get("story"),
-                "content": content_s,
-            }
-        )
+    tinfo_dict: dict[str, Any] | None = None
+    if data[:4] == b"PK\x03\x04":
+        try:
+            tinfo_dict = _inspect_pptx_template(_read_zip_parts(data)).to_inspect_dict()
+        except Exception:  # noqa: BLE001
+            tinfo_dict = None
 
     raw_slides = bundle.get("slides") or []
-    if len(raw_slides) > eff_max_slides:
-        truncated = True
+    truncated = False
     slides_out: list[dict[str, Any]] = []
-    used_chars = 0
-    for i, s_meta in enumerate(raw_slides[:eff_max_slides]):
-        compact_meta = (
-            {k: s_meta[k] for k in ("id", "slideIndex", "hidden", "sourcePart") if k in s_meta}
-            if isinstance(s_meta, dict)
-            else {}
-        )
-        slide_blocks: list[dict[str, Any]] = []
-        for b_item in by_slide.get(i, []):
-            b_sz = len(json.dumps(b_item, default=str))
-            if used_chars + b_sz > MAX_INSPECT_JSON_BYTES and (slides_out or slide_blocks):
+
+    if not template_only:
+        eff_max_slides = min(max_slides, MAX_INSPECT_SLIDES)
+        by_slide: dict[int, list[dict[str, Any]]] = {}
+        for blk in bundle.get("blocks") or []:
+            srefs = blk.get("sourceRefs") or [{}]
+            sref = srefs[0] if srefs else {}
+            s_idx = int(sref.get("slideIndex", 0))
+            if s_idx >= eff_max_slides:
+                truncated = True
+                continue
+            lst = by_slide.setdefault(s_idx, [])
+            if len(lst) >= 50:
+                truncated = True
+                continue
+            content_s = str(blk.get("content", ""))
+            if len(content_s) > 1_000:
+                content_s = content_s[:1_000]
+                truncated = True
+            lst.append(
+                {
+                    "id": blk.get("id"),
+                    "type": blk.get("type"),
+                    "source_id": sref.get("sourceId"),
+                    "part_name": sref.get("partName"),
+                    "story": sref.get("story"),
+                    "content": content_s,
+                }
+            )
+
+        if len(raw_slides) > eff_max_slides:
+            truncated = True
+        # Reserve budget for `template_info` and envelope metadata so heavy templates keep full layout/theme details (M6)
+        tinfo_reserve = (len(json.dumps(tinfo_dict, default=str)) + 512) if tinfo_dict is not None else 0
+        slide_char_budget = max(4_000, MAX_INSPECT_JSON_BYTES - min(tinfo_reserve, 24_000) - 4_000)
+        used_chars = 0
+        for i, s_meta in enumerate(raw_slides[:eff_max_slides]):
+            compact_meta = (
+                {k: s_meta[k] for k in ("id", "slideIndex", "hidden", "sourcePart") if k in s_meta}
+                if isinstance(s_meta, dict)
+                else {}
+            )
+            slide_blocks: list[dict[str, Any]] = []
+            for b_item in by_slide.get(i, []):
+                b_sz = len(json.dumps(b_item, default=str))
+                if used_chars + b_sz > slide_char_budget and (slides_out or slide_blocks):
+                    truncated = True
+                    break
+                slide_blocks.append(b_item)
+                used_chars += b_sz
+            if used_chars >= slide_char_budget and not slide_blocks and slides_out:
                 truncated = True
                 break
-            slide_blocks.append(b_item)
-            used_chars += b_sz
-        if used_chars >= MAX_INSPECT_JSON_BYTES and not slide_blocks and slides_out:
-            truncated = True
-            break
-        slides_out.append({"slide_index": i, "meta": compact_meta, "blocks": slide_blocks})
+            slides_out.append({"slide_index": i, "meta": compact_meta, "blocks": slide_blocks})
 
     out: dict[str, Any] = {
         "family": "powerpoint",
@@ -7912,12 +7993,9 @@ def inspect_pptx(
         "file_custom_properties": _extract_file_custom_properties(data, max_items=40),
         "truncated": truncated,
     }
-    if data[:4] == b"PK\x03\x04":
-        try:
-            out["template_info"] = _inspect_pptx_template(_read_zip_parts(data)).to_inspect_dict()
-        except Exception:  # noqa: BLE001, S110
-            pass
-    if export_html:
+    if tinfo_dict is not None:
+        out["template_info"] = tinfo_dict
+    if export_html and not template_only:
         exported = extend_slides.export(
             {
                 "blocks": bundle.get("blocks") or [],
@@ -7997,13 +8075,20 @@ def _pick_layout_for_section(
     norm: dict[str, Any],
     *,
     has_image: bool = False,
+    warnings: list[str] | None = None,
 ) -> _PptxLayoutSpec | None:
     """Select the best corporate Slide Layout for a content section."""
     explicit = norm.get("layout")
-    if isinstance(explicit, int) or (isinstance(explicit, str) and explicit.strip() and explicit.strip().lower() not in ("", "icon_grid", "process", "timeline")):
-        lay = cat.pick_layout(name_or_role=explicit)
+    if isinstance(explicit, int) or (
+        isinstance(explicit, str)
+        and explicit.strip()
+        and explicit.strip().lower() not in ("", "icon_grid", "process", "timeline")
+    ):
+        lay = cat.pick_layout(name_or_role=explicit, allow_fallback=False)
         if lay is not None:
             return lay
+        if warnings is not None:
+            warnings.append(f"template layout {explicit!r} not found; fell back to default layout")
 
     has_rich = bool(
         norm.get("metrics")
@@ -8021,6 +8106,115 @@ def _pick_layout_for_section(
     if (not has_rich) and (not cols) and bool(norm.get("bullets") or norm.get("text")) and not norm.get("subtitle"):
         return cat.pick_layout(prefer_roles=("content", "title_only", "blank"))
     return cat.pick_layout(prefer_roles=("title_only", "content", "blank"))
+
+
+def _insert_into_sp_tree(sp_tree: LET._Element, el: LET._Element) -> None:
+    """Insert a shape/pic into `<p:spTree>` before any trailing `<p:extLst>` (OOXML schema order)."""
+    ext_lst = sp_tree.find(f"{{{_NS_P}}}extLst")
+    if ext_lst is not None:
+        sp_tree.insert(sp_tree.index(ext_lst), el)
+    else:
+        sp_tree.append(el)
+
+
+def _safe_emu(
+    val: Any,
+    default_in: float,
+    *,
+    min_emu: int,
+    max_emu: int,
+    name: str,
+) -> int:
+    import math
+
+    if val is None:
+        n = float(default_in)
+    elif isinstance(val, bool):
+        raise ValueError(f"{name} must be a finite number")
+    else:
+        try:
+            n = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a finite number") from exc
+    if not math.isfinite(n):
+        raise ValueError(f"{name} must be a finite number")
+    return max(min_emu, min(max_emu, int(n * 914_400)))
+
+
+def _read_slide_notes_text(parts: dict[str, bytes], slide_part: str) -> str:
+    """Read existing speaker notes text from `slide_part` if linked."""
+    s_rels_path = _pptx_rel_path_for(slide_part)
+    if s_rels_path not in parts:
+        return ""
+    try:
+        for rel in _parse_xml(parts[s_rels_path]).findall(f"{{{_NS_REL}}}Relationship"):
+            if rel.get("Type") == _REL_NOTES_SLIDE and rel.get("Target"):
+                npart = _resolve_ooxml_rel_target(slide_part, rel.get("Target", ""))
+                if npart and npart in parts:
+                    nroot = _parse_xml(parts[npart])
+                    lines = []
+                    for p_el in nroot.findall(f".//{{{_NS_A}}}p"):
+                        txt = "".join(t.text or "" for t in p_el.findall(f".//{{{_NS_A}}}t")).strip()
+                        if txt and not txt.isdigit():
+                            lines.append(txt)
+                    return "\n".join(lines)
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
+def _strip_pptx_template_metadata(parts: dict[str, bytes]) -> None:
+    """Strip prior-client thumbnail, app.xml (TitlesOfParts/Company/Manager), core.xml, comment authors,
+    comments, and revision info when creating a fresh deliverable from a corporate template (M2)."""
+    drop_parts = {
+        p
+        for p in parts
+        if p in (
+            "docProps/app.xml",
+            "docProps/core.xml",
+            "ppt/commentAuthors.xml",
+            "ppt/authors.xml",
+            "ppt/revisionInfo.xml",
+        )
+        or p.startswith(("docProps/thumbnail.", "ppt/comments/"))
+    }
+    if not drop_parts:
+        return
+    for dp in drop_parts:
+        parts.pop(dp, None)
+        parts.pop(_pptx_rel_path_for(dp), None)
+        if "[Content_Types].xml" in parts:
+            parts["[Content_Types].xml"] = _remove_content_type_override(parts["[Content_Types].xml"], f"/{dp}")
+    # Remove any relationship targeting a dropped metadata part so zero dangling rels remain
+    for rpath in list(parts.keys()):
+        if not rpath.endswith(".rels"):
+            continue
+        owner = _owner_part_from_rels_path(rpath) or "_"
+        try:
+            rroot = _parse_xml(parts[rpath])
+        except Exception:  # noqa: BLE001, S112
+            continue
+        changed = False
+        for rel in list(rroot.findall(f"{{{_NS_REL}}}Relationship")):
+            if (rel.get("TargetMode") or "").lower() == "external":
+                continue
+            resolved = _resolve_ooxml_rel_target(owner, (rel.get("Target") or "").split("#", 1)[0])
+            if resolved in drop_parts:
+                rroot.remove(rel)
+                changed = True
+        if changed:
+            parts[rpath] = _to_xml_bytes(rroot)
+
+
+def _prune_unused_brand_logos(parts: dict[str, bytes]) -> None:
+    """Remove pre-registered `ppt/media/brand_logo*` parts if no slide ended up referencing them."""
+    logo_parts = [p for p in parts if p.startswith("ppt/media/brand_logo")]
+    if not logo_parts:
+        return
+    refs = _referenced_targets_across_rels(parts, exclude_rels=set())
+    for lp in logo_parts:
+        if lp not in refs:
+            parts.pop(lp, None)
 
 
 def _prepare_logo_assets(
@@ -8083,10 +8277,20 @@ def _apply_inline_slide_edits(
     shape_updates: Any = None,
     table_updates: Any = None,
     replace_image_bytes: bytes | None = None,
-) -> None:
-    """Apply text replacements, shape updates, table updates, and optional image swap directly on `slide_part`."""
+) -> dict[str, Any]:
+    """Apply text replacements, shape updates, table updates, and optional image swap directly on `slide_part`.
+    Returns applied counts and missed targets so zero-hit clone edits are never silent (M9)."""
+    report: dict[str, Any] = {
+        "replacements_applied": 0,
+        "missed_replacements": [],
+        "shape_updates_applied": 0,
+        "missed_shapes": [],
+        "table_updates_applied": 0,
+        "missed_tables": [],
+        "image_replaced": False,
+    }
     if slide_part not in parts:
-        return
+        return report
     root = _parse_xml(parts[slide_part])
     changed = False
 
@@ -8111,10 +8315,17 @@ def _apply_inline_slide_edits(
             ]
         else:
             containers = [root]
+        hits_this = 0
         for cont in containers:
             for p_el in cont.findall(f".//{{{_NS_A}}}p"):
-                if _splice_pptx_paragraph_replace(p_el, find_s, repl_s) > 0:
+                cnt = _splice_pptx_paragraph_replace(p_el, find_s, repl_s)
+                if cnt > 0:
+                    hits_this += cnt
                     changed = True
+        if hits_this > 0:
+            report["replacements_applied"] += hits_this
+        else:
+            report["missed_replacements"].append(find_s[:80])
 
     # 2. Targeted shape updates: [{source_id|shape_name, text|paragraphs}]
     if isinstance(shape_updates, list):
@@ -8135,6 +8346,7 @@ def _apply_inline_slide_edits(
                     target_sp = sp
                     break
             if target_sp is None:
+                report["missed_shapes"].append(str(sname or src_id or "unknown")[:80])
                 continue
             txbody = target_sp.find(f"{{{_NS_P}}}txBody")
             if txbody is None:
@@ -8149,6 +8361,7 @@ def _apply_inline_slide_edits(
             else:
                 paras = str(su.get("text") or "").splitlines() or [""]
             _pptx_replace_txbody(txbody, paras)
+            report["shape_updates_applied"] += 1
             changed = True
 
     # 3. Table cell updates: [{table_index?, row, col, text}]
@@ -8158,14 +8371,17 @@ def _apply_inline_slide_edits(
             if not isinstance(tu, dict):
                 continue
             ti = int(tu.get("table_index", 0))
+            ri, ci = int(tu.get("row", -1)), int(tu.get("col", -1))
             if not (0 <= ti < len(tbls)):
+                report["missed_tables"].append(f"table[{ti}]")
                 continue
             trs = tbls[ti].findall(f"{{{_NS_A}}}tr")
-            ri, ci = int(tu["row"]), int(tu["col"])
             if not (0 <= ri < len(trs)):
+                report["missed_tables"].append(f"table[{ti}][{ri},{ci}]")
                 continue
             tcs = trs[ri].findall(f"{{{_NS_A}}}tc")
             if not (0 <= ci < len(tcs)):
+                report["missed_tables"].append(f"table[{ti}][{ri},{ci}]")
                 continue
             tc = tcs[ci]
             txbody = tc.find(f"{{{_NS_A}}}txBody")
@@ -8173,6 +8389,7 @@ def _apply_inline_slide_edits(
                 txbody = LET.Element(f"{{{_NS_A}}}txBody")
                 tc.insert(0, txbody)
             _pptx_replace_txbody(txbody, [str(tu.get("text", ""))])
+            report["table_updates_applied"] += 1
             changed = True
 
     if changed:
@@ -8180,6 +8397,22 @@ def _apply_inline_slide_edits(
 
     if replace_image_bytes:
         _replace_slide_picture(parts, slide_part, replace_image_bytes, image_index=0)
+        report["image_replaced"] = True
+
+    return report
+
+
+def _clone_edit_warnings(prefix: str, report: dict[str, Any], *, ignored_fields: list[str] | None = None) -> list[str]:
+    warns: list[str] = []
+    if report.get("missed_replacements"):
+        warns.append(f"{prefix}: replacements matched 0 times: {report['missed_replacements'][:6]}")
+    if report.get("missed_shapes"):
+        warns.append(f"{prefix}: shape_updates targets not found: {report['missed_shapes'][:6]}")
+    if report.get("missed_tables"):
+        warns.append(f"{prefix}: table_updates out of range: {report['missed_tables'][:6]}")
+    if ignored_fields:
+        warns.append(f"{prefix}: ignored non-clone fields ({', '.join(ignored_fields[:8])})")
+    return warns
 
 
 def _replace_slide_picture(
@@ -8191,7 +8424,8 @@ def _replace_slide_picture(
     shape_name: str | None = None,
     image_index: int | None = None,
 ) -> str:
-    """Replace an existing `<p:pic>` blip on `slide_part` with validated PNG/JPEG bytes."""
+    """Replace an existing `<p:pic>` blip on `slide_part` cleanly: removes old relationship, prunes unreferenced
+    old media, strips SVG vector overrides (`svgBlip`/`imgProps`) & `r:link`, and resets old crop (`a:srcRect`) (M3)."""
     _, _, ext = _validate_pptx_image(image_bytes)
     root = _parse_xml(parts[slide_part])
     pics = root.findall(f".//{{{_NS_P}}}pic")
@@ -8216,9 +8450,43 @@ def _replace_slide_picture(
     if target_pic is None:
         raise ValueError("target picture shape not found on slide")
 
-    blip = target_pic.find(f".//{{{_NS_A}}}blip")
+    blip_fill = target_pic.find(f"{{{_NS_P}}}blipFill")
+    blip = blip_fill.find(f"{{{_NS_A}}}blip") if blip_fill is not None else None
+    if blip is None:
+        blip = target_pic.find(f".//{{{_NS_A}}}blip")
     if blip is None:
         raise ValueError("picture shape has no blip element")
+
+    # Collect every old relationship ID referenced by this picture (embed, link, svgBlip) before mutating
+    old_rids: set[str] = set()
+    for attr_k in (f"{{{_NS_OREL}}}embed", f"{{{_NS_OREL}}}link"):
+        old_v = blip.get(attr_k)
+        if old_v:
+            old_rids.add(old_v)
+    if f"{{{_NS_OREL}}}link" in blip.attrib:
+        del blip.attrib[f"{{{_NS_OREL}}}link"]
+
+    # Strip `<asvg:svgBlip>` and `<a14:imgProps>` extensions so modern PowerPoint never renders the old vector
+    blip_ext_lst = blip.find(f"{{{_NS_A}}}extLst")
+    if blip_ext_lst is not None:
+        for ext_el in list(blip_ext_lst):
+            drop_ext = False
+            for sub in ext_el.iter():
+                loc = _local_name(sub.tag)
+                if loc in ("svgBlip", "imgProps"):
+                    drop_ext = True
+                    for ak, av in sub.attrib.items():
+                        if "relationships" in _ns_uri(ak).lower() and av:
+                            old_rids.add(av)
+            if drop_ext:
+                blip_ext_lst.remove(ext_el)
+        if len(blip_ext_lst) == 0:
+            blip.remove(blip_ext_lst)
+
+    # Clear inherited crop (`a:srcRect`) from the old picture so the replacement image isn't mis-cropped
+    if blip_fill is not None:
+        for sr in list(blip_fill.findall(f"{{{_NS_A}}}srcRect")):
+            blip_fill.remove(sr)
 
     fext = "jpg" if ext == "jpeg" else "png"
     new_media = _next_pptx_part(parts, "ppt/media/image", f".{fext}")
@@ -8233,10 +8501,34 @@ def _replace_slide_picture(
         f"{{{_NS_REL}}}Relationship",
         {"Id": new_rid, "Type": _REL_IMAGE, "Target": _pptx_rel_target_between(slide_part, new_media)},
     )
-    parts[s_rels_path] = _to_xml_bytes(s_rels_root)
 
     blip.set(f"{{{_NS_OREL}}}embed", new_rid)
     parts[slide_part] = _to_xml_bytes(root)
+
+    # Prune old relationships (only if no other element on this slide still uses them) and unreferenced media
+    still_used_on_slide: set[str] = set()
+    for el in root.iter():
+        for ak, av in el.attrib.items():
+            if av in old_rids and "relationships" in _ns_uri(ak).lower():
+                still_used_on_slide.add(av)
+    removable_rids = old_rids - still_used_on_slide
+    candidate_old_media: list[str] = []
+    if removable_rids:
+        for rel in list(s_rels_root.findall(f"{{{_NS_REL}}}Relationship")):
+            if rel.get("Id") in removable_rids:
+                if (rel.get("TargetMode") or "").lower() != "external":
+                    res = _resolve_ooxml_rel_target(slide_part, (rel.get("Target") or "").split("#", 1)[0])
+                    if res and res.startswith("ppt/media/"):
+                        candidate_old_media.append(res)
+                s_rels_root.remove(rel)
+    parts[s_rels_path] = _to_xml_bytes(s_rels_root)
+
+    if candidate_old_media:
+        still_ref = _referenced_targets_across_rels(parts, exclude_rels=set())
+        for old_m in candidate_old_media:
+            if old_m != new_media and old_m not in still_ref:
+                parts.pop(old_m, None)
+
     return new_media
 
 
@@ -8285,33 +8577,50 @@ def _add_slide_picture(
         '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>'
         "</p:pic>"
     )
-    sp_tree.append(_parse_xml(pic_xml.encode()))
+    _insert_into_sp_tree(sp_tree, _parse_xml(pic_xml.encode()))
     parts[slide_part] = _to_xml_bytes(root)
     return new_media
 
 
-def _remove_slide_and_prune(parts: dict[str, bytes], sid: str, rid: str, spath: str) -> None:
-    """Remove a slide from `presentation.xml` + `.rels` and transitively prune orphaned slide-only parts (M2)."""
+def _remove_slides_and_prune(parts: dict[str, bytes], entries: list[tuple[str, str, str]]) -> None:
+    """Batch-remove one or more slides from `presentation.xml` + `.rels`, scrub `<p:custShowLst>`,
+    `<p14:sectionLst>`, and cross-slide links targeting removed slides (H2), and prune orphaned parts in O(N)."""
+    if not entries:
+        return
+    del_sids = {sid for sid, _, _ in entries}
+    del_rids = {rid for _, rid, _ in entries}
+    del_spaths = {spath for _, _, spath in entries}
+    del_srels = {f"ppt/slides/_rels/{posixpath.basename(sp)}.rels" for sp in del_spaths}
+
+    # 1. Clean ppt/presentation.xml: sldIdLst, custShowLst, and p14:sectionLst (including empty <p:ext>)
     pres_root = _parse_xml(parts["ppt/presentation.xml"])
     sld_lst = pres_root.find(f"{{{_NS_P}}}sldIdLst")
     if sld_lst is not None:
         for el in list(sld_lst.findall(f"{{{_NS_P}}}sldId")):
-            if el.get("id") == sid:
+            if el.get("id") in del_sids:
                 sld_lst.remove(el)
-    for sec_sid in list(pres_root.findall(f".//{{{_NS_P14}}}sldId")):
-        if sec_sid.get("id") == sid:
-            parent = sec_sid.getparent()
-            if parent is not None:
-                parent.remove(sec_sid)
+    cust_lst = pres_root.find(f"{{{_NS_P}}}custShowLst")
+    if cust_lst is not None:
+        for cs in list(cust_lst.findall(f"{{{_NS_P}}}custShow")):
+            cs_sld_lst = cs.find(f"{{{_NS_P}}}sldLst")
+            if cs_sld_lst is not None:
+                for cs_sld in list(cs_sld_lst.findall(f"{{{_NS_P}}}sld")):
+                    if cs_sld.get(f"{{{_NS_OREL}}}id") in del_rids:
+                        cs_sld_lst.remove(cs_sld)
+                if len(cs_sld_lst) == 0:
+                    cust_lst.remove(cs)
+        if len(cust_lst) == 0:
+            pres_root.remove(cust_lst)
+    _remove_pptx_section_lst(pres_root)
     parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
 
+    # 2. Clean ppt/_rels/presentation.xml.rels
     rels_root = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
     for rel in list(rels_root.findall(f"{{{_NS_REL}}}Relationship")):
-        if rel.get("Id") == rid:
+        if rel.get("Id") in del_rids:
             rels_root.remove(rel)
     parts["ppt/_rels/presentation.xml.rels"] = _to_xml_bytes(rels_root)
 
-    s_rels_path = f"ppt/slides/_rels/{posixpath.basename(spath)}.rels"
     owned_prefixes = (
         "ppt/notesSlides/",
         "ppt/comments/",
@@ -8321,7 +8630,7 @@ def _remove_slide_and_prune(parts: dict[str, bytes], sid: str, rid: str, spath: 
         "ppt/embeddings/",
     )
 
-    def _rels_targets_of(part_path: str, prefixes: tuple[str, ...] = owned_prefixes) -> list[str]:
+    def _rels_targets_of(part_path: str) -> list[str]:
         r_path = f"{posixpath.dirname(part_path)}/_rels/{posixpath.basename(part_path)}.rels"
         if r_path not in parts:
             return []
@@ -8330,32 +8639,86 @@ def _remove_slide_and_prune(parts: dict[str, bytes], sid: str, rid: str, spath: 
             if (rel.get("TargetMode") or "").lower() == "external":
                 continue
             rtype = rel.get("Type", "")
-            tgt = rel.get("Target", "")
+            tgt = (rel.get("Target") or "").split("#", 1)[0]
             if not tgt or rtype in (_REL_SLIDE_LAYOUT, _REL_SLIDE_MASTER, _REL_NOTES_MASTER, _REL_THEME):
                 continue
             resolved = _resolve_ooxml_rel_target(part_path, tgt)
-            if resolved and resolved.startswith(prefixes):
+            if resolved and resolved.startswith(owned_prefixes):
                 out_t.append(resolved)
         return out_t
 
-    queue = _rels_targets_of(spath)
-    parts.pop(spath, None)
-    parts.pop(s_rels_path, None)
-    parts["[Content_Types].xml"] = _remove_content_type_override(parts["[Content_Types].xml"], f"/{spath}")
+    # 3. Collect owned sub-parts and delete the removed slides
+    candidates: set[str] = set()
+    ct_root = _parse_xml(parts["[Content_Types].xml"]) if "[Content_Types].xml" in parts else None
+    removed_ct_names: set[str] = set()
+    for spath in del_spaths:
+        candidates.update(_rels_targets_of(spath))
+        parts.pop(spath, None)
+        removed_ct_names.add(f"/{spath}")
+    for sr in del_srels:
+        parts.pop(sr, None)
 
-    seen_checked: set[str] = set()
-    while queue:
-        cand = queue.pop(0)
-        if cand in seen_checked or cand not in parts:
+    # 4. Scrub any remaining `.rels` referencing a removed slide (e.g., agenda links or slide zooms) (H2)
+    for rpath in list(parts.keys()):
+        if not rpath.endswith(".rels"):
             continue
-        seen_checked.add(cand)
-        cand_rels = f"{posixpath.dirname(cand)}/_rels/{posixpath.basename(cand)}.rels"
-        still_ref = _referenced_targets_across_rels(parts, exclude_rels={cand_rels})
-        if cand not in still_ref:
-            queue.extend(_rels_targets_of(cand))
+        owner = _owner_part_from_rels_path(rpath) or "_"
+        try:
+            rroot = _parse_xml(parts[rpath])
+        except Exception:  # noqa: BLE001, S112
+            continue
+        bad_rids: set[str] = set()
+        for rel in list(rroot.findall(f"{{{_NS_REL}}}Relationship")):
+            if (rel.get("TargetMode") or "").lower() == "external":
+                continue
+            resolved = _resolve_ooxml_rel_target(owner, (rel.get("Target") or "").split("#", 1)[0])
+            if resolved in del_spaths:
+                rid_val = rel.get("Id")
+                if rid_val:
+                    bad_rids.add(rid_val)
+                rroot.remove(rel)
+        if bad_rids:
+            parts[rpath] = _to_xml_bytes(rroot)
+            if owner in parts and owner.lower().endswith(".xml"):
+                cleaned = _strip_dangling_rid_elements(parts[owner], bad_rids)
+                if cleaned is not None:
+                    parts[owner] = cleaned
+
+    # 5. Fixed-point pruning of orphaned owned sub-parts (O(N) passes instead of per-slide quadratic scans)
+    while candidates:
+        cand_rels = {f"{posixpath.dirname(c)}/_rels/{posixpath.basename(c)}.rels" for c in candidates}
+        still_ref = _referenced_targets_across_rels(parts, exclude_rels=cand_rels)
+        # Also include internal references from surviving candidates to other candidates
+        surviving = [c for c in candidates if c in still_ref and c in parts]
+        for sc in surviving:
+            still_ref.update(_rels_targets_of(sc))
+        next_cands: set[str] = set()
+        pruned_any = False
+        for cand in list(candidates):
+            if cand not in parts or cand in still_ref:
+                continue
+            next_cands.update(_rels_targets_of(cand))
             parts.pop(cand, None)
-            parts.pop(cand_rels, None)
-            parts["[Content_Types].xml"] = _remove_content_type_override(parts["[Content_Types].xml"], f"/{cand}")
+            parts.pop(f"{posixpath.dirname(cand)}/_rels/{posixpath.basename(cand)}.rels", None)
+            removed_ct_names.add(f"/{cand}")
+            pruned_any = True
+        if not pruned_any:
+            break
+        candidates = next_cands
+
+    if ct_root is not None and removed_ct_names:
+        ct_changed = False
+        for ov in list(ct_root.findall(f"{{{_NS_CT}}}Override")):
+            if ov.get("PartName") in removed_ct_names:
+                ct_root.remove(ov)
+                ct_changed = True
+        if ct_changed:
+            parts["[Content_Types].xml"] = _to_xml_bytes(ct_root)
+
+
+def _remove_slide_and_prune(parts: dict[str, bytes], sid: str, rid: str, spath: str) -> None:
+    """Remove a single slide from `presentation.xml` + `.rels` and prune orphaned parts (H2, M2)."""
+    _remove_slides_and_prune(parts, [(sid, rid, spath)])
 
 
 def _build_content_slide(
@@ -8399,6 +8762,7 @@ def _build_content_slide(
             media_out=media_out if media_out is not None else [],
             media_counter=media_counter if media_counter is not None else [0],
             slide_image=slide_image,
+            styling_mode=template_catalog.styling_mode if template_catalog is not None else "theme_master",
         )
     return _build_pptx_modern_slide(
         section=sec,
@@ -8487,6 +8851,7 @@ def create_pptx(
     )
 
     layouts_used: list[str] = []
+    build_warnings: list[str] = []
 
     # ------------------------------------------------------------------
     # PATH A: Corporate Template-Backed Creation (.pptx / .potx)
@@ -8527,7 +8892,7 @@ def create_pptx(
         if not omit_cover:
             cov_lay = cat.pick_layout(prefer_roles=("cover", "title_only", "blank"))
             assert cov_lay is not None
-            cov_dark = (cov_lay.bg_hex is not None and cov_lay.bg_hex != deck_theme.bg) or deck_theme.is_dark
+            cov_dark = _is_dark_color(cov_lay.bg_hex) if cov_lay.bg_hex else deck_theme.is_dark
             cov_logo = (logo_dark or logo_light) if cov_dark else (logo_light or logo_dark)
             sxml, rels = _build_pptx_tpl_cover_slide(
                 layout=cov_lay,
@@ -8557,7 +8922,7 @@ def create_pptx(
                     raise ValueError(f"clone_slide index {c_idx} out of range (template has {len(orig_ordered)} slide(s))")
                 src_part = orig_ordered[c_idx][2]
                 spart, _ = _clone_pptx_slide(parts, src_part, copy_notes=(norm["notes"] is None))
-                _apply_inline_slide_edits(
+                edit_report = _apply_inline_slide_edits(
                     parts,
                     spart,
                     replacements=norm["replacements"],
@@ -8565,10 +8930,21 @@ def create_pptx(
                     table_updates=norm["table_updates"],
                     replace_image_bytes=img_map.get(sec_idx),
                 )
+                raw_sec_obj = raw_sections[sec_idx] if sec_idx < len(raw_sections) and isinstance(raw_sections[sec_idx], dict) else {}
+                ignored = [
+                    k
+                    for k in ("heading", "title", "bullets", "text", "metrics", "chart", "table", "columns", "icon_items", "steps", "callout")
+                    if raw_sec_obj.get(k)
+                ]
+                build_warnings.extend(
+                    _clone_edit_warnings(f"section {sec_idx + 1} (clone_slide={c_idx})", edit_report, ignored_fields=ignored)
+                )
                 if norm["notes"]:
                     _write_notes_slide(parts, spart, norm["notes"])
                 elif sec_idx == 0 and omit_cover:
-                    _write_notes_slide(parts, spart, cover_notes)
+                    existing_notes = _read_slide_notes_text(parts, spart)
+                    combined_notes = f"{existing_notes}\n\n{cover_notes}" if existing_notes else cover_notes
+                    _write_notes_slide(parts, spart, combined_notes)
                 layouts_used.append(f"clone:{c_idx}")
                 slide_cursor += 1
                 continue
@@ -8577,7 +8953,8 @@ def create_pptx(
                 sec_divider_idx += 1
                 div_lay = cat.pick_layout(name_or_role=norm["layout"], prefer_roles=("section", "cover", "title_only", "blank"))
                 assert div_lay is not None
-                div_logo = (logo_dark or logo_light) if deck_theme.is_dark else (logo_light or logo_dark)
+                div_dark = _is_dark_color(div_lay.bg_hex) if div_lay.bg_hex else deck_theme.is_dark
+                div_logo = (logo_dark or logo_light) if div_dark else (logo_light or logo_dark)
                 sxml, rels = _build_pptx_tpl_divider_slide(
                     layout=div_lay,
                     section_num=sec_divider_idx,
@@ -8600,10 +8977,11 @@ def create_pptx(
                 continue
 
             s_img = _make_slide_image_asset(img_map.get(sec_idx), norm["image"])
-            clay = _pick_layout_for_section(cat, norm, has_image=(s_img is not None))
+            clay = _pick_layout_for_section(cat, norm, has_image=(s_img is not None), warnings=build_warnings)
             assert clay is not None
             slide_media: list[tuple[str, bytes]] = []
-            c_logo = (logo_dark or logo_light) if deck_theme.is_dark else (logo_light or logo_dark)
+            c_dark = _is_dark_color(clay.bg_hex) if clay.bg_hex else deck_theme.is_dark
+            c_logo = (logo_dark or logo_light) if c_dark else (logo_light or logo_dark)
             sxml, rels = _build_pptx_tpl_content_slide(
                 layout=clay,
                 section=norm,
@@ -8617,6 +8995,7 @@ def create_pptx(
                 logo=c_logo,
                 slide_image=s_img,
                 custom_fonts=custom_fonts,
+                styling_mode=cat.styling_mode,
             )
             for m_path, m_bytes in slide_media:
                 parts[m_path] = m_bytes
@@ -8636,6 +9015,7 @@ def create_pptx(
             tlay = cat.pick_layout(prefer_roles=("title_only", "content", "blank"))
             assert tlay is not None
             slide_media = []
+            t_dark = _is_dark_color(tlay.bg_hex) if tlay.bg_hex else deck_theme.is_dark
             sxml, rels = _build_pptx_tpl_content_slide(
                 layout=tlay,
                 section={
@@ -8651,8 +9031,9 @@ def create_pptx(
                 theme=deck_theme,
                 media_out=slide_media,
                 media_counter=media_counter,
-                logo=(logo_dark or logo_light) if deck_theme.is_dark else (logo_light or logo_dark),
+                logo=(logo_dark or logo_light) if t_dark else (logo_light or logo_dark),
                 custom_fonts=custom_fonts,
+                styling_mode=cat.styling_mode,
             )
             for m_path, m_bytes in slide_media:
                 parts[m_path] = m_bytes
@@ -8683,6 +9064,7 @@ def create_pptx(
                 watermark=slide_footer_wm,
                 theme=deck_theme,
                 template_layout=play,
+                styling_mode=cat.styling_mode,
             )
             _register_pptx_slide(
                 parts,
@@ -8692,10 +9074,11 @@ def create_pptx(
             )
             layouts_used.append(play.name)
 
-        # Remove original template sample slides now that all clones & new slides are registered
-        for orig_sid, orig_rid, orig_spath in orig_ordered:
-            _remove_slide_and_prune(parts, orig_sid, orig_rid, orig_spath)
-
+        # Batch-remove original template sample slides & scrub dangling slide links/custShowLst (H2)
+        _remove_slides_and_prune(parts, orig_ordered)
+        # Strip prior client thumbnail, app.xml, core.xml creator, and comment authors (M2)
+        _strip_pptx_template_metadata(parts)
+        _prune_unused_brand_logos(parts)
         _ensure_pptx_media_content_types(parts)
         raw_bytes = _write_zip_parts(parts)
         final_bytes = canonicalize_ooxml_zip(
@@ -8705,8 +9088,10 @@ def create_pptx(
             template=template,
             processor="extend-hq/extend-slides",
             preserve_from_original=template_bytes,
+            strip_source_metadata=True,
         )
         verified = extend_slides.parse_bundle(final_bytes, {"includeNotes": True})
+        all_warnings = [*(verified.get("warnings") or []), *build_warnings]
         return final_bytes, {
             "family": "powerpoint",
             "processor": "extend-hq/extend-slides",
@@ -8714,10 +9099,10 @@ def create_pptx(
             "document_id": verified.get("documentId"),
             "slide_count": len(verified.get("slides") or []),
             "block_count": len(verified.get("blocks") or []),
-            "theme_applied": deck_theme.name,
+            "theme_applied": deck_theme.name[:64],
             "template_used": True,
-            "layouts_used": layouts_used[:40],
-            "warnings": verified.get("warnings") or [],
+            "layouts_used": [lu[:80] for lu in layouts_used[:40]],
+            "warnings": all_warnings[:50],
         }
 
     # ------------------------------------------------------------------
@@ -8729,17 +9114,17 @@ def create_pptx(
     deck_theme = _resolve_pptx_theme(theme, brand=brand)
     theme_xml = _build_pptx_theme_xml(
         name=deck_theme.brand_name or deck_theme.name,
-        dk1=deck_theme.title if not deck_theme.is_dark else "0F172A",
-        lt1=deck_theme.bg if not deck_theme.is_dark else "FFFFFF",
-        dk2=deck_theme.table_hdr_bg,
-        lt2=deck_theme.surface,
+        dk1=deck_theme.bg if deck_theme.is_dark else deck_theme.title,
+        lt1=deck_theme.title if deck_theme.is_dark else deck_theme.bg,
+        dk2=deck_theme.surface if deck_theme.is_dark else deck_theme.table_hdr_bg,
+        lt2=deck_theme.text if deck_theme.is_dark else deck_theme.surface,
         accents=deck_theme.chart_palette,
         major_font=deck_theme.heading_font,
         minor_font=deck_theme.body_font,
     )
 
     parts = {
-        "ppt/slideMasters/slideMaster1.xml": _PPTX_SLIDE_MASTER_XML.encode(),
+        "ppt/slideMasters/slideMaster1.xml": _pptx_slide_master_xml(is_dark=deck_theme.is_dark).encode(),
         "ppt/slideMasters/_rels/slideMaster1.xml.rels": _PPTX_SLIDE_MASTER_RELS.encode(),
         "ppt/slideLayouts/slideLayout1.xml": _PPTX_SLIDE_LAYOUT_XML.encode(),
         "ppt/slideLayouts/_rels/slideLayout1.xml.rels": _PPTX_SLIDE_LAYOUT_RELS.encode(),
@@ -8889,6 +9274,7 @@ def create_pptx(
     parts["_rels/.rels"] = root_rels.encode()
     parts["ppt/presentation.xml"] = pres_xml.encode()
     parts["ppt/_rels/presentation.xml.rels"] = pres_rels.encode()
+    _prune_unused_brand_logos(parts)
     _ensure_pptx_media_content_types(parts)
 
     # Write any speaker notes with proper notesMaster wiring (M3).
@@ -9047,6 +9433,7 @@ def mutate_pptx(
     deck_cat = _inspect_pptx_template(parts)
     watermark = provenance.watermark if provenance else ""
     applied: list[dict[str, Any]] = []
+    mut_warnings: list[str] = []
 
     for idx, op_spec in enumerate(operations):
         op = str(op_spec.get("op") or "").strip().lower()
@@ -9190,7 +9577,9 @@ def mutate_pptx(
                         prefer_roles=("section", "cover", "title_only", "blank"),
                     )
                 else:
-                    use_tpl_layout = _pick_layout_for_section(deck_cat, norm_op, has_image=(s_img is not None))
+                    use_tpl_layout = _pick_layout_for_section(
+                        deck_cat, norm_op, has_image=(s_img is not None), warnings=mut_warnings
+                    )
 
             if norm_op["layout_low"] == "section":
                 div_theme = _resolve_pptx_theme(
@@ -9290,7 +9679,7 @@ def mutate_pptx(
                 import base64
 
                 raw_img_b = base64.b64decode(op_spec["image_b64"])
-            _apply_inline_slide_edits(
+            edit_report = _apply_inline_slide_edits(
                 parts,
                 new_part,
                 replacements=op_spec.get("replacements"),
@@ -9298,9 +9687,18 @@ def mutate_pptx(
                 table_updates=op_spec.get("table_updates"),
                 replace_image_bytes=raw_img_b,
             )
+            mut_warnings.extend(_clone_edit_warnings(f"op {idx} (duplicate_slide={s_idx})", edit_report))
             if op_spec.get("notes") is not None:
                 _write_notes_slide(parts, new_part, str(op_spec["notes"]))
-            applied.append({"index": idx, "op": op, "source_slide_index": s_idx, "slide_part": new_part})
+            applied.append(
+                {
+                    "index": idx,
+                    "op": op,
+                    "source_slide_index": s_idx,
+                    "slide_part": new_part,
+                    "edits": edit_report,
+                }
+            )
 
         elif op == "replace_image":
             s_idx = int(op_spec["slide_index"])
@@ -9336,10 +9734,14 @@ def mutate_pptx(
                 raw_img_b = base64.b64decode(op_spec["image_b64"])
             if not isinstance(raw_img_b, (bytes, bytearray)):
                 raise ValueError("add_image requires image_bytes or image_b64 (resolved from path or artifact_id)")
-            x_emu = max(0, int(float(op_spec.get("x_in", 0.7)) * 914_400))
-            y_emu = max(0, int(float(op_spec.get("y_in", 1.5)) * 914_400))
-            w_emu = max(91_440, int(float(op_spec.get("width_in", 4.5)) * 914_400))
-            h_emu = max(91_440, int(float(op_spec.get("height_in", 3.5)) * 914_400))
+            x_emu = _safe_emu(op_spec.get("x_in"), 0.7, min_emu=0, max_emu=max(0, deck_cat.slide_w - 91_440), name="x_in")
+            y_emu = _safe_emu(op_spec.get("y_in"), 1.5, min_emu=0, max_emu=max(0, deck_cat.slide_h - 91_440), name="y_in")
+            w_emu = _safe_emu(
+                op_spec.get("width_in"), 4.5, min_emu=91_440, max_emu=max(91_440, deck_cat.slide_w - x_emu), name="width_in"
+            )
+            h_emu = _safe_emu(
+                op_spec.get("height_in"), 3.5, min_emu=91_440, max_emu=max(91_440, deck_cat.slide_h - y_emu), name="height_in"
+            )
             media_p = _add_slide_picture(
                 parts,
                 spath,
@@ -9368,9 +9770,10 @@ def mutate_pptx(
                 raise ValueError("malformed slide XML: missing spTree")
             deck_t = _resolve_pptx_theme(None, template_catalog=deck_cat)
             ic_color = str(op_spec.get("color") or ("scheme:accent1" if deck_t.use_scheme_clr else deck_t.accent))
-            x_emu = max(0, int(float(op_spec.get("x_in", 0.7)) * 914_400))
-            y_emu = max(0, int(float(op_spec.get("y_in", 1.5)) * 914_400))
-            sz_emu = max(120_000, min(3_657_600, int(float(op_spec.get("size_in", 0.55)) * 914_400)))
+            x_emu = _safe_emu(op_spec.get("x_in"), 0.7, min_emu=0, max_emu=max(0, deck_cat.slide_w - 120_000), name="x_in")
+            y_emu = _safe_emu(op_spec.get("y_in"), 1.5, min_emu=0, max_emu=max(0, deck_cat.slide_h - 120_000), name="y_in")
+            max_sz = min(3_657_600, max(120_000, deck_cat.slide_w - x_emu), max(120_000, deck_cat.slide_h - y_emu))
+            sz_emu = _safe_emu(op_spec.get("size_in"), 0.55, min_emu=120_000, max_emu=max_sz, name="size_in")
             badge_fill = (
                 str(op_spec.get("badge_color") or deck_t.accent_soft)
                 if op_spec.get("badge", True)
@@ -9404,7 +9807,7 @@ def mutate_pptx(
                     f'<p:sp xmlns:p="{_NS_P}" xmlns:a="{_NS_A}" xmlns:r="{_NS_OREL}">',
                     1,
                 )
-                sp_tree.append(_parse_xml(wrapped.encode()))
+                _insert_into_sp_tree(sp_tree, _parse_xml(wrapped.encode()))
             parts[spath] = _to_xml_bytes(root)
             applied.append({"index": idx, "op": op, "slide_index": s_idx, "icon": canonical_ic})
 
@@ -9441,11 +9844,8 @@ def mutate_pptx(
                     sld_lst.remove(el)
                 for i in new_order:
                     sld_lst.append(els[i])
-            # Keep `<p14:sectionLst>` consistent with the reordered slide sequence (N10)
-            for sec_lst in list(pres_root.findall(f".//{{{_NS_P14}}}sectionLst")):
-                parent = sec_lst.getparent()
-                if parent is not None:
-                    parent.remove(sec_lst)
+            # Keep `<p14:sectionLst>` consistent with the reordered slide sequence (N10; remove enclosing <p:ext>)
+            _remove_pptx_section_lst(pres_root)
             parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
             applied.append({"index": idx, "op": op, "order": new_order})
 
@@ -9474,7 +9874,7 @@ def mutate_pptx(
         "operations_applied": applied,
         "slide_count": len(verified.get("slides") or []),
         "block_count": len(verified.get("blocks") or []),
-        "warnings": verified.get("warnings") or [],
+        "warnings": [*(verified.get("warnings") or []), *mut_warnings][:50],
     }
 
 
@@ -9492,6 +9892,7 @@ def inspect_office(
     include_notes: bool = True,
     export_html: bool = False,
     table_format: Literal["html", "markdown", "csv"] = "markdown",
+    template_only: bool = False,
 ) -> dict[str, Any]:
     family = detect_office_family(data, filename)
     if family == "excel":
@@ -9508,6 +9909,7 @@ def inspect_office(
         include_notes=include_notes,
         export_html=export_html,
         table_format=table_format,
+        template_only=template_only,
     )
 
 

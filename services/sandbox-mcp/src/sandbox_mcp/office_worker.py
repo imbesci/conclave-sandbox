@@ -136,20 +136,45 @@ def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
         elif fmt == "docx":
             out_bytes, meta = create_docx(provenance=prov, **params)
         elif fmt == "pptx":
+            raw_blobs = params.pop("asset_blobs_b64", None)
+            blob_map: dict[str, bytes] = (
+                {str(k): base64.b64decode(v) for k, v in raw_blobs.items()}
+                if isinstance(raw_blobs, dict)
+                else {}
+            )
             tpl_b64 = params.pop("template_b64", None)
-            if tpl_b64 is not None:
+            tpl_key = params.pop("template_key", None)
+            if tpl_key is not None and str(tpl_key) in blob_map:
+                params["template_bytes"] = blob_map[str(tpl_key)]
+            elif tpl_b64 is not None:
                 params["template_bytes"] = base64.b64decode(tpl_b64)
             logo_b64 = params.pop("logo_b64", None)
-            if logo_b64 is not None:
+            logo_key = params.pop("logo_key", None)
+            if logo_key is not None and str(logo_key) in blob_map:
+                params["logo_bytes"] = blob_map[str(logo_key)]
+            elif logo_b64 is not None:
                 params["logo_bytes"] = base64.b64decode(logo_b64)
             logo_dark_b64 = params.pop("logo_dark_b64", None)
-            if logo_dark_b64 is not None:
+            logo_dark_key = params.pop("logo_dark_key", None)
+            if logo_dark_key is not None and str(logo_dark_key) in blob_map:
+                params["logo_dark_bytes"] = blob_map[str(logo_dark_key)]
+            elif logo_dark_b64 is not None:
                 params["logo_dark_bytes"] = base64.b64decode(logo_dark_b64)
+            simg_keys = params.pop("slide_image_keys", None)
             simgs_b64 = params.pop("slide_images_b64", None)
-            if isinstance(simgs_b64, dict):
+            if isinstance(simg_keys, dict):
+                params["slide_images"] = {
+                    int(k): blob_map[str(v)] for k, v in simg_keys.items() if str(v) in blob_map
+                }
+            elif isinstance(simgs_b64, dict):
                 params["slide_images"] = {int(k): base64.b64decode(v) for k, v in simgs_b64.items()}
+            cfont_keys = params.pop("custom_font_keys", None)
             cfonts_b64 = params.pop("custom_fonts_b64", None)
-            if isinstance(cfonts_b64, list):
+            if isinstance(cfont_keys, list):
+                params["custom_fonts"] = [
+                    (str(fn), blob_map[str(fk)]) for fn, fk in cfont_keys if str(fk) in blob_map
+                ]
+            elif isinstance(cfonts_b64, list):
                 params["custom_fonts"] = [(str(fn), base64.b64decode(fb)) for fn, fb in cfonts_b64]
             out_bytes, meta = create_pptx(provenance=prov, **params)
         else:
@@ -158,6 +183,20 @@ def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
 
     if action == "mutate":
         filename = params.pop("filename", None)
+        raw_blobs = params.pop("asset_blobs_b64", None)
+        if isinstance(raw_blobs, dict) and isinstance(params.get("operations"), list):
+            blob_map = {str(k): base64.b64decode(v) for k, v in raw_blobs.items()}
+            hydrated_ops = []
+            for op_item in params["operations"]:
+                if isinstance(op_item, dict) and "image_key" in op_item:
+                    op_copy = dict(op_item)
+                    ik = str(op_copy.pop("image_key"))
+                    if ik in blob_map:
+                        op_copy["image_bytes"] = blob_map[ik]
+                    hydrated_ops.append(op_copy)
+                else:
+                    hydrated_ops.append(op_item)
+            params["operations"] = hydrated_ops
         family = detect_office_family(data, filename)
         if family == "excel":
             out_bytes, meta = mutate_xlsx(data, provenance=prov, **params)
