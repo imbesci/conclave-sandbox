@@ -757,22 +757,23 @@ class SandboxStore:
 
     async def register_blob(self, session_id: str, sha256: str, uri: str, size: int) -> None:
         await self.one(
-            """insert into sandbox_blob (session_id, sha256, uri, bytes, uploaded, last_ref_seq, last_used_at)
-               values (%s, %s, %s, %s, false, 0, now())
+            """insert into sandbox_object (session_id, uri, kind, sha256, bytes, uploaded, last_ref_seq, last_used_at)
+               values (%s, %s, 'blob', %s, %s, false, 0, now())
                on conflict (session_id, uri) do update set last_used_at = now(), bytes = excluded.bytes""",
-            session_id, sha256, uri, int(size),
+            session_id, uri, sha256, int(size),
         )  # fmt: skip
 
     async def mark_blob_uploaded(self, session_id: str, uri: str) -> None:
         await self.one(
-            "update sandbox_blob set uploaded = true, last_used_at = now() where session_id = %s and uri = %s",
+            """update sandbox_object set uploaded = true, last_used_at = now()
+               where session_id = %s and uri = %s and kind = 'blob'""",
             session_id, uri,
         )
 
     async def invalidate_blob(self, session_id: str, uri: str) -> None:
         """Mark a vanished storage object not uploaded so it will be re-uploaded and GC'd."""
         await self.one(
-            "update sandbox_blob set uploaded = false where session_id = %s and uri = %s",
+            "update sandbox_object set uploaded = false where session_id = %s and uri = %s and kind = 'blob'",
             session_id, uri,
         )
 
@@ -781,8 +782,8 @@ class SandboxStore:
         if not shas:
             return {}
         rows = await self.all(
-            """update sandbox_blob set last_used_at = now()
-               where session_id = %s and sha256 = any(%s) and uploaded
+            """update sandbox_object set last_used_at = now()
+               where session_id = %s and kind = 'blob' and sha256 = any(%s) and uploaded
                returning sha256, uri, last_ref_seq, created_at""",
             session_id, list(set(shas)),
         )
@@ -791,7 +792,7 @@ class SandboxStore:
 
     async def register_manifest(self, session_id: str, uri: str, save_seq: int) -> None:
         await self.one(
-            """insert into sandbox_manifest (session_id, uri, save_seq) values (%s, %s, %s)
+            """insert into sandbox_object (session_id, uri, kind, save_seq) values (%s, %s, 'manifest', %s)
                on conflict (session_id, uri) do nothing""",
             session_id, uri, int(save_seq),
         )
@@ -843,8 +844,8 @@ class SandboxStore:
             )
             if referenced_uris:
                 await conn.execute(
-                    """update sandbox_blob set last_ref_seq = %s, last_used_at = now()
-                       where session_id = %s and uri = any(%s)""",
+                    """update sandbox_object set last_ref_seq = %s, last_used_at = now()
+                       where session_id = %s and kind = 'blob' and uri = any(%s)""",
                     (new_seq, session_id, list(set(referenced_uris))),
                 )
             return "ok", new_seq
@@ -872,12 +873,13 @@ class SandboxStore:
 
     async def session_objects(self, session_id: str) -> list[str]:
         """Every blob, manifest, and legacy snapshot URI still tracked for this session."""
-        blobs = await self.all("select uri from sandbox_blob where session_id = %s order by created_at", session_id)
-        manifests = await self.all("select uri from sandbox_manifest where session_id = %s order by created_at", session_id)
+        objects = await self.all(
+            "select uri from sandbox_object where session_id = %s order by kind = 'blob', created_at", session_id
+        )  # manifests first
         sess = await self.one("select snapshot_uri, snapshot_pending from sandbox_session where session_id = %s", session_id)
         seen: list[str] = []
         known: set[str] = set()
-        for row in [*manifests, *blobs]:
+        for row in objects:
             u = row.get("uri")
             if u and u not in known:
                 known.add(u)
@@ -894,11 +896,7 @@ class SandboxStore:
         """Drop DB tracking for one storage object ONLY after the object itself has been deleted."""
         async with self.tx() as conn:
             await conn.execute(
-                "delete from sandbox_blob where session_id = %s and uri = %s",
-                (session_id, uri),
-            )
-            await conn.execute(
-                "delete from sandbox_manifest where session_id = %s and uri = %s",
+                "delete from sandbox_object where session_id = %s and uri = %s",  # of either kind
                 (session_id, uri),
             )
             await conn.execute(
@@ -914,9 +912,10 @@ class SandboxStore:
         async with self.tx() as conn:
             rows = await (
                 await conn.execute(
-                    """update sandbox_blob b set uploaded = false
+                    """update sandbox_object b set uploaded = false
                        from sandbox_session s
                        where b.session_id = s.session_id
+                         and b.kind = 'blob'
                          and (b.last_ref_seq = 0 or b.last_ref_seq < s.save_seq)
                          and b.last_used_at < now() - make_interval(secs => %s)
                          and s.state not in ('starting', 'saving')
@@ -924,8 +923,9 @@ class SandboxStore:
                            select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now()
                          )
                          and b.ctid in (
-                           select b2.ctid from sandbox_blob b2 join sandbox_session s2 using (session_id)
-                           where (b2.last_ref_seq = 0 or b2.last_ref_seq < s2.save_seq)
+                           select b2.ctid from sandbox_object b2 join sandbox_session s2 using (session_id)
+                           where b2.kind = 'blob'
+                             and (b2.last_ref_seq = 0 or b2.last_ref_seq < s2.save_seq)
                              and b2.last_used_at < now() - make_interval(secs => %s)
                              and s2.state not in ('starting', 'saving')
                              and not exists (
@@ -941,15 +941,16 @@ class SandboxStore:
 
     async def delete_blob_record(self, session_id: str, uri: str) -> None:
         await self.one(
-            "delete from sandbox_blob where session_id = %s and uri = %s and not uploaded",
+            "delete from sandbox_object where session_id = %s and uri = %s and kind = 'blob' and not uploaded",
             session_id, uri,
         )
 
     async def gc_manifests(self, grace_seconds: float, limit: int = 200) -> list[GcManifest]:
         rows = await self.all(
-            """select m.session_id, m.uri from sandbox_manifest m
+            """select m.session_id, m.uri from sandbox_object m
                join sandbox_session s using (session_id)
-               where m.uri <> coalesce(s.snapshot_uri, '')
+               where m.kind = 'manifest'
+                 and m.uri <> coalesce(s.snapshot_uri, '')
                  and m.created_at < now() - make_interval(secs => %s)
                  and s.state not in ('starting', 'saving')
                  and not exists (
@@ -961,7 +962,9 @@ class SandboxStore:
         return [GcManifest(session_id=str(r["session_id"]), uri=str(r["uri"])) for r in rows]
 
     async def delete_manifest_record(self, session_id: str, uri: str) -> None:
-        await self.one("delete from sandbox_manifest where session_id = %s and uri = %s", session_id, uri)
+        await self.one(
+            "delete from sandbox_object where session_id = %s and uri = %s and kind = 'manifest'", session_id, uri
+        )
 
     async def running_unleased(self) -> list[dict]:
         """Running sessions with no active lease, for upkeep liveness & background-job checks."""
@@ -1043,8 +1046,7 @@ class SandboxStore:
                          save_state = 'none', save_error = '', unsaved_files = '{}'
                        where s.session_id = %s and s.state = 'closing'
                          and s.snapshot_uri is null and s.snapshot_pending is null
-                         and not exists (select 1 from sandbox_blob b where b.session_id = s.session_id)
-                         and not exists (select 1 from sandbox_manifest m where m.session_id = s.session_id)
+                         and not exists (select 1 from sandbox_object o where o.session_id = s.session_id)
                        returning 1 as ok""",
                     (session_id,),
                 )

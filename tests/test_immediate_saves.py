@@ -553,7 +553,7 @@ async def test_deletions_renames_zero_reupload_and_blob_gc(core, stack, isolated
     summary = await mgr.upkeep_once()
     assert len(summary["gc_blobs"]) == 1
     assert len(summary["gc_manifests"]) >= 1
-    remaining_blobs = await mgr.store.all("select sha256 from sandbox_blob where session_id = %s", sess_id)
+    remaining_blobs = await mgr.store.all("select sha256 from sandbox_object where session_id = %s and kind = 'blob'", sess_id)
     assert len(remaining_blobs) == 1
 
     # Delete the last file, kill sandbox, verify empty workspace restores as empty.

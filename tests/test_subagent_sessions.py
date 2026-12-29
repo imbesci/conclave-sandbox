@@ -72,7 +72,7 @@ def env(core, stack, world, custom_sandbox):  # noqa: F811
             return await self.mgr.store.session(session_id)
 
         async def blobs(self, session_id):
-            rows = await self.mgr.store.all("select uri from sandbox_blob where session_id = %s", session_id)
+            rows = await self.mgr.store.all("select uri from sandbox_object where session_id = %s and kind = 'blob'", session_id)
             return {Path(urlparse(r["uri"]).path) for r in rows}
 
         def manifest(self, sess):
