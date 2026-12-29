@@ -136,7 +136,7 @@ def _scan_export(data: bytes, *, extra_regex: str = "") -> str | None:
         if not extra:
             continue
         try:
-            if re.search(extra.encode(), data):
+            if re.search(extra.encode(), data, re.IGNORECASE | re.DOTALL):  # as every other place this pattern is checked
                 return "export refused: content matched blocked export policy"
         except re.error:
             return "export refused: invalid platform export deny policy"

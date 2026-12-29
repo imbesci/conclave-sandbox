@@ -224,7 +224,7 @@ async def test_snapshot_blocks_credentials_and_export_enforces_content_bound_pol
 
         await asyncio.sleep(2.2)  # expire 2s runtime_config cache
         t_rx = task()
-        await tool(core, stack, t_rx, "write_file", {"path": "memo.txt", "content": "contains TOP-SECRET-999"})
+        await tool(core, stack, t_rx, "write_file", {"path": "memo.txt", "content": "contains Top-Secret-999"})
         rx_blocked = await tool(core, stack, t_rx, "export", {"path": "memo.txt"})
         assert rx_blocked.is_error and "blocked export policy" in text(rx_blocked)
     finally:
