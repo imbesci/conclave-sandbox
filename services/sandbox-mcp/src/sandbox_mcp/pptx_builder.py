@@ -122,6 +122,104 @@ class DeckTheme:
     slide_w: int = SLIDE_W
     slide_h: int = SLIDE_H
 
+    def to_metadata_dict(self) -> dict[str, Any]:
+        """Serialize resolved theme tokens for exact persistence in `docProps/custom.xml` (N4)."""
+        return {
+            "name": self.name[:64],
+            "cover_bg": self.cover_bg,
+            "cover_panel": self.cover_panel,
+            "cover_sub": self.cover_sub,
+            "cover_meta": self.cover_meta,
+            "bg": self.bg,
+            "surface": self.surface,
+            "border": self.border,
+            "accent": self.accent,
+            "accent_soft": self.accent_soft,
+            "title": self.title,
+            "text": self.text,
+            "muted": self.muted,
+            "footer": self.footer,
+            "table_hdr_bg": self.table_hdr_bg,
+            "table_hdr_fg": self.table_hdr_fg,
+            "table_zebra": self.table_zebra,
+            "table_total_bg": self.table_total_bg,
+            "positive": self.positive,
+            "negative": self.negative,
+            "warning": self.warning,
+            "chart_palette": list(self.chart_palette),
+            "is_dark": bool(self.is_dark),
+            "heading_font": self.heading_font,
+            "body_font": self.body_font,
+            "mono_font": self.mono_font,
+            "brand_name": self.brand_name,
+            "footer_text": self.footer_text,
+            "use_scheme_clr": bool(self.use_scheme_clr),
+        }
+
+    @classmethod
+    def from_metadata_dict(
+        cls,
+        raw: dict[str, Any],
+        *,
+        slide_w: int = SLIDE_W,
+        slide_h: int = SLIDE_H,
+    ) -> DeckTheme | None:
+        """Reconstruct a validated `DeckTheme` from a stored `ConclaveDeckTheme` custom property (N4)."""
+        if not isinstance(raw, dict):
+            return None
+        color_fields = (
+            "cover_bg",
+            "cover_panel",
+            "cover_sub",
+            "cover_meta",
+            "bg",
+            "surface",
+            "border",
+            "accent",
+            "accent_soft",
+            "title",
+            "text",
+            "muted",
+            "footer",
+            "table_hdr_bg",
+            "table_hdr_fg",
+            "table_zebra",
+            "table_total_bg",
+            "positive",
+            "negative",
+            "warning",
+        )
+        parsed_colors: dict[str, str] = {}
+        for f in color_fields:
+            hx = normalize_hex(raw.get(f))
+            if not hx:
+                return None
+            parsed_colors[f] = hx
+        raw_pal = raw.get("chart_palette")
+        if not isinstance(raw_pal, list) or not raw_pal:
+            return None
+        pal: list[str] = []
+        for c in raw_pal[:8]:
+            hx = normalize_hex(c)
+            if hx:
+                pal.append(hx)
+        if not pal:
+            return None
+        return cls(
+            name=str(raw.get("name") or "custom").strip()[:64] or "custom",
+            chart_palette=tuple(pal),
+            is_dark=bool(raw.get("is_dark", is_dark_color(parsed_colors["bg"]))),
+            heading_font=_clean_font_name(raw.get("heading_font")),
+            body_font=_clean_font_name(raw.get("body_font")),
+            mono_font=_clean_font_name(raw.get("mono_font"), "Consolas"),
+            brand_name=str(raw.get("brand_name") or "").strip()[:80],
+            footer_text=str(raw.get("footer_text") or "").strip()[:140],
+            use_scheme_clr=bool(raw.get("use_scheme_clr", False)),
+            slide_w=slide_w,
+            slide_h=slide_h,
+            **parsed_colors,
+        )
+
 
 THEMES: dict[str, DeckTheme] = {
     "institutional": DeckTheme(
@@ -527,7 +625,11 @@ def theme_from_template_catalog(cat: TemplateCatalog) -> DeckTheme:
         if k in cat.clr_scheme
     ]
     accent = accents[0] if accents else "2563EB"
-    primary = tx2 if (tx2 and contrast_ratio(tx2, bg) >= 2.5) else (tx1 if not dark_bg else accent)
+    # N4: On dark decks `tx2` is a light text slot; derive dark `primary` from dark `bg2`/`bg` so cover/table headers stay dark!
+    if dark_bg:
+        primary = bg2 if (bg2 and is_dark_color(bg2)) else bg
+    else:
+        primary = tx2 if (tx2 and contrast_ratio(tx2, bg) >= 2.5) else tx1
     # Check if the cover layout has an explicit dark brand background
     cover_layout = cat.pick_layout(prefer_roles=("cover",))
     cover_bg = cover_layout.bg_hex if (cover_layout and cover_layout.bg_hex) else None
@@ -557,6 +659,7 @@ def resolve_theme(
     *,
     brand: dict[str, Any] | None = None,
     template_catalog: TemplateCatalog | None = None,
+    saved_theme: DeckTheme | None = None,
 ) -> DeckTheme:
     """Resolve a built-in preset name, custom Brand Kit dict, and/or corporate template into a `DeckTheme`."""
     explicit_dict: dict[str, Any] = {}
@@ -586,8 +689,12 @@ def resolve_theme(
         nested = explicit_dict.pop("colors")
         explicit_dict = {**nested, **explicit_dict}
 
-    # Base theme: corporate template takes precedence unless an explicit non-default preset was requested
-    if template_catalog is not None and (not preset_name or preset_name.lower() in ("auto", "template", "institutional")):
+    # Base theme: persisted ConclaveDeckTheme (for exact dark/brand mutate round-trip, N4) or corporate template
+    if saved_theme is not None and (not preset_name or preset_name.lower() in ("auto", "template")):
+        base = saved_theme
+        if template_catalog is not None:
+            base = replace(base, slide_w=template_catalog.slide_w, slide_h=template_catalog.slide_h)
+    elif template_catalog is not None and (not preset_name or preset_name.lower() in ("auto", "template", "institutional")):
         base = theme_from_template_catalog(template_catalog)
     else:
         key = _PRESET_ALIASES.get((preset_name or "institutional").strip().lower(), "institutional")
@@ -1124,8 +1231,11 @@ def _place_logo(
     width_in: float,
     is_cover: bool = False,
     avoid_boxes: tuple[tuple[int, int, int, int], ...] = (),
+    warnings: list[str] | None = None,
+    slide_label: str = "",
 ) -> tuple[str | None, int]:
-    """Place a corporate logo cleanly inside safe margins; avoids overlapping master logos or placeholders (M8)."""
+    """Place a corporate logo cleanly inside safe margins; avoids overlapping master logos or placeholders
+    and reports relocation/omission via `warnings` (M8, N5)."""
     if logo is None:
         return None, 0
     max_w = int(width_in * 914_400)
@@ -1161,10 +1271,16 @@ def _place_logo(
         if not avoid_boxes or not any(_boxes_overlap((lx, ly, lw, lh), ab) for ab in avoid_boxes):
             chosen = (cand, lx, ly, lw, lh)
             break
+    ctx = f" on {slide_label}" if slide_label else ""
     if chosen is None:
+        if warnings is not None:
+            warnings.append(f"brand logo omitted{ctx}: all corner positions overlapped template placeholders or master graphics")
         return None, 0
 
     cand_pos, lx, ly, lw, lh = chosen
+    if avoid_boxes and cand_pos != candidates[0] and warnings is not None:
+        orig_lbl = "top_left" if candidates[0] == "cover_default" else candidates[0]
+        warnings.append(f"brand logo relocated from {orig_lbl!r} to {cand_pos!r}{ctx} to avoid overlapping template elements")
     rid = f"rId{10 + len(extra_rels)}"
     extra_rels.append((rid, logo.rel_target))
     xml = _pic_shape(seq, "BrandLogo", rid, lx, ly, lw, lh)
@@ -2925,12 +3041,14 @@ def build_template_cover_slide(
     theme: DeckTheme,
     kicker: str = "EXECUTIVE PRESENTATION",
     logo: BrandLogoAsset | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
     """Build a cover slide bound natively to the corporate template's Cover / Title Slide layout."""
     title_ph = layout.find_placeholder("ctrTitle", "title")
     sub_ph = layout.find_placeholder("subTitle", "body", "obj")
     dt_ph = layout.find_placeholder("dt")
     ftr_ph = layout.find_placeholder("ftr")
+    sld_num_ph = layout.find_placeholder("sldNum")
 
     if title_ph is None and sub_ph is None:
         return build_cover_slide(
@@ -2955,7 +3073,7 @@ def build_template_cover_slide(
     if logo is not None:
         avoid = tuple(
             list(layout.master_pic_boxes)
-            + [(p.x, p.y, p.cx, p.cy) for p in (title_ph, sub_ph, dt_ph, ftr_ph) if p and p.cx > 0 and p.cy > 0]
+            + [(p.x, p.y, p.cx, p.cy) for p in (title_ph, sub_ph, dt_ph, ftr_ph, sld_num_ph) if p and p.cx > 0 and p.cy > 0]
         )
         logo_xml, _ = _place_logo(
             seq,
@@ -2967,6 +3085,8 @@ def build_template_cover_slide(
             width_in=theme.logo_width_in,
             is_cover=True,
             avoid_boxes=avoid,
+            warnings=warnings,
+            slide_label="cover slide",
         )
         if logo_xml:
             shapes.append(logo_xml)
@@ -2982,11 +3102,14 @@ def build_template_divider_slide(
     watermark: str,
     theme: DeckTheme,
     logo: BrandLogoAsset | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
     """Build a section divider slide bound natively to the corporate template's Section Header layout."""
     title_ph = layout.find_placeholder("title", "ctrTitle")
     sub_ph = layout.find_placeholder("subTitle", "body", "obj")
     ftr_ph = layout.find_placeholder("ftr")
+    dt_ph = layout.find_placeholder("dt")
+    sld_num_ph = layout.find_placeholder("sldNum")
     if title_ph is None:
         return build_section_divider_slide(
             section_num=section_num, heading=heading, subtitle=subtitle, watermark=watermark, theme=theme, logo=logo
@@ -3002,7 +3125,7 @@ def build_template_divider_slide(
     if logo is not None:
         avoid = tuple(
             list(layout.master_pic_boxes)
-            + [(p.x, p.y, p.cx, p.cy) for p in (title_ph, sub_ph, ftr_ph) if p and p.cx > 0 and p.cy > 0]
+            + [(p.x, p.y, p.cx, p.cy) for p in (title_ph, sub_ph, ftr_ph, dt_ph, sld_num_ph) if p and p.cx > 0 and p.cy > 0]
         )
         logo_xml, _ = _place_logo(
             seq,
@@ -3014,6 +3137,8 @@ def build_template_divider_slide(
             width_in=theme.logo_width_in,
             is_cover=True,
             avoid_boxes=avoid,
+            warnings=warnings,
+            slide_label=f"section {section_num}",
         )
         if logo_xml:
             shapes.append(logo_xml)
@@ -3089,6 +3214,7 @@ def build_template_content_slide(
     slide_image: SlideImageAsset | None = None,
     custom_fonts: list[tuple[str, bytes]] | None = None,
     styling_mode: str = "theme_master",
+    warnings: list[str] | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
     """Build a content slide inheriting the corporate Slide Layout's master chrome, placeholders, and safe content box."""
     sec = _normalize_section(section)
@@ -3100,6 +3226,7 @@ def build_template_content_slide(
     col_pairs = layout.column_placeholder_pairs()
     body_phs = [b for _, b in col_pairs]
     ftr_ph = layout.find_placeholder("ftr")
+    dt_ph = layout.find_placeholder("dt")
     sld_num_ph = layout.find_placeholder("sldNum")
 
     # M5: Resolve layout's own master background, clrMapOvr, theme palette, and fonts
@@ -3126,12 +3253,13 @@ def build_template_content_slide(
             )
         )
 
-    # Optional explicit logo overlay — avoid overlapping title placeholder or master's own logo (M8)
+    # Optional explicit logo overlay — avoid overlapping title, content, footer/dt/sldNum placeholders & master logos (M8, N5)
     if logo is not None:
         avoid_list: list[tuple[int, int, int, int]] = list(layout.master_pic_boxes)
-        if title_ph is not None and title_ph.cx > 0 and title_ph.cy > 0:
-            avoid_list.append((title_ph.x, title_ph.y, title_ph.cx, title_ph.cy))
-        elif synth_title_box is not None:
+        for ph_avoid in (title_ph, ftr_ph, dt_ph, sld_num_ph):
+            if ph_avoid is not None and ph_avoid.cx > 0 and ph_avoid.cy > 0:
+                avoid_list.append((ph_avoid.x, ph_avoid.y, ph_avoid.cx, ph_avoid.cy))
+        if title_ph is None and synth_title_box is not None:
             avoid_list.append(synth_title_box)
         if layout.content_box[2] > 0 and layout.content_box[3] > 0:
             avoid_list.append(layout.content_box)
@@ -3145,6 +3273,8 @@ def build_template_content_slide(
             width_in=theme.logo_width_in,
             is_cover=False,
             avoid_boxes=tuple(avoid_list),
+            warnings=warnings,
+            slide_label=f"slide {slide_num}",
         )
         if logo_xml:
             shapes.append(logo_xml)

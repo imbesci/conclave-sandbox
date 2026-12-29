@@ -88,7 +88,8 @@ from .store import SandboxStore
 SERVER = "sandbox"
 TEMPLATES = {"python"}
 MAX_TIMEOUT = 900
-MAX_PPTX_AUX_ASSETS_BYTES = 25_000_000
+# N3: Align aggregate auxiliary asset budget with the 10 MB Office package limit minus XML overhead headroom
+MAX_PPTX_AUX_ASSETS_BYTES = max(1_000_000, MAX_OFFICE_INPUT_BYTES - 500_000)
 MAX_PPTX_IMAGES = 20
 MAX_PPTX_CUSTOM_FONTS = 4
 
@@ -2682,21 +2683,24 @@ def _cap_server_inspect_payload(obj: Any) -> dict[str, Any]:
         clipped["content"] = clipped["content"][: max(0, MAX_INSPECT_JSON_BYTES - 1024)]
     if isinstance(clipped.get("file_custom_properties"), dict) and len(json.dumps(clipped["file_custom_properties"], default=str)) > 4_000:
         clipped["file_custom_properties"] = {}
-    # Trim slide/block lists FIRST so PowerPoint `template_info` survives budget enforcement (M6)
+    # Trim slide/block lists while keeping at least 1 populated item so slides are never starved (M6, N2)
     for key in ("slides", "blocks", "sheets", "comments", "revisions", "warnings"):
         lst = clipped.get(key)
         if isinstance(lst, list):
             lst = list(lst)
             clipped[key] = lst
-            min_len = 0 if (key == "slides" and isinstance(clipped.get("template_info"), dict)) else 1
+            min_len = 1 if len(lst) > 0 else 0
             while len(lst) > min_len and len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
                 lst.pop()
     if isinstance(clipped.get("template_info"), dict) and len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
         ti = dict(clipped["template_info"])
         ti.pop("sample_slides", None)
-        if isinstance(ti.get("layouts"), list) and len(ti["layouts"]) > 12:
-            ti["layouts"] = ti["layouts"][:12]
         clipped["template_info"] = ti
+        if isinstance(ti.get("layouts"), list) and len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
+            lays = list(ti["layouts"])
+            ti["layouts"] = lays
+            while len(lays) > 8 and len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
+                lays.pop()
         if len(json.dumps(clipped, default=str)) > MAX_INSPECT_JSON_BYTES:
             clipped["template_info"] = {
                 "slide_size": ti.get("slide_size"),
@@ -3576,6 +3580,10 @@ def create(
         with strict aggregate byte budgeting and reference deduplication (H1)."""
         if bool(path) == bool(artifact_id):
             raise ValueError(f"{kind_label} requires exactly one of path or artifact_id")
+        if path is not None and not isinstance(path, str):
+            raise ValueError(f"{kind_label} path must be a string")
+        if artifact_id is not None and not isinstance(artifact_id, str):
+            raise ValueError(f"{kind_label} artifact_id must be a string")
         cache: dict[tuple[str, str], tuple[bytes, str, list[int], dict | None, str]] | None = (
             budget.get("cache") if isinstance(budget, dict) else None
         )
@@ -4435,6 +4443,16 @@ def create(
                         resolved_ops.append(raw_op)
                         continue
                     op_copy = dict(raw_op)
+                    # L2: Strip/reject caller-supplied inline image payloads or internal keys so H1 caps cannot be bypassed
+                    if any(op_copy.get(k) is not None for k in ("image_b64", "image_bytes")):
+                        return await labeled_error(
+                            call,
+                            sorted(prospective_set),
+                            "office mutate failed: pass image_path or image_artifact_id instead of inline image_b64/image_bytes",
+                        )
+                    op_copy.pop("image_b64", None)
+                    op_copy.pop("image_bytes", None)
+                    op_copy.pop("image_key", None)
                     op_name = str(op_copy.get("op") or "").strip().lower()
                     img_p = op_copy.pop("image_path", None)
                     img_aid = op_copy.pop("image_artifact_id", None)

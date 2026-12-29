@@ -509,8 +509,11 @@ def test_corporate_powerpoint_template_inheritance_potx_and_mip(is_potx: bool, z
     assert roles["Title and Content"] == "content"
     assert roles["Two Content"] == "two_column"
     assert roles["Title Only"] == "title_only"
-    # Verify placeholder bounds inherited from Slide Master for Title and Content!
-    tc_lay = next(l for l in tinfo["layouts"] if l["name"] == "Title and Content")
+    # Default inspect emits compact layout summaries (N2); template_only=True emits full placeholder bounds
+    tc_lay_compact = next(l for l in tinfo["layouts"] if l["name"] == "Title and Content")
+    assert tc_lay_compact["role"] == "content" and "placeholders" not in tc_lay_compact
+    insp_detail = inspect_pptx(tpl, template_only=True)
+    tc_lay = next(l for l in insp_detail["template_info"]["layouts"] if l["name"] == "Title and Content")
     assert all("bounds" in ph for ph in tc_lay["placeholders"])
 
     sections = [
@@ -1146,6 +1149,236 @@ def test_audit_m5_m6_m7_m8_m9_and_low_fixes():
     assert "out of range" in warns_s
     assert "ignored non-clone fields" in warns_s
 
-    # Low: NaN geometry in add_image / add_icon is cleanly rejected
+    # Low: NaN geometry in add_image / add_icon is cleanly rejected; huge finite coordinates clamp without OverflowError (L3)
     with pytest.raises(ValueError, match="finite number"):
         mutate_pptx(out8, [{"op": "add_icon", "slide_index": 0, "icon": "target", "x_in": float("nan")}], provenance=prov)
+    clamped_mut, _ = mutate_pptx(
+        out8,
+        [{"op": "add_icon", "slide_index": 0, "icon": "target", "x_in": 1e308, "y_in": -1e308, "size_in": 1e308}],
+        provenance=prov,
+    )
+    verify_office_output_invariants(clamped_mut, original_bytes=out8, fmt="pptx", expected_provenance=prov)
+
+
+def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
+    """Comprehensive regressions for v2 re-audit findings N1-N6 and L1-L6."""
+    from pathlib import Path
+
+    from sandbox_mcp.office import create_docx, mutate_docx
+    from sandbox_mcp.pptx_builder import _render_chart_png, resolve_theme
+    from sandbox_mcp.pptx_templates import inspect_pptx_template
+
+    prov = _prov()
+
+    # N1: Pre-existing dangling rels in DOCX/PPTX, case-mismatched targets, and literal `%20` filenames must succeed
+    docx_b, _ = create_docx(title="Doc", sections=[{"heading": "H", "text": "Hello world"}], provenance=prov)
+    dp = _unzip(docx_b)
+    dp["word/_rels/document.xml.rels"] = dp["word/_rels/document.xml.rels"].replace(
+        b"</Relationships>",
+        b'<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/gone.png"/></Relationships>',
+    )
+    docx_stray = _rezip(dp)
+    mut_d, _ = mutate_docx(docx_stray, [{"op": "replace_text", "find": "Hello", "replace": "Updated"}], provenance=prov)
+    verify_office_output_invariants(mut_d, original_bytes=docx_stray, fmt="docx", expected_provenance=prov)
+
+    pp = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
+    pp["ppt/media/hero%20photo.jpg"] = pp.pop("ppt/media/sample_only.jpg")
+    pp["ppt/slides/_rels/slide1.xml.rels"] = pp["ppt/slides/_rels/slide1.xml.rels"].replace(
+        b"../media/sample_only.jpg", b"../media/hero%20photo.jpg"
+    ).replace(
+        b"</Relationships>",
+        b'<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/preexisting_missing.png"/></Relationships>',
+    )
+    pp["ppt/slideMasters/_rels/slideMaster1.xml.rels"] = pp["ppt/slideMasters/_rels/slideMaster1.xml.rels"].replace(
+        b"../media/corp_master_logo.png", b"../media/CORP_MASTER_LOGO.PNG"
+    )
+    tpl_edge = _rezip(pp)
+    mut_e, _ = mutate_pptx(tpl_edge, [{"op": "replace_text", "find": "{{DECK_TITLE}}", "replace": "OK"}], provenance=prov)
+    verify_office_output_invariants(mut_e, original_bytes=tpl_edge, fmt="pptx", expected_provenance=prov)
+    cloned_e, _ = create_pptx(title="Pct", sections=[{"clone_slide": 0}], provenance=prov, template_bytes=tpl_edge)
+    verify_office_output_invariants(cloned_e, original_bytes=tpl_edge, fmt="pptx", expected_provenance=prov)
+    assert "ppt/media/hero%20photo.jpg" in _unzip(cloned_e)
+
+    # N2: 30-layout template does not starve slides in default inspect, and template_only=True lists all 30 layouts
+    p30 = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
+    extra_m_rels, extra_m_lids, extra_cts = [], [], []
+    base_lay3 = p30["ppt/slideLayouts/slideLayout3.xml"]
+    base_lay3_r = p30["ppt/slideLayouts/_rels/slideLayout3.xml.rels"]
+    for i in range(7, 31):
+        p30[f"ppt/slideLayouts/slideLayout{i}.xml"] = base_lay3.replace(b'name="Title and Content"', f'name="Custom Layout {i}"'.encode())
+        p30[f"ppt/slideLayouts/_rels/slideLayout{i}.xml.rels"] = base_lay3_r
+        extra_m_rels.append(
+            f'<Relationship Id="rId{20 + i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout{i}.xml"/>'
+        )
+        extra_m_lids.append(f'<p:sldLayoutId id="{2147483700 + i}" r:id="rId{20 + i}"/>')
+        extra_cts.append(
+            f'<Override PartName="/ppt/slideLayouts/slideLayout{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
+        )
+    p30["ppt/slideMasters/_rels/slideMaster1.xml.rels"] = p30["ppt/slideMasters/_rels/slideMaster1.xml.rels"].replace(
+        b"</Relationships>", "".join(extra_m_rels).encode() + b"</Relationships>"
+    )
+    p30["ppt/slideMasters/slideMaster1.xml"] = p30["ppt/slideMasters/slideMaster1.xml"].replace(
+        b"</p:sldLayoutIdLst>", "".join(extra_m_lids).encode() + b"</p:sldLayoutIdLst>"
+    )
+    p30["[Content_Types].xml"] = p30["[Content_Types].xml"].replace(b"</Types>", "".join(extra_cts).encode() + b"</Types>")
+    deck30, _ = create_pptx(
+        title="30 Layouts",
+        sections=[{"heading": f"S{i}", "bullets": [f"Bullet {i} analytical text"]} for i in range(25)],
+        provenance=prov,
+        template_bytes=_rezip(p30),
+    )
+    insp_def = inspect_pptx(deck30)
+    assert len(insp_def["slides"]) >= 20, f"default inspect starved slides: {len(insp_def['slides'])}"
+    assert insp_def["template_info"]["layout_count"] == 30
+    assert len(insp_def["template_info"]["layouts"]) == 30
+    insp_to = inspect_pptx(deck30, template_only=True)
+    assert insp_to["slides"] == [] and len(insp_to["template_info"]["layouts"]) == 30
+    assert all("placeholders" in l for l in insp_to["template_info"]["layouts"])
+
+    # N4: Dark custom Brand Kit + midnight override preserve exact divider/table/footer colors on add_slide
+    dark_kit = {"primary": "0B1220", "accent": "F59E0B", "bg": "0B1220", "is_dark": True, "footer_text": "DARK CORP CONFIDENTIAL"}
+    dark_deck, _ = create_pptx(
+        title="Dark Brand",
+        sections=[
+            {"heading": "Part 1", "layout": "section", "subtitle": "Intro"},
+            {"heading": "Numbers", "table": {"columns": ["A", "B"], "rows": [["x", 1]]}},
+        ],
+        provenance=prov,
+        theme=dark_kit,
+    )
+    dark_mut, _ = mutate_pptx(
+        dark_deck,
+        [
+            {"op": "add_slide", "heading": "Part 2", "layout": "section", "subtitle": "Next"},
+            {"op": "add_slide", "heading": "More Numbers", "table": {"columns": ["A", "B"], "rows": [["y", 2]]}},
+        ],
+        provenance=prov,
+    )
+    verify_office_output_invariants(dark_mut, original_bytes=dark_deck, fmt="pptx", expected_provenance=prov)
+    dm = _unzip(dark_mut)
+    # Original divider (slide2) and added divider (slide4) share exact dark cover_bg; footer_text preserved on added table (slide5)!
+    assert '<a:srgbClr val="070C15"/>' in dm["ppt/slides/slide2.xml"].decode()
+    assert '<a:srgbClr val="070C15"/>' in dm["ppt/slides/slide4.xml"].decode()
+    assert "DARK CORP CONFIDENTIAL" in dm["ppt/slides/slide5.xml"].decode()
+
+    # N5: Logo avoids sldNum/ftr/dt placeholders and warns when relocated or omitted
+    p_ms = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
+    # Give Title and Content full-width title + dt/ftr/sldNum across the bottom so all 4 corners collide
+    p_ms["ppt/slideLayouts/slideLayout3.xml"] = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        b'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="obj">'
+        b'<p:cSld name="Title and Content"><p:spTree>'
+        b'<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>'
+        b'<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="600000" y="200000"/><a:ext cx="10992000" cy="900000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
+        b'<p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="600000" y="1300000"/><a:ext cx="10992000" cy="4800000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
+        b'<p:sp><p:nvSpPr><p:cNvPr id="4" name="Date"/><p:cNvSpPr/><p:nvPr><p:ph type="dt" idx="10"/></p:nvPr></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="600000" y="6300000"/><a:ext cx="2800000" cy="400000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
+        b'<p:sp><p:nvSpPr><p:cNvPr id="5" name="Footer"/><p:cNvSpPr/><p:nvPr><p:ph type="ftr" idx="11"/></p:nvPr></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="4000000" y="6300000"/><a:ext cx="4000000" cy="400000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
+        b'<p:sp><p:nvSpPr><p:cNvPr id="6" name="SlideNum"/><p:cNvSpPr/><p:nvPr><p:ph type="sldNum" idx="12"/></p:nvPr></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="8600000" y="6300000"/><a:ext cx="3000000" cy="400000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
+        b"</p:spTree></p:cSld></p:sldLayout>"
+    )
+    out_n5, meta_n5 = create_pptx(
+        title="Logo Collide",
+        sections=[{"heading": "Content", "bullets": ["Item 1"]}],
+        provenance=prov,
+        template_bytes=_rezip(p_ms),
+        logo_bytes=_make_png(300, 100),
+    )
+    assert any("brand logo omitted" in w for w in meta_n5["warnings"])
+    assert "BrandLogo" not in _unzip(out_n5)["ppt/slides/slide3.xml"].decode()
+
+    # N6: Strip ppt/changesInfos/*, customXml/*, ppt/tags/* and <p:custDataLst>
+    pm2 = _unzip(_build_corporate_template(is_potx=True, include_mip=True))
+    pm2["ppt/changesInfos/changesInfo1.xml"] = b'<?xml version="1.0"?><chg name="PRIORCLIENT-chg"/>'
+    pm2["customXml/item1.xml"] = b'<?xml version="1.0"?><p>PRIORCLIENT-sp</p>'
+    pm2["ppt/tags/tag1.xml"] = b'<?xml version="1.0"?><p:tagLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:tag name="X" val="PRIORCLIENT-tag"/></p:tagLst>'
+    pm2["ppt/_rels/presentation.xml.rels"] = pm2["ppt/_rels/presentation.xml.rels"].replace(
+        b"</Relationships>",
+        b'<Relationship Id="rId23" Type="http://schemas.microsoft.com/office/2016/11/relationships/changesInfo" Target="changesInfos/changesInfo1.xml"/>'
+        b'<Relationship Id="rId24" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>'
+        b'<Relationship Id="rId25" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/tags" Target="tags/tag1.xml"/></Relationships>',
+    )
+    pm2["ppt/presentation.xml"] = pm2["ppt/presentation.xml"].replace(
+        b"</p:presentation>",
+        b'<p:custDataLst><p:tags r:id="rId25"/></p:custDataLst></p:presentation>',
+    )
+    out_n6, _ = create_pptx(title="Clean N6", sections=[{"heading": "H", "bullets": ["x"]}], provenance=prov, template_bytes=_rezip(pm2))
+    verify_office_output_invariants(out_n6, original_bytes=_rezip(pm2), fmt="pptx", expected_provenance=prov)
+    on6 = _unzip(out_n6)
+    assert not any(b"PRIORCLIENT" in v for v in on6.values())
+    assert "custDataLst" not in on6["ppt/presentation.xml"].decode()
+
+    # L1: Layout with overrideClrMapping and NO <p:bg> of its own resolves dark bg from master's schemeClr bg1
+    pl1 = _unzip(_build_corporate_template())
+    pl1["ppt/slideLayouts/slideLayout5.xml"] = pl1["ppt/slideLayouts/slideLayout5.xml"].replace(
+        b"<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>",
+        b'<p:clrMapOvr><a:overrideClrMapping bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/></p:clrMapOvr>',
+    )
+    cat_l1 = inspect_pptx_template(pl1)
+    to_l1 = next(l for l in cat_l1.layouts if l.name == "Title Only")
+    assert to_l1.bg_hex == "102030"
+
+    # L4: duplicate_slide preserves valid slide-to-slide hyperlinks
+    pl4 = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
+    pl4["ppt/slides/slide2.xml"] = pl4["ppt/slides/slide1.xml"].replace(b"{{DECK_TITLE}}", b"Target Slide")
+    pl4["ppt/slides/_rels/slide2.xml.rels"] = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+        b'<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/sample_only.jpg"/></Relationships>'
+    )
+    pl4["ppt/slides/_rels/slide1.xml.rels"] = pl4["ppt/slides/_rels/slide1.xml.rels"].replace(
+        b"</Relationships>",
+        b'<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slide2.xml"/></Relationships>',
+    )
+    pl4["ppt/slides/slide1.xml"] = pl4["ppt/slides/slide1.xml"].replace(
+        b'<a:rPr lang="en-US"/>', b'<a:rPr lang="en-US"><a:hlinkClick r:id="rId5" action="ppaction://hlinksldjump"/></a:rPr>'
+    )
+    pl4["ppt/presentation.xml"] = pl4["ppt/presentation.xml"].replace(b"</p:sldIdLst>", b'<p:sldId id="257" r:id="rId3"/></p:sldIdLst>')
+    pl4["ppt/_rels/presentation.xml.rels"] = pl4["ppt/_rels/presentation.xml.rels"].replace(
+        b"</Relationships>",
+        b'<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>',
+    )
+    pl4["[Content_Types].xml"] = pl4["[Content_Types].xml"].replace(
+        b"</Types>",
+        b'<Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/></Types>',
+    )
+    dup_l4, _ = mutate_pptx(_rezip(pl4), [{"op": "duplicate_slide", "slide_index": 0}], provenance=prov)
+    verify_office_output_invariants(dup_l4, original_bytes=_rezip(pl4), fmt="pptx", expected_provenance=prov)
+    assert "hlinkClick" in _unzip(dup_l4)["ppt/slides/slide3.xml"].decode()
+
+    # L5: Picture with Caption side-title layout content_box does not overlap title
+    pl5 = _unzip(_build_corporate_template())
+    pl5["ppt/slideLayouts/slideLayout6.xml"] = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        b'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="picTx">'
+        b'<p:cSld name="Picture with Caption"><p:spTree>'
+        b'<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>'
+        b'<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="600000" y="600000"/><a:ext cx="3600000" cy="1400000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
+        b'<p:sp><p:nvSpPr><p:cNvPr id="3" name="Cap"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="2"/></p:nvPr></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="600000" y="2200000"/><a:ext cx="3600000" cy="3600000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
+        b'<p:sp><p:nvSpPr><p:cNvPr id="4" name="Pic"/><p:cNvSpPr/><p:nvPr><p:ph type="pic" idx="1"/></p:nvPr></p:nvSpPr>'
+        b'<p:spPr><a:xfrm><a:off x="5000000" y="600000"/><a:ext cx="6400000" cy="5200000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
+        b"</p:spTree></p:cSld></p:sldLayout>"
+    )
+    cat_l5 = inspect_pptx_template(pl5)
+    pic_l5 = next(l for l in cat_l5.layouts if l.name == "Picture with Caption")
+    assert pic_l5.content_box[0] >= 4_200_000  # right of the side title (600k + 3.6M = 4.2M)!
+
+    # L6: Real custom TTF font passed into _render_chart_png across 3 charts
+    bundled_ttf = Path(__file__).resolve().parents[1] / "src" / "sandbox_mcp" / "fonts" / "DejaVuSans.ttf"
+    if bundled_ttf.exists():
+        fbytes = bundled_ttf.read_bytes()
+        th = resolve_theme("institutional")
+        ch = {"type": "bar", "title": "FontTest", "labels": ["A", "B"], "series": [{"name": "s", "values": [1, 2]}]}
+        imgs_f = [_render_chart_png(ch, 5_000_000, 3_000_000, th, custom_fonts=[("Brand.ttf", fbytes)]) for _ in range(3)]
+        assert all(imgs_f) and imgs_f[0] == imgs_f[1] == imgs_f[2]

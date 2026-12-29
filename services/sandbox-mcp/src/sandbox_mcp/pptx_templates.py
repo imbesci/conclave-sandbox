@@ -127,6 +127,24 @@ def _resolve_target(owner_part: str, target: str) -> str:
     return norm
 
 
+def _resolve_part_key(parts: dict[str, bytes], owner_part: str, target: str) -> str:
+    """Resolve an OPC relationship target against `parts` (supporting raw `%20` names, percent-decoded
+    names, and OPC case-insensitive matching)."""
+    from urllib.parse import unquote
+
+    raw = _resolve_target(owner_part, target)
+    if raw and raw in parts:
+        return raw
+    decoded = _resolve_target(owner_part, unquote(target or ""))
+    if decoded and decoded in parts:
+        return decoded
+    lower_map = {k.lower(): k for k in parts}
+    for cand in (raw, decoded):
+        if cand and cand.lower() in lower_map:
+            return lower_map[cand.lower()]
+    return ""
+
+
 def _rel_path_for(part_path: str) -> str:
     return f"{posixpath.dirname(part_path)}/_rels/{posixpath.basename(part_path)}.rels"
 
@@ -448,7 +466,17 @@ class LayoutSpec:
             "name": self.name[:80],
             "type": self.layout_type[:32],
             "role": self.role,
+            **({"master": posixpath.basename(self.master_part)} if self.master_part else {}),
             "placeholders": [p.to_dict() for p in self.placeholders[:12]],
+        }
+
+    def to_compact_dict(self) -> dict[str, Any]:
+        """Compact layout descriptor for default `office_inspect` so heavy multi-layout decks do not starve slides (N2)."""
+        return {
+            "index": self.index,
+            "name": self.name[:80],
+            "role": self.role,
+            **({"master": posixpath.basename(self.master_part)} if self.master_part else {}),
         }
 
 
@@ -538,7 +566,9 @@ class TemplateCatalog:
                     return lay
         return self.layouts[0]
 
-    def to_inspect_dict(self) -> dict[str, Any]:
+    def to_inspect_dict(self, *, detailed: bool = True) -> dict[str, Any]:
+        """Return template metadata; compact layouts when `detailed=False` (default inspect, N2) and all
+        full-detail layouts when `detailed=True` (`template_only=True`)."""
         out: dict[str, Any] = {
             "slide_size": {"width_emu": self.slide_w, "height_emu": self.slide_h, "aspect": self.aspect},
             "is_template": self.is_template,
@@ -551,7 +581,7 @@ class TemplateCatalog:
                 **({"master_bg": self.master_bg_hex} if self.master_bg_hex else {}),
             },
             "layout_count": len(self.layouts),
-            "layouts": [lay.to_dict() for lay in self.layouts[:24]],
+            "layouts": [lay.to_dict() if detailed else lay.to_compact_dict() for lay in self.layouts],
         }
         if self.detected_slide_palette:
             out["detected_slide_palette"] = self.detected_slide_palette[:10]
@@ -560,7 +590,7 @@ class TemplateCatalog:
         if self.detected_fonts:
             out["detected_fonts"] = self.detected_fonts[:8]
         if self.sample_slides:
-            out["sample_slides"] = self.sample_slides[:20]
+            out["sample_slides"] = self.sample_slides[: (20 if detailed else 10)]
         return out
 
 
@@ -704,15 +734,30 @@ def _infer_layout_role(layout_type: str, layout_name: str, phs: list[Placeholder
     return "custom"
 
 
+def _rects_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    if aw <= 0 or ah <= 0 or bw <= 0 or bh <= 0:
+        return False
+    return not (ax + aw <= bx or bx + bw <= ax or ay + ah <= by or by + bh <= ay)
+
+
 def _compute_content_box(
     slide_w: int,
     slide_h: int,
     phs: list[PlaceholderSpec],
 ) -> tuple[int, int, int, int]:
-    """Compute a safe `(x, y, w, h)` body region that avoids title, logo, and footer placeholders."""
+    """Compute a safe `(x, y, w, h)` body region that avoids title (including side titles on Caption layouts, L5),
+    logo, and footer placeholders."""
     margin_x = max(457_200, int(slide_w * 0.052))  # ~0.5"-0.7"
     default_top = int(slide_h * 0.19)
     default_bot = int(slide_h * 0.90)
+
+    title_boxes = [
+        (p.x, p.y, p.cx, p.cy)
+        for p in phs
+        if p.ph_type in ("title", "ctrTitle") and p.cx > 0 and p.cy > 0
+    ]
 
     content_phs = [
         p
@@ -726,11 +771,25 @@ def _compute_content_box(
         min_y = min(p.y for p in content_phs)
         max_x = max(p.x + p.cx for p in content_phs)
         max_y = max(p.y + p.cy for p in content_phs)
-        min_x = max(0, min(min_x, slide_w - 1_000_000))
-        min_y = max(0, min(min_y, slide_h - 1_000_000))
-        w = min(slide_w - min_x, max(1_000_000, max_x - min_x))
-        h = min(slide_h - min_y, max(1_000_000, max_y - min_y))
-        return min_x, min_y, w, h
+        union_box = (
+            max(0, min(min_x, slide_w - 1_000_000)),
+            max(0, min(min_y, slide_h - 1_000_000)),
+            min(slide_w - max(0, min_x), max(1_000_000, max_x - min_x)),
+            min(slide_h - max(0, min_y), max(1_000_000, max_y - min_y)),
+        )
+        # L5: On side-title layouts ("Picture with Caption" / "Content with Caption"), the bounding union of
+        # a left caption + right media box envelops the left-side title placeholder. Prefer the largest
+        # non-overlapping content placeholder instead!
+        if title_boxes and any(_rects_overlap(union_box, tb) for tb in title_boxes):
+            non_overlap = [
+                p for p in content_phs if not any(_rects_overlap((p.x, p.y, p.cx, p.cy), tb) for tb in title_boxes)
+            ]
+            if non_overlap:
+                best = max(non_overlap, key=lambda p: p.cx * p.cy)
+                bx = max(0, min(best.x, slide_w - 1_000_000))
+                by = max(0, min(best.y, slide_h - 1_000_000))
+                return bx, by, min(slide_w - bx, best.cx), min(slide_h - by, best.cy)
+        return union_box
 
     top = default_top
     for p in phs:
@@ -929,6 +988,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         m_bg: str | None = None
         m_ph_bounds: dict[tuple[str, str | None], tuple[int, int, int, int]] = {}
         m_pic_boxes: tuple[tuple[int, int, int, int], ...] = ()
+        mroot: LET._Element | None = None
         try:
             mroot = _parse_xml(parts[mpart])
             cm = mroot.find(f"{{{_NS_P}}}clrMap")
@@ -963,6 +1023,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
             "bg_hex": m_bg,
             "ph_bounds": m_ph_bounds,
             "pic_boxes": m_pic_boxes,
+            "mroot": mroot,
         }
 
     master_part = ordered_masters[0] if ordered_masters else None
@@ -1023,7 +1084,13 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
             csld = lroot.find(f"{{{_NS_P}}}cSld")
             lname = ((csld.get("name") if csld is not None else "") or f"Layout {idx + 1}").strip()[:80] or f"Layout {idx + 1}"
             ltype = (lroot.get("type") or "").strip()[:32]
-            lbg = _extract_bg_hex(lroot, l_clr_scheme, l_clr_map) or l_m_bg
+            # L1: When a layout overrides clrMap without its own <p:bg>, re-evaluate the master's <p:bg>
+            # against the layout's overridden clrMap so <a:schemeClr val="bg1"/> resolves accurately.
+            lbg = _extract_bg_hex(lroot, l_clr_scheme, l_clr_map)
+            if lbg is None and minfo.get("mroot") is not None:
+                lbg = _extract_bg_hex(minfo["mroot"], l_clr_scheme, l_clr_map)
+            if lbg is None:
+                lbg = l_m_bg
             phs = _extract_placeholders(lroot, l_m_ph_bounds)
             role = _infer_layout_role(ltype, lname, phs)
             cbox = _compute_content_box(slide_w, slide_h, phs)
@@ -1432,11 +1499,14 @@ def clone_pptx_slide(
     *,
     insert_at: int | None = None,
     copy_notes: bool = True,
+    preserve_slide_links: bool = False,
 ) -> tuple[str, str]:
     """Deeply clone `source_slide_part` into a new slide part registered in `presentation.xml`.
 
     - Shares immutable slideLayout, media, and safe external hyperlinks cleanly.
     - Clones `notesSlide` (if `copy_notes=True`) and `chart` parts into unique targets so slides never collide.
+    - Drops internal `.../slide` links during template-backed creation (`preserve_slide_links=False`, H2) where
+      sample slides are pruned, and preserves valid targets during in-place `duplicate_slide` (L4).
     - Never duplicates `comments` relationships across slides.
     Returns `(new_slide_part, new_presentation_rid)`.
     """
@@ -1461,7 +1531,7 @@ def clone_pptx_slide(
             if rtype == _REL_COMMENTS or rtype.lower().endswith("/comments"):
                 dropped_rids.add(rid)
                 continue
-            if rtype == _REL_SLIDE or rtype.lower().endswith("/slide"):
+            if (rtype == _REL_SLIDE or rtype.lower().endswith("/slide")) and not preserve_slide_links:
                 # H2: Never copy internal slide-to-slide links that would dangle when sample slides are pruned
                 dropped_rids.add(rid)
                 continue
@@ -1472,8 +1542,8 @@ def clone_pptx_slide(
                     {"Id": rid, "Type": rtype, "Target": tgt, "TargetMode": "External"},
                 )
                 continue
-            resolved = _resolve_target(source_slide_part, tgt)
-            if not resolved or resolved not in parts:
+            resolved = _resolve_part_key(parts, source_slide_part, tgt)
+            if not resolved:
                 dropped_rids.add(rid)
                 continue
             if rtype == _REL_NOTES_SLIDE:

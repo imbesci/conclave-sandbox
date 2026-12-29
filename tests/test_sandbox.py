@@ -1832,6 +1832,44 @@ async def test_corporate_pptx_audit_h1_caps_dedup_m1_labeled_errors_and_potx_exp
     assert mut_err.is_error
     assert world["credit"] in labels(mut_err) and world["falcon"] in labels(mut_err)
 
+    # 4b. L2: Inline image_b64 in office_mutate is rejected server-side (cannot bypass H1 caps)
+    inline_res = await tool(
+        core,
+        stack,
+        t_m1_mut,
+        "office_mutate",
+        {
+            "artifact_id": base_art,
+            "operations": [{"op": "add_image", "slide_index": 0, "image_b64": base64.b64encode(img_bytes).decode()}],
+        },
+    )
+    assert inline_res.is_error and "image_path or image_artifact_id" in text(inline_res)
+
+    # 4c. N3: Aggregate package budget (>9.5 MB) rejects BEFORE worker hits 10 MB output limit
+    import random
+
+    big_imgs = []
+    for seed in range(3):
+        rnd = random.Random(seed)
+        b_io = io.BytesIO()
+        Image.frombytes("RGB", (1250, 1200), rnd.randbytes(1250 * 1200 * 3)).save(b_io, format="PNG", compress_level=1)
+        big_imgs.append(
+            await artifact(core, stack, "personal_ana", ep, [world["credit"]], f"big_{seed}.png", b_io.getvalue())
+        )
+    over_budget = await tool(
+        core,
+        stack,
+        t,
+        "office_create",
+        {
+            "format": "pptx",
+            "path": "decks/over_budget.pptx",
+            "title": "Over Budget",
+            "sections": [{"heading": f"S{i}", "image": {"artifact_id": aid}} for i, aid in enumerate(big_imgs)],
+        },
+    )
+    assert over_budget.is_error and "aggregate size" in text(over_budget)
+
     # 5. M6: template_only=True on office_inspect + .potx export sets kind='pptx' and render_mode='pptx'
     insp_only = await tool(core, stack, t, "office_inspect", {"artifact_id": base_art, "template_only": True})
     assert not insp_only.is_error, text(insp_only)
