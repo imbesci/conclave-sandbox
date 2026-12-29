@@ -3012,7 +3012,9 @@ def _render_process_steps(
         paras: list[str] = []
         hdr_used_h = _sc(120_000, s)
         if date_lbl:
-            paras.append(_para(date_lbl.upper(), sz=date_sz, color=tone_clr, bold=True, spc_aft=_fs(400, s), parse_bold=False, font=theme.heading_font, scheme_slot=tone_sch, theme=theme))
+            date_clr = ensure_contrast(tone_clr, theme.surface, min_ratio=4.6)
+            date_sch = tone_sch if date_clr == tone_clr else None
+            paras.append(_para(date_lbl.upper(), sz=date_sz, color=date_clr, bold=True, spc_aft=_fs(400, s), parse_bold=False, font=theme.heading_font, scheme_slot=date_sch, theme=theme))
             hdr_used_h += _estimate_text_block_h_emu([date_lbl], inner_w, sz_hundredths=date_sz, bold=True) + _sc(60_000, s)
         paras.append(_para(hdr, sz=hdr_sz, color=theme.title, bold=True, spc_aft=_fs(700, s), parse_bold=False, font=theme.heading_font))
         hdr_used_h += _estimate_text_block_h_emu([hdr], inner_w, sz_hundredths=hdr_sz, bold=True) + _sc(90_000, s)
@@ -3540,6 +3542,7 @@ def build_cover_slide(
     theme: DeckTheme,
     kicker: str = "EXECUTIVE PRESENTATION",
     logo: BrandLogoAsset | None = None,
+    master_footer_boxes: tuple[tuple[int, int, int, int], ...] = (),
 ) -> tuple[str, list[tuple[str, str]]]:
     seq = _ShapeSeq()
     s = _canvas_scale(theme)
@@ -3551,11 +3554,15 @@ def build_cover_slide(
     extra_rels: list[tuple[str, str]] = []
     title_clr = "FFFFFF" if contrast_ratio("FFFFFF", theme.cover_bg) >= contrast_ratio("0F172A", theme.cover_bg) else "0F172A"
     kicker_clr = ensure_contrast(theme.accent, theme.cover_bg, 4.5)
+    stripe_clr = ensure_contrast(theme.accent, theme.cover_panel, 2.2)
+    stripe_sch = "accent1" if stripe_clr == theme.accent else None
+    rule_clr = ensure_contrast(theme.accent, theme.cover_bg, 2.2)
+    rule_sch = "accent1" if rule_clr == theme.accent else None
 
     shapes: list[str] = [
         _rect_shape(seq, "CoverPanel", right_x, 0, right_w, sh, fill=theme.cover_panel),
-        _rect_shape(seq, "CoverAccentStripe", right_x, 0, _sc(72_000, s), sh, fill=theme.accent, fill_scheme="accent1", theme=theme),
-        _rect_shape(seq, "CoverAccentCorner", sw - _sc(1_200_000, s), sh - _sc(1_200_000, s), _sc(1_200_000, s), _sc(1_200_000, s), fill=theme.accent, fill_scheme="accent1", theme=theme),
+        _rect_shape(seq, "CoverAccentStripe", right_x, 0, _sc(72_000, s), sh, fill=stripe_clr, fill_scheme=stripe_sch, theme=theme),
+        _rect_shape(seq, "CoverAccentCorner", sw - _sc(1_200_000, s), sh - _sc(1_200_000, s), _sc(1_200_000, s), _sc(1_200_000, s), fill=stripe_clr, fill_scheme=stripe_sch, theme=theme),
         _rect_shape(seq, "CoverAccentMask", sw - _sc(1_120_000, s), sh - _sc(1_120_000, s), _sc(1_200_000, s), _sc(1_200_000, s), fill=theme.cover_panel),
     ]
     logo_xml, _ = _place_logo(
@@ -3597,7 +3604,7 @@ def build_cover_slide(
                 [_para(title, sz=cov_title_sz, color=title_clr, bold=True, ln_spc_pct=112_000, parse_bold=False, font=theme.heading_font)],
                 anchor="t",
             ),
-            _rect_shape(seq, "CoverRule", mx + _sc(120_000, s), int(sh * 0.55), _sc(1_100_000, s), _sc(48_000, s), fill=theme.accent, fill_scheme="accent1", theme=theme),
+            _rect_shape(seq, "CoverRule", mx + _sc(120_000, s), int(sh * 0.55), _sc(1_100_000, s), _sc(48_000, s), fill=rule_clr, fill_scheme=rule_sch, theme=theme),
             _text_shape(
                 seq,
                 "CoverSubtitle",
@@ -3632,6 +3639,7 @@ def build_section_divider_slide(
     watermark: str,
     theme: DeckTheme,
     logo: BrandLogoAsset | None = None,
+    master_footer_boxes: tuple[tuple[int, int, int, int], ...] = (),
 ) -> tuple[str, list[tuple[str, str]]]:
     seq = _ShapeSeq()
     s = _canvas_scale(theme)
@@ -3640,12 +3648,14 @@ def build_section_divider_slide(
     extra_rels: list[tuple[str, str]] = []
     title_clr = "FFFFFF" if contrast_ratio("FFFFFF", theme.cover_bg) >= contrast_ratio("0F172A", theme.cover_bg) else "0F172A"
     num_clr = ensure_contrast(theme.accent, theme.cover_bg, 4.5)
+    stripe_clr = ensure_contrast(theme.accent, theme.cover_bg, 2.2)
+    stripe_sch = "accent1" if stripe_clr == theme.accent else None
     sec_w = sw - mx - _sc(600_000, s)
     sec_title_h = int(sh * 0.19)
     sec_title_sz = _estimate_fit_font_sz([heading], sec_w, sec_title_h, base_sz=_fs(3400, s), min_sz=_fs(2000, s), line_mult=1.14, extra_para_pt=0.0, bold=True)
 
     shapes = [
-        _rect_shape(seq, "SecLeftStripe", 0, 0, _sc(140_000, s), sh, fill=theme.accent, fill_scheme="accent1", theme=theme),
+        _rect_shape(seq, "SecLeftStripe", 0, 0, _sc(140_000, s), sh, fill=stripe_clr, fill_scheme=stripe_sch, theme=theme),
         _text_shape(
             seq,
             "SecNum",
@@ -3664,7 +3674,7 @@ def build_section_divider_slide(
             sec_title_h,
             [_para(heading, sz=sec_title_sz, color=title_clr, bold=True, ln_spc_pct=112_000, parse_bold=False, font=theme.heading_font)],
         ),
-        _rect_shape(seq, "SecRule", mx + _sc(200_000, s), int(sh * 0.59), _sc(1_100_000, s), _sc(44_000, s), fill=theme.accent, fill_scheme="accent1", theme=theme),
+        _rect_shape(seq, "SecRule", mx + _sc(200_000, s), int(sh * 0.59), _sc(1_100_000, s), _sc(44_000, s), fill=stripe_clr, fill_scheme=stripe_sch, theme=theme),
     ]
     logo_xml, _ = _place_logo(
         seq, logo, extra_rels, slide_w=sw, slide_h=sh, position=theme.logo_position, width_in=theme.logo_width_in * s, is_cover=True
@@ -3685,13 +3695,19 @@ def build_section_divider_slide(
         )
     footer_lbl = theme.footer_text or watermark
     if footer_lbl:
+        ftr_x = mx + _sc(200_000, s)
+        ftr_right = sw - _sc(600_000, s)
+        for mfx, _mfy, _mfw, _mfh in master_footer_boxes:
+            if mfx > sw // 2:
+                ftr_right = min(ftr_right, mfx - _sc(240_000, s))
+        ftr_w = max(_sc(1_800_000, s), ftr_right - ftr_x)
         shapes.append(
             _text_shape(
                 seq,
                 "SecFooter",
-                mx + _sc(200_000, s),
+                ftr_x,
                 int(sh * 0.90),
-                sw - mx - _sc(800_000, s),
+                ftr_w,
                 _sc(320_000, s),
                 [_para(footer_lbl, sz=_fs(850, s), color=theme.cover_meta, parse_bold=False, font=theme.body_font)],
             )
@@ -3876,6 +3892,27 @@ def _safe_placeholder_title_sz(ph: PlaceholderSpec, text: str, *, scale: float, 
     )
 
 
+def _safe_placeholder_footer_sz(ph: PlaceholderSpec, text: str, *, scale: float) -> int | None:
+    """Ensure narrow template footer placeholders never wrap past their single-line height."""
+    if ph.cx <= 0 or ph.cy <= 0 or not text:
+        return None
+    avail_w = max(200_000, ph.cx - _sc(180_000, scale))
+    avail_h = max(140_000, ph.cy - _sc(60_000, scale))
+    assumed_sz = _fs(1000, scale)
+    est_h = _estimate_text_block_h_emu([text], avail_w, sz_hundredths=assumed_sz, line_mult=1.18)
+    if est_h <= avail_h:
+        return None
+    return _estimate_fit_font_sz(
+        [text],
+        avail_w,
+        avail_h,
+        base_sz=assumed_sz,
+        min_sz=_fs(750, scale),
+        line_mult=1.14,
+        extra_para_pt=0.0,
+    )
+
+
 def build_template_cover_slide(
     *,
     layout: LayoutSpec,
@@ -3897,7 +3934,14 @@ def build_template_cover_slide(
 
     if title_ph is None and sub_ph is None:
         return build_cover_slide(
-            title=title, subtitle=subtitle, date_label=date_label, watermark=watermark, theme=theme, kicker=kicker, logo=logo
+            title=title,
+            subtitle=subtitle,
+            date_label=date_label,
+            watermark=watermark,
+            theme=theme,
+            kicker=kicker,
+            logo=logo,
+            master_footer_boxes=layout.master_footer_boxes,
         )
 
     s = _canvas_scale(theme)
@@ -3913,10 +3957,11 @@ def build_template_cover_slide(
             sub_lines.append(date_label)
         shapes.append(_placeholder_shape(seq, sub_ph, [_inherited_para(ln) for ln in sub_lines if ln], norm_autofit=True))
     if dt_ph is not None and date_label and (dt_ph.y <= 0 or dt_ph.y >= int(theme.slide_h * 0.78)):
-        shapes.append(_placeholder_shape(seq, dt_ph, [_inherited_para(date_label)]))
+        shapes.append(_placeholder_shape(seq, dt_ph, [_inherited_para(date_label)], norm_autofit=True))
     footer_lbl = theme.footer_text or watermark
     if ftr_ph is not None and footer_lbl and (ftr_ph.y <= 0 or ftr_ph.y >= int(theme.slide_h * 0.78)):
-        shapes.append(_placeholder_shape(seq, ftr_ph, [_inherited_para(footer_lbl)]))
+        ftr_sz = _safe_placeholder_footer_sz(ftr_ph, footer_lbl, scale=s)
+        shapes.append(_placeholder_shape(seq, ftr_ph, [_inherited_para(footer_lbl, sz=ftr_sz)], norm_autofit=True))
     if logo is not None:
         avoid = tuple(
             list(layout.master_pic_boxes)
@@ -3960,7 +4005,13 @@ def build_template_divider_slide(
     sld_num_ph = layout.find_placeholder("sldNum")
     if title_ph is None:
         return build_section_divider_slide(
-            section_num=section_num, heading=heading, subtitle=subtitle, watermark=watermark, theme=theme, logo=logo
+            section_num=section_num,
+            heading=heading,
+            subtitle=subtitle,
+            watermark=watermark,
+            theme=theme,
+            logo=logo,
+            master_footer_boxes=layout.master_footer_boxes,
         )
     s = _canvas_scale(theme)
     seq = _ShapeSeq()
@@ -3972,7 +4023,8 @@ def build_template_divider_slide(
         shapes.append(_placeholder_shape(seq, sub_ph, [_inherited_para(subtitle)], norm_autofit=True))
     footer_lbl = theme.footer_text or watermark
     if ftr_ph is not None and footer_lbl and (ftr_ph.y <= 0 or ftr_ph.y >= int(theme.slide_h * 0.78)):
-        shapes.append(_placeholder_shape(seq, ftr_ph, [_inherited_para(footer_lbl)]))
+        ftr_sz = _safe_placeholder_footer_sz(ftr_ph, footer_lbl, scale=s)
+        shapes.append(_placeholder_shape(seq, ftr_ph, [_inherited_para(footer_lbl, sz=ftr_sz)], norm_autofit=True))
     if logo is not None:
         avoid = tuple(
             list(layout.master_pic_boxes)
@@ -4299,7 +4351,9 @@ def build_template_content_slide(
     # 3. Populate native corporate footer / slide number placeholders (or clean non-colliding footer on Blank layouts)
     footer_lbl = theme.footer_text or (f"{deck_title}  ·  {watermark}" if watermark else deck_title)
     if ftr_ph is not None and footer_lbl:
-        shapes.append(_placeholder_shape(seq, ftr_ph, [_inherited_para(footer_lbl[:130])]))
+        ftr_txt = footer_lbl[:130]
+        ftr_sz = _safe_placeholder_footer_sz(ftr_ph, ftr_txt, scale=s)
+        shapes.append(_placeholder_shape(seq, ftr_ph, [_inherited_para(ftr_txt, sz=ftr_sz)], norm_autofit=True))
     elif footer_lbl and (theme.footer_text or title_ph is None or not layout.placeholders):
         ftr_h = _sc(240_000, s)
         fy = max(body_bottom_used + _sc(65_000, s), sh - _sc(420_000, s))

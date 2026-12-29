@@ -1041,9 +1041,11 @@ async def test_office_audit_security_controls_h1_h2_h4_m1_m5_m9(core, stack, wor
         },
     ).json()
     try:
-        # H2: sandbox.load_data policy gates office_inspect with artifact_id!
+        # H2: sandbox.load_data policy gates office_inspect and office_preview_slides with artifact_id!
         gated_insp = await tool(core, stack, t, "office_inspect", {"artifact_id": xl_art_id})
         assert not gated_insp.is_error and gated_insp.meta["conclave"]["status"] == "approval_required"
+        gated_prev = await tool(core, stack, t, "office_preview_slides", {"artifact_id": xl_art_id})
+        assert not gated_prev.is_error and gated_prev.meta["conclave"]["status"] == "approval_required"
         core.patch(f"{s}/v1/approval-policies/{pol_load['policy_id']}", json={"actor": "sb_comp", "enabled": False}).raise_for_status()
 
         # H2: office_create(export_artifact=False) does NOT trigger sandbox.export policy!

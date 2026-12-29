@@ -1380,6 +1380,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
 
     sample_slides: list[dict[str, Any]] = []
     bg_counter: Counter[str] = Counter()
+    content_bg_counter: Counter[str] = Counter()
     fill_counter: Counter[str] = Counter()
     shape_fill_counter: Counter[str] = Counter()
     text_color_counter: Counter[str] = Counter()
@@ -1431,8 +1432,15 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
 
         if si < 10:
             sbg = _extract_bg_hex(sroot, clr_scheme, clr_map)
-            if sbg:
-                bg_counter[sbg] += 1
+            eff_sbg = (
+                sbg
+                or (slayout.bg_hex if slayout and slayout.bg_hex else None)
+                or master_bg_hex
+            )
+            if eff_sbg:
+                bg_counter[eff_sbg] += 1
+                if si >= 1:
+                    content_bg_counter[eff_sbg] += 1
             for srgb in sroot.findall(f".//{{{_NS_A}}}solidFill/{{{_NS_A}}}srgbClr")[:120]:
                 h = normalize_hex(srgb.get("val"))
                 if h and h not in ("FFFFFF", "000000"):
@@ -1451,7 +1459,13 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                     font_counter[tf] += 1
 
     detected_palette = [c for c, _ in fill_counter.most_common(10)]
-    detected_bg = bg_counter.most_common(1)[0][0] if bg_counter else None
+    # Prefer content slides (si >= 1) over cover slide (si == 0) so a dark branded cover does not
+    # overwrite light/tinted content slide backgrounds (M4).
+    detected_bg = (
+        content_bg_counter.most_common(1)[0][0]
+        if content_bg_counter
+        else (bg_counter.most_common(1)[0][0] if bg_counter else None)
+    )
     detected_fonts = [f for f, _ in font_counter.most_common(8)]
 
     eff_det_bg = detected_bg or master_bg_hex or clr_scheme.get(clr_map.get("bg1", "lt1")) or "FFFFFF"
@@ -1463,13 +1477,27 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
     detected_surface_hex: str | None = None
     eff_bg_dark = is_dark_color(eff_det_bg)
     eff_bg_lum = relative_luminance(eff_det_bg)
-    for sc, _ in shape_fill_counter.most_common(10):
+    bg_h, _, _ = _hex_to_hsl(eff_det_bg)
+    for sc, _ in shape_fill_counter.most_common(12):
         if sc == eff_det_bg or is_dark_color(sc) != eff_bg_dark:
             continue
+        sr, sg, sb = int(sc[0:2], 16) / 255.0, int(sc[2:4], 16) / 255.0, int(sc[4:6], 16) / 255.0
+        chroma = max(sr, sg, sb) - min(sr, sg, sb)
+        sc_h, _, _ = _hex_to_hsl(sc)
+        hue_diff = min(abs(sc_h - bg_h), 1.0 - abs(sc_h - bg_h))
+        # Card surfaces must be neutral/low-chroma or softly hue-matched — never bright saturated accents (M4).
+        # Use RGB chroma (not HSL saturation, which spikes to 1.0 for near-white tints like FFFDFC).
+        if chroma > 0.22 and not (chroma <= 0.30 and hue_diff <= 0.12):
+            continue
         sc_lum = relative_luminance(sc)
-        if (not eff_bg_dark and sc_lum > eff_bg_lum + 0.08) or (eff_bg_dark and abs(sc_lum - eff_bg_lum) >= 0.02):
-            detected_surface_hex = sc
-            break
+        if not eff_bg_dark:
+            if sc_lum >= 0.82 and sc_lum > eff_bg_lum + 0.06:
+                detected_surface_hex = sc
+                break
+        else:
+            if sc_lum <= 0.25 and abs(sc_lum - eff_bg_lum) >= 0.015:
+                detected_surface_hex = sc
+                break
 
     # H3: Trust a real non-default clrScheme (including Conclave's own decks) before falling back to
     # Canva/shape heuristics; still detect shape-styled decks (e.g. Canva/Google Slides exports) when

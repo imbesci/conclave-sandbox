@@ -268,7 +268,7 @@ def _sanitized_worker_env() -> dict[str, str]:
         "CONCLAVE_OFFICE_WORKER_CPU_S": str(DEFAULT_WORKER_CPU_S),
         "CONCLAVE_OFFICE_WORKER_FSIZE_MB": str(DEFAULT_WORKER_FSIZE_MB),
     }
-    for k in ("LANG", "LC_ALL", "TMPDIR", "TRACEPARENT", "TRACESTATE"):
+    for k in ("LANG", "LC_ALL", "TMPDIR"):
         if k in os.environ:
             env[k] = os.environ[k]
     return env

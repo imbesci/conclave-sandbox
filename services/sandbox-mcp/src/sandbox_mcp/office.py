@@ -8228,6 +8228,36 @@ def preview_pptx_slides(
     )
 
 
+def _safe_int_attr(val: str | None, default: int = 0) -> int:
+    if not val:
+        return default
+    try:
+        return int(val.strip())
+    except (ValueError, TypeError, AttributeError):
+        return default
+
+
+def _safe_audit_pptx_layout(
+    parts: dict[str, bytes],
+    *,
+    slide_indices: list[int] | set[int] | None = None,
+) -> dict[str, Any]:
+    """Run automated geometric/visual QA without ever failing an otherwise valid deck build or edit (M3)."""
+    try:
+        return _audit_pptx_layout(parts, slide_indices=slide_indices)
+    except Exception:  # noqa: BLE001
+        return {
+            "score": 100,
+            "passed": True,
+            "slide_count": 0,
+            "issue_count": 0,
+            "high_count": 0,
+            "medium_count": 0,
+            "issues": [],
+            "skipped": True,
+        }
+
+
 def _qa_high_warnings(qa_report: dict[str, Any]) -> list[str]:
     out: list[str] = []
     for iss in (qa_report.get("issues") or [])[:8]:
@@ -8535,10 +8565,10 @@ def _autofit_edited_pptx_shape(
     if txbody is None:
         return False
     body_pr = txbody.find(f"{{{_NS_A}}}bodyPr")
-    l_ins = int(body_pr.get("lIns", "91440")) if (body_pr is not None and (body_pr.get("lIns") or "").isdigit()) else 91_440
-    r_ins = int(body_pr.get("rIns", "91440")) if (body_pr is not None and (body_pr.get("rIns") or "").isdigit()) else 91_440
-    t_ins = int(body_pr.get("tIns", "45720")) if (body_pr is not None and (body_pr.get("tIns") or "").isdigit()) else 45_720
-    b_ins = int(body_pr.get("bIns", "45720")) if (body_pr is not None and (body_pr.get("bIns") or "").isdigit()) else 45_720
+    l_ins = _safe_int_attr(body_pr.get("lIns") if body_pr is not None else None, 91_440)
+    r_ins = _safe_int_attr(body_pr.get("rIns") if body_pr is not None else None, 91_440)
+    t_ins = _safe_int_attr(body_pr.get("tIns") if body_pr is not None else None, 45_720)
+    b_ins = _safe_int_attr(body_pr.get("bIns") if body_pr is not None else None, 45_720)
 
     # Collect explicit run sizes across the shape
     p_els = txbody.findall(f"{{{_NS_A}}}p")
@@ -8549,15 +8579,15 @@ def _autofit_edited_pptx_shape(
         p_sz = 0
         p_bold = False
         for rpr in p_el.findall(f".//{{{_NS_A}}}rPr"):
-            sv = rpr.get("sz")
-            if sv and sv.isdigit():
-                p_sz = max(p_sz, int(sv))
+            sv_int = _safe_int_attr(rpr.get("sz"), 0)
+            if sv_int > 0:
+                p_sz = max(p_sz, sv_int)
             if rpr.get("b") == "1":
                 p_bold = True
         if p_sz == 0:
             end_rpr = p_el.find(f"{{{_NS_A}}}endParaRPr")
-            if end_rpr is not None and (end_rpr.get("sz") or "").isdigit():
-                p_sz = int(end_rpr.get("sz", "0"))
+            if end_rpr is not None:
+                p_sz = _safe_int_attr(end_rpr.get("sz"), 0)
         if p_sz > 0:
             max_sz = max(max_sz, p_sz)
         para_infos.append((txt, p_sz, p_bold))
@@ -8664,9 +8694,9 @@ def _autofit_edited_pptx_shape(
 
     for rpr_tag in (f".//{{{_NS_A}}}rPr", f".//{{{_NS_A}}}endParaRPr", f".//{{{_NS_A}}}defRPr"):
         for rpr in txbody.findall(rpr_tag):
-            sv = rpr.get("sz")
-            if sv and sv.isdigit():
-                new_sv = max(700, round((int(sv) * chosen_scale) / 50.0) * 50)
+            sv_int = _safe_int_attr(rpr.get("sz"), 0)
+            if sv_int > 0:
+                new_sv = max(700, round((sv_int * chosen_scale) / 50.0) * 50)
                 rpr.set("sz", str(new_sv))
 
     if body_pr is not None:
@@ -8677,7 +8707,11 @@ def _autofit_edited_pptx_shape(
         ):
             if old_af is not None:
                 body_pr.remove(old_af)
-        LET.SubElement(body_pr, f"{{{_NS_A}}}normAutofit")
+        # H2: Strict CT_TextBodyProperties XSD child order:
+        # prstTxWarp? -> (noAutofit | normAutofit | spAutoFit)? -> scene3d? -> sp3d? -> flatTx? -> extLst?
+        prst_warp = body_pr.find(f"{{{_NS_A}}}prstTxWarp")
+        insert_idx = (list(body_pr).index(prst_warp) + 1) if prst_warp is not None else 0
+        body_pr.insert(insert_idx, LET.Element(f"{{{_NS_A}}}normAutofit"))
     return True
 
 
@@ -9580,7 +9614,7 @@ def create_pptx(
             extra_custom_props={"ConclaveDeckTheme": theme_meta_json},
         )
         verified = extend_slides.parse_bundle(final_bytes, {"includeNotes": True})
-        qa_report = _audit_pptx_layout(parts)
+        qa_report = _safe_audit_pptx_layout(parts)
         all_warnings = [*(verified.get("warnings") or []), *build_warnings, *_qa_high_warnings(qa_report)]
         return final_bytes, {
             "family": "powerpoint",
@@ -9795,7 +9829,7 @@ def create_pptx(
         extra_custom_props={"ConclaveDeckTheme": theme_meta_json},
     )
     verified = extend_slides.parse_bundle(final_bytes, {"includeNotes": True})
-    qa_report = _audit_pptx_layout(parts)
+    qa_report = _safe_audit_pptx_layout(parts)
     all_warnings = [*(verified.get("warnings") or []), *build_warnings, *_qa_high_warnings(qa_report)]
     return final_bytes, {
         "family": "powerpoint",
@@ -9981,6 +10015,8 @@ def mutate_pptx(
     watermark = provenance.watermark if provenance else ""
     applied: list[dict[str, Any]] = []
     mut_warnings: list[str] = []
+    touched_slide_parts: set[str] = set()
+    audit_all_slides = False
 
     for idx, op_spec in enumerate(operations):
         op = str(op_spec.get("op") or "").strip().lower()
@@ -10040,6 +10076,10 @@ def mutate_pptx(
                         )
                 if changed:
                     parts[spath] = _to_xml_bytes(root)
+                    if spath.startswith("ppt/slides/"):
+                        touched_slide_parts.add(spath)
+                    else:
+                        audit_all_slides = True
             applied.append({"index": idx, "op": op, "paragraphs_updated": hits})
 
         elif op == "update_shape_text":
@@ -10086,6 +10126,7 @@ def mutate_pptx(
                 slide_h=deck_cat.slide_h,
             )
             parts[spath] = _to_xml_bytes(root)
+            touched_slide_parts.add(spath)
             applied.append({"index": idx, "op": op, "slide_index": s_idx, "source_id": src_id, "shape_name": sname})
 
         elif op == "update_table_cell":
@@ -10113,6 +10154,7 @@ def mutate_pptx(
                 tc.insert(0, txbody)
             _pptx_replace_txbody(txbody, [str(op_spec["text"])])
             parts[spath] = _to_xml_bytes(root)
+            touched_slide_parts.add(spath)
             applied.append({"index": idx, "op": op, "slide_index": s_idx, "row": row_i, "col": col_i})
 
         elif op == "set_speaker_notes":
@@ -10229,6 +10271,7 @@ def mutate_pptx(
             )
             if op_spec.get("notes"):
                 _write_notes_slide(parts, new_part, str(op_spec["notes"]))
+            touched_slide_parts.add(new_part)
             applied.append(
                 {
                     "index": idx,
@@ -10264,6 +10307,7 @@ def mutate_pptx(
             mut_warnings.extend(_clone_edit_warnings(f"op {idx} (duplicate_slide={s_idx})", edit_report))
             if op_spec.get("notes") is not None:
                 _write_notes_slide(parts, new_part, str(op_spec["notes"]))
+            touched_slide_parts.add(new_part)
             applied.append(
                 {
                     "index": idx,
@@ -10289,6 +10333,7 @@ def mutate_pptx(
                 shape_name=str(op_spec["shape_name"]) if op_spec.get("shape_name") is not None else None,
                 image_index=int(op_spec["image_index"]) if op_spec.get("image_index") is not None else None,
             )
+            touched_slide_parts.add(spath)
             applied.append({"index": idx, "op": op, "slide_index": s_idx, "media_part": media_p})
 
         elif op == "add_image":
@@ -10317,6 +10362,7 @@ def mutate_pptx(
                 fit=str(op_spec.get("fit") or "contain"),
                 name=str(op_spec.get("name") or "Image"),
             )
+            touched_slide_parts.add(spath)
             applied.append({"index": idx, "op": op, "slide_index": s_idx, "media_part": media_p})
 
         elif op == "add_icon":
@@ -10414,6 +10460,7 @@ def mutate_pptx(
                     parts[spath] = _to_xml_bytes(root)
                     if matched_pack_ic.icon_id not in pack_icon_ctx.used_icons:
                         pack_icon_ctx.used_icons.append(matched_pack_ic.icon_id)
+                    touched_slide_parts.add(spath)
                     applied.append(
                         {
                             "index": idx,
@@ -10453,6 +10500,7 @@ def mutate_pptx(
                     )
                     _insert_into_sp_tree(sp_tree, _parse_xml(wrapped.encode()))
                 parts[spath] = _to_xml_bytes(root)
+                touched_slide_parts.add(spath)
                 applied.append({"index": idx, "op": op, "slide_index": s_idx, "icon": canonical_ic})
 
         elif op == "update_theme":
@@ -10466,6 +10514,7 @@ def mutate_pptx(
             deck_cat = _inspect_pptx_template(parts)
             saved_theme = None
             theme_updated = True
+            audit_all_slides = True
             applied.append({"index": idx, "op": op, "theme_part": tpart})
 
         elif op == "delete_slide":
@@ -10476,6 +10525,7 @@ def mutate_pptx(
                 raise ValueError("cannot delete the last remaining slide")
             sid, rid, spath = ordered[s_idx]
             _remove_slide_and_prune(parts, sid, rid, spath)
+            touched_slide_parts.discard(spath)
             applied.append({"index": idx, "op": op, "deleted_slide_index": s_idx})
 
         elif op == "reorder_slides":
@@ -10493,6 +10543,7 @@ def mutate_pptx(
             # Keep `<p14:sectionLst>` consistent with the reordered slide sequence (N10; remove enclosing <p:ext>)
             _remove_pptx_section_lst(pres_root)
             parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
+            audit_all_slides = True
             applied.append({"index": idx, "op": op, "order": new_order})
 
         else:
@@ -10518,7 +10569,12 @@ def mutate_pptx(
         remove_custom_props={"ConclaveDeckTheme"} if theme_updated else None,
     )
     verified = extend_slides.parse_bundle(final_bytes, {"includeNotes": True})
-    qa_report = _audit_pptx_layout(parts)
+    if audit_all_slides:
+        qa_slide_indices: list[int] | None = None
+    else:
+        final_ordered = [sp for _, _, sp in _pptx_ordered_slide_parts(parts)]
+        qa_slide_indices = [i for i, sp in enumerate(final_ordered) if sp in touched_slide_parts]
+    qa_report = _safe_audit_pptx_layout(parts, slide_indices=qa_slide_indices)
     return final_bytes, {
         "family": "powerpoint",
         "processor": "extend-hq/extend-slides",

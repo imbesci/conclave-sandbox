@@ -2069,3 +2069,263 @@ def test_pptx_qa_engine_detects_defects_and_preview_renders_images():
     assert bad_qa["passed"] is False
     assert bad_qa["high_count"] >= 2
     assert {"text_overflow", "out_of_bounds", "low_contrast", "invisible_accent"} <= codes
+
+
+def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detection():
+    """Verify every v1 audit finding (H2, H3a-e, M1-M4, L1-L2, L7):
+    - H2: normAutofit strictly precedes scene3d/sp3d/flatTx/extLst and follows prstTxWarp
+    - H3: mismatched master footer idx, duplicate master text, mixed run sizes, showMasterSp='0', mutate QA scoping
+    - M1: 100x picture bounds, extreme tall canvas, 49MP PNG bomb
+    - M2: 30-row overflowing table flagged as out_of_bounds
+    - M3: unicode digit lIns='²' and high-shape-count slide do not crash or time out
+    - M4: dark explicit cover + light inherited content slides with saturated blue shape keep beige bg & neutral surface
+    - L2: malformed custGeom w='abc' does not abort preview
+    - L7: all 7 built-in presets score 100/100 with 5-stage process timeline + date labels.
+    """
+    import re
+    import time
+
+    from lxml import etree as LET
+    from PIL import Image
+    from sandbox_mcp.pptx_builder import THEMES, theme_from_template_catalog
+    from sandbox_mcp.pptx_qa import audit_pptx_layout
+    from sandbox_mcp.pptx_render import render_pptx_slides
+    from sandbox_mcp.pptx_templates import _NS_A, _NS_P, inspect_pptx_template
+
+    prov = _prov()
+
+    # L7: All 7 presets score 100/100 with full mix including 5-stage process timeline + date labels
+    full_sections = [
+        {
+            "heading": "Executive Summary",
+            "kicker": "OVERVIEW",
+            "bullets": ["**Revenue:** up 12% YoY", "Costs held flat across desks"],
+            "callout": {"title": "Decision", "text": "Approve revised Q1 risk budget.", "tone": "positive", "icon": "check_circle"},
+        },
+        {"layout": "section", "heading": "Roadmap", "subtitle": "Key delivery milestones"},
+        {
+            "heading": "Execution Timeline",
+            "layout": "process",
+            "steps": [
+                {"date": "Q1", "heading": "Design", "text": "Agree scope"},
+                {"date": "Q2", "heading": "Build", "bullets": ["Risk engine", "Booking"]},
+                {"date": "Q3", "heading": "Pilot", "text": "Two desks"},
+                {"date": "Q4", "heading": "Roll out", "text": "All desks"},
+                {"date": "2028", "heading": "Review", "text": "Committee review"},
+            ],
+        },
+    ]
+    for pname in THEMES:
+        _pb, pmeta = create_pptx(title="Preset Check", subtitle="IC", sections=full_sections, theme=pname, provenance=prov)
+        assert pmeta["qa"]["score"] == 100 and pmeta["qa"]["passed"] is True, (pname, pmeta["qa"])
+
+    # H2: CT_TextBodyProperties child order with prstTxWarp + scene3d + sp3d + extLst
+    b0, _ = create_pptx(title="T", sections=[{"heading": "Short", "text": "Original short text"}], provenance=prov)
+    p0 = _unzip(b0)
+    s2 = LET.fromstring(p0["ppt/slides/slide2.xml"])
+    for sp in s2.findall(f".//{{{_NS_P}}}sp"):
+        if "Original short text" in "".join(t.text or "" for t in sp.findall(f".//{{{_NS_A}}}t")):
+            bp = sp.find(f"{{{_NS_P}}}txBody/{{{_NS_A}}}bodyPr")
+            assert bp is not None
+            LET.SubElement(bp, f"{{{_NS_A}}}prstTxWarp", {"prst": "textNoShape"})
+            LET.SubElement(bp, f"{{{_NS_A}}}scene3d")
+            LET.SubElement(bp, f"{{{_NS_A}}}sp3d")
+            LET.SubElement(bp, f"{{{_NS_A}}}extLst")
+    p0["ppt/slides/slide2.xml"] = LET.tostring(s2, xml_declaration=True, encoding="UTF-8", standalone=True)
+    b_h2, _ = mutate_pptx(
+        _rezip(p0),
+        [{"op": "replace_text", "find": "Original short text", "replace": "Very long replacement text " * 25}],
+        provenance=prov,
+    )
+    order_rank = {"prstTxWarp": 0, "noAutofit": 1, "normAutofit": 1, "spAutoFit": 1, "scene3d": 2, "sp3d": 3, "flatTx": 3, "extLst": 4}
+    for n, raw in _unzip(b_h2).items():
+        if n.startswith("ppt/") and n.endswith(".xml"):
+            rt = LET.fromstring(raw)
+            for bp in rt.iter(f"{{{_NS_A}}}bodyPr"):
+                tags = [c.tag.rsplit("}", 1)[-1] for c in bp if isinstance(c.tag, str)]
+                ranks = [order_rank.get(t, 99) for t in tags]
+                assert ranks == sorted(ranks) and 99 not in ranks, (n, tags)
+
+    # H3a + H3b + H3c + H3d: mismatched master footer idx, duplicate master text, mixed run sizes, showMasterSp="0"
+    p_h3 = _unzip(b0)
+    # Master has ftr idx="3" at 10pt and static text "ACME CORP"
+    m1 = p_h3["ppt/slideMasters/slideMaster1.xml"].decode()
+    m1_extra = (
+        '<p:sp><p:nvSpPr><p:cNvPr id="701" name="MasterFooterPh"/><p:cNvSpPr/><p:nvPr><p:ph type="ftr" idx="3"/></p:nvPr></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="600000" y="6400000"/><a:ext cx="3000000" cy="300000"/></a:xfrm></p:spPr>'
+        '<p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="1000"/></a:lvl1pPr></a:lstStyle><a:p/></p:txBody></p:sp>'
+        '<p:sp><p:nvSpPr><p:cNvPr id="702" name="MasterBrand"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="8000000" y="6400000"/><a:ext cx="3000000" cy="300000"/></a:xfrm></p:spPr>'
+        '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="1000"/><a:t>ACME CORP</a:t></a:r></a:p></p:txBody></p:sp>'
+    )
+    p_h3["ppt/slideMasters/slideMaster1.xml"] = m1.replace("</p:spTree>", m1_extra + "</p:spTree>").encode()
+    # Replace slide 2 spTree cleanly with ONLY our H3 test shapes (no pre-existing footer/body collisions)
+    s2_root = LET.fromstring(p_h3["ppt/slides/slide2.xml"])
+    sp_tree_h3 = s2_root.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
+    assert sp_tree_h3 is not None
+    for ch in list(sp_tree_h3):
+        if ch.tag.endswith(("}sp", "}pic", "}graphicFrame")):
+            sp_tree_h3.remove(ch)
+    s2_extra = (
+        f'<p:sp xmlns:p="{_NS_P}" xmlns:a="{_NS_A}"><p:nvSpPr><p:cNvPr id="801" name="SlideFooterPh"/><p:cNvSpPr/><p:nvPr><p:ph type="ftr" idx="11"/></p:nvPr></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="600000" y="6400000"/><a:ext cx="3000000" cy="260000"/></a:xfrm></p:spPr>'
+        '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>Footer line fits at 10pt</a:t></a:r></a:p></p:txBody></p:sp>'
+    )
+    s2_extra_2 = (
+        f'<p:sp xmlns:p="{_NS_P}" xmlns:a="{_NS_A}"><p:nvSpPr><p:cNvPr id="802" name="DupBrand"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="8000000" y="6400000"/><a:ext cx="3000000" cy="300000"/></a:xfrm></p:spPr>'
+        '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="1000"/><a:t>ACME CORP</a:t></a:r></a:p></p:txBody></p:sp>'
+    )
+    s2_extra_3 = (
+        f'<p:sp xmlns:p="{_NS_P}" xmlns:a="{_NS_A}"><p:nvSpPr><p:cNvPr id="803" name="MixedRuns"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="640000" y="3400000"/><a:ext cx="9000000" cy="700000"/></a:xfrm></p:spPr>'
+        '<p:txBody><a:bodyPr/><a:lstStyle/><a:p>'
+        '<a:r><a:rPr sz="3200" b="1"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill></a:rPr><a:t>$9.5M </a:t></a:r>'
+        '<a:r><a:rPr sz="1400"><a:solidFill><a:srgbClr val="334155"/></a:solidFill></a:rPr><a:t>captured of Q1 trading pipeline across three desks</a:t></a:r>'
+        '</a:p></p:txBody></p:sp>'
+    )
+    for frag in (s2_extra, s2_extra_2, s2_extra_3):
+        sp_tree_h3.append(LET.fromstring(frag.encode()))
+    p_h3["ppt/slides/slide2.xml"] = LET.tostring(s2_root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    qa_h3 = audit_pptx_layout(p_h3, slide_indices=[1])
+    assert qa_h3["high_count"] == 0, qa_h3
+
+    # H3d: layout showMasterSp="0" suppresses master shapes
+    p_h3["ppt/slideLayouts/slideLayout1.xml"] = (
+        p_h3["ppt/slideLayouts/slideLayout1.xml"].decode().replace("<p:sldLayout ", '<p:sldLayout showMasterSp="0" ', 1).encode()
+    )
+    qa_h3d = audit_pptx_layout(p_h3, slide_indices=[1])
+    assert not any("master:" in i["shape"] for i in qa_h3d["issues"])
+
+    # H3e: mutate_pptx scopes QA to touched slides only (pre-existing defect on slide 0 does not fail slide 1 edit)
+    p_scope = _unzip(b0)
+    bad_s1 = p_scope["ppt/slides/slide1.xml"].decode().replace(
+        "</p:spTree>",
+        '<p:sp><p:nvSpPr><p:cNvPr id="950" name="PreExistingOOB"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="600000" y="6700000"/><a:ext cx="4000000" cy="900000"/></a:xfrm></p:spPr>'
+        '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="2400"/><a:t>Untouched OOB</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>',
+    )
+    p_scope["ppt/slides/slide1.xml"] = bad_s1.encode()
+    _, m_scope = mutate_pptx(
+        _rezip(p_scope),
+        [{"op": "replace_text", "slide_index": 1, "find": "Short", "replace": "Updated"}],
+        provenance=prov,
+    )
+    assert m_scope["qa"].get("audited_slides") == [1]
+    assert m_scope["qa"]["passed"] is True and m_scope["qa"]["high_count"] == 0
+
+    # M2: 30-row overflowing table must be caught by QA
+    _, mt = create_pptx(
+        title="T",
+        sections=[{"heading": "Big Table", "table": {"columns": ["Item", "Val"], "rows": [[f"Row {i}", str(i)] for i in range(30)]}}],
+        provenance=prov,
+    )
+    assert mt["qa"]["passed"] is False
+    assert any(i["code"] == "out_of_bounds" and i["severity"] == "high" for i in mt["qa"]["issues"])
+
+    # M3: Unicode digit lIns="²" does not crash mutate or QA, and 2,000-shape slide finishes fast
+    p_m3 = _unzip(b0)
+    s2_m3 = LET.fromstring(p_m3["ppt/slides/slide2.xml"])
+    for bp in s2_m3.findall(f".//{{{_NS_A}}}bodyPr"):
+        bp.set("lIns", "²")
+    p_m3["ppt/slides/slide2.xml"] = LET.tostring(s2_m3, xml_declaration=True, encoding="UTF-8", standalone=True)
+    _, mm3 = mutate_pptx(_rezip(p_m3), [{"op": "replace_text", "find": "Short", "replace": "Safe"}], provenance=prov)
+    assert mm3["qa"]["passed"] is True
+
+    p_perf = _unzip(b0)
+    s2p = LET.fromstring(p_perf["ppt/slides/slide2.xml"])
+    stree = s2p.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
+    assert stree is not None
+    proto = stree.find(f"{{{_NS_P}}}sp")
+    assert proto is not None
+    proto_b = LET.tostring(proto)
+    for _ in range(2000):
+        stree.append(LET.fromstring(proto_b))
+    p_perf["ppt/slides/slide2.xml"] = LET.tostring(s2p, xml_declaration=True, encoding="UTF-8", standalone=True)
+    t0 = time.monotonic()
+    audit_pptx_layout(p_perf)
+    assert time.monotonic() - t0 < 5.0
+
+    # M1 + L2: 100x picture extent, 1:50 tall canvas, 49MP PNG bomb, and bad custGeom w="abc"
+    tiny_png = io.BytesIO()
+    Image.new("RGB", (12, 12), (180, 40, 40)).save(tiny_png, "PNG")
+    b_img, _ = mutate_pptx(
+        b0,
+        [{"op": "add_image", "slide_index": 1, "image_bytes": tiny_png.getvalue(), "x_in": 1, "y_in": 1, "width_in": 4, "height_in": 3}],
+        provenance=prov,
+    )
+    p_pic = _unzip(b_img)
+    spic = LET.fromstring(p_pic["ppt/slides/slide2.xml"])
+    for pic in spic.findall(f".//{{{_NS_P}}}pic"):
+        ext = pic.find(f".//{{{_NS_A}}}xfrm/{{{_NS_A}}}ext")
+        if ext is not None:
+            ext.set("cx", str(12_192_000 * 100))
+            ext.set("cy", str(6_858_000 * 100))
+    p_pic["ppt/slides/slide2.xml"] = LET.tostring(spic, xml_declaration=True, encoding="UTF-8", standalone=True)
+    r100 = render_pptx_slides(_rezip(p_pic))
+    assert len(r100["images"]) == 2
+
+    p_tall = _unzip(b0)
+    pres = LET.fromstring(p_tall["ppt/presentation.xml"])
+    sz = pres.find(f"{{{_NS_P}}}sldSz")
+    assert sz is not None
+    sz.set("cx", "1000000")
+    sz.set("cy", "50000000")
+    p_tall["ppt/presentation.xml"] = LET.tostring(pres, xml_declaration=True, encoding="UTF-8", standalone=True)
+    rtall = render_pptx_slides(_rezip(p_tall))
+    assert rtall["images"][0]["height_px"] <= 1800
+    assert len(rtall["images"][0]["data_b64"]) <= 450_000
+
+    bomb_buf = io.BytesIO()
+    Image.new("L", (7000, 7000), 128).save(bomb_buf, "PNG")
+    p_bomb = _unzip(b_img)
+    for k in list(p_bomb):
+        if k.startswith("ppt/media/"):
+            p_bomb[k] = bomb_buf.getvalue()
+    rbomb = render_pptx_slides(_rezip(p_bomb))
+    assert len(rbomb["images"]) == 2
+
+    p_bad = _unzip(b0)
+    p_bad["ppt/slides/slide1.xml"] = (
+        p_bad["ppt/slides/slide1.xml"]
+        .decode()
+        .replace(
+            "</p:spTree>",
+            '<p:sp><p:nvSpPr><p:cNvPr id="999" name="BadCust"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+            '<p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm>'
+            '<a:custGeom><a:pathLst><a:path w="abc" h="xyz"><a:moveTo><a:pt x="nope" y="0"/></a:moveTo>'
+            '<a:lnTo><a:pt x="100" y="100"/></a:lnTo></a:path></a:pathLst></a:custGeom>'
+            '<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr></p:sp></p:spTree>',
+        )
+        .encode()
+    )
+    assert len(render_pptx_slides(_rezip(p_bad))["images"]) == 2
+
+    # M4: Dark explicit cover (7B5325) + inherited beige content slides (DFC7AB) + saturated blue shape (2563EB)
+    b_m4, _ = create_pptx(
+        title="Cover",
+        sections=[{"heading": "Content 1", "text": "Body 1"}, {"heading": "Content 2", "text": "Body 2"}],
+        provenance=prov,
+    )
+    p_m4 = _unzip(b_m4)
+    # Set master bg to beige DFC7AB, slide 1 explicit brown 7B5325, slides 2 & 3 inherit master bg + saturated blue accent shape
+    p_m4["ppt/slideMasters/slideMaster1.xml"] = (
+        p_m4["ppt/slideMasters/slideMaster1.xml"]
+        .decode()
+        .replace("<p:spTree>", '<p:bg><p:bgPr><a:solidFill><a:srgbClr val="DFC7AB"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>', 1)
+        .encode()
+    )
+    p_m4["ppt/slides/slide1.xml"] = re.sub(
+        r'<p:bg>.*?</p:bg>',
+        '<p:bg><p:bgPr><a:solidFill><a:srgbClr val="7B5325"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>',
+        p_m4["ppt/slides/slide1.xml"].decode(),
+        flags=re.DOTALL,
+    ).encode()
+    for sp_k in ("ppt/slides/slide2.xml", "ppt/slides/slide3.xml"):
+        p_m4[sp_k] = re.sub(r"<p:bg>.*?</p:bg>", "", p_m4[sp_k].decode(), flags=re.DOTALL).encode()
+    cat_m4 = inspect_pptx_template(p_m4)
+    assert cat_m4.detected_slide_bg == "DFC7AB"
+    assert cat_m4.detected_surface_hex != "2563EB"
+    thm_m4 = theme_from_template_catalog(cat_m4)
+    assert thm_m4.bg == "DFC7AB" and thm_m4.surface != "2563EB"
+

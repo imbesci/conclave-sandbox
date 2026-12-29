@@ -2639,7 +2639,7 @@ def _sanitize_qa_report(raw: Any) -> dict[str, Any] | None:
                 "detail": str(iss.get("detail") or "")[:220],
             }
         )
-    return {
+    out_qa: dict[str, Any] = {
         "score": max(0, min(100, int(raw.get("score", 100))))
         if isinstance(raw.get("score"), (int, float)) and not isinstance(raw.get("score"), bool)
         else 100,
@@ -2658,6 +2658,13 @@ def _sanitize_qa_report(raw: Any) -> dict[str, Any] | None:
         else 0,
         "issues": issues_out,
     }
+    if isinstance(raw.get("audited_slides"), list):
+        out_qa["audited_slides"] = [
+            int(i) for i in raw["audited_slides"][:80] if isinstance(i, int) and not isinstance(i, bool) and i >= 0
+        ]
+    if raw.get("skipped") is True:
+        out_qa["skipped"] = True
+    return out_qa
 
 
 def _whitelist_worker_meta(meta_info: Any) -> dict[str, Any]:
@@ -4530,10 +4537,12 @@ def create(
     @server.tool(
         name="office_preview_slides",
         description=(
-            "Visually render PowerPoint (.pptx/.potx) slides to PNG/JPEG images AND run automated geometric/visual QA "
-            "(checking text overflow, title/body/table overlap, edge clipping, WCAG contrast, invisible accents, and table cramping). "
-            "Call this after `office_create(format='pptx')` or `office_mutate` to visually inspect your rendered slides and fix "
-            "any formatting issue before delivering! Renders up to 6 slides per call; pass 0-based `slides` (e.g. `[6, 7, 8]`) "
+            "Render approximate offline PNG/JPEG slide previews of a PowerPoint (.pptx/.potx) deck AND run automated "
+            "geometric/visual QA (checking text overflow, title/body/table overlap, edge clipping, WCAG contrast, "
+            "invisible accents, and table cramping). Previews are an offline raster approximation (useful for spotting "
+            "layout, spacing, clipping, and color issues; font substitution, rotation, picture backgrounds, and native "
+            "XML charts are approximate). Call this after `office_create(format='pptx')` or `office_mutate` to inspect "
+            "your slides before delivering. Renders up to 6 slides per call; pass 0-based `slides` (e.g. `[6, 7, 8]`) "
             "to inspect remaining slides in longer decks."
         ),
     )
@@ -4599,29 +4608,37 @@ def create(
                 # Strictly validate & cap every image returned from the untrusted executor sandbox
                 img_blocks: list[ImageContent] = []
                 rendered_meta: list[dict[str, Any]] = []
+                dropped_slides: list[dict[str, Any]] = []
+                preview_warnings: list[str] = []
                 total_img_bytes = 0
                 for raw_im in (res_obj.get("images") or [])[:6]:
                     if not isinstance(raw_im, dict):
                         continue
+                    s_idx = int(raw_im.get("slide_index", 0)) if isinstance(raw_im.get("slide_index"), int) else 0
                     mime = str(raw_im.get("mime_type") or "")
                     b64_s = raw_im.get("data_b64")
                     if mime not in ("image/png", "image/jpeg") or not isinstance(b64_s, str) or not b64_s:
+                        dropped_slides.append({"slide_index": s_idx, "reason": "invalid_image_payload"})
                         continue
                     if len(b64_s) > 450_000:
+                        dropped_slides.append({"slide_index": s_idx, "reason": "image_exceeds_size_cap"})
                         continue
                     try:
                         raw_bytes = base64.b64decode(b64_s, validate=True)
                     except ValueError:
                         log.debug("dropping invalid base64 preview image")
+                        dropped_slides.append({"slide_index": s_idx, "reason": "invalid_base64"})
                         continue
                     if mime == "image/png" and not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                        dropped_slides.append({"slide_index": s_idx, "reason": "invalid_png_magic"})
                         continue
                     if mime == "image/jpeg" and not raw_bytes.startswith(b"\xff\xd8\xff"):
+                        dropped_slides.append({"slide_index": s_idx, "reason": "invalid_jpeg_magic"})
                         continue
                     if total_img_bytes + len(raw_bytes) > 1_800_000:
-                        break
+                        dropped_slides.append({"slide_index": s_idx, "reason": "aggregate_preview_cap"})
+                        continue
                     total_img_bytes += len(raw_bytes)
-                    s_idx = int(raw_im.get("slide_index", 0)) if isinstance(raw_im.get("slide_index"), int) else 0
                     img_blocks.append(ImageContent(type="image", data=b64_s, mimeType=mime))
                     rendered_meta.append(
                         {
@@ -4633,6 +4650,10 @@ def create(
                             "bytes": len(raw_bytes),
                         }
                     )
+                if dropped_slides:
+                    preview_warnings.append(
+                        f"{len(dropped_slides)} slide preview image(s) omitted due to size or validation limits; inspect `qa` or request individual slide indices."
+                    )
 
                 raw_sz = res_obj.get("slide_size") if isinstance(res_obj.get("slide_size"), dict) else {}
                 summary_payload: dict[str, Any] = {
@@ -4641,6 +4662,8 @@ def create(
                     if isinstance(res_obj.get("slide_count"), int)
                     else len(rendered_meta),
                     "rendered_slides": rendered_meta,
+                    **({"dropped_slides": dropped_slides} if dropped_slides else {}),
+                    **({"warnings": preview_warnings} if preview_warnings else {}),
                     "slide_size": {
                         "width_emu": int(raw_sz.get("width_emu", 0)) if isinstance(raw_sz.get("width_emu"), int) else 0,
                         "height_emu": int(raw_sz.get("height_emu", 0)) if isinstance(raw_sz.get("height_emu"), int) else 0,
@@ -5907,9 +5930,4 @@ def http_app(server, *, upkeep: bool = True):
 
 def main() -> None:
     disable_process_dumpable()
-    uvicorn.run(
-        http_app(create()),
-        host=os.environ.get("HOST", "127.0.0.1"),
-        port=int(os.environ.get("PORT", "8301")),
-        log_config=None,
-    )
+    uvicorn.run(http_app(create()), host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "8301")))
