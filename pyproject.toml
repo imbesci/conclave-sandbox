@@ -14,6 +14,7 @@ members = ["services/*"]
 [tool.uv.sources]
 sandbox-mcp = { workspace = true }
 conclave-mcp-kit = { path = "../conclave-core/packages/conclave-mcp-kit", editable = true }
+conclave-telemetry = { path = "../conclave-core/packages/conclave-telemetry", editable = true }
 conclave-contracts = { path = "../conclave-core/packages/conclave-contracts", editable = true }
 conclave-labels = { path = "../conclave-core/packages/conclave-labels", editable = true }
 # Only for the integration tests, which boot a real core.

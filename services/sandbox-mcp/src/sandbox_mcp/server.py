@@ -5929,4 +5929,9 @@ def http_app(server, *, upkeep: bool = True):
 
 def main() -> None:
     disable_process_dumpable()
-    uvicorn.run(http_app(create()), host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "8301")))
+    uvicorn.run(
+        http_app(create()),
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "8301")),
+        log_config=None,
+    )

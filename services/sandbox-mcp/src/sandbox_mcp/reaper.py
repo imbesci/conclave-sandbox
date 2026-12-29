@@ -28,6 +28,13 @@ async def reap(idle_minutes: float | None = None) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Pause idle sessions, close ended ones, and maintain the warm pool")
-    parser.add_argument("--idle-minutes", type=float, default=None)
-    print(json.dumps(asyncio.run(reap(parser.parse_args().idle_minutes))))
+    from conclave_telemetry import setup_telemetry, shutdown_telemetry, start_span
+
+    setup_telemetry("conclave-sandbox-reaper")
+    try:
+        parser = argparse.ArgumentParser(description="Pause idle sessions, close ended ones, and maintain the warm pool")
+        parser.add_argument("--idle-minutes", type=float, default=None)
+        with start_span("sandbox.reap"):
+            print(json.dumps(asyncio.run(reap(parser.parse_args().idle_minutes))))
+    finally:
+        shutdown_telemetry()

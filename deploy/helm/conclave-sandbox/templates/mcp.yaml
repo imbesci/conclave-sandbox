@@ -67,6 +67,7 @@ spec:
               command: ["sandbox-reaper"]
               env:
                 {{- include "conclave-sandbox.env" . | nindent 16 }}
+                - { name: OTEL_SERVICE_NAME, value: conclave-sandbox-reaper }
               securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
               volumeMounts:
                 - { name: conclave-token, mountPath: /var/run/secrets/conclave, readOnly: true }
