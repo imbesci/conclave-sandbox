@@ -1413,7 +1413,7 @@ def ensure_override_content_type(parts: dict[str, bytes], part_name: str, conten
 
 
 def next_numbered_part(parts: dict[str, bytes], prefix: str, suffix: str) -> str:
-    pat = re.compile(rf"^{re.escape(prefix)}(\d+){re.escape(suffix)}$")
+    pat = re.compile(rf"^{re.escape(prefix)}(\d+){re.escape(suffix)}$", re.IGNORECASE)
     used = [int(m.group(1)) for k in parts if (m := pat.fullmatch(k))]
     return f"{prefix}{(max(used, default=0) + 1)}{suffix}"
 

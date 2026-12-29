@@ -8798,6 +8798,8 @@ def _remove_slides_and_prune(parts: dict[str, bytes], entries: list[tuple[str, s
             if (rel.get("TargetMode") or "").lower() == "external":
                 continue
             cands = _resolve_ooxml_rel_target_candidates(owner, rel.get("Target") or "")
+            if any(c in parts for c in cands):
+                continue
             if any(c.lower() in del_spaths_low for c in cands):
                 rid_val = rel.get("Id")
                 if rid_val:
