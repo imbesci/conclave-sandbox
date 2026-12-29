@@ -2060,6 +2060,93 @@ async def test_corporate_slide_pack_discovery_auto_default_and_icons(core, stack
         assert mp["operations_applied"][0]["icon"] == "cyber_shield"
         assert mp["operations_applied"][0]["icon_source"] == "slide_pack"
 
+        # 5b. v2 M4 + Low 1: render_deliverable(format='pptx') applies slide_pack & explicit slide_pack works
+        #     even when use_default_slide_pack=False!
+        rd = await tool(
+            core,
+            stack,
+            t,
+            "render_deliverable",
+            {
+                "format": "pptx",
+                "title": "Rendered Corporate Deck",
+                "slide_pack": "acme-global",
+                "use_default_slide_pack": False,
+                "sections": [
+                    {
+                        "heading": "Highlights",
+                        "icon_items": [{"icon": "pack:cyber_shield", "heading": "Security", "text": "Verified."}],
+                    }
+                ],
+            },
+        )
+        assert not rd.is_error, text(rd)
+        rdp = payload(rd)
+        assert rdp["template_used"] is True
+        assert rdp["slide_pack_used"]["slug"] == "acme-global"
+        assert "cyber_shield" in (rdp.get("pack_icons_used") or [])
+
+        # 5c. v2 M3: Large default pack (~8.4 MB) + ~1.3 MB caller section image
+        #     both load cleanly under separate pack/caller budgets and return a branded deck!
+        import base64 as _b64
+        import os as _os
+
+        from PIL import Image as _PilImg
+
+        large_buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(pack_bytes), "r") as zin, zipfile.ZipFile(large_buf, "w", zipfile.ZIP_STORED) as zout:
+            for item in zin.infolist():
+                zout.writestr(item.filename, zin.read(item.filename))
+            noise_buf = io.BytesIO()
+            _PilImg.frombytes("RGB", (1700, 1620), _os.urandom(1700 * 1620 * 3)).save(noise_buf, format="PNG")
+            big_sample_png = noise_buf.getvalue()
+            assert len(big_sample_png) > 8_200_000
+            zout.writestr("ppt/media/sample_heavy.png", big_sample_png)
+        large_pack_bytes = large_buf.getvalue()
+        assert 8_200_000 < len(large_pack_bytes) < 9_200_000
+        large_pack_uri = await ArtifactStore().put("slide-packs", 0, "Acme_Heavy.potx", large_pack_bytes)
+        r_heavy = core.patch(
+            f"{s}/v1/slide-packs/{global_pack_id}",
+            json={
+                "actor": "sbx_sp_admin",
+                "template_uri": large_pack_uri,
+                "template_filename": "Acme_Heavy.potx",
+                "template_sha256": hashlib.sha256(large_pack_bytes).hexdigest(),
+                "template_size_bytes": len(large_pack_bytes),
+            },
+        )
+        assert r_heavy.status_code == 200, r_heavy.text
+        sec_img_buf = io.BytesIO()
+        _PilImg.frombytes("RGB", (680, 620), _os.urandom(680 * 620 * 3)).save(sec_img_buf, format="PNG")
+        sec_img_bytes = sec_img_buf.getvalue()
+        assert len(sec_img_bytes) > 1_200_000
+        assert len(large_pack_bytes) + len(sec_img_bytes) > 9_500_000
+
+        await tool(
+            core,
+            stack,
+            t,
+            "python",
+            {"code": f"import base64; open('sec_photo.png','wb').write(base64.b64decode({_b64.b64encode(sec_img_bytes).decode()!r}))"},
+        )
+        heavy_deck = await tool(
+            core,
+            stack,
+            t,
+            "office_create",
+            {
+                "format": "pptx",
+                "path": "decks/heavy_pack_plus_img.pptx",
+                "title": "Heavy Pack With Caller Photo",
+                "sections": [{"heading": "Visual", "bullets": ["Branded with caller photo."], "image": {"path": "sec_photo.png"}}],
+            },
+        )
+        assert not heavy_deck.is_error, text(heavy_deck)
+        hdp = payload(heavy_deck)
+        assert hdp["template_used"] is True
+        assert hdp["slide_pack_used"]["slug"] == "acme-global"
+        pack_uri = large_pack_uri  # point step 6's unlink at the currently active blob!
+
         # 6. H4: If the auto-default slide pack's backing file disappears, office_create falls back cleanly
         #    with a warning (no hard failure, no host path leaked); explicit slide_pack fails cleanly with no path leak.
         Path(pack_uri.removeprefix("file://")).unlink()

@@ -1942,11 +1942,12 @@ def _el_icon_media_safe(
 ) -> bool:
     """Validate at harvest time that every picture/blip inside an icon resolves to a safe, bounded media part (M6)."""
     r_embed_attr = f"{{{_NS_OREL}}}embed"
+    r_link_attr = f"{{{_NS_OREL}}}link"
     pic_nodes = [el] if el.tag.rsplit("}", 1)[-1] == "pic" else list(el.findall(f".//{{{_NS_P}}}pic"))
     for pnode in pic_nodes:
         bf = pnode.find(f"{{{_NS_P}}}blipFill")
         blip = bf.find(f"{{{_NS_A}}}blip") if bf is not None else None
-        if blip is None or not (blip.get(r_embed_attr) or "").strip():
+        if blip is None or not (blip.get(r_embed_attr) or "").strip() or (blip.get(r_link_attr) or "").strip():
             return False
     for node in el.iter():
         if not isinstance(node.tag, str):
@@ -1954,6 +1955,8 @@ def _el_icon_media_safe(
         local = node.tag.rsplit("}", 1)[-1]
         if local not in ("blip", "svgBlip"):
             continue
+        if (node.get(r_link_attr) or "").strip():
+            return False
         rid = (node.get(r_embed_attr) or "").strip()
         if not rid:
             return False
@@ -2153,7 +2156,11 @@ def harvest_pptx_icons(
         if not candidates:
             continue
 
-        is_icon_sheet = (title_hints_icons and len(candidates) >= 2) or len(candidates) >= 6
+        has_long_prose = any(
+            len(_el_plain_text(sp)) > 80
+            for sp in sp_tree.findall(f"{{{_NS_P}}}sp")
+        )
+        is_icon_sheet = (title_hints_icons and len(candidates) >= 2) or (len(candidates) >= 6 and not has_long_prose)
 
         # Pass 2: on icon-sheet slides, pair nearest below caption text box with each icon
         used_captions: set[int] = set()
@@ -2206,7 +2213,7 @@ def harvest_pptx_icons(
             used_ids.add(icon_id)
 
             cat = slide_heading if is_icon_sheet else ""
-            tags = tuple(_icon_tokens(f"{clean_lbl} {alt_text} {cat}")[:10])
+            tags = tuple(_icon_tokens(f"{clean_lbl} {alt_text}")[:10])
             _, _, cx, cy = cand["box"]
             harvested.append(
                 HarvestedIcon(
