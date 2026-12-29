@@ -42,6 +42,7 @@ from .office import (
     mutate_docx,
     mutate_pptx,
     mutate_xlsx,
+    preview_pptx_slides,
 )
 
 DEFAULT_WORKER_TIMEOUT_S = float(os.environ.get("CONCLAVE_OFFICE_WORKER_TIMEOUT_S", "30.0"))
@@ -127,6 +128,9 @@ def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
 
     if action == "inspect_pptx_template":
         return {"ok": True, "result": inspect_pptx_template_bytes(data, **params)}
+
+    if action == "preview_slides":
+        return {"ok": True, "result": preview_pptx_slides(data, **params)}
 
     if action == "export_content":
         return {"ok": True, "result": export_office_content(data, **params)}
@@ -264,7 +268,7 @@ def _sanitized_worker_env() -> dict[str, str]:
         "CONCLAVE_OFFICE_WORKER_CPU_S": str(DEFAULT_WORKER_CPU_S),
         "CONCLAVE_OFFICE_WORKER_FSIZE_MB": str(DEFAULT_WORKER_FSIZE_MB),
     }
-    for k in ("LANG", "LC_ALL", "TMPDIR"):
+    for k in ("LANG", "LC_ALL", "TMPDIR", "TRACEPARENT", "TRACESTATE"):
         if k in os.environ:
             env[k] = os.environ[k]
     return env
@@ -293,6 +297,8 @@ def _runtime_bundle_b64() -> str:
         zf.writestr("pptx_icons.py", (here / "pptx_icons.py").read_bytes())
         zf.writestr("pptx_templates.py", (here / "pptx_templates.py").read_bytes())
         zf.writestr("pptx_builder.py", (here / "pptx_builder.py").read_bytes())
+        zf.writestr("pptx_qa.py", (here / "pptx_qa.py").read_bytes())
+        zf.writestr("pptx_render.py", (here / "pptx_render.py").read_bytes())
         zf.writestr("sandbox_helpers.py", (here / "sandbox_helpers.py").read_bytes())
         zf.writestr("office.py", (here / "office.py").read_bytes())
         zf.writestr("office_worker.py", (here / "office_worker.py").read_bytes())
@@ -319,6 +325,12 @@ _EXECUTOR_BOOTSTRAP = (
     "m_pb=types.ModuleType('sandbox_mcp.pptx_builder'); m_pb.__package__='sandbox_mcp'; "
     "sys.modules['sandbox_mcp.pptx_builder']=m_pb; "
     "exec(compile(z.read('pptx_builder.py'), 'pptx_builder.py', 'exec'), m_pb.__dict__); "
+    "m_pq=types.ModuleType('sandbox_mcp.pptx_qa'); m_pq.__package__='sandbox_mcp'; "
+    "sys.modules['sandbox_mcp.pptx_qa']=m_pq; "
+    "exec(compile(z.read('pptx_qa.py'), 'pptx_qa.py', 'exec'), m_pq.__dict__); "
+    "m_pr=types.ModuleType('sandbox_mcp.pptx_render'); m_pr.__package__='sandbox_mcp'; "
+    "sys.modules['sandbox_mcp.pptx_render']=m_pr; "
+    "exec(compile(z.read('pptx_render.py'), 'pptx_render.py', 'exec'), m_pr.__dict__); "
     "m_sh=types.ModuleType('sandbox_mcp.sandbox_helpers'); m_sh.__package__='sandbox_mcp'; "
     "sys.modules['sandbox_mcp.sandbox_helpers']=m_sh; "
     "exec(compile(z.read('sandbox_helpers.py'), 'sandbox_helpers.py', 'exec'), m_sh.__dict__); "

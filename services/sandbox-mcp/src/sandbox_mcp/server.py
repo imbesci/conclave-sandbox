@@ -54,7 +54,7 @@ from conclave_mcp_kit import (
 from conclave_mcp_kit.guard import Call
 from conclave_mcp_kit.server import http_app as kit_http_app
 from conclave_mcp_kit.stores import connect_sync
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, ImageContent, TextContent
 
 from .backends import Backend, SandboxPathError, backend_from_env, safe_user_path
 
@@ -2611,9 +2611,53 @@ _ALLOWED_WORKER_META_KEYS = frozenset(
         "template_used",
         "layouts_used",
         "pack_icons_used",
+        "qa",
         "warnings",
     }
 )
+
+
+def _sanitize_qa_report(raw: Any) -> dict[str, Any] | None:
+    """Strictly whitelist & clamp geometric/visual QA output returned from the isolated worker."""
+    if not isinstance(raw, dict):
+        return None
+    issues_out: list[dict[str, Any]] = []
+    for iss in (raw.get("issues") or [])[:25]:
+        if not isinstance(iss, dict):
+            continue
+        sev = str(iss.get("severity") or "medium").lower()
+        if sev not in ("high", "medium", "low"):
+            sev = "medium"
+        issues_out.append(
+            {
+                "slide_index": int(iss.get("slide_index", 0))
+                if isinstance(iss.get("slide_index"), (int, float)) and not isinstance(iss.get("slide_index"), bool)
+                else 0,
+                "severity": sev,
+                "code": str(iss.get("code") or "layout")[:40],
+                "shape": str(iss.get("shape") or "")[:64],
+                "detail": str(iss.get("detail") or "")[:220],
+            }
+        )
+    return {
+        "score": max(0, min(100, int(raw.get("score", 100))))
+        if isinstance(raw.get("score"), (int, float)) and not isinstance(raw.get("score"), bool)
+        else 100,
+        "passed": bool(raw.get("passed", True)),
+        "slide_count": max(0, int(raw.get("slide_count", 0)))
+        if isinstance(raw.get("slide_count"), (int, float)) and not isinstance(raw.get("slide_count"), bool)
+        else 0,
+        "issue_count": max(0, int(raw.get("issue_count", len(issues_out))))
+        if isinstance(raw.get("issue_count"), (int, float)) and not isinstance(raw.get("issue_count"), bool)
+        else len(issues_out),
+        "high_count": max(0, int(raw.get("high_count", 0)))
+        if isinstance(raw.get("high_count"), (int, float)) and not isinstance(raw.get("high_count"), bool)
+        else 0,
+        "medium_count": max(0, int(raw.get("medium_count", 0)))
+        if isinstance(raw.get("medium_count"), (int, float)) and not isinstance(raw.get("medium_count"), bool)
+        else 0,
+        "issues": issues_out,
+    }
 
 
 def _whitelist_worker_meta(meta_info: Any) -> dict[str, Any]:
@@ -2635,6 +2679,10 @@ def _whitelist_worker_meta(meta_info: Any) -> dict[str, Any]:
             out[k] = [str(x)[:80] for x in v[:40]] if isinstance(v, list) else []
         elif k == "pack_icons_used":
             out[k] = [str(x)[:64] for x in v[:40]] if isinstance(v, list) else []
+        elif k == "qa":
+            qa_clean = _sanitize_qa_report(v)
+            if qa_clean is not None:
+                out[k] = qa_clean
         elif k == "warnings":
             out[k] = [str(x)[:300] for x in v[:50]] if isinstance(v, list) else []
         elif k == "sheet_names":
@@ -4480,6 +4528,155 @@ def create(
         )
 
     @server.tool(
+        name="office_preview_slides",
+        description=(
+            "Visually render PowerPoint (.pptx/.potx) slides to PNG/JPEG images AND run automated geometric/visual QA "
+            "(checking text overflow, title/body/table overlap, edge clipping, WCAG contrast, invisible accents, and table cramping). "
+            "Call this after `office_create(format='pptx')` or `office_mutate` to visually inspect your rendered slides and fix "
+            "any formatting issue before delivering! Renders up to 6 slides per call; pass 0-based `slides` (e.g. `[6, 7, 8]`) "
+            "to inspect remaining slides in longer decks."
+        ),
+    )
+    async def office_preview_slides(
+        path: str | None = None,
+        artifact_id: str | None = None,
+        slides: list[int] | None = None,
+        include_qa: bool = True,
+    ) -> CallToolResult:
+        try:
+            call = await guard.check("office_preview_slides")
+            async with sessions.use(call, "office_preview_slides") as held:
+                data, src_name, pre_labels, art = await _load_office_input(
+                    call, held, path, artifact_id, taint_now=False
+                )
+                gate_args: dict[str, Any] = {"name": src_name, "bytes": len(data)}
+                if artifact_id:
+                    gate_args["artifact_id"] = artifact_id
+                else:
+                    gate_args["path"] = src_name
+                gated = await _check_gate(
+                    call, "sandbox.office_preview_slides", gate_args, pre_labels, action_label="office preview slides"
+                )
+                if gated is not None:
+                    return gated
+
+                await sessions.taint(call, held, art["label_ids"] if art else None)
+                if art and artifact_id:
+                    await sessions.record_input(
+                        held, artifact_id, str(art["name"]), str(art["name"]), list(art["label_ids"])
+                    )
+                labels = await sessions.sync_reads(call, held)
+                norm_slides: list[int] | None = None
+                if slides is not None:
+                    norm_slides = []
+                    for s_i in slides[:12]:
+                        if isinstance(s_i, bool) or not isinstance(s_i, int):
+                            return await labeled_error(call, labels, "slides must be a list of 0-based integer slide indices")
+                        if s_i < 0:
+                            return await labeled_error(call, labels, "slides indices must be non-negative")
+                        norm_slides.append(s_i)
+                try:
+                    await _run_in_fresh_thread(validate_office_input_bounds, data)
+                    worker_res = await run_office_in_executor(
+                        backend,
+                        held.handle,
+                        "preview_slides",
+                        data=data,
+                        params={
+                            "filename": src_name,
+                            "slides": norm_slides,
+                            "max_slides": 6,
+                            "width_px": 1200,
+                            "include_qa": bool(include_qa),
+                        },
+                    )
+                    res_obj = worker_res.get("result")
+                except (ValueError, OfficeWorkerError) as exc:
+                    return await labeled_error(call, labels, f"office preview slides failed: {exc}")
+                if not isinstance(res_obj, dict):
+                    return await labeled_error(call, labels, "office preview slides failed: preview worker returned invalid payload")
+
+                # Strictly validate & cap every image returned from the untrusted executor sandbox
+                img_blocks: list[ImageContent] = []
+                rendered_meta: list[dict[str, Any]] = []
+                total_img_bytes = 0
+                for raw_im in (res_obj.get("images") or [])[:6]:
+                    if not isinstance(raw_im, dict):
+                        continue
+                    mime = str(raw_im.get("mime_type") or "")
+                    b64_s = raw_im.get("data_b64")
+                    if mime not in ("image/png", "image/jpeg") or not isinstance(b64_s, str) or not b64_s:
+                        continue
+                    if len(b64_s) > 450_000:
+                        continue
+                    try:
+                        raw_bytes = base64.b64decode(b64_s, validate=True)
+                    except ValueError:
+                        log.debug("dropping invalid base64 preview image")
+                        continue
+                    if mime == "image/png" and not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                        continue
+                    if mime == "image/jpeg" and not raw_bytes.startswith(b"\xff\xd8\xff"):
+                        continue
+                    if total_img_bytes + len(raw_bytes) > 1_800_000:
+                        break
+                    total_img_bytes += len(raw_bytes)
+                    s_idx = int(raw_im.get("slide_index", 0)) if isinstance(raw_im.get("slide_index"), int) else 0
+                    img_blocks.append(ImageContent(type="image", data=b64_s, mimeType=mime))
+                    rendered_meta.append(
+                        {
+                            "slide_index": s_idx,
+                            "slide_number": s_idx + 1,
+                            "width_px": int(raw_im.get("width_px", 0)) if isinstance(raw_im.get("width_px"), int) else 0,
+                            "height_px": int(raw_im.get("height_px", 0)) if isinstance(raw_im.get("height_px"), int) else 0,
+                            "mime_type": mime,
+                            "bytes": len(raw_bytes),
+                        }
+                    )
+
+                raw_sz = res_obj.get("slide_size") if isinstance(res_obj.get("slide_size"), dict) else {}
+                summary_payload: dict[str, Any] = {
+                    "source": src_name,
+                    "slide_count": int(res_obj.get("slide_count", 0))
+                    if isinstance(res_obj.get("slide_count"), int)
+                    else len(rendered_meta),
+                    "rendered_slides": rendered_meta,
+                    "slide_size": {
+                        "width_emu": int(raw_sz.get("width_emu", 0)) if isinstance(raw_sz.get("width_emu"), int) else 0,
+                        "height_emu": int(raw_sz.get("height_emu", 0)) if isinstance(raw_sz.get("height_emu"), int) else 0,
+                        "aspect": str(raw_sz.get("aspect") or "")[:32],
+                    },
+                }
+                qa_clean = _sanitize_qa_report(res_obj.get("qa"))
+                if qa_clean is not None:
+                    summary_payload["qa"] = qa_clean
+
+                await store.event(
+                    held.sandbox_id,
+                    held.session_id,
+                    call.claims.task_id,
+                    "office_preview_slides",
+                    {"source": src_name, "rendered": len(img_blocks), "qa_score": qa_clean["score"] if qa_clean else None},
+                    root_task_id=call.claims.root_task,
+                )
+                base_res = await out(
+                    call,
+                    held,
+                    labels,
+                    summary_payload,
+                    object_ref=f"office:preview:{_name(src_name, None)}",
+                )
+                return CallToolResult(
+                    content=[*base_res.content, *img_blocks],
+                    isError=base_res.is_error,
+                    _meta=base_res.meta,
+                )
+        except (PermissionError, SandboxPathError) as exc:
+            return refused(exc)
+        except (SessionBusy, FileNotFoundError, ValueError) as exc:
+            return text_result(str(exc), is_error=True)
+
+    @server.tool(
         name="office_export_html",
         description=(
             "Extract clean HTML, Markdown, or CSV content from a Word (.docx/.doc/.odt), PowerPoint "
@@ -4548,7 +4745,9 @@ def create(
             "- `image`: `{path?|artifact_id?, caption?, position?: 'right'|'left'|'top'|'full', fit?: 'contain'|'cover'}`\n"
             "- `bullets` (supports `**Bold lead:** text`), `text`, `callout`: `{title?, text, tone?, icon?}`.\n"
             "Icons are offline vector shapes (e.g. dollar, trending_up, shield_check, users, building, globe, target, rocket, "
-            "layers, lightbulb, clock, calendar, cpu, database, cloud, leaf, gavel, alert_triangle, check_circle — semantic aliases auto-resolve)."
+            "layers, lightbulb, clock, calendar, cpu, database, cloud, leaf, gavel, alert_triangle, check_circle — semantic aliases auto-resolve).\n"
+            "Every created PPTX automatically returns a geometric/visual `qa` report (`score`, `passed`, `issues`); follow up with "
+            "`office_preview_slides` to visually inspect rendered slide images and verify zero overlap or clipping."
         ),
     )
     async def office_create(
@@ -4949,7 +5148,7 @@ def create(
             "- set_column_width / set_row_height / merge_cells / unmerge_cells / freeze_panes / add_sheet / remove_sheet / rename_sheet / define_name\n"
             "Word operations: replace_text, insert_paragraph, update_paragraph, delete_block, append_section, append_table, update_table_cell, add_tracked_insertion, add_tracked_deletion, add_comment.\n"
             "PowerPoint operations:\n"
-            "- replace_text: {op, find, replace, slide_index?, source_id?}\n"
+            "- replace_text: {op, find, replace, slide_index?, source_id?, include_masters?: bool} (auto-fits text to prevent box overflow; set `include_masters: true` to also replace static text on Slide Masters/Layouts)\n"
             "- update_shape_text: {op, slide_index, source_id?|shape_name?, text?|paragraphs?}\n"
             "- update_table_cell: {op, slide_index, table_index?, row, col, text}\n"
             "- set_speaker_notes: {op, slide_index, notes}\n"
@@ -5708,4 +5907,9 @@ def http_app(server, *, upkeep: bool = True):
 
 def main() -> None:
     disable_process_dumpable()
-    uvicorn.run(http_app(create()), host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "8301")))
+    uvicorn.run(
+        http_app(create()),
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "8301")),
+        log_config=None,
+    )

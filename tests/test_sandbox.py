@@ -2186,3 +2186,78 @@ async def test_corporate_slide_pack_discovery_auto_default_and_icons(core, stack
         assert "Errno" not in exp_txt and "slide-packs" not in exp_txt and "file://" not in exp_txt
     finally:
         core.delete(f"{s}/v1/slide-packs/{global_pack_id}", params={"actor": "sbx_sp_admin"})
+
+
+async def test_office_preview_slides_visual_qa_and_ifc_labels(core, stack, world, task):
+    """End-to-end live verification of `office_preview_slides` & automatic `qa` report in `office_create`:
+    - Runs inside the isolated executor sandbox
+    - Returns valid PNG/JPEG `ImageContent` blocks alongside sanitized `qa` JSON
+    - Propagates source artifact IFC labels onto `_meta.conclave.label_ids` and records reads in core.
+    """
+    import base64
+
+    s = stack["session"].url
+    t = task(space="personal_ana", who="ana")
+
+    # 1. Create a deck via office_create and verify `qa` report is returned cleanly
+    res = await tool(
+        core,
+        stack,
+        t,
+        "office_create",
+        {
+            "format": "pptx",
+            "path": "decks/qa_live.pptx",
+            "title": "Live Visual QA Deck",
+            "theme": "warm_sand",
+            "sections": [
+                {
+                    "kicker": "OVERVIEW",
+                    "heading": "Executive Summary",
+                    "metrics": [
+                        {"label": "Portfolio", "value": "$1.2B", "delta": "+8% YoY", "tone": "positive"},
+                        {"label": "Utilization", "value": "74%", "delta": "Within limit"},
+                    ],
+                    "bullets": ["**Credit:** Stable BB/BBB core.", "**Liquidity:** $320M headroom."],
+                }
+            ],
+        },
+    )
+    assert not res.is_error, text(res)
+    out_p = payload(res)
+    assert out_p["qa"]["passed"] is True
+    assert out_p["qa"]["score"] >= 95
+
+    # 2. Label the deck with a restricted label (`world["credit"]`) and preview via artifact_id
+    art_id = out_p["artifact_id"]
+    art_rec = core.get(f"{s}/v1/artifacts/{art_id}").json()
+    from conclave_mcp_kit import ArtifactStore
+
+    pptx_bytes = await ArtifactStore().get(art_rec["uri"])
+    ep = epoch_of(core, stack, "personal_ana")
+    labeled_art = await artifact(
+        core, stack, "personal_ana", ep, [world["credit"]], "labeled_qa_deck.pptx", pptx_bytes
+    )
+
+    t2 = task(space="personal_ana", who="ana")
+    prev = await tool(
+        core,
+        stack,
+        t2,
+        "office_preview_slides",
+        {"artifact_id": labeled_art, "slides": [0, 1], "include_qa": True},
+    )
+    assert not prev.is_error, text(prev)
+    # IFC label propagation check: preview MUST carry the artifact's label_id!
+    assert world["credit"] in (prev.meta["conclave"]["label_ids"] if prev.meta else [])
+    # Verify structured JSON text block + 2 real rendered PNG/JPEG ImageContent blocks
+    prev_p = payload(prev)
+    assert prev_p["slide_count"] == 2
+    assert len(prev_p["rendered_slides"]) == 2
+    assert prev_p["qa"]["passed"] is True
+    img_blocks = [c for c in prev.content if getattr(c, "type", None) == "image"]
+    assert len(img_blocks) == 2
+    for ib in img_blocks:
+        assert ib.mime_type in ("image/png", "image/jpeg")
+        raw = base64.b64decode(ib.data)
+        assert raw.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff"))

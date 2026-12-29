@@ -74,6 +74,8 @@ from .pptx_builder import resolve_theme as _resolve_pptx_theme
 from .pptx_builder import shown_decimals
 from .pptx_icons import render_icon_shapes as _render_pptx_icon_shapes
 from .pptx_icons import resolve_icon_name as _resolve_pptx_icon_name
+from .pptx_qa import audit_pptx_layout as _audit_pptx_layout
+from .pptx_render import render_pptx_slides as _render_pptx_slides
 from .pptx_templates import LayoutSpec as _PptxLayoutSpec
 from .pptx_templates import TemplateCatalog as _PptxTemplateCatalog
 from .pptx_templates import _rel_path_for as _pptx_rel_path_for
@@ -8201,6 +8203,40 @@ def inspect_pptx_template_bytes(data: bytes, *, filename: str | None = None) -> 
     return cat.to_inspect_dict(detailed=True)
 
 
+def preview_pptx_slides(
+    data: bytes,
+    *,
+    filename: str | None = None,
+    slides: list[int] | None = None,
+    max_slides: int = 6,
+    width_px: int = 1200,
+    include_qa: bool = True,
+) -> dict[str, Any]:
+    """Validate and visually render `.pptx`/`.potx` slides to PNG/JPEG images plus geometric/visual QA report."""
+    validate_office_input_bounds(data)
+    if data[:4] != b"PK\x03\x04":
+        raise ValueError("slide preview requires an OOXML .pptx or .potx file")
+    fmt = extend_slides.detect_format(data)
+    if fmt != "pptx":
+        raise ValueError("slide preview requires an OOXML .pptx or .potx file")
+    return _render_pptx_slides(
+        data,
+        slide_indices=slides,
+        max_slides=max_slides,
+        width_px=width_px,
+        include_qa=include_qa,
+    )
+
+
+def _qa_high_warnings(qa_report: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    for iss in (qa_report.get("issues") or [])[:8]:
+        if isinstance(iss, dict) and iss.get("severity") == "high":
+            s_num = int(iss.get("slide_index", 0)) + 1
+            out.append(f"QA [slide {s_num}]: {iss.get('code')} — {iss.get('detail')}")
+    return out
+
+
 def _pick_layout_for_section(
     cat: _PptxTemplateCatalog,
     norm: dict[str, Any],
@@ -8220,6 +8256,11 @@ def _pick_layout_for_section(
             return lay
         if warnings is not None:
             warnings.append(f"template layout {explicit!r} not found; fell back to default layout")
+
+    if cat.styling_mode == "slide_shapes":
+        # Canva / Google Slides shape-styled exports paint every slide on BLANK while unused CUSTOM_* layouts
+        # often carry incompatible banners; default to BLANK so generated slides look clean and cohesive!
+        return cat.pick_layout(prefer_roles=("blank", "title_only", "content"))
 
     has_rich = bool(
         norm.get("metrics")
@@ -8458,6 +8499,188 @@ def _make_slide_image_asset(raw_bytes: bytes | None, img_spec: dict[str, Any] | 
     )
 
 
+def _shape_text_snapshot(sp: LET._Element) -> list[str]:
+    out: list[str] = []
+    for p_el in sp.findall(f".//{{{_NS_A}}}p"):
+        out.append("".join(t.text or "" for t in p_el.findall(f".//{{{_NS_A}}}t")))
+    return out
+
+
+def _autofit_edited_pptx_shape(
+    sp: LET._Element,
+    *,
+    orig_paras: list[str],
+    slide_root: LET._Element,
+    slide_w: int,
+    slide_h: int,
+) -> bool:
+    """Scale down explicit `<a:rPr sz=...>` when replacement text on a cloned/edited shape would overflow its
+    fixed box (`cx, cy`) or wrap a single-line display headline into a neighboring shape directly below!"""
+    xfrm = sp.find(f"{{{_NS_P}}}spPr/{{{_NS_A}}}xfrm")
+    if xfrm is None:
+        return False
+    off = xfrm.find(f"{{{_NS_A}}}off")
+    ext = xfrm.find(f"{{{_NS_A}}}ext")
+    if off is None or ext is None:
+        return False
+    try:
+        x, y = int(off.get("x", "0")), int(off.get("y", "0"))
+        cx, cy = int(ext.get("cx", "0")), int(ext.get("cy", "0"))
+    except ValueError:
+        return False
+    if cx <= 0 or cy <= 0:
+        return False
+
+    txbody = sp.find(f"{{{_NS_P}}}txBody")
+    if txbody is None:
+        return False
+    body_pr = txbody.find(f"{{{_NS_A}}}bodyPr")
+    l_ins = int(body_pr.get("lIns", "91440")) if (body_pr is not None and (body_pr.get("lIns") or "").isdigit()) else 91_440
+    r_ins = int(body_pr.get("rIns", "91440")) if (body_pr is not None and (body_pr.get("rIns") or "").isdigit()) else 91_440
+    t_ins = int(body_pr.get("tIns", "45720")) if (body_pr is not None and (body_pr.get("tIns") or "").isdigit()) else 45_720
+    b_ins = int(body_pr.get("bIns", "45720")) if (body_pr is not None and (body_pr.get("bIns") or "").isdigit()) else 45_720
+
+    # Collect explicit run sizes across the shape
+    p_els = txbody.findall(f"{{{_NS_A}}}p")
+    para_infos: list[tuple[str, int, bool]] = []
+    max_sz = 0
+    for p_el in p_els:
+        txt = "".join(t.text or "" for t in p_el.findall(f".//{{{_NS_A}}}t"))
+        p_sz = 0
+        p_bold = False
+        for rpr in p_el.findall(f".//{{{_NS_A}}}rPr"):
+            sv = rpr.get("sz")
+            if sv and sv.isdigit():
+                p_sz = max(p_sz, int(sv))
+            if rpr.get("b") == "1":
+                p_bold = True
+        if p_sz == 0:
+            end_rpr = p_el.find(f"{{{_NS_A}}}endParaRPr")
+            if end_rpr is not None and (end_rpr.get("sz") or "").isdigit():
+                p_sz = int(end_rpr.get("sz", "0"))
+        if p_sz > 0:
+            max_sz = max(max_sz, p_sz)
+        para_infos.append((txt, p_sz, p_bold))
+    if max_sz <= 0 or not any(t.strip() for t, _, _ in para_infos):
+        return False
+
+    avail_w_emu = max(120_000, cx - l_ins - r_ins)
+    # Clamp effective height against both shape `cy`, slide bottom edge, and any text shape immediately underneath
+    eff_cy = min(cy, max(120_000, slide_h - y - 45_720))
+    for other in slide_root.findall(f".//{{{_NS_P}}}sp"):
+        if other is sp:
+            continue
+        other_txt = "".join(t.text or "" for t in other.findall(f".//{{{_NS_A}}}t")).strip()
+        if not other_txt:
+            continue
+        oxfrm = other.find(f"{{{_NS_P}}}spPr/{{{_NS_A}}}xfrm")
+        if oxfrm is None:
+            continue
+        ooff = oxfrm.find(f"{{{_NS_A}}}off")
+        oext = oxfrm.find(f"{{{_NS_A}}}ext")
+        if ooff is None or oext is None:
+            continue
+        try:
+            ox, oy = int(ooff.get("x", "0")), int(ooff.get("y", "0"))
+            ocx = int(oext.get("cx", "0"))
+        except ValueError:
+            continue
+        if oy > y and oy < y + eff_cy + int(slide_h * 0.03) and (ox < x + cx and ox + ocx > x):
+            eff_cy = min(eff_cy, max(120_000, oy - y - 35_000))
+    avail_h_emu = max(100_000, eff_cy - t_ins - b_ins)
+
+    def _est_lines(text_s: str, sz_val: int, is_b: bool) -> int:
+        clean = text_s.strip()
+        if not clean:
+            return 1
+        pt = max(6.0, sz_val / 100.0)
+        w_pt = max(12.0, avail_w_emu / 12_700.0)
+        up_r = sum(1 for c in clean if c.isupper()) / max(1, len(clean))
+        # Display uppercase/bold faces (Roboto Black / Arial Bold) average ~0.64em per glyph
+        c_fac = 0.64 if (up_r >= 0.65 and (is_b or pt >= 24.0)) else (0.58 if is_b else 0.54)
+        cpl = max(2.0, w_pt / (pt * c_fac))
+        words = clean.split()
+        if not words:
+            return 1
+        cur = 0
+        lines = 1
+        for wd in words:
+            wl = len(wd)
+            if cur == 0:
+                if wl > cpl:
+                    lines += max(1, int((wl + cpl - 0.01) // cpl)) - 1
+                    cur = int(wl % max(1, int(cpl)))
+                else:
+                    cur = wl
+            elif cur + 1 + wl <= cpl:
+                cur += 1 + wl
+            else:
+                lines += 1
+                if wl > cpl:
+                    lines += max(1, int((wl + cpl - 0.01) // cpl)) - 1
+                    cur = int(wl % max(1, int(cpl)))
+                else:
+                    cur = wl
+        return max(1, lines)
+
+    def _fits(scale_f: float, *, force_single_line: bool) -> bool:
+        total_h_pt = 0.0
+        for txt, psz, pbold in para_infos:
+            eff_sz = max(700, round((psz or max_sz) * scale_f))
+            lines = _est_lines(txt, eff_sz, pbold)
+            if force_single_line and txt.strip() and lines > 1:
+                return False
+            total_h_pt += lines * (eff_sz / 100.0) * 1.18
+        return total_h_pt <= (avail_h_emu / 12_700.0) * 0.98
+
+    # Detect single-line display headlines or tight single-line labels (e.g. cover titles, corner eyebrows)
+    orig_nonempty = [t.strip() for t in orig_paras if t.strip()]
+    new_nonempty = [t.strip() for t, _, _ in para_infos if t.strip()]
+    was_single_line = (
+        len(orig_nonempty) == 1
+        and len(new_nonempty) == 1
+        and _est_lines(orig_nonempty[0], max_sz, any(b for _, _, b in para_infos)) == 1
+        and (avail_h_emu / 12_700.0) < (max_sz / 100.0) * 2.15
+    )
+
+    if _fits(1.0, force_single_line=was_single_line):
+        return False
+
+    # Binary search / step down scale factor to fit cleanly without clipping or wrapping into neighbors
+    chosen_scale = 0.42
+    for pct in range(96, 39, -2):
+        sc = pct / 100.0
+        if _fits(sc, force_single_line=was_single_line):
+            chosen_scale = sc
+            break
+    else:
+        # If single-line required too extreme a shrink (<40%), retry allowing clean multi-line inside box height
+        if was_single_line:
+            for pct in range(96, 39, -2):
+                sc = pct / 100.0
+                if _fits(sc, force_single_line=False):
+                    chosen_scale = sc
+                    break
+
+    for rpr_tag in (f".//{{{_NS_A}}}rPr", f".//{{{_NS_A}}}endParaRPr", f".//{{{_NS_A}}}defRPr"):
+        for rpr in txbody.findall(rpr_tag):
+            sv = rpr.get("sz")
+            if sv and sv.isdigit():
+                new_sv = max(700, round((int(sv) * chosen_scale) / 50.0) * 50)
+                rpr.set("sz", str(new_sv))
+
+    if body_pr is not None:
+        for old_af in (
+            body_pr.find(f"{{{_NS_A}}}noAutofit"),
+            body_pr.find(f"{{{_NS_A}}}spAutoFit"),
+            body_pr.find(f"{{{_NS_A}}}normAutofit"),
+        ):
+            if old_af is not None:
+                body_pr.remove(old_af)
+        LET.SubElement(body_pr, f"{{{_NS_A}}}normAutofit")
+    return True
+
+
 def _apply_inline_slide_edits(
     parts: dict[str, bytes],
     slide_part: str,
@@ -8468,7 +8691,8 @@ def _apply_inline_slide_edits(
     replace_image_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     """Apply text replacements, shape updates, table updates, and optional image swap directly on `slide_part`.
-    Returns applied counts and missed targets so zero-hit clone edits are never silent (M9)."""
+    Automatically scales down explicit font sizes on edited shapes when replacement text would overflow their box
+    or collide with adjacent text. Returns applied counts and missed targets (M9)."""
     report: dict[str, Any] = {
         "replacements_applied": 0,
         "missed_replacements": [],
@@ -8477,11 +8701,22 @@ def _apply_inline_slide_edits(
         "table_updates_applied": 0,
         "missed_tables": [],
         "image_replaced": False,
+        "shapes_autofitted": 0,
     }
     if slide_part not in parts:
         return report
     root = _parse_xml(parts[slide_part])
+    slide_w, slide_h = 12_192_000, 6_858_000
+    if "ppt/presentation.xml" in parts:
+        try:
+            sld_sz = _parse_xml(parts["ppt/presentation.xml"]).find(f"{{{_NS_P}}}sldSz")
+            if sld_sz is not None:
+                slide_w = int(sld_sz.get("cx", str(slide_w)))
+                slide_h = int(sld_sz.get("cy", str(slide_h)))
+        except Exception:  # noqa: BLE001, S110
+            pass
     changed = False
+    edited_shapes: dict[LET._Element, list[str]] = {}
 
     # 1. Text replacements: supports {find: replace} dict or [{find, replace, source_id?}] list
     rep_items: list[tuple[str, str, str | None]] = []
@@ -8503,14 +8738,20 @@ def _apply_inline_slide_edits(
                 if (cnv := node.find(f".//{{{_NS_P}}}cNvPr")) is not None and cnv.get("id") == src_filter
             ]
         else:
-            containers = [root]
+            containers = root.findall(f".//{{{_NS_P}}}sp") + root.findall(f".//{{{_NS_P}}}graphicFrame")
         hits_this = 0
         for cont in containers:
+            snap_before = _shape_text_snapshot(cont) if cont.tag == f"{{{_NS_P}}}sp" else None
+            cont_hits = 0
             for p_el in cont.findall(f".//{{{_NS_A}}}p"):
                 cnt = _splice_pptx_paragraph_replace(p_el, find_s, repl_s)
                 if cnt > 0:
-                    hits_this += cnt
+                    cont_hits += cnt
                     changed = True
+            if cont_hits > 0:
+                hits_this += cont_hits
+                if snap_before is not None and cont not in edited_shapes:
+                    edited_shapes[cont] = snap_before
         if hits_this > 0:
             report["replacements_applied"] += hits_this
         else:
@@ -8537,6 +8778,8 @@ def _apply_inline_slide_edits(
             if target_sp is None:
                 report["missed_shapes"].append(str(sname or src_id or "unknown")[:80])
                 continue
+            if target_sp not in edited_shapes:
+                edited_shapes[target_sp] = _shape_text_snapshot(target_sp)
             txbody = target_sp.find(f"{{{_NS_P}}}txBody")
             if txbody is None:
                 txbody = LET.Element(f"{{{_NS_P}}}txBody")
@@ -8551,6 +8794,11 @@ def _apply_inline_slide_edits(
                 paras = str(su.get("text") or "").splitlines() or [""]
             _pptx_replace_txbody(txbody, paras)
             report["shape_updates_applied"] += 1
+            changed = True
+
+    for sp_el, orig_p in edited_shapes.items():
+        if _autofit_edited_pptx_shape(sp_el, orig_paras=orig_p, slide_root=root, slide_w=slide_w, slide_h=slide_h):
+            report["shapes_autofitted"] += 1
             changed = True
 
     # 3. Table cell updates: [{table_index?, row, col, text}]
@@ -9098,7 +9346,11 @@ def create_pptx(
 
         slide_cursor = 1
         if not omit_cover:
-            cov_lay = cat.pick_layout(prefer_roles=("cover", "title_only", "blank"))
+            cov_lay = (
+                cat.pick_layout(prefer_roles=("blank", "cover", "title_only"))
+                if cat.styling_mode == "slide_shapes"
+                else cat.pick_layout(prefer_roles=("cover", "title_only", "blank"))
+            )
             assert cov_lay is not None
             cov_dark = _is_dark_color(cov_lay.bg_hex) if cov_lay.bg_hex else deck_theme.is_dark
             cov_logo = (logo_dark or logo_light) if cov_dark else (logo_light or logo_dark)
@@ -9160,7 +9412,11 @@ def create_pptx(
 
             if norm["layout_low"] == "section":
                 sec_divider_idx += 1
-                div_lay = cat.pick_layout(name_or_role=norm["layout"], prefer_roles=("section", "cover", "title_only", "blank"))
+                div_lay = (
+                    cat.pick_layout(prefer_roles=("blank", "section", "cover", "title_only"))
+                    if cat.styling_mode == "slide_shapes"
+                    else cat.pick_layout(name_or_role=norm["layout"], prefer_roles=("section", "cover", "title_only", "blank"))
+                )
                 assert div_lay is not None
                 div_dark = _is_dark_color(div_lay.bg_hex) if div_lay.bg_hex else deck_theme.is_dark
                 div_logo = (logo_dark or logo_light) if div_dark else (logo_light or logo_dark)
@@ -9224,7 +9480,11 @@ def create_pptx(
 
         for tbl in extra_tables:
             tname = str(tbl.get("name") or tbl.get("heading") or tbl.get("title") or "Key Metrics")
-            tlay = cat.pick_layout(prefer_roles=("title_only", "content", "blank"))
+            tlay = (
+                cat.pick_layout(prefer_roles=("blank", "title_only", "content"))
+                if cat.styling_mode == "slide_shapes"
+                else cat.pick_layout(prefer_roles=("title_only", "content", "blank"))
+            )
             assert tlay is not None
             slide_media = []
             t_dark = _is_dark_color(tlay.bg_hex) if tlay.bg_hex else deck_theme.is_dark
@@ -9263,7 +9523,11 @@ def create_pptx(
             slide_cursor += 1
 
         if include_provenance_slide:
-            play = cat.pick_layout(prefer_roles=("title_only", "content", "blank"))
+            play = (
+                cat.pick_layout(prefer_roles=("blank", "title_only", "content"))
+                if cat.styling_mode == "slide_shapes"
+                else cat.pick_layout(prefer_roles=("title_only", "content", "blank"))
+            )
             assert play is not None
             prov_xml, prov_rels = _build_pptx_prov_slide(
                 space_id=provenance.space_id,
@@ -9316,7 +9580,8 @@ def create_pptx(
             extra_custom_props={"ConclaveDeckTheme": theme_meta_json},
         )
         verified = extend_slides.parse_bundle(final_bytes, {"includeNotes": True})
-        all_warnings = [*(verified.get("warnings") or []), *build_warnings]
+        qa_report = _audit_pptx_layout(parts)
+        all_warnings = [*(verified.get("warnings") or []), *build_warnings, *_qa_high_warnings(qa_report)]
         return final_bytes, {
             "family": "powerpoint",
             "processor": "extend-hq/extend-slides",
@@ -9328,6 +9593,7 @@ def create_pptx(
             "template_used": True,
             "layouts_used": [lu[:80] for lu in layouts_used[:40]],
             **({"pack_icons_used": pack_icon_ctx.used_icons[:40]} if pack_icon_ctx and pack_icon_ctx.used_icons else {}),
+            "qa": qa_report,
             "warnings": all_warnings[:50],
         }
 
@@ -9529,7 +9795,8 @@ def create_pptx(
         extra_custom_props={"ConclaveDeckTheme": theme_meta_json},
     )
     verified = extend_slides.parse_bundle(final_bytes, {"includeNotes": True})
-    all_warnings = [*(verified.get("warnings") or []), *build_warnings]
+    qa_report = _audit_pptx_layout(parts)
+    all_warnings = [*(verified.get("warnings") or []), *build_warnings, *_qa_high_warnings(qa_report)]
     return final_bytes, {
         "family": "powerpoint",
         "processor": "extend-hq/extend-slides",
@@ -9539,6 +9806,7 @@ def create_pptx(
         "block_count": len(verified.get("blocks") or []),
         "theme_applied": deck_theme.name,
         "template_used": False,
+        "qa": qa_report,
         "warnings": all_warnings[:50],
     }
 
@@ -9725,15 +9993,24 @@ def mutate_pptx(
                 raise ValueError("replace_text requires non-empty find")
             s_filter = op_spec.get("slide_index")
             src_filter = str(op_spec["source_id"]) if op_spec.get("source_id") is not None else None
+            include_masters = bool(op_spec.get("include_masters", False))
             if s_filter is not None:
                 si = int(s_filter)
                 if si < 0 or si >= len(ordered):
                     raise ValueError("slide_index out of range")
-                target_slides = [ordered[si]]
+                target_parts = [ordered[si][2]]
             else:
-                target_slides = ordered
+                target_parts = [sp for _, _, sp in ordered]
+                if include_masters:
+                    target_parts.extend(
+                        sorted(
+                            p
+                            for p in parts
+                            if re.fullmatch(r"ppt/(?:slideMasters/slideMaster|slideLayouts/slideLayout)\d+\.xml", p)
+                        )
+                    )
             hits = 0
-            for _, _, spath in target_slides:
+            for spath in target_parts:
                 root = _parse_xml(parts[spath])
                 containers: list[LET._Element]
                 if src_filter is not None:
@@ -9743,13 +10020,24 @@ def mutate_pptx(
                         if (cnv := node.find(f".//{{{_NS_P}}}cNvPr")) is not None and cnv.get("id") == src_filter
                     ]
                 else:
-                    containers = [root]
+                    containers = root.findall(f".//{{{_NS_P}}}sp") + root.findall(f".//{{{_NS_P}}}graphicFrame")
                 changed = False
                 for cont in containers:
+                    snap_b = _shape_text_snapshot(cont) if cont.tag == f"{{{_NS_P}}}sp" else None
+                    c_hits = 0
                     for p_el in cont.findall(f".//{{{_NS_A}}}p"):
                         if _splice_pptx_paragraph_replace(p_el, find_s, repl_s) > 0:
+                            c_hits += 1
                             hits += 1
                             changed = True
+                    if c_hits > 0 and snap_b is not None:
+                        _autofit_edited_pptx_shape(
+                            cont,
+                            orig_paras=snap_b,
+                            slide_root=root,
+                            slide_w=deck_cat.slide_w,
+                            slide_h=deck_cat.slide_h,
+                        )
                 if changed:
                     parts[spath] = _to_xml_bytes(root)
             applied.append({"index": idx, "op": op, "paragraphs_updated": hits})
@@ -9775,6 +10063,7 @@ def mutate_pptx(
                     break
             if target_sp is None:
                 raise ValueError("target shape not found on slide")
+            snap_b = _shape_text_snapshot(target_sp)
             txbody = target_sp.find(f"{{{_NS_P}}}txBody")
             if txbody is None:
                 # OOXML schema order inside `p:sp`: `nvSpPr -> spPr -> style -> txBody -> extLst`!
@@ -9789,6 +10078,13 @@ def mutate_pptx(
             else:
                 paras = str(op_spec.get("text") or "").splitlines() or [""]
             _pptx_replace_txbody(txbody, paras)
+            _autofit_edited_pptx_shape(
+                target_sp,
+                orig_paras=snap_b,
+                slide_root=root,
+                slide_w=deck_cat.slide_w,
+                slide_h=deck_cat.slide_h,
+            )
             parts[spath] = _to_xml_bytes(root)
             applied.append({"index": idx, "op": op, "slide_index": s_idx, "source_id": src_id, "shape_name": sname})
 
@@ -10222,6 +10518,7 @@ def mutate_pptx(
         remove_custom_props={"ConclaveDeckTheme"} if theme_updated else None,
     )
     verified = extend_slides.parse_bundle(final_bytes, {"includeNotes": True})
+    qa_report = _audit_pptx_layout(parts)
     return final_bytes, {
         "family": "powerpoint",
         "processor": "extend-hq/extend-slides",
@@ -10230,7 +10527,8 @@ def mutate_pptx(
         "operations_applied": applied,
         "slide_count": len(verified.get("slides") or []),
         "block_count": len(verified.get("blocks") or []),
-        "warnings": [*(verified.get("warnings") or []), *mut_warnings][:50],
+        "qa": qa_report,
+        "warnings": [*(verified.get("warnings") or []), *mut_warnings, *_qa_high_warnings(qa_report)][:50],
     }
 
 

@@ -85,8 +85,32 @@ def validate_font_bytes(raw: bytes) -> str:
         return ".ttc"
     return ".ttf"
 
-# PowerPoint's built-in Office default accent hexes (used to detect un-themed Canva/default decks)
-_DEFAULT_OFFICE_ACCENTS = frozenset({"4472C4", "5B9BD5", "ED7D31", "A5A5A5", "FFC000", "70AD47", "156082", "E97132"})
+# PowerPoint's built-in Office default accent hexes (2007–2024, used to detect un-themed Canva/Google Slides exports)
+_DEFAULT_OFFICE_ACCENTS = frozenset(
+    {
+        # Office 2007–2010
+        "4F81BD",
+        "C0504D",
+        "9BBB59",
+        "8064A2",
+        "4BACC6",
+        "F79646",
+        # Office 2013–2022
+        "4472C4",
+        "5B9BD5",
+        "ED7D31",
+        "A5A5A5",
+        "FFC000",
+        "70AD47",
+        # Office 2023+ (Aptos)
+        "156082",
+        "E97132",
+        "196B24",
+        "0F9ED5",
+        "A02B93",
+        "4EA72E",
+    }
+)
 
 _SYS_CLR_DEFAULTS = {
     "window": "FFFFFF",
@@ -208,6 +232,139 @@ def blend_hex(hex1: str, hex2: str, t: float) -> str:
     r1, g1, b1 = _hex_to_rgb(hex1)
     r2, g2, b2 = _hex_to_rgb(hex2)
     return _rgb_to_hex(r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t)
+
+
+def _hex_to_hsl(h: str) -> tuple[float, float, float]:
+    r, g, b = (c / 255.0 for c in _hex_to_rgb(h))
+    mx, mn = max(r, g, b), min(r, g, b)
+    l = (mx + mn) / 2.0
+    if mx == mn:
+        return 0.0, 0.0, l
+    d = mx - mn
+    s = d / (2.0 - mx - mn) if l > 0.5 else d / (mx + mn)
+    if mx == r:
+        hue = ((g - b) / d + (6.0 if g < b else 0.0)) / 6.0
+    elif mx == g:
+        hue = ((b - r) / d + 2.0) / 6.0
+    else:
+        hue = ((r - g) / d + 4.0) / 6.0
+    return hue * 360.0, s, l
+
+
+def _hsl_to_hex(hue_deg: float, s: float, l: float) -> str:
+    h = (hue_deg % 360.0) / 360.0
+    s = max(0.0, min(1.0, s))
+    l = max(0.0, min(1.0, l))
+    if s == 0.0:
+        v = l * 255.0
+        return _rgb_to_hex(v, v, v)
+
+    def _hue2rgb(p: float, q: float, t: float) -> float:
+        t = t % 1.0
+        if t < 1.0 / 6.0:
+            return p + (q - p) * 6.0 * t
+        if t < 0.5:
+            return q
+        if t < 2.0 / 3.0:
+            return p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        return p
+
+    q = l * (1.0 + s) if l < 0.5 else l + s - l * s
+    p = 2.0 * l - q
+    r = _hue2rgb(p, q, h + 1.0 / 3.0) * 255.0
+    g = _hue2rgb(p, q, h) * 255.0
+    b = _hue2rgb(p, q, h - 1.0 / 3.0) * 255.0
+    return _rgb_to_hex(r, g, b)
+
+
+def _color_distance_ok(c1: str, c2: str, min_dist: float = 42.0) -> bool:
+    r1, g1, b1 = _hex_to_rgb(c1)
+    r2, g2, b2 = _hex_to_rgb(c2)
+    return ((r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2) ** 0.5 >= min_dist
+
+
+def harmonious_palette_colors(
+    accent_hex: str,
+    primary_hex: str,
+    bg_hex: str,
+    surface_hex: str,
+    *,
+    seed: list[str] | tuple[str, ...] = (),
+    count: int = 6,
+) -> tuple[str, ...]:
+    """Generate a cohesive, high-contrast brand-derived palette without near-surface invisible hues
+    or jarring off-hue fallbacks."""
+    dark_bg = is_dark_color(bg_hex)
+    min_bg = 2.1
+    min_surf = 2.1
+
+    def _valid(hx: str | None, cur: list[str]) -> str | None:
+        h = normalize_hex(hx)
+        if not h or h in cur:
+            return None
+        if contrast_ratio(h, bg_hex) < min_bg or contrast_ratio(h, surface_hex) < min_surf:
+            return None
+        if any(not _color_distance_ok(h, prev, 36.0) for prev in cur):
+            return None
+        return h
+
+    def _harden_dual(hx: str) -> str:
+        # Nudge lightness until contrast meets threshold against BOTH bg and surface
+        h_deg, s, l = _hex_to_hsl(hx)
+        if contrast_ratio(hx, bg_hex) >= min_bg and contrast_ratio(hx, surface_hex) >= min_surf:
+            return hx
+        steps = [l + d for d in (0.12, 0.22, 0.32, 0.42)] if dark_bg else [l - d for d in (0.10, 0.20, 0.30, 0.40)]
+        for nl in steps:
+            cand = _hsl_to_hex(h_deg, s, max(0.14, min(0.84, nl)))
+            if contrast_ratio(cand, bg_hex) >= min_bg and contrast_ratio(cand, surface_hex) >= min_surf:
+                return cand
+        return ensure_contrast(hx, bg_hex, 2.4)
+
+    out: list[str] = []
+    for raw in seed:
+        v = _valid(raw, out)
+        if v:
+            out.append(v)
+
+    for anchor in (accent_hex, primary_hex):
+        h = normalize_hex(anchor)
+        if not h:
+            continue
+        adj = _harden_dual(h)
+        if _valid(adj, out):
+            out.append(adj)
+
+    # Derive harmonious tonal + analogous + muted-complement variations from `accent_hex`
+    ah, asat, al = _hex_to_hsl(normalize_hex(accent_hex) or "2563EB")
+    ph, psat, _pl = _hex_to_hsl(normalize_hex(primary_hex) or "0F172A")
+    base_s = max(0.28, min(0.76, asat if asat >= 0.18 else max(0.32, psat)))
+    # On light themes keep lightness <= 0.36 so every harmonic accent achieves >= 4.5:1 with crisp white text/icons
+    base_l = max(0.54, min(0.72, al)) if dark_bg else max(0.24, min(0.35, al))
+
+    harmonic_specs = (
+        (ah + 24.0, base_s * 0.90, base_l + (0.08 if dark_bg else 0.02)),   # warm analogous
+        (ah - 26.0, base_s * 0.90, base_l - (0.06 if dark_bg else 0.04)),   # deeper analogous
+        (ah + 145.0, min(0.55, base_s * 0.78), base_l),                     # muted natural complement
+        (ah + 52.0, base_s * 0.78, base_l + (0.04 if dark_bg else -0.03)),  # tertiary warm/cool shift
+        (ah + 195.0, min(0.52, base_s * 0.72), base_l),                     # restrained split-complement
+        (ph, max(0.18, psat * 0.85), 0.66 if dark_bg else 0.30),            # tonal neutral from primary
+    )
+    for hh, ss, ll in harmonic_specs:
+        if len(out) >= count:
+            break
+        cand = _harden_dual(_hsl_to_hex(hh, ss, ll))
+        if _valid(cand, out):
+            out.append(cand)
+
+    # Final safety floor (dark/light neutral shades if palette still short)
+    for fb_l in ((0.70, 0.58, 0.80, 0.48) if dark_bg else (0.28, 0.42, 0.18, 0.50)):
+        if len(out) >= count:
+            break
+        cand = _harden_dual(_hsl_to_hex(ah, max(0.15, base_s * 0.5), fb_l))
+        if cand not in out and contrast_ratio(cand, bg_hex) >= 1.8 and contrast_ratio(cand, surface_hex) >= 1.8:
+            out.append(cand)
+
+    return tuple(out[:count])
 
 
 def ensure_contrast(
@@ -421,6 +578,7 @@ class LayoutSpec:
     major_font: str = "Calibri"
     minor_font: str = "Calibri"
     master_pic_boxes: tuple[tuple[int, int, int, int], ...] = ()
+    master_footer_boxes: tuple[tuple[int, int, int, int], ...] = ()
 
     def resolve_scheme_hex(self, slot: str) -> str | None:
         mapped = self.clr_map.get(slot, slot)
@@ -536,6 +694,8 @@ class TemplateCatalog:
     styling_mode: str  # "theme_master" | "slide_shapes"
     detected_slide_palette: list[str] = field(default_factory=list)
     detected_slide_bg: str | None = None
+    detected_surface_hex: str | None = None
+    detected_text_hex: str | None = None
     detected_fonts: list[str] = field(default_factory=list)
     layouts: list[LayoutSpec] = field(default_factory=list)
     sample_slides: list[dict[str, Any]] = field(default_factory=list)
@@ -757,13 +917,46 @@ def _extract_pic_boxes(root: LET._Element) -> tuple[tuple[int, int, int, int], .
     return tuple(out)
 
 
-def _infer_layout_role(layout_type: str, layout_name: str, phs: list[PlaceholderSpec]) -> str:
+def _extract_footer_text_boxes(root: LET._Element, slide_h: int) -> tuple[tuple[int, int, int, int], ...]:
+    """Return `(x, y, cx, cy)` boxes for non-placeholder static text shapes in the bottom band of a master/layout."""
+    out: list[tuple[int, int, int, int]] = []
+    sp_tree = root.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
+    if sp_tree is None:
+        return ()
+    min_y = int(slide_h * 0.78)
+    for sp in sp_tree.findall(f".//{{{_NS_P}}}sp"):
+        if sp.find(f".//{{{_NS_P}}}ph") is not None:
+            continue
+        txt = "".join(t.text or "" for t in sp.findall(f".//{{{_NS_A}}}t")).strip()
+        if not txt:
+            continue
+        x, y, cx, cy = _extract_xfrm_bounds(sp)
+        if cx > 0 and cy > 0 and y >= min_y:
+            out.append((x, y, cx, cy))
+    return tuple(out)
+
+
+def _infer_layout_role(
+    layout_type: str,
+    layout_name: str,
+    phs: list[PlaceholderSpec],
+    *,
+    slide_w: int = 12_192_000,
+    slide_h: int = 6_858_000,
+) -> str:
     ltype = (layout_type or "").strip().lower()
     lname = (layout_name or "").strip().lower()
     ph_types = {p.ph_type for p in phs}
     text_phs = [p for p in phs if p.ph_type in ("body", "obj", "tbl", "chart")]
     pic_phs = [p for p in phs if p.ph_type == "pic"]
     content_phs = text_phs + pic_phs
+
+    # Distinguish real content body placeholders from tiny header/caption strips (e.g. Canva CUSTOM_9/11)
+    real_body_phs = [
+        p
+        for p in text_phs
+        if (p.cx <= 0 or p.cy <= 0) or (p.cx >= int(slide_w * 0.25) and p.cy >= int(slide_h * 0.28))
+    ]
 
     if ltype == "title" or "ctrTitle" in ph_types or any(k in lname for k in ("title slide", "cover", "front page")):
         return "cover"
@@ -775,13 +968,18 @@ def _infer_layout_role(layout_type: str, layout_name: str, phs: list[Placeholder
         return "picture"
     if (
         ltype in ("twoobj", "twotxtwoobj", "objtx", "txandobj", "objandtwoobj", "twoobjandobj")
-        or len(text_phs) >= 2
-    ) and (len(text_phs) >= 2 or any(k in lname for k in ("two", "2 col", "comparison", "split"))):
+        or len(real_body_phs) >= 2
+    ) and (len(real_body_phs) >= 2 or any(k in lname for k in ("two", "2 col", "comparison", "split"))):
         return "two_column"
     if ltype == "titleonly" or ("title" in ph_types and not content_phs) or "title only" in lname:
         return "title_only"
-    if ltype in ("obj", "tx", "chart", "tbl", "dgm", "chartandtx") or ("title" in ph_types and text_phs):
+    if ltype in ("obj", "tx", "chart", "tbl", "dgm", "chartandtx"):
         return "content"
+    if "title" in ph_types and real_body_phs:
+        # Reject layouts whose title sits in a narrow side strip alongside a non-content header body
+        title_p = next((p for p in phs if p.ph_type == "title"), None)
+        if title_p is None or title_p.cx <= 0 or title_p.cx >= int(slide_w * 0.45):
+            return "content"
     return "custom"
 
 
@@ -1039,6 +1237,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         m_bg: str | None = None
         m_ph_bounds: dict[tuple[str, str | None], tuple[int, int, int, int]] = {}
         m_pic_boxes: tuple[tuple[int, int, int, int], ...] = ()
+        m_footer_boxes: tuple[tuple[int, int, int, int], ...] = ()
         mroot: LET._Element | None = None
         try:
             mroot = _parse_xml(parts[mpart])
@@ -1054,6 +1253,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                     m_ph_bounds[(mph.ph_type, mph.idx)] = (mph.x, mph.y, mph.cx, mph.cy)
                     m_ph_bounds.setdefault((mph.ph_type, None), (mph.x, mph.y, mph.cx, mph.cy))
             m_pic_boxes = _extract_pic_boxes(mroot)
+            m_footer_boxes = _extract_footer_text_boxes(mroot, slide_h)
             for lid in mroot.findall(f"{{{_NS_P}}}sldLayoutIdLst/{{{_NS_P}}}sldLayoutId"):
                 rid = lid.get(f"{{{_NS_OREL}}}id", "")
                 if rid in m_rels and m_rels[rid][1] in parts:
@@ -1074,6 +1274,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
             "bg_hex": m_bg,
             "ph_bounds": m_ph_bounds,
             "pic_boxes": m_pic_boxes,
+            "footer_boxes": m_footer_boxes,
             "mroot": mroot,
         }
 
@@ -1129,6 +1330,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
             l_m_bg = minfo.get("bg_hex", master_bg_hex)
             l_m_ph_bounds = minfo.get("ph_bounds", {})
             l_m_pics = minfo.get("pic_boxes", ())
+            l_m_ftrs = minfo.get("footer_boxes", ())
 
             lroot = _parse_xml(parts[lpart])
             l_clr_map = _apply_clr_map_override(l_base_map, lroot)
@@ -1143,9 +1345,10 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
             if lbg is None:
                 lbg = l_m_bg
             phs = _extract_placeholders(lroot, l_m_ph_bounds)
-            role = _infer_layout_role(ltype, lname, phs)
+            role = _infer_layout_role(ltype, lname, phs, slide_w=slide_w, slide_h=slide_h)
             cbox = _compute_content_box(slide_w, slide_h, phs)
             l_pics = tuple(list(l_m_pics) + list(_extract_pic_boxes(lroot)))
+            l_ftrs = tuple(list(l_m_ftrs) + list(_extract_footer_text_boxes(lroot, slide_h)))
             spec = LayoutSpec(
                 index=idx,
                 name=lname,
@@ -1161,6 +1364,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                 major_font=l_maj_font,
                 minor_font=l_min_font,
                 master_pic_boxes=l_pics,
+                master_footer_boxes=l_ftrs,
             )
             layouts.append(spec)
             layout_by_part[lpart] = spec
@@ -1177,6 +1381,8 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
     sample_slides: list[dict[str, Any]] = []
     bg_counter: Counter[str] = Counter()
     fill_counter: Counter[str] = Counter()
+    shape_fill_counter: Counter[str] = Counter()
+    text_color_counter: Counter[str] = Counter()
     font_counter: Counter[str] = Counter()
     blank_slide_count = 0
 
@@ -1231,6 +1437,14 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                 h = normalize_hex(srgb.get("val"))
                 if h and h not in ("FFFFFF", "000000"):
                     fill_counter[h] += 1
+            for sp_pr in sroot.findall(f".//{{{_NS_P}}}spPr")[:100]:
+                h = _extract_solid_fill_hex(sp_pr, clr_scheme, clr_map)
+                if h:
+                    shape_fill_counter[h] += 1
+            for rpr in sroot.findall(f".//{{{_NS_A}}}rPr")[:120]:
+                h = _extract_solid_fill_hex(rpr, clr_scheme, clr_map)
+                if h:
+                    text_color_counter[h] += 1
             for lat in sroot.findall(f".//{{{_NS_A}}}latin")[:120]:
                 tf = (lat.get("typeface") or "").strip()[:64]
                 if tf and not tf.startswith("+"):
@@ -1240,20 +1454,36 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
     detected_bg = bg_counter.most_common(1)[0][0] if bg_counter else None
     detected_fonts = [f for f, _ in font_counter.most_common(8)]
 
+    eff_det_bg = detected_bg or master_bg_hex or clr_scheme.get(clr_map.get("bg1", "lt1")) or "FFFFFF"
+    detected_text_hex: str | None = None
+    for tc, _ in text_color_counter.most_common(8):
+        if contrast_ratio(tc, eff_det_bg) >= 3.5:
+            detected_text_hex = tc
+            break
+    detected_surface_hex: str | None = None
+    eff_bg_dark = is_dark_color(eff_det_bg)
+    eff_bg_lum = relative_luminance(eff_det_bg)
+    for sc, _ in shape_fill_counter.most_common(10):
+        if sc == eff_det_bg or is_dark_color(sc) != eff_bg_dark:
+            continue
+        sc_lum = relative_luminance(sc)
+        if (not eff_bg_dark and sc_lum > eff_bg_lum + 0.08) or (eff_bg_dark and abs(sc_lum - eff_bg_lum) >= 0.02):
+            detected_surface_hex = sc
+            break
+
     # H3: Trust a real non-default clrScheme (including Conclave's own decks) before falling back to
-    # Canva/shape heuristics; still detect shape-styled decks when all layouts are blank and slides paint
-    # custom backgrounds/fonts unrelated to the theme.
+    # Canva/shape heuristics; still detect shape-styled decks (e.g. Canva/Google Slides exports) when
+    # sample slides overwhelmingly use BLANK layouts with default Office theme colors/fonts.
     has_typed_layouts = any(
         l.role in ("cover", "content", "section", "two_column", "title_only") and l.placeholders for l in layouts
     )
     accents_set = {clr_scheme.get(f"accent{i}") for i in range(1, 7) if clr_scheme.get(f"accent{i}")}
-    looks_default_office = (not accents_set or accents_set.issubset(_DEFAULT_OFFICE_ACCENTS)) and major_font.lower() in (
-        "calibri",
-        "calibri light",
-        "aptos display",
-        "aptos",
+    looks_default_office = (not accents_set or accents_set.issubset(_DEFAULT_OFFICE_ACCENTS)) and (
+        major_font.lower() in ("calibri", "calibri light", "aptos display", "aptos")
+        or (major_font.lower() == "arial" and theme_name.strip().lower() in ("office theme", "office"))
     )
-    all_blank_slides = bool(ordered_slides) and blank_slide_count == len(ordered_slides[:20])
+    sample_n = len(ordered_slides[:20])
+    most_blank_slides = bool(sample_n) and blank_slide_count >= max(1, int(sample_n * 0.75))
     theme_bg1 = master_bg_hex or clr_scheme.get(clr_map.get("bg1", "lt1")) or "FFFFFF"
     theme_font_set = {major_font.lower(), minor_font.lower()}
     diverges_from_theme = (
@@ -1262,7 +1492,10 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         and detected_bg != theme_bg1
         and (not detected_fonts or detected_fonts[0].lower() not in theme_font_set)
     )
-    if (not has_typed_layouts or all_blank_slides) and fill_counter and (looks_default_office or diverges_from_theme):
+    if (fill_counter or text_color_counter) and (
+        ((not has_typed_layouts or most_blank_slides) and looks_default_office)
+        or diverges_from_theme
+    ):
         styling_mode = "slide_shapes"
     else:
         styling_mode = "theme_master"
@@ -1313,6 +1546,8 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         styling_mode=styling_mode,
         detected_slide_palette=detected_palette,
         detected_slide_bg=detected_bg,
+        detected_surface_hex=detected_surface_hex,
+        detected_text_hex=detected_text_hex,
         detected_fonts=detected_fonts,
         layouts=layouts,
         sample_slides=sample_slides,
