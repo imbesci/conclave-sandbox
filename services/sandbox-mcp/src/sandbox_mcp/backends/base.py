@@ -121,10 +121,79 @@ _FS_BOOTSTRAP = (
 )
 
 
+_PREBAKED_MISMATCH_EXIT = 77
+_PREBAKED_LATCH_MAX = 512
+_S3_BATCH_CONCURRENCY = 16
+
+# Fast-path bootstrap executing pre-baked fs_ops.py ONLY when explicitly configured, owned by root (st_uid == 0),
+# non-writable by group/other, non-symlink (O_NOFOLLOW), and its actual bytes match the expected SHA-256.
+# Exits 77 on any verification mismatch so the server transparently falls back to stdin shipping.
+_FS_PREBAKED_BOOTSTRAP = (
+    "import hashlib,json,os,stat,sys\n"
+    "d,want,n,op=sys.argv[1],sys.argv[2],int(sys.argv[3]),sys.argv[4]\n"
+    "try:\n"
+    " dst=os.lstat(d)\n"
+    "except OSError:\n"
+    " sys.exit(77)\n"
+    "if not stat.S_ISDIR(dst.st_mode) or dst.st_uid!=0 or (dst.st_mode&0o022):sys.exit(77)\n"
+    "fp=os.path.join(d,'fs_ops.py')\n"
+    "try:\n"
+    " fd=os.open(fp,os.O_RDONLY|getattr(os,'O_NOFOLLOW',0))\n"
+    "except OSError:\n"
+    " sys.exit(77)\n"
+    "try:\n"
+    " fst=os.fstat(fd)\n"
+    " if not stat.S_ISREG(fst.st_mode) or fst.st_uid!=0 or (fst.st_mode&0o022):sys.exit(77)\n"
+    " with os.fdopen(fd,'rb') as fh:\n"
+    "  raw=fh.read()\n"
+    "except OSError:\n"
+    " sys.exit(77)\n"
+    "if hashlib.sha256(raw).hexdigest()!=want:sys.exit(77)\n"
+    "ns={'__name__':'fs_ops'}\n"
+    "exec(compile(raw,'fs_ops.py','exec'),ns)\n"
+    "c=[];g=0\n"
+    "while g<n:\n"
+    " p=sys.stdin.buffer.read(n-g)\n"
+    " if not p:break\n"
+    " c.append(p);g+=len(p)\n"
+    "try:\n"
+    " res=ns['dispatch_remote'](op,json.loads(b''.join(c)))\n"
+    " sys.stdout.write(json.dumps(res))\n"
+    "except ns['FsPathError'] as e:\n"
+    " sys.stderr.write(str(e)+'\\n');sys.exit(4)\n"
+    "except FileNotFoundError as e:\n"
+    " sys.stderr.write(str(e)+'\\n');sys.exit(2)\n"
+    "except ValueError as e:\n"
+    " sys.stderr.write(str(e)+'\\n');sys.exit(3)\n"
+    "except Exception as e:\n"
+    " sys.stderr.write(type(e).__name__+': '+str(e)+'\\n');sys.exit(1)\n"
+)
+
+
+def _prebaked_dir() -> str:
+    return os.environ.get("CONCLAVE_SANDBOX_PREBAKED_DIR", "").strip()
+
+
+def _sandbox_latch_key(handle: dict[str, Any]) -> str:
+    for k in ("pod", "claim", "container", "id", "work"):
+        v = handle.get(k)
+        if v:
+            return f"{k}:{v}"
+    return ""
+
+
+def _set_bounded_latch(store: dict[str, bool], key: str, value: bool, *, limit: int = _PREBAKED_LATCH_MAX) -> None:
+    if not key:
+        return
+    if key not in store and len(store) >= limit:
+        store.pop(next(iter(store)), None)
+    store[key] = value
+
+
 @functools.lru_cache(maxsize=1)
-def _fs_ops_source() -> tuple[str, int]:
-    src = Path(__file__).with_name("fs_ops.py").read_text(encoding="utf-8")
-    return src, len(src.encode("utf-8"))
+def _fs_ops_source() -> tuple[str, int, str]:
+    raw = Path(__file__).with_name("fs_ops.py").read_bytes()
+    return raw.decode("utf-8"), len(raw), hashlib.sha256(raw).hexdigest()
 
 
 @dataclass
@@ -203,6 +272,10 @@ class SandboxPathError(ValueError):
     pass
 
 
+class ExecHandshakeError(RuntimeError):
+    """Exec failed before the remote command started (e.g., pod exec WebSocket handshake rejected)."""
+
+
 def safe_path(path: str) -> str:
     """A path inside /work. Absolute paths and ``..`` are refused before anything reaches the sandbox."""
     if not path or path.startswith("/") or "\x00" in path:
@@ -235,6 +308,7 @@ __all__ = [
     "UNREADABLE_NAME",
     "WORKDIR",
     "Backend",
+    "ExecHandshakeError",
     "ExecResult",
     "SandboxPathError",
     "collect",
@@ -276,10 +350,41 @@ class Backend(ABC):
         trusted: bool = False,
         cpu_seconds: int | None = None,
     ) -> ExecResult:
-        """Execute one ``fs_ops.dispatch_remote`` operation isolated (``-I``) with exact-byte-length stdin."""
-        src, src_bytes = _fs_ops_source()
+        """Execute one ``fs_ops.dispatch_remote`` operation isolated (``-I``) with exact-byte-length stdin.
+
+        When ``CONCLAVE_SANDBOX_PREBAKED_DIR`` is explicitly configured, verifies ``st_uid == 0`` and hashes the
+        actual ``fs_ops.py`` bytes before ``exec``-ing them (skipping the 31 KB stdin transfer) with per-sandbox
+        latching and automatic fallback to stdin shipping.
+        """
+        src, src_bytes, src_sha = _fs_ops_source()
         payload = json.dumps(args, separators=(",", ":"))
         payload_bytes = len(payload.encode("utf-8"))
+        prebaked_path = _prebaked_dir()
+        latch_map: dict[str, bool] = getattr(self, "_prebaked_fs_latch", None)
+        if latch_map is None:
+            latch_map = {}
+            self._prebaked_fs_latch = latch_map
+        sbx_key = _sandbox_latch_key(handle)
+        prebaked_ok = latch_map.get(sbx_key) if sbx_key else None
+        try_prebaked = (
+            bool(prebaked_path)
+            and os.environ.get("CONCLAVE_SANDBOX_PREBAKED_DISABLE") != "1"
+            and prebaked_ok is not False
+        )
+        if try_prebaked:
+            pb_script = (
+                f"{shlex.quote(self.python())} -I -c {shlex.quote(_FS_PREBAKED_BOOTSTRAP)} "
+                f"{shlex.quote(prebaked_path)} {shlex.quote(src_sha)} {payload_bytes} {shlex.quote(op)}"
+            )
+            r = await self.run(
+                handle, pb_script, timeout=timeout, stdin=payload, trusted=trusted, cpu_seconds=cpu_seconds
+            )
+            if r.exit_code != _PREBAKED_MISMATCH_EXIT:
+                if prebaked_ok is None and r.exit_code == 0:
+                    _set_bounded_latch(latch_map, sbx_key, True)
+                return r
+            # Pre-baked runtime absent, untrusted owner, or hash mismatch: fall back cleanly to stdin.
+            _set_bounded_latch(latch_map, sbx_key, False)
         script = (
             f"{shlex.quote(self.python())} -I -c {shlex.quote(_FS_BOOTSTRAP)} "
             f"{src_bytes} {payload_bytes} {shlex.quote(op)}"
@@ -658,6 +763,7 @@ class Backend(ABC):
         if cur_batch:
             batches.append(cur_batch)
 
+        upload_sem = asyncio.Semaphore(_S3_BATCH_CONCURRENCY)
         for batch in batches:
             r = await self._run_fs_op_raw(
                 handle,
@@ -708,21 +814,26 @@ class Backend(ABC):
                     results[item["sha256"]] = ("error", err_msg)
                 continue
 
-            for item in batch:
+            async def _upload_one(
+                item: dict, data_map: dict[str, bytes] = verified
+            ) -> tuple[str, tuple[str, str]]:
                 sha = item["sha256"]
-                data = verified.get(item["path"])
+                data = data_map.get(item["path"])
                 if data is None:
-                    results[sha] = ("unstable", "file changed or failed integrity check")
-                    continue
+                    return sha, ("unstable", "file changed or failed integrity check")
                 uri = str(item["uri"])
-                try:
-                    if retry is not None:
-                        await retry(lambda u=uri, b=data, sp=space: snapshots.save(u, sp, b))
-                    else:
-                        await snapshots.save(uri, space, data)
-                    results[sha] = ("ok", "")
-                except Exception as exc:  # noqa: BLE001
-                    results[sha] = ("error", str(exc)[:200] or type(exc).__name__)
+                async with upload_sem:
+                    try:
+                        if retry is not None:
+                            await retry(lambda u=uri, b=data, sp=space: snapshots.save(u, sp, b))
+                        else:
+                            await snapshots.save(uri, space, data)
+                        return sha, ("ok", "")
+                    except Exception as exc:  # noqa: BLE001
+                        return sha, ("error", str(exc)[:200] or type(exc).__name__)
+
+            for sha, outcome in await asyncio.gather(*(_upload_one(item) for item in batch)):
+                results[sha] = outcome
             if on_progress is not None:
                 await on_progress()
         return results
@@ -811,17 +922,26 @@ class Backend(ABC):
 
         restored: list[str] = []
         missing: list[str] = []
+        load_sem = asyncio.Semaphore(_S3_BATCH_CONCURRENCY)
         for batch in batches:
+
+            async def _load_one(item: dict) -> tuple[dict, bytes | None]:
+                async with load_sem:
+                    try:
+                        data = await snapshots.load(str(item["uri"]), str(item["sha256"]))
+                        return item, data
+                    except SnapshotMissing:
+                        return item, None
+
+            loaded_batch = await asyncio.gather(*(_load_one(item) for item in batch))
             buf = io.BytesIO()
             meta: dict[str, list] = {}
             loaded_paths: list[str] = []
             with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
-                for item in batch:
+                for item, data in loaded_batch:
                     rel = item["path"]
                     sha = str(item["sha256"])
-                    try:
-                        data = await snapshots.load(str(item["uri"]), sha)
-                    except SnapshotMissing:
+                    if data is None:
                         missing.append(rel)
                         continue
                     safe_mode = (int(item.get("mode") or 0o644) & 0o700) | 0o600

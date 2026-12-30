@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 
-from .base import TOO_MUCH, WORKDIR, Backend, ExecResult, collect
+from .base import TOO_MUCH, WORKDIR, Backend, ExecHandshakeError, ExecResult, collect
+
+log = logging.getLogger("conclave.sandbox.docker")
 
 
 class DockerBackend(Backend):
@@ -103,6 +106,16 @@ class DockerBackend(Backend):
             args.append("-i")
         args += [handle["container"], "timeout", "-s", "KILL", str(timeout), "sh", "-c", script]
         r = await self._docker(*args, stdin=stdin, timeout=timeout)
+        if r.exit_code != 0 and not r.stdout:
+            err_l = r.stderr.lower()
+            if "no such container" in err_l or "is not running" in err_l:
+                # Verify container liveness so a user command printing those strings to stderr cannot spoof a handshake error.
+                still_running: bool | None = None
+                with contextlib.suppress(Exception):
+                    still_running = await self.alive(handle)
+                if still_running is False:
+                    log.warning("docker exec failed before command start: %s", r.stderr.strip()[:200])
+                    raise ExecHandshakeError("sandbox exec handshake failed")
         if r.exit_code == 137:
             r.timed_out = True
         return r

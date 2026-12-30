@@ -625,13 +625,18 @@ class Supervisor:
                                     with contextlib.suppress(OSError):
                                         self.chan.sendall(f"Q:{quiesce_nonce}\n".encode())
                             elif ev == "quiesced" and quiesce_nonce and msg.get("nonce") == quiesce_nonce and pending_done is not None:
-                                # Kill any undeclared children first so only the runner itself could still hold
-                                # stdout/stderr pipes open; open pipes now prove protocol forgery.
+                                # Freeze the runner BEFORE killing undeclared children so no rogue thread can
+                                # fork after the single cleanup pass; open pipes now prove protocol forgery.
+                                if self.runner:
+                                    with contextlib.suppress(OSError):
+                                        os.kill(self.runner, signal.SIGSTOP)
+                                        self.runner_stopped = True
                                 self._kill_stray_children()
                                 for s in streams:
                                     s.read()
                                 if streams[0].open or streams[1].open:
                                     stop, killed_at = "tampered", now
+                                    self.runner_stopped = False
                                     self.signal_runner(signal.SIGKILL)
                                     pending_done = None
                                     quiesce_nonce = None
@@ -676,9 +681,8 @@ class Supervisor:
                         quiesce_nonce = None
                         self.signal_runner(signal.SIGKILL)
 
-        # Immediately freeze the runner (stopping any lingering threads or post-quiesce code) and kill all
-        # undeclared child processes BEFORE draining final output and returning to the server.
-        if "died" not in outcome and self.runner:
+        # Fallback freeze + child cleanup if outcome arrived without passing through the quiesced path.
+        if "died" not in outcome and self.runner and not self.runner_stopped:
             with contextlib.suppress(OSError):
                 os.kill(self.runner, signal.SIGSTOP)
                 self.runner_stopped = True
@@ -800,6 +804,8 @@ class Supervisor:
                     self._reply(conn, req, {"ok": False, "busy": running})
                 elif not (isinstance(req.get("code"), str) and isinstance(req.get("cell"), str)):
                     self._reply(conn, req, {"ok": False, "error": "bad request"})
+                elif not self._mark_intact():
+                    self._reply(conn, req, {"ok": False, "workspace_lost": True})
                 else:
                     self._reply(conn, req, self.run_cell(conn, req))
             else:

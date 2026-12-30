@@ -619,7 +619,7 @@ dependencies = [
     { name = "conclave-telemetry" },
     { name = "httpx" },
     { name = "mcp" },
-    { name = "psycopg", extra = ["binary"] },
+    { name = "psycopg", extra = ["binary", "pool"] },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -632,7 +632,7 @@ requires-dist = [
     { name = "conclave-telemetry", editable = "../conclave-core/packages/conclave-telemetry" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "mcp", specifier = ">=2.4" },
-    { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
+    { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.2" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.9" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32" },
 ]

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 
-from .base import Backend, ExecResult, SandboxPathError, safe_path, safe_user_path
+from .base import Backend, ExecHandshakeError, ExecResult, SandboxPathError, safe_path, safe_user_path
 
 
 def backend_from_env() -> Backend:
@@ -20,4 +20,12 @@ def backend_from_env() -> Backend:
     return LocalBackend()
 
 
-__all__ = ["Backend", "ExecResult", "SandboxPathError", "backend_from_env", "safe_path", "safe_user_path"]
+__all__ = [
+    "Backend",
+    "ExecHandshakeError",
+    "ExecResult",
+    "SandboxPathError",
+    "backend_from_env",
+    "safe_path",
+    "safe_user_path",
+]

@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
+import threading
+import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
+from urllib.parse import urlparse
 
 import psycopg
 from conclave_mcp_kit.stores import connect
+from psycopg.rows import dict_row
+
+try:
+    from psycopg_pool import AsyncConnectionPool
+except ImportError:  # pragma: no cover - psycopg-pool is installed in all Conclave runtimes
+    AsyncConnectionPool = None  # type: ignore[assignment,misc]
 
 from .config import Limits
 
@@ -49,6 +61,7 @@ class SaveInfo:
     snapshot_files: int
     snapshot_manifest: dict[str, dict]
     workspace_mark: str = ""
+    other_active_leases: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +78,7 @@ class LiveWorker:
     snapshot_uri: str | None
     snapshot_sha: str | None
     snapshot_files: int
+    unreachable_since: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,8 +116,145 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:16]}"
 
 
+_IAM_TOKEN_LOCK = threading.Lock()
+_IAM_TOKEN_CACHE: dict[tuple[str, int, str, str], tuple[str, float]] = {}
+_IAM_TOKEN_TTL_SECONDS = 600.0  # RDS IAM auth tokens stay valid for 15 minutes (900s)
+
+_LOOP_POOLS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, bool], Any]] = (
+    weakref.WeakKeyDictionary()
+)
+_LOOP_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+@functools.cache
+def _rds_client(region: str):
+    import boto3
+
+    return boto3.client("rds", region_name=region)
+
+
+def _iam_token_cached(url: str) -> tuple[str | None, tuple[str, int, str, str]]:
+    parsed = urlparse(url)
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    key = (parsed.hostname or "", parsed.port or 5432, parsed.username or "", region)
+    now = time.monotonic()
+    with _IAM_TOKEN_LOCK:
+        hit = _IAM_TOKEN_CACHE.get(key)
+        if hit is not None and now < hit[1]:
+            return hit[0], key
+    return None, key
+
+
+def _iam_kwargs_sync(url: str) -> dict[str, Any]:
+    """On AWS (``CONCLAVE_STORE_IAM=1``) the password is a cached 10-minute RDS IAM token from the pod's role."""
+    if os.environ.get("CONCLAVE_STORE_IAM") != "1":
+        return {}
+    token, key = _iam_token_cached(url)
+    if token is None:
+        host, port, user, region = key
+        token = _rds_client(region).generate_db_auth_token(host, port, user, region)
+        with _IAM_TOKEN_LOCK:
+            _IAM_TOKEN_CACHE[key] = (token, time.monotonic() + _IAM_TOKEN_TTL_SECONDS)
+    return {"password": token, "sslmode": "require"}
+
+
+async def _iam_kwargs_async(url: str) -> dict[str, Any]:
+    if os.environ.get("CONCLAVE_STORE_IAM") != "1":
+        return {}
+    token, _key = _iam_token_cached(url)
+    if token is not None:
+        return {"password": token, "sslmode": "require"}
+    return await asyncio.to_thread(_iam_kwargs_sync, url)
+
+
+def _evict_iam_token(url: str) -> None:
+    parsed = urlparse(url)
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    key = (parsed.hostname or "", parsed.port or 5432, parsed.username or "", region)
+    with _IAM_TOKEN_LOCK:
+        _IAM_TOKEN_CACHE.pop(key, None)
+
+
+class _IamAsyncConnection(psycopg.AsyncConnection):
+    """Supplies a cached RDS IAM auth token whenever the pool opens a fresh physical connection."""
+
+    @classmethod
+    async def connect(cls, conninfo: str = "", **kwargs: Any):  # type: ignore[override]
+        iam = await _iam_kwargs_async(conninfo)
+        try:
+            return await super().connect(conninfo, **{**kwargs, **iam})
+        except psycopg.OperationalError as exc:
+            timeout_cls = getattr(psycopg.errors, "ConnectionTimeout", None)
+            if not iam or (timeout_cls is not None and isinstance(exc, timeout_cls)):
+                raise
+            _evict_iam_token(conninfo)
+            fresh_iam = await _iam_kwargs_async(conninfo)
+            return await super().connect(conninfo, **{**kwargs, **fresh_iam})
+
+
+def _pooling_enabled() -> bool:
+    return AsyncConnectionPool is not None and os.environ.get("CONCLAVE_SANDBOX_DB_POOL", "1") != "0"
+
+
+async def _pool_for(url: str) -> Any | None:
+    if not _pooling_enabled():
+        return None
+    loop = asyncio.get_running_loop()
+    use_iam = os.environ.get("CONCLAVE_STORE_IAM") == "1"
+    pool_key = (url, use_iam)
+    pools = _LOOP_POOLS.get(loop)
+    if pools is not None and pool_key in pools and not pools[pool_key].closed:
+        return pools[pool_key]
+    lock = _LOOP_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _LOOP_LOCKS[loop] = lock
+    async with lock:
+        pools = _LOOP_POOLS.setdefault(loop, {})
+        existing = pools.get(pool_key)
+        if existing is not None and not existing.closed:
+            return existing
+        max_size = max(1, int(os.environ.get("CONCLAVE_SANDBOX_DB_POOL_MAX", "16")))
+        min_size = min(max_size, max(0, int(os.environ.get("CONCLAVE_SANDBOX_DB_POOL_MIN", "1"))))
+        conn_cls = _IamAsyncConnection if use_iam else psycopg.AsyncConnection
+        pool_kwargs: dict[str, Any] = {
+            "min_size": min_size,
+            "max_size": max_size,
+            "max_idle": 60.0,
+            "timeout": 5.0,
+            "kwargs": {
+                "row_factory": dict_row,
+                "connect_timeout": 5,
+                "keepalives_idle": 5,
+                "keepalives_interval": 5,
+                "keepalives_count": 2,
+                "tcp_user_timeout": 10000,
+            },
+            "connection_class": conn_cls,
+            "open": False,
+        }
+        check_fn = getattr(AsyncConnectionPool, "check_connection", None)
+        if check_fn is not None:
+            pool_kwargs["check"] = check_fn
+        pool = AsyncConnectionPool(url, **pool_kwargs)
+        await pool.open()
+        pools[pool_key] = pool
+        return pool
+
+
+async def close_pools() -> None:
+    """Close every sandbox DB pool bound to the current event loop."""
+    loop = asyncio.get_running_loop()
+    pools = _LOOP_POOLS.pop(loop, None)
+    if not pools:
+        return
+    for pool in pools.values():
+        if not pool.closed:
+            await pool.close()
+
+
 class _Shared:
-    """One connection for one tool call, opened on first use. Its short transactions take turns."""
+    """One connection for one tool call when pooling is disabled (CONCLAVE_SANDBOX_DB_POOL=0)."""
 
     def __init__(self, url: str) -> None:
         self.url, self.lock, self.conn = url, asyncio.Lock(), None
@@ -125,9 +276,28 @@ class SandboxStore:
     def __init__(self, url: str | None = None) -> None:
         self.url = url or state_url()
 
+    async def close(self) -> None:
+        """Close the persistent pool(s) for this store's URL on the running event loop."""
+        loop = asyncio.get_running_loop()
+        pools = _LOOP_POOLS.get(loop)
+        if not pools:
+            return
+        for key in [k for k in list(pools) if k[0] == self.url]:
+            pool = pools.pop(key, None)
+            if pool is not None and not pool.closed:
+                await pool.close()
+
     @asynccontextmanager
     async def one_connection(self) -> AsyncIterator[None]:
-        """Within this block every statement uses the same connection, which is closed at the end."""
+        """Reuse connections across statements in a tool call.
+
+        When persistent pooling is active, each short ``tx()`` borrows and returns a warm pooled connection
+        immediately so long-running Python cells never pin pool slots. When pooling is disabled
+        (``CONCLAVE_SANDBOX_DB_POOL=0``), opens one connection for the block and closes it on exit.
+        """
+        if _pooling_enabled():
+            yield
+            return
         shared = _Shared(self.url)
         token = _SHARED.set(shared)
         try:
@@ -139,18 +309,23 @@ class SandboxStore:
     @asynccontextmanager
     async def tx(self) -> AsyncIterator[psycopg.AsyncConnection]:
         shared = _SHARED.get()
-        if shared is None or shared.url != self.url:
-            conn = await connect(self.url)
-            try:
+        if shared is not None and shared.url == self.url:
+            async with shared.lock:
+                conn = await shared.get()
                 async with conn.transaction():
                     yield conn
-            finally:
-                await conn.close()
             return
-        async with shared.lock:
-            conn = await shared.get()
+        pool = await _pool_for(self.url)
+        if pool is not None:
+            async with pool.connection() as conn, conn.transaction():
+                yield conn
+            return
+        conn = await connect(self.url)
+        try:
             async with conn.transaction():
                 yield conn
+        finally:
+            await conn.close()
 
     async def one(self, sql: str, *params: object) -> dict | None:
         async with self.tx() as conn:
@@ -216,6 +391,17 @@ class SandboxStore:
             "select * from sandbox_session where scope_key = %s and state = any(%s)", scope_key, list(OPEN)
         )
 
+    async def find_by_last_task(self, task_id: str) -> dict | None:
+        """Best-effort hint lookup of an open session last used or owned by ``task_id``."""
+        return await self.one(
+            """select * from sandbox_session
+               where state = any(%s) and (last_task_id = %s or owner_task_id = %s)
+               order by last_used_at desc limit 1""",
+            list(OPEN),
+            task_id,
+            task_id,
+        )
+
     async def sandbox(self, sandbox_id: str | None) -> dict | None:
         return await self.one("select * from sandbox where sandbox_id = %s", sandbox_id) if sandbox_id else None
 
@@ -242,12 +428,19 @@ class SandboxStore:
 
     async def take(self, session_id: str, kind: str, task_id: str, tool: str, seconds: float) -> tuple[str, dict | None]:
         """("ok", lease) | ("busy", the lease in the way) | ("moved", None) if the session isn't running (any more)."""
+        status, lease, _, _, _ = await self.take_with_context(session_id, kind, task_id, tool, seconds)
+        return status, lease
+
+    async def take_with_context(
+        self, session_id: str, kind: str, task_id: str, tool: str, seconds: float
+    ) -> tuple[str, dict | None, dict | None, dict | None, dict | None]:
+        """Acquire a lease and fetch the fresh ``(session, sandbox, worker)`` rows in a single transaction."""
         async with self.tx() as conn:
             row = await (
-                await conn.execute("select state from sandbox_session where session_id = %s for update", (session_id,))
+                await conn.execute("select state, sandbox_id from sandbox_session where session_id = %s for update", (session_id,))
             ).fetchone()
             if not row or row["state"] not in RUNNING:
-                return "moved", None
+                return "moved", None, None, None, None
             await conn.execute("delete from sandbox_lease where session_id = %s and expires_at < now()", (session_id,))
             if kind == "run":
                 other = await (
@@ -258,7 +451,7 @@ class SandboxStore:
                     )
                 ).fetchone()
                 if other:
-                    return "busy", other
+                    return "busy", other, None, None, None
             lease = await (
                 await conn.execute(
                     """insert into sandbox_lease (lease_id, session_id, kind, task_id, tool, expires_at)
@@ -266,16 +459,23 @@ class SandboxStore:
                     (new_id("lse"), session_id, kind, task_id, tool, seconds),
                 )
             ).fetchone()
-            await conn.execute(
-                "update sandbox_session set state = %s, last_used_at = now() where session_id = %s",
-                ("busy" if kind == "run" else row["state"], session_id),
-            )
-            await conn.execute(
-                """update sandbox set last_used_at = now()
-                   where sandbox_id = (select sandbox_id from sandbox_session where session_id = %s)""",
-                (session_id,),
-            )
-            return "ok", lease
+            fresh_sess = await (
+                await conn.execute(
+                    "update sandbox_session set state = %s, last_used_at = now() where session_id = %s returning *",
+                    ("busy" if kind == "run" else row["state"], session_id),
+                )
+            ).fetchone()
+            sbid = fresh_sess["sandbox_id"] if fresh_sess else row["sandbox_id"]
+            sb = None
+            worker = None
+            if sbid:
+                sb = await (
+                    await conn.execute("update sandbox set last_used_at = now() where sandbox_id = %s returning *", (sbid,))
+                ).fetchone()
+                worker = await (
+                    await conn.execute("select * from sandbox_worker where sandbox_id = %s", (sbid,))
+                ).fetchone()
+            return "ok", lease, fresh_sess, sb, worker
 
     async def hold_saved(self, session_id: str, task_id: str, tool: str, seconds: float) -> dict | None:
         """A lease on a session's saved files, whether or not it has a sandbox now or loses it meanwhile: until it is given
@@ -367,6 +567,13 @@ class SandboxStore:
 
     async def unrecorded(self, session_id: str, root_task_id: str) -> tuple[list[int], list[dict], int]:
         """What entered the session that core has no record of for this task tree: labels, inputs, and the last notice seen."""
+        labels, inputs, notice_seen, _, _ = await self.unrecorded_with_state(session_id, root_task_id)
+        return labels, inputs, notice_seen
+
+    async def unrecorded_with_state(
+        self, session_id: str, root_task_id: str
+    ) -> tuple[list[int], list[dict], int, str, list[int]]:
+        """Like ``unrecorded``, also returning current session ``(state, all_label_ids)`` in the same transaction."""
         async with self.tx() as conn:
             seen = await (
                 await conn.execute(
@@ -379,20 +586,21 @@ class SandboxStore:
             ).fetchone()
             if not seen:
                 raise LookupError(session_id)
-            labels = await (
-                await conn.execute(
-                    """select l from sandbox_session, unnest(label_ids) as l
-                       where session_id = %s and l <> all(%s) order by l""",
-                    (session_id, seen["label_ids"]),
-                )
-            ).fetchall()
+            sess_row = await (
+                await conn.execute("select state, label_ids from sandbox_session where session_id = %s", (session_id,))
+            ).fetchone()
+            if not sess_row:
+                raise LookupError(session_id)
+            all_labels = list(sess_row["label_ids"] or [])
+            seen_labels = set(seen["label_ids"] or [])
+            missing_labels = sorted(l for l in all_labels if l not in seen_labels)
             inputs = await (
                 await conn.execute(
                     "select * from sandbox_input where session_id = %s and artifact_id <> all(%s) order by at",
                     (session_id, seen["inputs"]),
                 )
             ).fetchall()
-            return [r["l"] for r in labels], inputs, seen["notice_seen"]
+            return missing_labels, inputs, int(seen["notice_seen"]), str(sess_row["state"]), all_labels
 
     async def recorded(self, session_id: str, root_task_id: str, labels: list[int], inputs: list[str]) -> None:
         await self.one(
@@ -708,17 +916,42 @@ class SandboxStore:
 
     # Incremental content-addressed saves
 
-    async def save_info(self, session_id: str) -> SaveInfo | None:
-        row = await self.one(
-            """select s.session_id, s.space_id, s.epoch, s.state, s.sandbox_id, s.background, s.has_jobs,
-                      s.save_seq, s.save_state, s.save_error, s.unsaved_files, s.snapshot_uri, s.snapshot_sha,
-                      s.snapshot_bytes, s.snapshot_files, s.snapshot_manifest,
-                      coalesce(w.workspace_mark, '') as workspace_mark
-               from sandbox_session s
-               left join sandbox_worker w on w.sandbox_id = s.sandbox_id
-               where s.session_id = %s""",
-            session_id,
-        )
+    async def save_info(
+        self,
+        session_id: str,
+        *,
+        exclude_lease_id: str | None = None,
+        check_other_leases: bool = False,
+    ) -> SaveInfo | None:
+        if check_other_leases:
+            row = await self.one(
+                """select s.session_id, s.space_id, s.epoch, s.state, s.sandbox_id, s.background, s.has_jobs,
+                          s.save_seq, s.save_state, s.save_error, s.unsaved_files, s.snapshot_uri, s.snapshot_sha,
+                          s.snapshot_bytes, s.snapshot_files, s.snapshot_manifest,
+                          coalesce(w.workspace_mark, '') as workspace_mark,
+                          exists (
+                            select 1 from sandbox_lease l
+                            where l.session_id = s.session_id and l.expires_at > now() and l.kind <> 'saved'
+                              and (%s::text is null or l.lease_id <> %s)
+                          ) as other_active_leases
+                   from sandbox_session s
+                   left join sandbox_worker w on w.sandbox_id = s.sandbox_id
+                   where s.session_id = %s""",
+                exclude_lease_id,
+                exclude_lease_id,
+                session_id,
+            )
+        else:
+            row = await self.one(
+                """select s.session_id, s.space_id, s.epoch, s.state, s.sandbox_id, s.background, s.has_jobs,
+                          s.save_seq, s.save_state, s.save_error, s.unsaved_files, s.snapshot_uri, s.snapshot_sha,
+                          s.snapshot_bytes, s.snapshot_files, s.snapshot_manifest,
+                          coalesce(w.workspace_mark, '') as workspace_mark
+                   from sandbox_session s
+                   left join sandbox_worker w on w.sandbox_id = s.sandbox_id
+                   where s.session_id = %s""",
+                session_id,
+            )
         if not row:
             return None
         raw_manifest = row["snapshot_manifest"] or {}
@@ -741,6 +974,7 @@ class SandboxStore:
             snapshot_files=int(row["snapshot_files"] or 0),
             snapshot_manifest=manifest,
             workspace_mark=str(row["workspace_mark"] or ""),
+            other_active_leases=bool(row.get("other_active_leases", False)),
         )
 
     async def other_active_leases(self, session_id: str, exclude_lease_id: str | None = None) -> bool:
@@ -763,6 +997,18 @@ class SandboxStore:
             session_id, uri, sha256, int(size),
         )  # fmt: skip
 
+    async def register_blobs(self, session_id: str, blobs: list[tuple[str, str, int]]) -> None:
+        """Batch-register ``[(sha256, uri, size), ...]`` in one transaction before uploading."""
+        if not blobs:
+            return
+        async with self.tx() as conn, conn.cursor() as cur:
+            await cur.executemany(
+                """insert into sandbox_object (session_id, uri, kind, sha256, bytes, uploaded, last_ref_seq, last_used_at)
+                   values (%s, %s, 'blob', %s, %s, false, 0, now())
+                   on conflict (session_id, uri) do update set last_used_at = now(), bytes = excluded.bytes""",
+                [(session_id, uri, sha, int(size)) for sha, uri, size in blobs],
+            )
+
     async def mark_blob_uploaded(self, session_id: str, uri: str) -> None:
         await self.one(
             """update sandbox_object set uploaded = true, last_used_at = now()
@@ -770,11 +1016,28 @@ class SandboxStore:
             session_id, uri,
         )
 
+    async def mark_blobs_uploaded(self, session_id: str, uris: list[str]) -> None:
+        if not uris:
+            return
+        await self.one(
+            """update sandbox_object set uploaded = true, last_used_at = now()
+               where session_id = %s and uri = any(%s) and kind = 'blob'""",
+            session_id, list(set(uris)),
+        )
+
     async def invalidate_blob(self, session_id: str, uri: str) -> None:
         """Mark a vanished storage object not uploaded so it will be re-uploaded and GC'd."""
         await self.one(
             "update sandbox_object set uploaded = false where session_id = %s and uri = %s and kind = 'blob'",
             session_id, uri,
+        )
+
+    async def invalidate_blobs(self, session_id: str, uris: list[str]) -> None:
+        if not uris:
+            return
+        await self.one(
+            "update sandbox_object set uploaded = false where session_id = %s and uri = any(%s) and kind = 'blob'",
+            session_id, list(set(uris)),
         )
 
     async def existing_blobs(self, session_id: str, shas: list[str]) -> dict[str, str]:
@@ -894,17 +1157,24 @@ class SandboxStore:
 
     async def delete_session_object(self, session_id: str, uri: str) -> None:
         """Drop DB tracking for one storage object ONLY after the object itself has been deleted."""
+        await self.delete_session_objects(session_id, [uri])
+
+    async def delete_session_objects(self, session_id: str, uris: list[str]) -> None:
+        """Drop DB tracking for a batch of storage objects ONLY after storage deletion succeeded."""
+        if not uris:
+            return
+        unique = list(dict.fromkeys(uris))
         async with self.tx() as conn:
             await conn.execute(
-                "delete from sandbox_object where session_id = %s and uri = %s",  # of either kind
-                (session_id, uri),
+                "delete from sandbox_object where session_id = %s and uri = any(%s)",  # of either kind
+                (session_id, unique),
             )
             await conn.execute(
                 """update sandbox_session set
-                     snapshot_uri = case when snapshot_uri = %s then null else snapshot_uri end,
-                     snapshot_pending = case when snapshot_pending = %s then null else snapshot_pending end
+                     snapshot_uri = case when snapshot_uri = any(%s) then null else snapshot_uri end,
+                     snapshot_pending = case when snapshot_pending = any(%s) then null else snapshot_pending end
                    where session_id = %s and state = 'closing'""",
-                (uri, uri, session_id),
+                (unique, unique, session_id),
             )
 
     async def claim_gc_blobs(self, grace_seconds: float, limit: int = 200) -> list[GcBlob]:
@@ -945,6 +1215,15 @@ class SandboxStore:
             session_id, uri,
         )
 
+    async def delete_blob_records(self, items: list[tuple[str, str]]) -> None:
+        if not items:
+            return
+        async with self.tx() as conn, conn.cursor() as cur:
+            await cur.executemany(
+                "delete from sandbox_object where session_id = %s and uri = %s and kind = 'blob' and not uploaded",
+                items,
+            )
+
     async def gc_manifests(self, grace_seconds: float, limit: int = 200) -> list[GcManifest]:
         rows = await self.all(
             """select m.session_id, m.uri from sandbox_object m
@@ -965,6 +1244,15 @@ class SandboxStore:
         await self.one(
             "delete from sandbox_object where session_id = %s and uri = %s and kind = 'manifest'", session_id, uri
         )
+
+    async def delete_manifest_records(self, items: list[tuple[str, str]]) -> None:
+        if not items:
+            return
+        async with self.tx() as conn, conn.cursor() as cur:
+            await cur.executemany(
+                "delete from sandbox_object where session_id = %s and uri = %s and kind = 'manifest'",
+                items,
+            )
 
     async def running_unleased(self) -> list[dict]:
         """Running sessions with no active lease, for upkeep liveness & background-job checks."""
@@ -1300,7 +1588,7 @@ class SandboxStore:
     async def all_live_workers(self) -> list[LiveWorker]:
         """Every live sandbox (warm pool, idle, busy/leased, background jobs, restoring, saving) with a supervisor."""
         rows = await self.all(
-            """select b.sandbox_id, b.status, b.handle, coalesce(w.workspace_mark, '') as workspace_mark,
+            """select b.sandbox_id, b.status, b.handle, b.unreachable_since, coalesce(w.workspace_mark, '') as workspace_mark,
                       w.generation, w.control_key,
                       s.session_id, s.snapshot_uri, s.snapshot_sha, coalesce(s.snapshot_files, 0) as snapshot_files
                from sandbox b
@@ -1321,6 +1609,7 @@ class SandboxStore:
                 snapshot_uri=str(r["snapshot_uri"]) if r["snapshot_uri"] is not None else None,
                 snapshot_sha=str(r["snapshot_sha"]) if r["snapshot_sha"] is not None else None,
                 snapshot_files=int(r["snapshot_files"] or 0),
+                unreachable_since=r.get("unreachable_since"),
             )
             for r in rows
         ]

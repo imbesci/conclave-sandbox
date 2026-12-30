@@ -61,6 +61,8 @@ class Limits:
     supervisor_quiet_seconds: float = _env("SUPERVISOR_QUIET_SECONDS", 180)
     #: Seconds a sandbox may remain unreachable (unknown health due to API/network errors) before giving up as lost.
     health_unknown_seconds: float = _env("HEALTH_UNKNOWN_SECONDS", 300)
+    #: Seconds a recently verified healthy sandbox may skip pre-call remote health probes (auto-recovers on error).
+    health_cache_seconds: float = _env("HEALTH_CACHE_SECONDS", 15.0)
 
     def with_(self, **changes: float) -> Limits:
         return Limits(**{f.name: changes.get(f.name, getattr(self, f.name)) for f in fields(self)})

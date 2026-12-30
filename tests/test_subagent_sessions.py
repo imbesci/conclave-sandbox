@@ -287,10 +287,12 @@ async def test_the_lead_may_lose_its_sandbox_while_its_files_are_copied(env, mon
     root = env.lead()
     sub = env.sub(root)
     top = await env.python(root, "open('a.txt','w').write('a')\nopen('b.txt','w').write('b')")
-    real, held = env.snaps.copy, []
+    real, held, lost = env.snaps.copy, [], False
 
     async def copy(*args):
-        if not held:
+        nonlocal lost
+        if not lost:
+            lost = True
             assert await env.mgr.store.lose_sandbox(top["session_id"], "paused", sandbox_id=top["sandbox_id"])
         held.extend(await env.mgr.store.all("select kind from sandbox_lease where session_id = %s", top["session_id"]))
         return await real(*args)

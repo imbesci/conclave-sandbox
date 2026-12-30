@@ -24,7 +24,10 @@ async def reap(idle_minutes: float | None = None) -> dict:
     if idle_minutes is not None:
         limits = limits.with_(idle_minutes=idle_minutes)
     manager = SessionManager(CoreClient("sandbox-reaper"), backend_from_env(), SandboxStore(), SnapshotStore(), limits=limits)
-    return await manager.upkeep_once()
+    try:
+        return await manager.upkeep_once()
+    finally:
+        await manager.shutdown()
 
 
 def main() -> None:

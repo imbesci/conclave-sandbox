@@ -23,7 +23,7 @@ sessions:
   maxPerPerson: 3
   maxSubPerPerson: 3
   maxSubPerRoot: 3
-  poolSize: 1
+  poolSize: 4
   poolMinutes: 60
   retentionDays: 7
   snapshotMaxBytes: 250000000

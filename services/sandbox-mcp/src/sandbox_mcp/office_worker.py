@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import ctypes
 import functools
+import hashlib
 import io
 import json
 import os
@@ -49,7 +51,28 @@ DEFAULT_WORKER_TIMEOUT_S = float(os.environ.get("CONCLAVE_OFFICE_WORKER_TIMEOUT_
 DEFAULT_WORKER_MEM_MB = int(os.environ.get("CONCLAVE_OFFICE_WORKER_MEM_MB", "384"))
 DEFAULT_WORKER_CPU_S = int(os.environ.get("CONCLAVE_OFFICE_WORKER_CPU_S", "30"))
 DEFAULT_WORKER_FSIZE_MB = int(os.environ.get("CONCLAVE_OFFICE_WORKER_FSIZE_MB", "64"))
-MAX_CONCURRENT_WORKERS = max(1, int(os.environ.get("CONCLAVE_OFFICE_MAX_CONCURRENT_WORKERS", "2")))
+MAX_CONCURRENT_WORKERS = max(
+    1,
+    int(
+        os.environ.get(
+            "CONCLAVE_OFFICE_MAX_CONCURRENT",
+            os.environ.get("CONCLAVE_OFFICE_MAX_CONCURRENT_WORKERS", "2"),
+        )
+    ),
+)
+
+_PREBAKED_MISMATCH_EXIT = 77
+_PREBAKED_LATCH_MAX = 512
+_OFFICE_MODULES = (
+    "pptx_icons.py",
+    "pptx_templates.py",
+    "pptx_builder.py",
+    "pptx_qa.py",
+    "pptx_render.py",
+    "sandbox_helpers.py",
+    "office.py",
+    "office_worker.py",
+)
 
 _SEMAPHORES: dict[int, asyncio.Semaphore] = {}
 
@@ -288,21 +311,94 @@ def _prov_to_dict(prov: DeliverableProvenance | None) -> dict[str, Any] | None:
 
 
 @functools.lru_cache(maxsize=1)
+def _runtime_bundle_hash() -> str:
+    """Deterministic SHA-256 of all Office runtime modules, used to validate pre-baked executor bytecode."""
+    here = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for fname in sorted(_OFFICE_MODULES):
+        raw = (here / fname).read_bytes()
+        h.update(fname.encode("utf-8") + b"\0" + str(len(raw)).encode("ascii") + b"\0" + raw)
+    return h.hexdigest()
+
+
+@functools.lru_cache(maxsize=1)
 def _runtime_bundle_b64() -> str:
     """Package `pptx_icons.py`, `pptx_templates.py`, `pptx_builder.py`, `sandbox_helpers.py`, `office.py`, and
     `office_worker.py` in memory for zero-disk execution inside executor sandboxes."""
     here = Path(__file__).resolve().parent
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("pptx_icons.py", (here / "pptx_icons.py").read_bytes())
-        zf.writestr("pptx_templates.py", (here / "pptx_templates.py").read_bytes())
-        zf.writestr("pptx_builder.py", (here / "pptx_builder.py").read_bytes())
-        zf.writestr("pptx_qa.py", (here / "pptx_qa.py").read_bytes())
-        zf.writestr("pptx_render.py", (here / "pptx_render.py").read_bytes())
-        zf.writestr("sandbox_helpers.py", (here / "sandbox_helpers.py").read_bytes())
-        zf.writestr("office.py", (here / "office.py").read_bytes())
-        zf.writestr("office_worker.py", (here / "office_worker.py").read_bytes())
+        for fname in _OFFICE_MODULES:
+            zf.writestr(fname, (here / fname).read_bytes())
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+_EXECUTOR_PREBAKED_BOOTSTRAP = (
+    "import hashlib,json,os,stat,sys,types\n"
+    "d,want,n=sys.argv[1],sys.argv[2],int(sys.argv[3])\n"
+    "pkg_d=os.path.join(d,'sandbox_mcp')\n"
+    "for p in (d,pkg_d):\n"
+    " try:\n"
+    "  st=os.lstat(p)\n"
+    " except OSError:\n"
+    "  sys.exit(77)\n"
+    " if not stat.S_ISDIR(st.st_mode) or st.st_uid!=0 or (st.st_mode&0o022):sys.exit(77)\n"
+    "order=('pptx_icons.py','pptx_templates.py','pptx_builder.py','pptx_qa.py','pptx_render.py','sandbox_helpers.py','office.py','office_worker.py')\n"
+    "mods={}\n"
+    "for fn in order:\n"
+    " try:\n"
+    "  fd=os.open(os.path.join(pkg_d,fn),os.O_RDONLY|getattr(os,'O_NOFOLLOW',0))\n"
+    " except OSError:\n"
+    "  sys.exit(77)\n"
+    " try:\n"
+    "  fst=os.fstat(fd)\n"
+    "  if not stat.S_ISREG(fst.st_mode) or fst.st_uid!=0 or (fst.st_mode&0o022):sys.exit(77)\n"
+    "  with os.fdopen(fd,'rb') as fh:\n"
+    "   mods[fn]=fh.read()\n"
+    " except OSError:\n"
+    "  sys.exit(77)\n"
+    "h=hashlib.sha256()\n"
+    "for fn in sorted(mods):\n"
+    " raw=mods[fn]\n"
+    " h.update(fn.encode('utf-8')+b'\\x00'+str(len(raw)).encode('ascii')+b'\\x00'+raw)\n"
+    "if h.hexdigest()!=want:sys.exit(77)\n"
+    "pkg=types.ModuleType('sandbox_mcp');pkg.__path__=[];sys.modules['sandbox_mcp']=pkg\n"
+    "for fn in order:\n"
+    " mname='sandbox_mcp.'+fn[:-3]\n"
+    " m=types.ModuleType(mname);m.__package__='sandbox_mcp';sys.modules[mname]=m\n"
+    " exec(compile(mods[fn],fn,'exec'),m.__dict__)\n"
+    "m_wrk=sys.modules['sandbox_mcp.office_worker']\n"
+    "chunks=[];got_n=0\n"
+    "while got_n<n:\n"
+    " p=sys.stdin.buffer.read(n-got_n)\n"
+    " if not p:break\n"
+    " chunks.append(p);got_n+=len(p)\n"
+    "req=json.loads(b''.join(chunks).decode('utf-8'))\n"
+    "m_wrk._apply_resource_limits()\n"
+    "res=m_wrk._run_request_safe(req)\n"
+    "sys.stdout.write(json.dumps(res, default=str)); sys.stdout.flush()"
+)
+
+
+def _office_latch_key(handle: dict[str, Any]) -> str:
+    for k in ("pod", "claim", "container", "id", "work"):
+        v = handle.get(k)
+        if v:
+            return f"{k}:{v}"
+    return ""
+
+
+def _set_office_latch(backend: Any, key: str, value: bool) -> None:
+    if not key:
+        return
+    latch_map: dict[str, bool] | None = getattr(backend, "_prebaked_office_latch", None)
+    if latch_map is None:
+        latch_map = {}
+        with contextlib.suppress(AttributeError):
+            backend._prebaked_office_latch = latch_map
+    if key not in latch_map and len(latch_map) >= _PREBAKED_LATCH_MAX:
+        latch_map.pop(next(iter(latch_map)), None)
+    latch_map[key] = value
 
 
 _EXECUTOR_BOOTSTRAP = (
@@ -378,7 +474,6 @@ async def run_office_in_executor(
     if data is not None:
         payload["data_b64"] = base64.b64encode(data).decode("ascii")
 
-    envelope = json.dumps({"code_b64": _runtime_bundle_b64(), "request": payload}, default=str)
     eff_timeout = max(1, int(timeout_s if timeout_s is not None else DEFAULT_WORKER_TIMEOUT_S))
     env_prefix = (
         f"PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1 "
@@ -393,10 +488,34 @@ async def run_office_in_executor(
     py_exe = shlex.quote(backend.python()) if hasattr(backend, "python") else (
         shlex.quote(sys.executable) if getattr(backend, "name", "") == "local" else "python3"
     )
-    script = f"cd / && {env_prefix} {py_exe} -I -c {shlex.quote(_EXECUTOR_BOOTSTRAP)} {len(envelope.encode('utf-8'))}"
+    prebaked_path = os.environ.get("CONCLAVE_SANDBOX_PREBAKED_DIR", "").strip()
+    sbx_key = _office_latch_key(handle)
+    latch_map: dict[str, bool] = getattr(backend, "_prebaked_office_latch", None) or {}
+    prebaked_ok = latch_map.get(sbx_key) if sbx_key else None
+    try_prebaked = (
+        bool(prebaked_path)
+        and os.environ.get("CONCLAVE_SANDBOX_PREBAKED_DISABLE") != "1"
+        and prebaked_ok is not False
+    )
 
     async with _get_semaphore():
-        r = await backend.run(handle, script, timeout=eff_timeout, stdin=envelope)
+        r = None
+        if try_prebaked:
+            req_json = json.dumps(payload, default=str)
+            pb_script = (
+                f"cd / && {env_prefix} {py_exe} -I -c {shlex.quote(_EXECUTOR_PREBAKED_BOOTSTRAP)} "
+                f"{shlex.quote(prebaked_path)} {shlex.quote(_runtime_bundle_hash())} {len(req_json.encode('utf-8'))}"
+            )
+            r = await backend.run(handle, pb_script, timeout=eff_timeout, stdin=req_json)
+            if r.exit_code == _PREBAKED_MISMATCH_EXIT:
+                _set_office_latch(backend, sbx_key, False)
+                r = None
+            elif prebaked_ok is None and r.exit_code == 0:
+                _set_office_latch(backend, sbx_key, True)
+        if r is None:
+            envelope = json.dumps({"code_b64": _runtime_bundle_b64(), "request": payload}, default=str)
+            script = f"cd / && {env_prefix} {py_exe} -I -c {shlex.quote(_EXECUTOR_BOOTSTRAP)} {len(envelope.encode('utf-8'))}"
+            r = await backend.run(handle, script, timeout=eff_timeout, stdin=envelope)
 
     if r.timed_out:
         raise OfficeWorkerError("office processing timed out")

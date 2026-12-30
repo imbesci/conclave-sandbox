@@ -161,20 +161,34 @@ class _FaithfulWSClient:
         self._stderr = b""
         self._deadline = time.monotonic() + cap_seconds
         self._closed = False
+        self._stdin_q: queue.Queue[bytes] | None = None
+        if use_stdin:
+            import queue
+            import threading
+
+            self._stdin_q = queue.Queue()
+
+            def _drain_stdin() -> None:
+                assert self._proc.stdin is not None
+                assert self._stdin_q is not None
+                while True:
+                    chunk = self._stdin_q.get()
+                    if not chunk:
+                        return
+                    try:
+                        self._proc.stdin.write(chunk)
+                        self._proc.stdin.flush()
+                    except OSError:
+                        return
+
+            threading.Thread(target=_drain_stdin, daemon=True).start()
 
     def write_stdin(self, data: str) -> None:
-        import threading
-
-        assert self._proc.stdin is not None
+        assert self._proc.stdin is not None and self._stdin_q is not None
         raw = data.encode("utf-8")
-
-        def _feed() -> None:
-            with contextlib.suppress(OSError):
-                self._proc.stdin.write(raw)
-                self._proc.stdin.flush()
-                # Intentionally DO NOT close stdin: identical to WSClient.write_channel(STDIN_CHANNEL, data).
-
-        threading.Thread(target=_feed, daemon=True).start()
+        if raw:
+            # Preserves FIFO TCP/WebSocket ordering and intentionally NEVER closes stdin.
+            self._stdin_q.put(raw)
 
     def is_open(self) -> bool:
         return not self._closed

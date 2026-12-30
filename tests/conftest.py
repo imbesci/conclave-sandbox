@@ -179,7 +179,11 @@ def stack():
 
 @pytest.fixture(scope="session")
 def core(stack) -> httpx.Client:
-    return httpx.Client(headers={"Authorization": f"Bearer {TOKEN}", "X-Conclave-Service": "tests"}, timeout=30)
+    return httpx.Client(
+        headers={"Authorization": f"Bearer {TOKEN}", "X-Conclave-Service": "tests"},
+        timeout=30,
+        limits=httpx.Limits(keepalive_expiry=4.0),
+    )
 
 
 @pytest.fixture(scope="session")

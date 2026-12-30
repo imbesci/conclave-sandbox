@@ -27,6 +27,7 @@ import mimetypes
 import os
 import posixpath
 import re
+import stat
 import tarfile
 import threading
 import time
@@ -66,6 +67,8 @@ from .deliverables import (
     build_ic_memo_pdf,
 )
 from .office import (
+    _ZIP_EOCD_SIG,
+    _ZIP_TAIL_SCAN_BYTES,
     MAX_ARCHIVE_ENTRIES,
     MAX_ARCHIVE_ENTRY_BYTES,
     MAX_ARCHIVE_RATIO,
@@ -190,50 +193,35 @@ async def _run_in_fresh_thread[T](fn: Callable[..., T], /, *args: Any, **kwargs:
     """H-1: Run `fn` in its own short-lived daemon thread instead of a pooled `asyncio.to_thread` worker.
 
     libxml2 interns every tag, attribute, PI target, and short whitespace run in a per-thread `xmlDict` that is only
-    freed when the OS thread exits, so a pooled worker grows with every hostile file it ever parsed. This returns once
-    the thread has exited, so callers that release a semaphore afterwards never overlap a thread still holding memory."""
+    freed when the OS thread exits, so a pooled worker grows with every hostile file it ever parsed. Uses an
+    `asyncio.Event` signalled via `loop.call_soon_threadsafe` (zero busy-polling) and releases the bounded concurrency
+    slot before waking the event loop so the awaiting coroutine resumes immediately without blocking on OS thread join."""
     loop = asyncio.get_running_loop()
-    fut: asyncio.Future[T] = loop.create_future()
+    done = asyncio.Event()
     ctx = contextvars.copy_context()
-
-    def _resolve(result: Any, exc: BaseException | None) -> None:
-        if fut.done():
-            return
-        if exc is None:
-            fut.set_result(result)
-        elif isinstance(exc, StopIteration):  # A Future refuses StopIteration and would never resolve.
-            fut.set_exception(RuntimeError("worker raised StopIteration"))
-        else:
-            fut.set_exception(exc)
+    outcome: list[Any] = [None, None]  # [result, error]
 
     def _worker() -> None:
-        result: Any = None
-        error: BaseException | None = None
         try:
             with _FRESH_THREAD_SLOTS:
-                result = ctx.run(fn, *args, **kwargs)
+                outcome[0] = ctx.run(fn, *args, **kwargs)
         except BaseException as exc:  # noqa: BLE001 - delivered to the awaiting coroutine
-            error = exc
-        try:
+            outcome[1] = exc
+        finally:
             # RuntimeError: the event loop closed while the worker ran, so nobody is waiting any more.
             with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(_resolve, result, error)
-        finally:
-            del result, error
+                loop.call_soon_threadsafe(done.set)
 
     thread = threading.Thread(target=_worker, name="sandbox-audit", daemon=True)
     thread.start()
-    try:
-        await asyncio.wait((fut,))
-    except asyncio.CancelledError:
-        fut.cancel()
-        raise
-    # Only interpreter teardown of the thread is left, so this normally ends within a millisecond.
-    for _ in range(200):
-        if not thread.is_alive():
-            break
-        await asyncio.sleep(0.001)
-    return fut.result()
+    await done.wait()
+    result, error = outcome
+    outcome[0] = outcome[1] = None
+    if error is not None:
+        if isinstance(error, StopIteration):  # A Future/coroutine refuses StopIteration.
+            raise RuntimeError("worker raised StopIteration") from error
+        raise error
+    return result
 
 
 def _is_zip_bytes(data: bytes) -> bool:
@@ -1695,7 +1683,7 @@ def _scan_export_normalized(
         if blocked:
             return blocked
 
-    # 5. NUL-interleaved UTF-16LE / UTF-16BE (e.g. `.xlsb` BIFF12 sharedStrings.bin without BOM), streamed one at a time!
+    # 5. NUL-interleaved UTF-16LE / UTF-16BE (e.g. `.xlsb` BIFF12 sharedStrings.bin without BOM) and BOM-less UTF-32!
     if b"\x00" in data:
         for offset in (0, 1):
             for enc in ("utf-16-le", "utf-16-be"):
@@ -1707,6 +1695,17 @@ def _scan_export_normalized(
                 )
                 if blocked:
                     return blocked
+        if b"\x00\x00" in data:
+            for offset in (0, 1, 2, 3):
+                for enc in ("utf-32-le", "utf-32-be"):
+                    blocked = _scan_text_stream_xml_stripped(
+                        _iter_decoded_chunks(data, enc, byte_offset=offset, deadline=deadline, cancel_event=cancel_event),
+                        extra_regex=extra_regex,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                    )
+                    if blocked:
+                        return blocked
     return None
 
 
@@ -2357,6 +2356,105 @@ def _inspect_tar_gz(
     return None, "sha256:" + h.hexdigest(), total_bytes
 
 
+def _scan_bytes_decoded_views(
+    raw: bytes,
+    *,
+    extra_regex: str = "",
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str | None:
+    """Run UTF-32/UTF-16/XML-encoding/UTF-8 markup-stripped DLP checks over an already-decompressed entry."""
+    if not raw:
+        return None
+    first_chunk = raw[:512]
+    has_xml_or_ent = b"&" in raw or b"<" in raw
+    has_nul = b"\x00" in raw
+
+    def _iter_decoded(enc: str, *, byte_offset: int = 0):
+        align = 4 if enc.lower().startswith("utf-32") else (2 if enc.lower().startswith("utf-16") else 1)
+        leftover = b""
+        pos = byte_offset
+        n = len(raw)
+        while pos < n:
+            _check_server_abort(deadline, cancel_event)
+            raw_c = raw[pos : pos + _SCAN_CHUNK_BYTES]
+            pos += _SCAN_CHUNK_BYTES
+            buf = leftover + raw_c
+            if align > 1:
+                rem = len(buf) % align
+                if rem:
+                    leftover = buf[-rem:]
+                    buf = buf[:-rem]
+                else:
+                    leftover = b""
+            if buf:
+                yield buf.decode(enc, errors="ignore")
+
+    if first_chunk[:4] in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"):
+        bom_enc = "utf-32-le" if first_chunk[:4] == b"\xff\xfe\x00\x00" else "utf-32-be"
+        return _scan_text_stream_xml_stripped(
+            _iter_decoded(bom_enc, byte_offset=4),
+            extra_regex=extra_regex,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+    if first_chunk[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        bom_enc = "utf-16-le" if first_chunk[:2] == b"\xff\xfe" else "utf-16-be"
+        return _scan_text_stream_xml_stripped(
+            _iter_decoded(bom_enc, byte_offset=2),
+            extra_regex=extra_regex,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+    m_enc = _XML_ENC_RE.search(first_chunk[:256])
+    if m_enc:
+        enc_name = m_enc.group(1).decode("ascii", errors="ignore")
+        if enc_name and enc_name.lower() not in ("utf-8", "utf8", "ascii") and _is_safe_text_encoding(enc_name):
+            try:
+                blocked = _scan_text_stream_xml_stripped(
+                    _iter_decoded(enc_name),
+                    extra_regex=extra_regex,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+                if blocked:
+                    return blocked
+            except (LookupError, UnicodeError, TypeError, ValueError):
+                pass
+    if has_xml_or_ent:
+        blocked = _scan_text_stream_xml_stripped(
+            _iter_decoded("utf-8"),
+            extra_regex=extra_regex,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+        if blocked:
+            return blocked
+    if has_nul:
+        for offset in (0, 1):
+            for enc in ("utf-16-le", "utf-16-be"):
+                blocked = _scan_text_stream_xml_stripped(
+                    _iter_decoded(enc, byte_offset=offset),
+                    extra_regex=extra_regex,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+                if blocked:
+                    return blocked
+        if b"\x00\x00" in raw:
+            for offset in (0, 1, 2, 3):
+                for enc in ("utf-32-le", "utf-32-be"):
+                    blocked = _scan_text_stream_xml_stripped(
+                        _iter_decoded(enc, byte_offset=offset),
+                        extra_regex=extra_regex,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                    )
+                    if blocked:
+                        return blocked
+    return None
+
+
 def _scan_zip_xml(
     archive: bytes,
     *,
@@ -2370,13 +2468,112 @@ def _scan_zip_xml(
     deadline: float | None = None,
     cancel_event: threading.Event | None = None,
     strict_polyglot: bool = True,
+    preloaded_parts: dict[str, bytes] | None = None,
+    preloaded_infos: list[zipfile.ZipInfo] | None = None,
+    preloaded_comment: bytes = b"",
 ) -> str | None:
     """Recursively scan all decompressed entries of any ZIP/OOXML archive (including EOCD-prefixed and nested
     ZIP/gzip/bz2/xz payloads) with pre-open entry bounds (H-4), stored/deflate-only methods (H-5), strict layout
-    verification (M-5), and UTF-16/UTF-32/entity DLP checks."""
+    verification (M-5), and UTF-16/UTF-32/entity DLP checks.
+
+    When ``preloaded_parts`` is supplied (already validated and decompressed via ``iter_verified_zip_chunks`` by
+    ``verify_office_output_invariants``), skips re-opening and re-decompressing the outer ZIP while running every
+    outer, comment, extra-field, filename, raw, nested-archive, and decoded-view DLP check on the exact same bytes.
+    """
     _check_server_abort(deadline, cancel_event)
     if _depth > MAX_ZIP_SCAN_DEPTH:
         return "export refused: deliverable archive nesting exceeds limit"
+    if preloaded_parts is not None:
+        outer_blocked = _scan_export_normalized(
+            archive, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+        )
+        if outer_blocked:
+            return outer_blocked
+        if preloaded_comment:
+            blocked_ac = _scan_export_normalized(
+                preloaded_comment, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+            ) or _scan_bytes_decoded_views(
+                preloaded_comment, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+            )
+            if blocked_ac:
+                return blocked_ac
+        budget = _budget if _budget is not None else [max_entries, max_total_bytes]
+        entries_iter = (
+            [(info.filename, preloaded_parts[info.filename], info) for info in preloaded_infos]
+            if preloaded_infos is not None
+            else [(name, raw, None) for name, raw in preloaded_parts.items()]
+        )
+        try:
+            for name, raw, info in entries_iter:
+                _check_server_abort(deadline, cancel_event)
+                budget[0] -= 1
+                if budget[0] < 0:
+                    return "export refused: deliverable archive contains too many entries"
+                blocked_name = _scan_export_normalized(
+                    name.encode("utf-8", errors="ignore"),
+                    extra_regex=extra_regex,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                )
+                if blocked_name:
+                    return blocked_name
+                if info is not None:
+                    if info.comment:
+                        blocked_ic = _scan_export_normalized(
+                            info.comment, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                        ) or _scan_bytes_decoded_views(
+                            info.comment, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                        )
+                        if blocked_ic:
+                            return blocked_ic
+                    if info.extra:
+                        blocked_ie = _scan_export_normalized(
+                            info.extra, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                        ) or _scan_bytes_decoded_views(
+                            info.extra, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                        )
+                        if blocked_ie:
+                            return blocked_ie
+                if len(raw) > max_entry_bytes or len(raw) > budget[1]:
+                    return "export refused: deliverable exceeds decompressed size limit"
+                budget[1] -= len(raw)
+                blocked_raw = _scan_export(raw, extra_regex=extra_regex)
+                if blocked_raw:
+                    return blocked_raw
+                blocked_views = _scan_bytes_decoded_views(
+                    raw, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                )
+                if blocked_views:
+                    return blocked_views
+                first_chunk = raw[:512]
+                is_nested_archive = (
+                    first_chunk[:4] == b"PK\x03\x04"
+                    or _is_compressed_or_tar_bytes(first_chunk)
+                    or _ZIP_EOCD_SIG in raw[-_ZIP_TAIL_SCAN_BYTES:]
+                )
+                if is_nested_archive:
+                    if len(raw) > _EXPORT_MAX_NESTED_BYTES:
+                        return "export refused: nested archive entry exceeds size limit"
+                    nested_blocked = _scan_payload(
+                        raw,
+                        extra_regex=extra_regex,
+                        _depth=_depth + 1,
+                        _budget=budget,
+                        max_entries=max_entries,
+                        max_entry_bytes=max_entry_bytes,
+                        max_total_bytes=max_total_bytes,
+                        max_ratio=max_ratio,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                        strict_polyglot=strict_polyglot,
+                    )
+                    if nested_blocked:
+                        return nested_blocked
+                    continue
+        except TimeoutError as exc:
+            return f"export refused: {exc}"
+        return None
+
     # H-4: Bound ZIP central-directory entry count BEFORE `zipfile.ZipFile` allocates any `ZipInfo` objects!
     try:
         eocd = validate_zip_pre_open(archive, max_entries=max_entries)
@@ -2393,6 +2590,8 @@ def _scan_zip_xml(
         with zipfile.ZipFile(io.BytesIO(archive), mode="r") as zf:
             if zf.comment:
                 blocked_c = _scan_export_normalized(
+                    zf.comment, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                ) or _scan_bytes_decoded_views(
                     zf.comment, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
                 )
                 if blocked_c:
@@ -2417,11 +2616,15 @@ def _scan_zip_xml(
                 if info.comment:
                     blocked_ic = _scan_export_normalized(
                         info.comment, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                    ) or _scan_bytes_decoded_views(
+                        info.comment, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
                     )
                     if blocked_ic:
                         return blocked_ic
                 if info.extra:
                     blocked_ie = _scan_export_normalized(
+                        info.extra, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                    ) or _scan_bytes_decoded_views(
                         info.extra, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
                     )
                     if blocked_ie:
@@ -2445,6 +2648,7 @@ def _scan_zip_xml(
                 tail_buf = ZipTailBuffer()
                 has_xml_or_ent = False
                 has_nul = False
+                has_double_nul = False
                 try:
                     for chunk in iter_verified_zip_chunks(
                         archive,
@@ -2462,6 +2666,10 @@ def _scan_zip_xml(
                             has_xml_or_ent = True
                         if not has_nul and b"\x00" in chunk:
                             has_nul = True
+                        if not has_double_nul and (
+                            b"\x00\x00" in chunk or (raw_carry.endswith(b"\x00") and chunk.startswith(b"\x00"))
+                        ):
+                            has_double_nul = True
                         blocked = _scan_export(raw_carry + chunk, extra_regex=extra_regex)
                         if blocked:
                             return blocked
@@ -2580,6 +2788,17 @@ def _scan_zip_xml(
                             )
                             if blocked:
                                 return blocked
+                    if has_double_nul:
+                        for offset in (0, 1, 2, 3):
+                            for enc in ("utf-32-le", "utf-32-be"):
+                                blocked = _scan_text_stream_xml_stripped(
+                                    _iter_entry_decoded(enc, byte_offset=offset),
+                                    extra_regex=extra_regex,
+                                    deadline=deadline,
+                                    cancel_event=cancel_event,
+                                )
+                                if blocked:
+                                    return blocked
             # M-5: After DLP checks (so credential leaks in prefixed ZIPs still report "credential"), reject ambiguous
             # polyglot ZIP layouts (`creds.zip + clean.zip`, comment-embedded clean ZIPs, missing CD entries)!
             if strict_polyglot:
@@ -2785,6 +3004,33 @@ def _cap_server_inspect_payload(obj: Any) -> dict[str, Any]:
     return clipped
 
 
+def _verify_and_scan_office_output(
+    data: bytes,
+    *,
+    original_bytes: bytes | None = None,
+    fmt: str | None = None,
+    expected_provenance: DeliverableProvenance | None = None,
+    extra_regex: str = "",
+) -> str | None:
+    """Verify OOXML output invariants AND run full ZIP/XML/comment/extra DLP scanning with ONE ZipFile open."""
+    verified = verify_office_output_invariants(
+        data,
+        original_bytes=original_bytes,
+        fmt=fmt,
+        expected_provenance=expected_provenance,
+        return_parts=True,
+    )
+    assert verified is not None
+    parts, infos, archive_comment = verified
+    return _scan_zip_xml(
+        data,
+        extra_regex=extra_regex,
+        preloaded_parts=parts,
+        preloaded_infos=infos,
+        preloaded_comment=archive_comment,
+    )
+
+
 def _cmd_digest(command: str) -> str:
     return "sha256:" + hashlib.sha256(command.encode()).hexdigest()[:16]
 
@@ -2810,7 +3056,7 @@ def create(
     snapshots = snapshots or SnapshotStore()
     sessions = SessionManager(core, backend, store, snapshots, limits=limits)
     guard = Guard(SERVER, core)
-    export_audit_sem = asyncio.Semaphore(1)
+    export_audit_sem = asyncio.Semaphore(max(1, int(os.environ.get("CONCLAVE_EXPORT_AUDIT_CONCURRENCY", "1"))))
     server = build_server(
         SERVER,
         "A persistent Linux sandbox with Python for this conversation (chat or room thread). Variables, imports, "
@@ -2842,6 +3088,26 @@ def create(
             body["notice"] = note
         if save is not None:
             body.update(save.as_payload())
+        # Avoid a duplicate core.record_reads RPC when sync_reads() already confirmed every label for this
+        # task tree AND there is no tool-specific object_ref or citation evidence to record.
+        synced = getattr(held, "synced_labels", None)
+        if (
+            evidence is None
+            and object_ref == "derived"
+            and synced is not None
+            and set(labels) <= synced
+        ):
+            meta = ToolResultMeta(
+                label_ids=sorted(set(labels)),
+                server=SERVER,
+                epoch=call.claims.epoch,
+                task_id=call.claims.task_id,
+                artifact_ids=artifact_ids or [],
+            )
+            return CallToolResult(
+                content=[TextContent(type="text", text=json.dumps({"items": [body]}, default=str))],
+                _meta={CONCLAVE_META_KEY: meta.model_dump()},
+            )
         return await labeled_result(
             call,
             core,
@@ -3142,6 +3408,8 @@ def create(
                     root_task_id=call.claims.root_task,
                 )
                 # Gather session inputs + current work files so Click-to-Verify Citation Drawer displays them.
+                # Derive workspace files directly from the already-computed save_workspace manifest to avoid a
+                # redundant backend.list_files() exec on every python call.
                 inputs: list[str] = []
                 seen_inputs: set[str] = set()
                 with contextlib.suppress(Exception):
@@ -3150,13 +3418,24 @@ def create(
                         if p and not p.startswith(".conclave/") and p not in seen_inputs:
                             seen_inputs.add(p)
                             inputs.append(p)
-                with contextlib.suppress(Exception):
-                    raw_files = await backend.list_files(held.handle, ".")
-                    for item in raw_files:
-                        p = item.get("path") if isinstance(item, dict) else str(item)
-                        if p and not p.startswith(".conclave/") and p not in seen_inputs:
+                if save_report is not None and save_report.manifest_paths is not None:
+                    # Keep ev["inputs"] consistent with list_files (depth <= 3, top-level files first, sorted).
+                    ordered_paths = sorted(
+                        (p for p in save_report.manifest_paths if p and not p.startswith(".conclave/") and p.count("/") <= 3),
+                        key=lambda p: (p.count("/"), p),
+                    )
+                    for p in ordered_paths:
+                        if p not in seen_inputs:
                             seen_inputs.add(p)
                             inputs.append(p)
+                else:
+                    with contextlib.suppress(Exception):
+                        raw_files = await backend.list_files(held.handle, ".")
+                        for item in raw_files:
+                            p = item.get("path") if isinstance(item, dict) else str(item)
+                            if p and not p.startswith(".conclave/") and p not in seen_inputs:
+                                seen_inputs.add(p)
+                                inputs.append(p)
                 inputs = inputs[:20]
 
                 rt_cfg = await core.runtime_config(max_age=2.0)
@@ -3505,16 +3784,26 @@ def create(
         except FileNotFoundError as exc:
             return text_result(str(exc), is_error=True)
 
+    _task_created_cache: dict[str, str] = {}
+
     async def _task_created_iso(call: Call) -> str:
         """Fetch immutable root task creation timestamp so audit trails carry a real date while remaining
         byte-deterministic across retries and separate processes."""
+        root_id = call.claims.root_task
+        cached = _task_created_cache.get(root_id)
+        if cached is not None:
+            return cached
         if hasattr(core, "task"):
             try:
-                trow = await core.task(call.claims.root_task)
+                trow = await core.task(root_id)
                 raw_ts = trow.get("created_at") if isinstance(trow, dict) else None
                 if raw_ts:
                     dt = datetime.fromisoformat(str(raw_ts))
-                    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    iso = dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    if len(_task_created_cache) >= 2048:
+                        _task_created_cache.clear()
+                    _task_created_cache[root_id] = iso
+                    return iso
             except Exception:  # noqa: BLE001, S110
                 pass
         return "2026-01-01T00:00:00Z"
@@ -3544,25 +3833,27 @@ def create(
                 )
             except Exception:  # noqa: BLE001
                 cited = []
+        live_cited = cited
+        embedded_cited = cited
         if include_sources and snapshot_key:
             call_digest = hashlib.sha256(snapshot_key.encode("utf-8")).hexdigest()
             if hasattr(store, "snapshot_sources"):
                 try:
-                    cited = await store.snapshot_sources(call.claims.root_task, call_digest, cited)
+                    embedded_cited = await store.snapshot_sources(call.claims.root_task, call_digest, cited)
                 except Exception:  # noqa: BLE001 - fallback for in-memory or pre-migration stores
-                    cited = _mem_source_snapshots.setdefault((call.claims.root_task, call_digest), cited)
+                    embedded_cited = _mem_source_snapshots.setdefault((call.claims.root_task, call_digest), cited)
             else:
-                cited = _mem_source_snapshots.setdefault((call.claims.root_task, call_digest), cited)
+                embedded_cited = _mem_source_snapshots.setdefault((call.claims.root_task, call_digest), cited)
         return (
             DeliverableProvenance(
                 space_id=call.claims.space,
                 epoch=call.claims.epoch,
                 task_id=call.claims.task_id,
                 root_task_id=call.claims.root_task,
-                sources=cited,
+                sources=embedded_cited,
                 generated_at=created_iso,
             ),
-            cited,
+            live_cited,
         )
 
     def _approval_required_result(call: Call, labels: list[int], approval_id: str) -> CallToolResult:
@@ -3627,84 +3918,6 @@ def create(
             super().__init__(message)
             self.labels = sorted(set(labels))
             self.art_inputs = list(art_inputs)
-
-    async def _load_optional_asset(
-        call: Call,
-        held: SessionLease,
-        *,
-        path: str | None = None,
-        artifact_id: str | None = None,
-        max_bytes: int = 5_000_000,
-        kind_label: str = "asset",
-        budget: dict[str, Any] | None = None,
-    ) -> tuple[bytes, str, list[int], dict | None, str]:
-        """Load an auxiliary template, logo, image, or font from `/work` or a permitted space artifact_id
-        with strict aggregate byte budgeting and reference deduplication (H1)."""
-        if bool(path) == bool(artifact_id):
-            raise ValueError(f"{kind_label} requires exactly one of path or artifact_id")
-        if path is not None and not isinstance(path, str):
-            raise ValueError(f"{kind_label} path must be a string")
-        if artifact_id is not None and not isinstance(artifact_id, str):
-            raise ValueError(f"{kind_label} artifact_id must be a string")
-        cache: dict[tuple[str, str], tuple[bytes, str, list[int], dict | None, str]] | None = (
-            budget.get("cache") if isinstance(budget, dict) else None
-        )
-        if artifact_id:
-            cache_key = ("art", str(artifact_id))
-            if cache is not None and cache_key in cache:
-                return cache[cache_key]
-            art = await loadable(call, artifact_id)
-            if not art:
-                raise FileNotFoundError(f"{kind_label} artifact isn't available here")
-            declared_size = art.get("size_bytes")
-            if isinstance(declared_size, int):
-                if declared_size > max_bytes:
-                    raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
-                if budget is not None and budget["total_bytes"] + declared_size > budget["max_total_bytes"]:
-                    raise ValueError(
-                        f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
-                    )
-            data = await artifacts.get(art["uri"])
-            if len(data) > max_bytes:
-                raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
-            if budget is not None:
-                if budget["total_bytes"] + len(data) > budget["max_total_bytes"]:
-                    raise ValueError(
-                        f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
-                    )
-                budget["total_bytes"] += len(data)
-            blob_key = f"b{len(cache) if cache is not None else 0}"
-            res = (data, str(art["name"]), list(art["label_ids"]), art, blob_key)
-            if cache is not None:
-                cache[cache_key] = res
-            return res
-
-        src = safe_user_path(path or "")
-        cache_key = ("path", src)
-        if cache is not None and cache_key in cache:
-            return cache[cache_key]
-        eff_max = max_bytes
-        if budget is not None:
-            rem = budget["max_total_bytes"] - budget["total_bytes"]
-            if rem <= 0:
-                raise ValueError(
-                    f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
-                )
-            eff_max = min(max_bytes, rem)
-        data = await backend.get_file(held.handle, src, max_bytes=eff_max)
-        if len(data) > max_bytes:
-            raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
-        if budget is not None:
-            if budget["total_bytes"] + len(data) > budget["max_total_bytes"]:
-                raise ValueError(
-                    f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
-                )
-            budget["total_bytes"] += len(data)
-        blob_key = f"b{len(cache) if cache is not None else 0}"
-        res = (data, src, [], None, blob_key)
-        if cache is not None:
-            cache[cache_key] = res
-        return res
 
     def _assert_uri_in_artifact_store(uri: str, kind_label: str) -> str:
         """Defense-in-depth containment check: slide pack URIs must reside inside `artifacts.base`."""
@@ -3774,6 +3987,85 @@ def create(
             return None
         return pack
 
+    def _stat_local_sandbox_file(held: SessionLease, rel_path: str) -> int | None:
+        """Best-effort in-process lstat size for LocalBackend paths (never follows symlinks)."""
+        if getattr(backend, "name", "") != "local":
+            return None
+        work = held.handle.get("work") if isinstance(held.handle, dict) else None
+        if not work:
+            return None
+        try:
+            root = Path(str(work)).resolve()
+            cand = root / rel_path
+            if cand.is_symlink():
+                return None
+            st = cand.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            if not cand.resolve().is_relative_to(root):
+                return None
+            return int(st.st_size)
+        except OSError:
+            return None
+
+    def _stat_local_uri_file(uri: str) -> int | None:
+        parsed = urlparse(uri)
+        if parsed.scheme != "file" or parsed.netloc:
+            return None
+        try:
+            st = Path(parsed.path).stat()
+            return int(st.st_size) if stat.S_ISREG(st.st_mode) else None
+        except OSError:
+            return None
+
+    async def _fetch_optional_asset_raw(
+        call: Call,
+        held: SessionLease,
+        *,
+        path: str | None = None,
+        artifact_id: str | None = None,
+        max_bytes: int = 5_000_000,
+        kind_label: str = "asset",
+        preloaded_art: dict | None = None,
+    ) -> tuple[bytes, str, list[int], dict | None]:
+        """Pure I/O fetch of an auxiliary asset without mutating shared budget state (safe for asyncio.gather)."""
+        if bool(path) == bool(artifact_id):
+            raise ValueError(f"{kind_label} requires exactly one of path or artifact_id")
+        if path is not None and not isinstance(path, str):
+            raise ValueError(f"{kind_label} path must be a string")
+        if artifact_id is not None and not isinstance(artifact_id, str):
+            raise ValueError(f"{kind_label} artifact_id must be a string")
+        if artifact_id:
+            art = preloaded_art if preloaded_art is not None else await loadable(call, artifact_id)
+            if not art:
+                raise FileNotFoundError(f"{kind_label} artifact isn't available here")
+            declared_size = art.get("size_bytes")
+            if isinstance(declared_size, int) and declared_size > max_bytes:
+                raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
+            data = await artifacts.get(art["uri"])
+            if len(data) > max_bytes:
+                raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
+            return data, str(art["name"]), list(art["label_ids"]), art
+        src = safe_user_path(path or "")
+        data = await backend.get_file(held.handle, src, max_bytes=max_bytes)
+        if len(data) > max_bytes:
+            raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
+        return data, src, [], None
+
+    async def _fetch_slide_pack_blob_raw(uri: str, *, max_bytes: int, kind_label: str) -> bytes:
+        """Pure I/O fetch of a slide-pack blob without mutating shared budget state (safe for asyncio.gather)."""
+        safe_uri = _assert_uri_in_artifact_store(uri, kind_label)
+        try:
+            data = await artifacts.get(safe_uri)
+        except (FileNotFoundError, OSError) as exc:
+            # H4: never leak host filesystem paths or raw OS error strings
+            raise ValueError(f"{kind_label} is unavailable in artifact storage") from exc
+        if not data:
+            raise ValueError(f"{kind_label} is empty")
+        if len(data) > max_bytes:
+            raise ValueError(f"{kind_label} exceeds maximum size ({max_bytes} bytes)")
+        return data
+
     async def _resolve_pptx_brand_assets(
         call: Call,
         held: SessionLease,
@@ -3785,7 +4077,8 @@ def create(
         slide_pack_rec: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bytes | None, list[int], list[tuple[str, dict]], list[str], list[str]]:
         """Load corporate template (or registered slide pack), brand logos, custom fonts, and per-section images
-        with strict H1 caps, blob deduplication, and full incremental IFC label tracking on both success and error paths."""
+        concurrently with strict H1 caps, blob deduplication, and full incremental IFC label tracking on both
+        success and error paths."""
         # Pre-check counts BEFORE reading any bytes (H1, M7)
         img_sections = [
             (idx, sec["image"])
@@ -3843,189 +4136,388 @@ def create(
             if name not in input_names:
                 input_names.append(name)
 
+        # Merge corporate slide pack brand defaults underneath explicit caller brand overrides
+        merged_brand: dict[str, Any] = {}
+        if slide_pack_rec is not None:
+            if slide_pack_rec.get("brand_name"):
+                merged_brand["brand_name"] = str(slide_pack_rec["brand_name"])
+            if slide_pack_rec.get("footer_text"):
+                merged_brand["footer_text"] = str(slide_pack_rec["footer_text"])
+            if slide_pack_rec.get("logo_position"):
+                merged_brand["logo_position"] = str(slide_pack_rec["logo_position"])
+            if slide_pack_rec.get("logo_width_in") is not None:
+                merged_brand["logo_width_in"] = float(slide_pack_rec["logo_width_in"])
+        if isinstance(brand, dict):
+            for k, v in brand.items():
+                if k not in (
+                    "logo_path",
+                    "logo_artifact_id",
+                    "logo_dark_path",
+                    "logo_dark_artifact_id",
+                    "font_paths",
+                    "font_artifact_ids",
+                ):
+                    merged_brand[k] = v
+        if merged_brand:
+            worker_extras["brand"] = merged_brand
+
+        # Build canonical slot list and deduplicated concurrent fetch plan.
+        # Each slot: (role, extra_info, is_pack, fetch_key, path, art_id, pack_uri, max_bytes, kind_label)
+        slots: list[dict[str, Any]] = []
+        unique_fetches: dict[tuple[str, str], dict[str, Any]] = {}
+
+        def _register_caller_slot(
+            role: str,
+            *,
+            path: Any = None,
+            artifact_id: Any = None,
+            max_bytes: int,
+            kind_label: str,
+            meta: Any = None,
+        ) -> None:
+            if bool(path) == bool(artifact_id):
+                raise ValueError(f"{kind_label} requires exactly one of path or artifact_id")
+            if path is not None and not isinstance(path, str):
+                raise ValueError(f"{kind_label} path must be a string")
+            if artifact_id is not None and not isinstance(artifact_id, str):
+                raise ValueError(f"{kind_label} artifact_id must be a string")
+            if artifact_id:
+                fkey = ("art", str(artifact_id))
+            else:
+                fkey = ("path", safe_user_path(path or ""))
+            slots.append(
+                {
+                    "role": role,
+                    "is_pack": False,
+                    "fkey": fkey,
+                    "path": fkey[1] if fkey[0] == "path" else None,
+                    "art_id": fkey[1] if fkey[0] == "art" else None,
+                    "max_bytes": max_bytes,
+                    "kind_label": kind_label,
+                    "meta": meta,
+                }
+            )
+            prev = unique_fetches.get(fkey)
+            if prev is None:
+                unique_fetches[fkey] = {
+                    "is_pack": False,
+                    "path": fkey[1] if fkey[0] == "path" else None,
+                    "art_id": fkey[1] if fkey[0] == "art" else None,
+                    "max_bytes": max_bytes,
+                    "kind_label": kind_label,
+                }
+            elif max_bytes > prev["max_bytes"]:
+                prev["max_bytes"] = max_bytes
+
+        def _register_pack_slot(
+            role: str, *, uri: str, max_bytes: int, kind_label: str, display_name: str, meta: Any = None
+        ) -> None:
+            safe_uri = _assert_uri_in_artifact_store(uri, kind_label)
+            fkey = ("pack", safe_uri)
+            slots.append(
+                {
+                    "role": role,
+                    "is_pack": True,
+                    "fkey": fkey,
+                    "uri": safe_uri,
+                    "max_bytes": max_bytes,
+                    "kind_label": kind_label,
+                    "display_name": display_name,
+                    "meta": meta,
+                }
+            )
+            prev = unique_fetches.get(fkey)
+            if prev is None:
+                unique_fetches[fkey] = {
+                    "is_pack": True,
+                    "uri": safe_uri,
+                    "max_bytes": max_bytes,
+                    "kind_label": kind_label,
+                }
+            elif max_bytes > prev["max_bytes"]:
+                prev["max_bytes"] = max_bytes
+
+        if template_path or template_artifact_id:
+            _register_caller_slot(
+                "template",
+                path=template_path,
+                artifact_id=template_artifact_id,
+                max_bytes=MAX_PPTX_AUX_ASSETS_BYTES,
+                kind_label="PowerPoint template",
+            )
+        elif slide_pack_rec is not None and slide_pack_rec.get("template_uri"):
+            pack_name = str(slide_pack_rec.get("template_filename") or f"{slide_pack_rec.get('slug', 'pack')}.potx")
+            _register_pack_slot(
+                "template",
+                uri=str(slide_pack_rec["template_uri"]),
+                max_bytes=MAX_PPTX_AUX_ASSETS_BYTES,
+                kind_label="corporate slide pack template",
+                display_name=f"slide_pack:{slide_pack_rec.get('slug')}/{pack_name}",
+            )
+
+        caller_logo = isinstance(brand, dict) and (brand.get("logo_path") or brand.get("logo_artifact_id"))
+        caller_logo_dark = isinstance(brand, dict) and (brand.get("logo_dark_path") or brand.get("logo_dark_artifact_id"))
+        if caller_logo:
+            assert isinstance(brand, dict)
+            _register_caller_slot(
+                "logo",
+                path=brand.get("logo_path"),
+                artifact_id=brand.get("logo_artifact_id"),
+                max_bytes=5_000_000,
+                kind_label="brand logo",
+            )
+        elif slide_pack_rec is not None and slide_pack_rec.get("logo_light_uri"):
+            _register_pack_slot(
+                "logo",
+                uri=str(slide_pack_rec["logo_light_uri"]),
+                max_bytes=5_000_000,
+                kind_label="slide pack light logo",
+                display_name=str(slide_pack_rec.get("logo_light_filename") or "logo.png"),
+            )
+
+        if caller_logo_dark:
+            assert isinstance(brand, dict)
+            _register_caller_slot(
+                "logo_dark",
+                path=brand.get("logo_dark_path"),
+                artifact_id=brand.get("logo_dark_artifact_id"),
+                max_bytes=5_000_000,
+                kind_label="dark brand logo",
+            )
+        elif slide_pack_rec is not None and slide_pack_rec.get("logo_dark_uri"):
+            _register_pack_slot(
+                "logo_dark",
+                uri=str(slide_pack_rec["logo_dark_uri"]),
+                max_bytes=5_000_000,
+                kind_label="slide pack dark logo",
+                display_name=str(slide_pack_rec.get("logo_dark_filename") or "logo-dark.png"),
+            )
+
+        has_caller_fonts = bool(raw_font_paths or raw_font_aids)
+        for fp in raw_font_paths:
+            _register_caller_slot("font", path=fp, max_bytes=4_000_000, kind_label="font")
+        for fa_id in raw_font_aids:
+            _register_caller_slot("font", artifact_id=fa_id, max_bytes=4_000_000, kind_label="font")
+        if not has_caller_fonts and slide_pack_rec is not None and isinstance(slide_pack_rec.get("fonts"), list):
+            for pf in slide_pack_rec["fonts"][:MAX_PPTX_CUSTOM_FONTS]:
+                if not isinstance(pf, dict) or not pf.get("uri"):
+                    continue
+                _register_pack_slot(
+                    "font",
+                    uri=str(pf["uri"]),
+                    max_bytes=4_000_000,
+                    kind_label="slide pack font",
+                    display_name=str(pf.get("filename") or "brand.ttf"),
+                )
+
+        for idx, img_spec in img_sections:
+            _register_caller_slot(
+                "slide_image",
+                path=img_spec.get("path"),
+                artifact_id=img_spec.get("artifact_id"),
+                max_bytes=5_000_000,
+                kind_label=f"slide {idx + 1} image",
+                meta=idx,
+            )
+
+        # Pre-check declared artifact size_bytes and local file stat sizes against aggregate budgets BEFORE
+        # downloading any blobs in parallel, and cap concurrent blob fetches to Semaphore(4) for 512Mi pods.
+        fetched: dict[tuple[str, str], Any] = {}
+        if unique_fetches:
+            art_meta_map: dict[tuple[str, str], dict | None] = {}
+            art_fkeys = [k for k, v in unique_fetches.items() if not v["is_pack"] and v["art_id"]]
+            if art_fkeys:
+                meta_sem = asyncio.Semaphore(4)
+
+                async def _lookup_art_meta(fkey: tuple[str, str], aid: str) -> tuple[tuple[str, str], Any]:
+                    async with meta_sem:
+                        try:
+                            return fkey, await loadable(call, aid)
+                        except Exception as exc:  # noqa: BLE001
+                            return fkey, exc
+
+                for fkey, mres in await asyncio.gather(
+                    *(_lookup_art_meta(k, str(unique_fetches[k]["art_id"])) for k in art_fkeys)
+                ):
+                    if isinstance(mres, Exception):
+                        fetched[fkey] = mres
+                    elif not mres:
+                        fetched[fkey] = FileNotFoundError(
+                            f"{unique_fetches[fkey]['kind_label']} artifact isn't available here"
+                        )
+                    else:
+                        art_meta_map[fkey] = mres
+
+            pre_caller_bytes = 0
+            pre_pack_bytes = 0
+            for fkey, spec in unique_fetches.items():
+                if fkey in fetched:
+                    continue
+                if spec["is_pack"]:
+                    st_sz = _stat_local_uri_file(spec["uri"])
+                    if st_sz is not None:
+                        if st_sz > spec["max_bytes"]:
+                            fetched[fkey] = ValueError(
+                                f"{spec['kind_label']} exceeds maximum size ({spec['max_bytes']} bytes)"
+                            )
+                            continue
+                        pre_pack_bytes += st_sz
+                elif spec["art_id"]:
+                    art_m = art_meta_map.get(fkey)
+                    decl = art_m.get("size_bytes") if isinstance(art_m, dict) else None
+                    if isinstance(decl, int) and decl >= 0:
+                        if decl > spec["max_bytes"]:
+                            fetched[fkey] = ValueError(
+                                f"{spec['kind_label']} exceeds maximum size ({spec['max_bytes']} bytes)"
+                            )
+                            continue
+                        pre_caller_bytes += decl
+                elif spec["path"]:
+                    st_sz = _stat_local_sandbox_file(held, spec["path"])
+                    if st_sz is not None:
+                        if st_sz > spec["max_bytes"]:
+                            fetched[fkey] = ValueError(
+                                f"{spec['kind_label']} exceeds maximum size ({spec['max_bytes']} bytes)"
+                            )
+                            continue
+                        pre_caller_bytes += st_sz
+
+            if pre_caller_bytes > budget["max_total_bytes"]:
+                raise ValueError(
+                    f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
+                )
+            if pre_pack_bytes > pack_budget["max_total_bytes"]:
+                raise ValueError(
+                    f"total attached assets exceed maximum aggregate size ({pack_budget['max_total_bytes']} bytes)"
+                )
+
+            pending_fetches = [(k, v) for k, v in unique_fetches.items() if k not in fetched]
+            if pending_fetches:
+                fetch_sem = asyncio.Semaphore(4)
+                running_bytes = {"caller": 0, "pack": 0}
+
+                async def _do_fetch(fkey: tuple[str, str], spec: dict[str, Any]) -> tuple[tuple[str, str], Any]:
+                    async with fetch_sem:
+                        bucket = "pack" if spec["is_pack"] else "caller"
+                        max_tot = pack_budget["max_total_bytes"] if spec["is_pack"] else budget["max_total_bytes"]
+                        remaining = max_tot - running_bytes[bucket]
+                        if remaining <= 0:
+                            return fkey, ValueError(
+                                f"total attached assets exceed maximum aggregate size ({max_tot} bytes)"
+                            )
+                        eff_max = min(spec["max_bytes"], remaining)
+                        try:
+                            if spec["is_pack"]:
+                                res = await _fetch_slide_pack_blob_raw(
+                                    spec["uri"], max_bytes=eff_max, kind_label=spec["kind_label"]
+                                )
+                                running_bytes[bucket] += len(res)
+                            else:
+                                res = await _fetch_optional_asset_raw(
+                                    call,
+                                    held,
+                                    path=spec["path"],
+                                    artifact_id=spec["art_id"],
+                                    max_bytes=eff_max,
+                                    kind_label=spec["kind_label"],
+                                    preloaded_art=art_meta_map.get(fkey),
+                                )
+                                running_bytes[bucket] += len(res[0])
+                            return fkey, res
+                        except Exception as exc:  # noqa: BLE001
+                            return fkey, exc
+
+                for fkey, res in await asyncio.gather(*(_do_fetch(k, v) for k, v in pending_fetches)):
+                    fetched[fkey] = res
+
+        # M1 IFC guarantee: record labels/inputs of EVERY successfully loaded artifact BEFORE raising any error.
+        pack_labels_all = [int(x) for x in (slide_pack_rec.get("label_ids") or [])] if slide_pack_rec else []
+        for slot in slots:
+            res = fetched.get(slot["fkey"])
+            if isinstance(res, Exception) or res is None:
+                continue
+            if slot["is_pack"]:
+                extra_labels.extend(pack_labels_all)
+            else:
+                _, _, lbls, art_rec = res
+                extra_labels.extend(lbls)
+                aid = slot.get("art_id")
+                if art_rec and aid and aid not in seen_art_ids:
+                    seen_art_ids.add(aid)
+                    art_inputs.append((aid, art_rec))
+
+        # Apply budgets, deduplication, validation, and canonical key/digest ordering sequentially.
+        custom_font_keys: list[list[str]] = []
+        slide_image_keys: dict[str, str] = {}
         try:
-            # Merge corporate slide pack brand defaults underneath explicit caller brand overrides
-            merged_brand: dict[str, Any] = {}
-            if slide_pack_rec is not None:
-                if slide_pack_rec.get("brand_name"):
-                    merged_brand["brand_name"] = str(slide_pack_rec["brand_name"])
-                if slide_pack_rec.get("footer_text"):
-                    merged_brand["footer_text"] = str(slide_pack_rec["footer_text"])
-                if slide_pack_rec.get("logo_position"):
-                    merged_brand["logo_position"] = str(slide_pack_rec["logo_position"])
-                if slide_pack_rec.get("logo_width_in") is not None:
-                    merged_brand["logo_width_in"] = float(slide_pack_rec["logo_width_in"])
-            if isinstance(brand, dict):
-                for k, v in brand.items():
-                    if k not in (
-                        "logo_path",
-                        "logo_artifact_id",
-                        "logo_dark_path",
-                        "logo_dark_artifact_id",
-                        "font_paths",
-                        "font_artifact_ids",
-                    ):
-                        merged_brand[k] = v
-            if merged_brand:
-                worker_extras["brand"] = merged_brand
+            for slot in slots:
+                fkey = slot["fkey"]
+                res = fetched[fkey]
+                if isinstance(res, Exception):
+                    raise res
+                role = slot["role"]
+                if slot["is_pack"]:
+                    data_b: bytes = res
+                    if len(data_b) > slot["max_bytes"]:
+                        raise ValueError(f"{slot['kind_label']} exceeds maximum size ({slot['max_bytes']} bytes)")
+                    pcache = pack_budget["cache"]
+                    if fkey in pcache:
+                        bkey = pcache[fkey]
+                    else:
+                        if pack_budget["total_bytes"] + len(data_b) > pack_budget["max_total_bytes"]:
+                            raise ValueError(
+                                f"total attached assets exceed maximum aggregate size ({pack_budget['max_total_bytes']} bytes)"
+                            )
+                        pack_budget["total_bytes"] += len(data_b)
+                        bkey = f"pk{len(pcache)}"
+                        pcache[fkey] = bkey
+                    name = slot["display_name"]
+                    _track_loaded(data_b, name, pack_labels_all, None, None, bkey)
+                else:
+                    data_b, name, lbls, art_rec = res
+                    if len(data_b) > slot["max_bytes"]:
+                        raise ValueError(f"{slot['kind_label']} exceeds maximum size ({slot['max_bytes']} bytes)")
+                    ccache = budget["cache"]
+                    if fkey in ccache:
+                        bkey = ccache[fkey]
+                    else:
+                        if budget["total_bytes"] + len(data_b) > budget["max_total_bytes"]:
+                            raise ValueError(
+                                f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
+                            )
+                        budget["total_bytes"] += len(data_b)
+                        bkey = f"b{len(ccache)}"
+                        ccache[fkey] = bkey
+                    _track_loaded(data_b, name, lbls, art_rec, slot.get("art_id"), bkey)
 
-            if template_path or template_artifact_id:
-                t_bytes, t_name, t_labels, t_art, t_key = await _load_optional_asset(
-                    call,
-                    held,
-                    path=template_path,
-                    artifact_id=template_artifact_id,
-                    max_bytes=MAX_PPTX_AUX_ASSETS_BYTES,
-                    kind_label="PowerPoint template",
-                    budget=budget,
-                )
-                # Track loaded template labels BEFORE running zip/structure validation (M1)!
-                _track_loaded(t_bytes, t_name, t_labels, t_art, template_artifact_id, t_key)
-                await _run_in_fresh_thread(validate_office_input_bounds, t_bytes)
-                template_bytes = t_bytes
-                worker_extras["template_key"] = t_key
-                digests.append(f"tpl:{hashlib.sha256(t_bytes).hexdigest()[:16]}")
-            elif slide_pack_rec is not None and slide_pack_rec.get("template_uri"):
-                pack_labels = [int(x) for x in (slide_pack_rec.get("label_ids") or [])]
-                pack_name = str(slide_pack_rec.get("template_filename") or f"{slide_pack_rec.get('slug', 'pack')}.potx")
-                t_bytes, t_key = await _load_slide_pack_blob(
-                    str(slide_pack_rec["template_uri"]),
-                    max_bytes=MAX_PPTX_AUX_ASSETS_BYTES,
-                    kind_label="corporate slide pack template",
-                    budget=pack_budget,
-                )
-                _track_loaded(t_bytes, f"slide_pack:{slide_pack_rec.get('slug')}/{pack_name}", pack_labels, None, None, t_key)
-                await _run_in_fresh_thread(validate_office_input_bounds, t_bytes)
-                template_bytes = t_bytes
-                worker_extras["template_key"] = t_key
-                digests.append(f"pack:{slide_pack_rec.get('pack_id')}:v{slide_pack_rec.get('version', 1)}:{hashlib.sha256(t_bytes).hexdigest()[:16]}")
+                sha16 = hashlib.sha256(data_b).hexdigest()[:16]
+                if role == "template":
+                    await _run_in_fresh_thread(validate_office_input_bounds, data_b)
+                    template_bytes = data_b
+                    worker_extras["template_key"] = bkey
+                    if slot["is_pack"] and slide_pack_rec is not None:
+                        digests.append(
+                            f"pack:{slide_pack_rec.get('pack_id')}:v{slide_pack_rec.get('version', 1)}:{sha16}"
+                        )
+                    else:
+                        digests.append(f"tpl:{sha16}")
+                elif role == "logo":
+                    worker_extras["logo_key"] = bkey
+                    digests.append(f"logo:{sha16}")
+                elif role == "logo_dark":
+                    worker_extras["logo_dark_key"] = bkey
+                    digests.append(f"logo_dark:{sha16}")
+                elif role == "font":
+                    validate_font_bytes(data_b)
+                    custom_font_keys.append([posixpath.basename(name), bkey])
+                    digests.append(f"font:{sha16}")
+                elif role == "slide_image":
+                    idx = int(slot["meta"])
+                    slide_image_keys[str(idx)] = bkey
+                    digests.append(f"img{idx}:{sha16}")
 
-            # Logos: explicit caller logos override slide pack logos
-            caller_logo = isinstance(brand, dict) and (brand.get("logo_path") or brand.get("logo_artifact_id"))
-            caller_logo_dark = isinstance(brand, dict) and (brand.get("logo_dark_path") or brand.get("logo_dark_artifact_id"))
-            if caller_logo:
-                assert isinstance(brand, dict)
-                lb, ln, ll, la, lk = await _load_optional_asset(
-                    call,
-                    held,
-                    path=brand.get("logo_path"),
-                    artifact_id=brand.get("logo_artifact_id"),
-                    max_bytes=5_000_000,
-                    kind_label="brand logo",
-                    budget=budget,
-                )
-                _track_loaded(
-                    lb,
-                    ln,
-                    ll,
-                    la,
-                    str(brand["logo_artifact_id"]) if brand.get("logo_artifact_id") else None,
-                    lk,
-                )
-                worker_extras["logo_key"] = lk
-                digests.append(f"logo:{hashlib.sha256(lb).hexdigest()[:16]}")
-            elif slide_pack_rec is not None and slide_pack_rec.get("logo_light_uri"):
-                pack_labels = [int(x) for x in (slide_pack_rec.get("label_ids") or [])]
-                lb, lk = await _load_slide_pack_blob(
-                    str(slide_pack_rec["logo_light_uri"]),
-                    max_bytes=5_000_000,
-                    kind_label="slide pack light logo",
-                    budget=pack_budget,
-                )
-                _track_loaded(lb, str(slide_pack_rec.get("logo_light_filename") or "logo.png"), pack_labels, None, None, lk)
-                worker_extras["logo_key"] = lk
-                digests.append(f"logo:{hashlib.sha256(lb).hexdigest()[:16]}")
-
-            if caller_logo_dark:
-                assert isinstance(brand, dict)
-                ldb, ldn, ldl, lda, ldk = await _load_optional_asset(
-                    call,
-                    held,
-                    path=brand.get("logo_dark_path"),
-                    artifact_id=brand.get("logo_dark_artifact_id"),
-                    max_bytes=5_000_000,
-                    kind_label="dark brand logo",
-                    budget=budget,
-                )
-                _track_loaded(
-                    ldb,
-                    ldn,
-                    ldl,
-                    lda,
-                    str(brand["logo_dark_artifact_id"]) if brand.get("logo_dark_artifact_id") else None,
-                    ldk,
-                )
-                worker_extras["logo_dark_key"] = ldk
-                digests.append(f"logo_dark:{hashlib.sha256(ldb).hexdigest()[:16]}")
-            elif slide_pack_rec is not None and slide_pack_rec.get("logo_dark_uri"):
-                pack_labels = [int(x) for x in (slide_pack_rec.get("label_ids") or [])]
-                ldb, ldk = await _load_slide_pack_blob(
-                    str(slide_pack_rec["logo_dark_uri"]),
-                    max_bytes=5_000_000,
-                    kind_label="slide pack dark logo",
-                    budget=pack_budget,
-                )
-                _track_loaded(ldb, str(slide_pack_rec.get("logo_dark_filename") or "logo-dark.png"), pack_labels, None, None, ldk)
-                worker_extras["logo_dark_key"] = ldk
-                digests.append(f"logo_dark:{hashlib.sha256(ldb).hexdigest()[:16]}")
-
-            custom_font_keys: list[list[str]] = []
-            for fp in raw_font_paths:
-                fb, fn, fl, _, fk = await _load_optional_asset(
-                    call, held, path=fp, max_bytes=4_000_000, kind_label="font", budget=budget
-                )
-                _track_loaded(fb, fn, fl, None, None, fk)
-                validate_font_bytes(fb)
-                custom_font_keys.append([posixpath.basename(fn), fk])
-                digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
-            for fa_id in raw_font_aids:
-                fb, fn, fl, fa, fk = await _load_optional_asset(
-                    call, held, artifact_id=fa_id, max_bytes=4_000_000, kind_label="font", budget=budget
-                )
-                _track_loaded(fb, fn, fl, fa, fa_id, fk)
-                validate_font_bytes(fb)
-                custom_font_keys.append([posixpath.basename(fn), fk])
-                digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
-            if not custom_font_keys and slide_pack_rec is not None and isinstance(slide_pack_rec.get("fonts"), list):
-                pack_labels = [int(x) for x in (slide_pack_rec.get("label_ids") or [])]
-                for pf in slide_pack_rec["fonts"][:MAX_PPTX_CUSTOM_FONTS]:
-                    if not isinstance(pf, dict) or not pf.get("uri"):
-                        continue
-                    fb, fk = await _load_slide_pack_blob(
-                        str(pf["uri"]),
-                        max_bytes=4_000_000,
-                        kind_label="slide pack font",
-                        budget=pack_budget,
-                    )
-                    fn = str(pf.get("filename") or "brand.ttf")
-                    _track_loaded(fb, fn, pack_labels, None, None, fk)
-                    validate_font_bytes(fb)
-                    custom_font_keys.append([posixpath.basename(fn), fk])
-                    digests.append(f"font:{hashlib.sha256(fb).hexdigest()[:16]}")
             if custom_font_keys:
                 worker_extras["custom_font_keys"] = custom_font_keys
-
-            slide_image_keys: dict[str, str] = {}
-            for idx, img_spec in img_sections:
-                ib, iname, ilabels, iart, ikey = await _load_optional_asset(
-                    call,
-                    held,
-                    path=img_spec.get("path"),
-                    artifact_id=img_spec.get("artifact_id"),
-                    max_bytes=5_000_000,
-                    kind_label=f"slide {idx + 1} image",
-                    budget=budget,
-                )
-                _track_loaded(
-                    ib,
-                    iname,
-                    ilabels,
-                    iart,
-                    str(img_spec["artifact_id"]) if img_spec.get("artifact_id") else None,
-                    ikey,
-                )
-                slide_image_keys[str(idx)] = ikey
-                digests.append(f"img{idx}:{hashlib.sha256(ib).hexdigest()[:16]}")
             if slide_image_keys:
                 worker_extras["slide_image_keys"] = slide_image_keys
             if asset_blobs_b64:
@@ -4177,11 +4669,14 @@ def create(
         ev_extra: dict[str, Any] | None,
         payload_extra: dict[str, Any],
         object_ref: str,
+        cited: list[str] | None = None,
+        pre_scanned: bool = False,
     ) -> CallToolResult:
-        scanner = _scan_zip_xml if fmt in ("docx", "xlsx", "pptx") else _scan_export_normalized
-        blocked = await _run_in_fresh_thread(scanner, data, extra_regex=extra_rx)
-        if blocked:
-            return await labeled_error(call, labels, blocked)
+        if not pre_scanned:
+            scanner = _scan_zip_xml if fmt in ("docx", "xlsx", "pptx") else _scan_export_normalized
+            blocked = await _run_in_fresh_thread(scanner, data, extra_regex=extra_rx)
+            if blocked:
+                return await labeled_error(call, labels, blocked)
 
         if export_artifact and parent_artifact_id is not None:
             # Ask before anybody approves it and before the file is stored; core checks again when it saves.
@@ -4202,7 +4697,8 @@ def create(
         if gated is not None:
             return gated
 
-        _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
+        if cited is None:
+            _, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True)
         await backend.put_file(held.handle, dest, data)
         save_report = await sessions.save_workspace(held, interim=False, own_paths={dest})
         artifact_ids: list[str] = []
@@ -4987,7 +5483,8 @@ def create(
                     f"office_create:{dest}:{hashlib.sha256(raw_blob).hexdigest()}:{fmt}:"
                     f"{skip_cover}:{include_provenance_slide}:{','.join(asset_digests)}"
                 )
-                prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
+                prov, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
+                dlp_blocked: str | None = None
                 try:
                     worker_res = await run_office_in_executor(
                         backend,
@@ -4998,12 +5495,13 @@ def create(
                     )
                     data: bytes = worker_res["data"]
                     meta_info: dict[str, Any] = _whitelist_worker_meta(worker_res.get("meta"))
-                    await _run_in_fresh_thread(
-                        verify_office_output_invariants,
+                    dlp_blocked = await _run_in_fresh_thread(
+                        _verify_and_scan_office_output,
                         data,
                         original_bytes=template_bytes,
                         fmt=fmt,
                         expected_provenance=prov,
+                        extra_regex=extra_rx,
                     )
                 except (ValueError, OfficeWorkerError) as exc:
                     if is_auto_default_pack and fmt == "pptx" and resolved_slide_pack is not None:
@@ -5057,7 +5555,7 @@ def create(
                                 f"office_create:{dest}:{hashlib.sha256(raw_blob).hexdigest()}:{fmt}:"
                                 f"{skip_cover}:{include_provenance_slide}:{','.join(fb_digests)}"
                             )
-                            prov, _ = await _provenance_for(
+                            prov, cited = await _provenance_for(
                                 call, created_iso=created_iso, include_sources=True, snapshot_key=fb_snap
                             )
                             worker_res = await run_office_in_executor(
@@ -5069,17 +5567,20 @@ def create(
                             )
                             data = worker_res["data"]
                             meta_info = _whitelist_worker_meta(worker_res.get("meta"))
-                            await _run_in_fresh_thread(
-                                verify_office_output_invariants,
+                            dlp_blocked = await _run_in_fresh_thread(
+                                _verify_and_scan_office_output,
                                 data,
                                 original_bytes=None,
                                 fmt=fmt,
                                 expected_provenance=prov,
+                                extra_regex=extra_rx,
                             )
                         except (ValueError, OfficeWorkerError, _AssetLoadError, FileNotFoundError, OSError) as exc2:
                             return await labeled_error(call, labels, f"office create failed: {exc2}")
                     else:
                         return await labeled_error(call, labels, f"office create failed: {exc}")
+                if dlp_blocked:
+                    return await labeled_error(call, labels, dlp_blocked)
 
                 if auto_pack_warnings:
                     existing_w = list(meta_info.get("warnings") or [])
@@ -5147,6 +5648,8 @@ def create(
                         **({"slide_pack_used": slide_pack_summary} if slide_pack_summary else {}),
                     },
                     object_ref=f"office:create:{fname}",
+                    cited=cited,
+                    pre_scanned=True,
                 )
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
@@ -5222,7 +5725,8 @@ def create(
                 except ValueError as exc:
                     return await labeled_error(call, prospective_labels, f"office mutate failed: {exc}")
 
-                # Pre-resolve any image assets referenced in PowerPoint mutation ops with H1 caps, deduplication & M1 IFC tracking
+                # Pre-resolve any image assets referenced in PowerPoint mutation ops concurrently with H1 caps,
+                # deduplication & M1 IFC tracking.
                 op_img_budget: dict[str, Any] = {
                     "total_bytes": 0,
                     "max_total_bytes": MAX_PPTX_AUX_ASSETS_BYTES,
@@ -5237,6 +5741,8 @@ def create(
                 op_asset_digests: list[str] = []
                 op_img_count = 0
                 prospective_set = set(prospective_labels)
+                op_img_slots: list[tuple[int, dict[str, Any], tuple[str, str], str | None, str | None]] = []
+                unique_op_fetches: dict[tuple[str, str], dict[str, Any]] = {}
                 for op_i, raw_op in enumerate(operations):
                     if not isinstance(raw_op, dict):
                         resolved_ops.append(raw_op)
@@ -5273,29 +5779,34 @@ def create(
                                 sorted(prospective_set),
                                 f"office mutate failed: at most {MAX_PPTX_IMAGES} images may be attached per call",
                             )
-                        try:
-                            ib, iname, ilabels, iart, ikey = await _load_optional_asset(
+                        kind_lbl = f"operation {op_i} image"
+                        if bool(img_p) == bool(img_aid):
+                            return await labeled_error(
                                 call,
-                                held,
-                                path=img_p,
-                                artifact_id=img_aid,
-                                max_bytes=5_000_000,
-                                kind_label=f"operation {op_i} image",
-                                budget=op_img_budget,
+                                sorted(prospective_set),
+                                f"office mutate failed: {kind_lbl} requires exactly one of path or artifact_id",
                             )
-                        except (FileNotFoundError, ValueError) as exc:
-                            return await labeled_error(call, sorted(prospective_set), f"office mutate failed: {exc}")
-                        if ikey not in op_asset_blobs_b64:
-                            op_asset_blobs_b64[ikey] = base64.b64encode(ib).decode("ascii")
-                        op_copy["image_key"] = ikey
-                        op_extra_labels.extend(ilabels)
-                        prospective_set.update(ilabels)
-                        if iart and img_aid and str(img_aid) not in seen_op_aids:
-                            seen_op_aids.add(str(img_aid))
-                            op_art_inputs.append((str(img_aid), iart))
-                        if iname not in op_input_names:
-                            op_input_names.append(iname)
-                        op_asset_digests.append(f"op{op_i}:{hashlib.sha256(ib).hexdigest()[:16]}")
+                        if img_p is not None and not isinstance(img_p, str):
+                            return await labeled_error(
+                                call, sorted(prospective_set), f"office mutate failed: {kind_lbl} path must be a string"
+                            )
+                        if img_aid is not None and not isinstance(img_aid, str):
+                            return await labeled_error(
+                                call,
+                                sorted(prospective_set),
+                                f"office mutate failed: {kind_lbl} artifact_id must be a string",
+                            )
+                        if img_aid:
+                            fkey = ("art", str(img_aid))
+                        else:
+                            fkey = ("path", safe_user_path(img_p or ""))
+                        op_img_slots.append((op_i, op_copy, fkey, img_p, img_aid))
+                        if fkey not in unique_op_fetches:
+                            unique_op_fetches[fkey] = {
+                                "path": fkey[1] if fkey[0] == "path" else None,
+                                "art_id": fkey[1] if fkey[0] == "art" else None,
+                                "kind_label": kind_lbl,
+                            }
                     resolved_ops.append(op_copy)
 
                 # Optional corporate slide pack icon source for PPTX mutations (`add_icon` / `add_slide`)
@@ -5341,21 +5852,165 @@ def create(
                     except ValueError:
                         mut_pack_rec = None
 
-                if mut_pack_rec is not None and mut_pack_rec.get("template_uri"):
-                    mut_pack_budget: dict[str, Any] = {
-                        "total_bytes": 0,
-                        "max_total_bytes": MAX_PPTX_AUX_ASSETS_BYTES,
-                        "cache": {},
-                    }
-                    try:
-                        mp_bytes, mp_key = await _load_slide_pack_blob(
-                            str(mut_pack_rec["template_uri"]),
-                            max_bytes=MAX_PPTX_AUX_ASSETS_BYTES,
-                            kind_label="corporate slide pack template",
-                            budget=mut_pack_budget,
+                # Pre-check declared artifact sizes and local file stat sizes against aggregate budget BEFORE
+                # fetching operation images in parallel, and cap concurrent fetches to Semaphore(4) for 512Mi pods.
+                op_fetched: dict[tuple[str, str], Any] = {}
+                mp_result: Any = None
+                has_mp_fetch = mut_pack_rec is not None and bool(mut_pack_rec.get("template_uri"))
+                if unique_op_fetches or has_mp_fetch:
+                    op_art_meta: dict[tuple[str, str], dict | None] = {}
+                    op_art_fkeys = [k for k, v in unique_op_fetches.items() if v["art_id"]]
+                    if op_art_fkeys:
+                        msem = asyncio.Semaphore(4)
+
+                        async def _lookup_op_art(fkey: tuple[str, str], aid: str) -> tuple[tuple[str, str], Any]:
+                            async with msem:
+                                try:
+                                    return fkey, await loadable(call, aid)
+                                except Exception as exc:  # noqa: BLE001
+                                    return fkey, exc
+
+                        for fkey, mres in await asyncio.gather(
+                            *(_lookup_op_art(k, str(unique_op_fetches[k]["art_id"])) for k in op_art_fkeys)
+                        ):
+                            if isinstance(mres, Exception):
+                                op_fetched[fkey] = mres
+                            elif not mres:
+                                op_fetched[fkey] = FileNotFoundError(
+                                    f"{unique_op_fetches[fkey]['kind_label']} artifact isn't available here"
+                                )
+                            else:
+                                op_art_meta[fkey] = mres
+
+                    pre_op_bytes = 0
+                    for fkey, spec in unique_op_fetches.items():
+                        if fkey in op_fetched:
+                            continue
+                        if spec["art_id"]:
+                            art_m = op_art_meta.get(fkey)
+                            decl = art_m.get("size_bytes") if isinstance(art_m, dict) else None
+                            if isinstance(decl, int) and decl >= 0:
+                                if decl > 5_000_000:
+                                    op_fetched[fkey] = ValueError(
+                                        f"{spec['kind_label']} exceeds maximum size (5000000 bytes)"
+                                    )
+                                    continue
+                                pre_op_bytes += decl
+                        elif spec["path"]:
+                            st_sz = _stat_local_sandbox_file(held, spec["path"])
+                            if st_sz is not None:
+                                if st_sz > 5_000_000:
+                                    op_fetched[fkey] = ValueError(
+                                        f"{spec['kind_label']} exceeds maximum size (5000000 bytes)"
+                                    )
+                                    continue
+                                pre_op_bytes += st_sz
+
+                    if pre_op_bytes > op_img_budget["max_total_bytes"]:
+                        return await labeled_error(
+                            call,
+                            sorted(prospective_set),
+                            f"office mutate failed: total attached assets exceed maximum aggregate size ({op_img_budget['max_total_bytes']} bytes)",
                         )
+
+                    mut_sem = asyncio.Semaphore(4)
+                    op_running_bytes = 0
+
+                    async def _fetch_op_img(fkey: tuple[str, str], spec: dict[str, Any]) -> tuple[tuple[str, str], Any]:
+                        nonlocal op_running_bytes
+                        async with mut_sem:
+                            remaining = op_img_budget["max_total_bytes"] - op_running_bytes
+                            if remaining <= 0:
+                                return fkey, ValueError(
+                                    f"total attached assets exceed maximum aggregate size ({op_img_budget['max_total_bytes']} bytes)"
+                                )
+                            eff_max = min(5_000_000, remaining)
+                            try:
+                                res = await _fetch_optional_asset_raw(
+                                    call,
+                                    held,
+                                    path=spec["path"],
+                                    artifact_id=spec["art_id"],
+                                    max_bytes=eff_max,
+                                    kind_label=spec["kind_label"],
+                                    preloaded_art=op_art_meta.get(fkey),
+                                )
+                                op_running_bytes += len(res[0])
+                                return fkey, res
+                            except Exception as exc:  # noqa: BLE001
+                                return fkey, exc
+
+                    async def _fetch_mut_pack() -> Any:
+                        assert mut_pack_rec is not None
+                        async with mut_sem:
+                            try:
+                                return await _fetch_slide_pack_blob_raw(
+                                    str(mut_pack_rec["template_uri"]),
+                                    max_bytes=MAX_PPTX_AUX_ASSETS_BYTES,
+                                    kind_label="corporate slide pack template",
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                return exc
+
+                    pending_op = [(k, v) for k, v in unique_op_fetches.items() if k not in op_fetched]
+                    img_coros = [_fetch_op_img(k, v) for k, v in pending_op]
+                    if has_mp_fetch:
+                        all_res = await asyncio.gather(*img_coros, _fetch_mut_pack())
+                        mp_result = all_res[-1]
+                        for fkey, res in all_res[:-1]:
+                            op_fetched[fkey] = res
+                    elif img_coros:
+                        for fkey, res in await asyncio.gather(*img_coros):
+                            op_fetched[fkey] = res
+
+                # Track labels of any fetched image artifacts upfront for M1 IFC error paths.
+                for _, _, fkey, _, img_aid in op_img_slots:
+                    res = op_fetched.get(fkey)
+                    if not isinstance(res, Exception) and res is not None:
+                        _, _, ilabels, _ = res
+                        prospective_set.update(ilabels)
+
+                # Apply budgets, dedup keys, and digests in exact operation order.
+                for op_i, op_copy, fkey, _, img_aid in op_img_slots:
+                    res = op_fetched[fkey]
+                    if isinstance(res, Exception):
+                        if isinstance(res, (FileNotFoundError, ValueError)):
+                            return await labeled_error(call, sorted(prospective_set), f"office mutate failed: {res}")
+                        raise res
+                    ib, iname, ilabels, iart = res
+                    ccache = op_img_budget["cache"]
+                    if fkey in ccache:
+                        ikey = ccache[fkey]
+                    else:
+                        if op_img_budget["total_bytes"] + len(ib) > op_img_budget["max_total_bytes"]:
+                            return await labeled_error(
+                                call,
+                                sorted(prospective_set),
+                                f"office mutate failed: total attached assets exceed maximum aggregate size ({op_img_budget['max_total_bytes']} bytes)",
+                            )
+                        op_img_budget["total_bytes"] += len(ib)
+                        ikey = f"b{len(ccache)}"
+                        ccache[fkey] = ikey
+                    if ikey not in op_asset_blobs_b64:
+                        op_asset_blobs_b64[ikey] = base64.b64encode(ib).decode("ascii")
+                    op_copy["image_key"] = ikey
+                    op_extra_labels.extend(ilabels)
+                    prospective_set.update(ilabels)
+                    if iart and img_aid and str(img_aid) not in seen_op_aids:
+                        seen_op_aids.add(str(img_aid))
+                        op_art_inputs.append((str(img_aid), iart))
+                    if iname not in op_input_names:
+                        op_input_names.append(iname)
+                    op_asset_digests.append(f"op{op_i}:{hashlib.sha256(ib).hexdigest()[:16]}")
+
+                if has_mp_fetch and mut_pack_rec is not None:
+                    try:
+                        if isinstance(mp_result, Exception):
+                            raise mp_result
+                        mp_bytes: bytes = mp_result
                         # Low 5: validate auto-loaded pack archive upfront so a corrupt default pack skips cleanly!
                         await _run_in_fresh_thread(validate_office_input_bounds, mp_bytes)
+                        mp_key = "pk0"
                     except (FileNotFoundError, OSError, ValueError) as exc:
                         if mut_pack_is_auto:
                             mut_pack_rec = None
@@ -5407,7 +6062,7 @@ def create(
                     f"office_mutate:{src_name}:{src_sha}:{dest}:{hashlib.sha256(raw_ops_blob).hexdigest()}:"
                     f"{','.join(op_asset_digests)}"
                 )
-                prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
+                prov, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
                 mutate_params: dict[str, Any] = {
                     "filename": src_name,
                     "operations": resolved_ops,
@@ -5429,15 +6084,18 @@ def create(
                     fmt: str = str(worker_res["format"]).lower()
                     if fmt not in ("docx", "xlsx", "pptx"):
                         raise ValueError("unsupported Office format")
-                    await _run_in_fresh_thread(
-                        verify_office_output_invariants,
+                    dlp_blocked = await _run_in_fresh_thread(
+                        _verify_and_scan_office_output,
                         out_bytes,
                         original_bytes=src_bytes,
                         fmt=fmt,
                         expected_provenance=prov,
+                        extra_regex=extra_rx,
                     )
                 except (ValueError, OfficeWorkerError) as exc:
                     return await labeled_error(call, labels, f"office mutate failed: {exc}")
+                if dlp_blocked:
+                    return await labeled_error(call, labels, dlp_blocked)
 
                 if not dest.lower().endswith(f".{fmt}"):
                     dest = f"{posixpath.splitext(dest)[0]}.{fmt}"
@@ -5479,6 +6137,8 @@ def create(
                     ev_extra=None,
                     payload_extra={**meta_info, "source": src_name, "output_path": dest},
                     object_ref=f"office:mutate:{fname}",
+                    cited=cited,
+                    pre_scanned=True,
                 )
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
@@ -5669,7 +6329,7 @@ def create(
                     extras_override: dict[str, Any] | None = None,
                     orig_tpl_override: bytes | None = None,
                     use_orig_override: bool = False,
-                ) -> tuple[bytes, dict[str, Any]]:
+                ) -> tuple[bytes, dict[str, Any], str | None]:
                     if fmt == "pdf":
                         pdf_b = await asyncio.to_thread(
                             build_ic_memo_pdf,
@@ -5679,7 +6339,7 @@ def create(
                             tables=tables,
                             provenance=prov_obj,
                         )
-                        return pdf_b, {}
+                        return pdf_b, {}, None
                     w_params: dict[str, Any] = {"format": fmt, "title": title, "subtitle": subtitle}
                     if fmt == "docx":
                         w_params.update({"sections": sections, "tables": tables, "template": "ic_memo_docx"})
@@ -5700,14 +6360,15 @@ def create(
                     res = await run_office_in_executor(backend, held.handle, "create", params=w_params, provenance=prov_obj)
                     out_b: bytes = res["data"]
                     out_meta: dict[str, Any] = _whitelist_worker_meta(res.get("meta"))
-                    await _run_in_fresh_thread(
-                        verify_office_output_invariants,
+                    blk = await _run_in_fresh_thread(
+                        _verify_and_scan_office_output,
                         out_b,
                         original_bytes=orig_tpl_override if use_orig_override else template_bytes,
                         fmt=fmt,
                         expected_provenance=prov_obj,
+                        extra_regex=extra_rx,
                     )
-                    return out_b, out_meta
+                    return out_b, out_meta, blk
 
                 await sessions.taint(call, held, extra_asset_labels or None)
                 for art_id_in, art_rec in asset_art_inputs:
@@ -5734,10 +6395,11 @@ def create(
                     f"render_deliverable:{fname}:{fmt}:{template}:{skip_cover}:{include_provenance_slide}:"
                     f"{hashlib.sha256(raw_input_blob).hexdigest()}:{','.join(asset_digests)}"
                 )
-                prov, _ = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
+                prov, cited = await _provenance_for(call, created_iso=created_iso, include_sources=True, snapshot_key=snap_key)
                 render_meta: dict[str, Any] = {}
+                dlp_blocked_rd: str | None = None
                 try:
-                    data, render_meta = await _build_bytes(prov)
+                    data, render_meta, dlp_blocked_rd = await _build_bytes(prov)
                 except (ValueError, OfficeWorkerError) as exc:
                     if is_auto_default_pack and fmt == "pptx" and resolved_slide_pack is not None:
                         log.warning(
@@ -5769,16 +6431,18 @@ def create(
                                 f"render_deliverable:{fname}:{fmt}:{template}:{skip_cover}:{include_provenance_slide}:"
                                 f"{hashlib.sha256(raw_input_blob).hexdigest()}:{','.join(fb_digests)}"
                             )
-                            prov, _ = await _provenance_for(
+                            prov, cited = await _provenance_for(
                                 call, created_iso=created_iso, include_sources=True, snapshot_key=fb_snap
                             )
-                            data, render_meta = await _build_bytes(
+                            data, render_meta, dlp_blocked_rd = await _build_bytes(
                                 prov, extras_override=fb_extras, orig_tpl_override=None, use_orig_override=True
                             )
                         except (ValueError, OfficeWorkerError, _AssetLoadError, FileNotFoundError, OSError) as exc2:
                             return await labeled_error(call, labels, f"deliverable render failed: {exc2}")
                     else:
                         return await labeled_error(call, labels, f"deliverable render failed: {exc}")
+                if dlp_blocked_rd:
+                    return await labeled_error(call, labels, dlp_blocked_rd)
 
                 if auto_pack_warnings:
                     existing_rw = list(render_meta.get("warnings") or [])
@@ -5839,6 +6503,8 @@ def create(
                         **({"slide_pack_used": slide_pack_summary_rd} if slide_pack_summary_rd else {}),
                     },
                     object_ref=f"deliverable:{fname}",
+                    cited=cited,
+                    pre_scanned=(fmt != "pdf"),
                 )
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
@@ -5922,6 +6588,7 @@ def http_app(server, *, upkeep: bool = True):
                 for task in (hb_task, upkeep_task):
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
+                await mgr.shutdown()
 
     app.router.lifespan_context = lifespan
     return app

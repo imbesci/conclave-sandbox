@@ -12,12 +12,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
+import logging
 import os
 import threading
 import time
 from datetime import UTC, datetime, timedelta
 
-from .base import MAX_STREAM_BYTES, TOO_MUCH, WORKDIR, Backend, ExecResult
+from .base import MAX_STREAM_BYTES, TOO_MUCH, WORKDIR, Backend, ExecHandshakeError, ExecResult
+
+log = logging.getLogger("conclave.sandbox.k8s")
 
 GROUP_EXT = "extensions.agents.x-k8s.io"
 GROUP_CORE = "agents.x-k8s.io"
@@ -59,6 +63,7 @@ class KubernetesBackend(Backend):
         self.lifetime = timedelta(hours=lifetime_hours or float(os.environ.get("CONCLAVE_SANDBOX_MAX_HOURS", "8")))
         self._api = api
         self._api_lock = threading.Lock()
+        self._exec_local = threading.local()
 
     def _clients(self):
         if self._api is None:
@@ -70,22 +75,33 @@ class KubernetesBackend(Backend):
                         config.load_incluster_config()
                     except config.ConfigException:
                         config.load_kube_config()
-                    self._api = (client.CustomObjectsApi(), client.CoreV1Api())
+                    api_client = client.ApiClient()
+                    self._api = (client.CustomObjectsApi(api_client=api_client), client.CoreV1Api(api_client=api_client))
         return self._api
 
     def _exec_core(self):
-        """Return ``(CoreV1Api, close_fn)`` backed by a fresh ``ApiClient`` for a single exec call.
+        """Return ``(CoreV1Api, release_fn)`` backed by a thread-local lightweight ``ApiClient`` wrapper.
 
         ``kubernetes.stream.stream()`` temporarily swaps ``api_client.call_api`` while opening the
-        WebSocket. Using a dedicated ``ApiClient`` per exec keeps concurrent execs and ordinary REST
-        calls from colliding or leaving the shared client permanently swapped.
+        WebSocket. Reusing one shallow-cloned ``ApiClient`` per worker thread that shares the parent's
+        ``rest_client`` (and its ``urllib3.PoolManager``) keeps concurrent execs and REST calls completely
+        isolated without constructing/closing a fresh ``RESTClientObject`` + SSL context on every exec.
         """
         _, core = self._clients()
         from kubernetes import client
 
         if isinstance(core, client.CoreV1Api):
-            api_client = client.ApiClient(configuration=core.api_client.configuration)
-            return client.CoreV1Api(api_client=api_client), api_client.close
+            base = core.api_client
+            cached = getattr(self._exec_local, "exec_core", None)
+            if cached is None or getattr(self._exec_local, "base", None) is not base:
+                api_client = copy.copy(base)
+                api_client.default_headers = dict(base.default_headers)
+                api_client._pool_lock = threading.Lock()
+                api_client._pool = None
+                cached = client.CoreV1Api(api_client=api_client)
+                self._exec_local.exec_core = cached
+                self._exec_local.base = base
+            return cached, (lambda: None)
         return core, (lambda: None)
 
     async def create(self, sandbox_id: str, template: str) -> dict:
@@ -99,6 +115,7 @@ class KubernetesBackend(Backend):
         name = body["metadata"]["name"]
         custom.create_namespaced_custom_object(GROUP_EXT, VERSION, self.namespace, "sandboxclaims", body)
         deadline = time.monotonic() + float(os.environ.get("CONCLAVE_SANDBOX_CLAIM_TIMEOUT", "90"))
+        delay = 0.05
         while time.monotonic() < deadline:
             claim = custom.get_namespaced_custom_object(GROUP_EXT, VERSION, self.namespace, "sandboxclaims", name)
             sandbox_name = ((claim.get("status") or {}).get("sandbox") or {}).get("name")
@@ -111,7 +128,11 @@ class KubernetesBackend(Backend):
                              and all(c.ready for c in (p.status.container_statuses or []))]
                     if ready:
                         return {"claim": name, "sandbox": sandbox_name, "pod": ready[0].metadata.name, "namespace": self.namespace}
-            time.sleep(0.5)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(delay, remaining))
+            delay = min(0.5, delay * 2.0)
         custom.delete_namespaced_custom_object(GROUP_EXT, VERSION, self.namespace, "sandboxclaims", name)
         raise TimeoutError("no sandbox became ready in time")
 
@@ -184,6 +205,11 @@ class KubernetesBackend(Backend):
                 command=["timeout", "-s", "KILL", str(timeout), "sh", "-c", f"cd {WORKDIR} && {script}"],
                 stdin=stdin is not None, stdout=True, stderr=True, tty=False, _preload_content=False,
             )
+        except Exception as exc:
+            # Raised strictly before the exec WebSocket opened and before the command started in the container.
+            # Log internal pod/apiserver details rather than putting them in the exception message.
+            log.warning("kubernetes exec handshake failed for pod %s: %s", handle.get("pod"), exc)
+            raise ExecHandshakeError("sandbox exec handshake failed") from exc
         finally:
             close_client()
         out: list[str] = []

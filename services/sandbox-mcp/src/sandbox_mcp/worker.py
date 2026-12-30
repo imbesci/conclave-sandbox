@@ -35,6 +35,10 @@ class WorkerEnded(WorkerGone):
     """The supervisor ended itself (e.g. quiet timeout); this sandbox is finished and must never be reused."""
 
 
+class WorkerWorkspaceLost(WorkerGone):
+    """The supervisor reported that the sandbox workspace marker is missing or tampered before running the cell."""
+
+
 class WorkerCut(WorkerGone):
     """The work was handed over and no answer came back: it may have run, wholly or in part. Never just run it again."""
 
@@ -114,6 +118,8 @@ class Worker:
         if not got.get("ok"):
             if got.get("busy"):
                 raise WorkerBusy(got["busy"])
+            if got.get("workspace_lost"):
+                raise WorkerWorkspaceLost("run")
             raise WorkerGone("run")
         return got
 

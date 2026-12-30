@@ -463,7 +463,15 @@ def test_kubernetes_concurrent_exec_and_rest_do_not_clobber_api_client(monkeypat
     assert shared_api.call_api == orig_call_api
     assert kb._alive_sync(handle) is True
 
-    # Stress check: 16 concurrent execs + 16 concurrent alive() checks, tracking ApiClient.close().
+    # Stress check: 16 concurrent execs + 16 concurrent alive() checks, verifying zero per-exec
+    # RESTClientObject / PoolManager allocations and zero shared ApiClient.close() calls.
+    new_rest_clients: list[int] = []
+    orig_rest_init = client.rest.RESTClientObject.__init__
+
+    def tracked_rest_init(self, configuration, *args, **kwargs):
+        new_rest_clients.append(id(self))
+        return orig_rest_init(self, configuration, *args, **kwargs)
+
     closed_clients: list[int] = []
     orig_close = client.ApiClient.close
 
@@ -471,6 +479,7 @@ def test_kubernetes_concurrent_exec_and_rest_do_not_clobber_api_client(monkeypat
         closed_clients.append(id(self))
         return orig_close(self)
 
+    monkeypatch.setattr(client.rest.RESTClientObject, "__init__", tracked_rest_init)
     monkeypatch.setattr(client.ApiClient, "close", tracked_close)
     monkeypatch.setattr(
         ws_client,
@@ -491,7 +500,8 @@ def test_kubernetes_concurrent_exec_and_rest_do_not_clobber_api_client(monkeypat
                 assert res.exit_code == 0 and res.stdout == "stress"
 
     assert shared_api.call_api == orig_call_api
-    assert len(closed_clients) == 16
+    assert new_rest_clients == [], f"expected zero new RESTClientObject pools during execs, got {len(new_rest_clients)}"
+    assert closed_clients == [], "thread-local exec wrappers must not tear down the shared REST pool"
 
 
 async def test_a26_docker_alive_and_check_mark_distinguish_definite_from_unknown():

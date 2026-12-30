@@ -32,6 +32,7 @@ from . import fs_ops
 from .base import (
     TOO_MUCH,
     Backend,
+    ExecHandshakeError,
     ExecResult,
     SandboxPathError,
     collect,
@@ -267,16 +268,22 @@ class LocalBackend(Backend):
             argv = [*self._prefix(self.confinement, work), *argv]
         # A supervisor outlives the command that starts it, so our own two commands get no CPU limit to pass on.
         cpu = cpu_seconds or timeout + 5
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=work,
-            env=self._env(work),
-            stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-            preexec_fn=(lambda: None) if trusted else (lambda: _limits(cpu)),
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=work,
+                env=self._env(work),
+                stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+                preexec_fn=(lambda: None) if trusted else (lambda: _limits(cpu)),
+            )
+        except FileNotFoundError as exc:
+            if not os.path.isdir(work):
+                log.warning("local sandbox workspace missing: %s", work)
+                raise ExecHandshakeError("sandbox exec handshake failed") from exc
+            raise
 
         def kill() -> None:
             # macOS returns EPERM (PermissionError) when signaling a process group whose leader is already exiting/zombie.

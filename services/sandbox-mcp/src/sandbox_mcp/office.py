@@ -49,6 +49,7 @@ import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from collections.abc import Callable, Container, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -1428,6 +1429,9 @@ def zip_entry_data_slice(data: bytes, info: zipfile.ZipInfo) -> memoryview:
     lfh_flags = struct.unpack_from("<H", data, off + 6)[0]
     lfh_comp_type = struct.unpack_from("<H", data, off + 8)[0]
     lfh_crc, lfh_csize, lfh_usize, lfh_fn_len, lfh_ex_len = struct.unpack_from("<IIIHH", data, off + 14)
+    # Match zipfile.ZipFile.open(): refuse encrypted (bit 0), compressed patched (bit 5), and strong-encrypted (bit 6).
+    if (info.flag_bits | lfh_flags) & 0x61:
+        raise ValueError("unsupported or encrypted ZIP entry")
     if lfh_comp_type != info.compress_type:
         raise ValueError("ambiguous ZIP layout: local/central compression method mismatch")
     if not (lfh_flags & 0x08):
@@ -1437,10 +1441,17 @@ def zip_entry_data_slice(data: bytes, info: zipfile.ZipInfo) -> memoryview:
             raise ValueError("ambiguous ZIP layout: local/central uncompressed size mismatch")
         if lfh_crc != info.CRC:
             raise ValueError("ambiguous ZIP layout: local/central CRC mismatch")
-    start = off + 30 + lfh_fn_len + lfh_ex_len
+    fn_end = off + 30 + lfh_fn_len
+    start = fn_end + lfh_ex_len
     end = start + info.compress_size
-    if end > len(data):
+    if fn_end > len(data) or end > len(data):
         raise ValueError("corrupt ZIP entry bounds")
+    try:
+        lfh_name = data[off + 30 : fn_end].decode("utf-8" if (lfh_flags & 0x800) else "cp437")
+    except UnicodeDecodeError as exc:
+        raise ValueError("corrupt ZIP local filename encoding") from exc
+    if lfh_name != info.orig_filename:
+        raise ValueError("ambiguous ZIP layout: local/central filename mismatch")
     return memoryview(data)[start:end]
 
 
@@ -1490,33 +1501,36 @@ def iter_verified_zip_chunks(
     crc = 0
     total_out = 0
     pos = 0
-    while not dec.eof:
-        _check_audit_abort(deadline, cancel_event)
-        room = cap - total_out + 1
-        if room <= 0:
-            raise ValueError("deliverable exceeds decompressed size limit")
-        step = min(chunk_size, room)
-        if dec.unconsumed_tail:
-            out = dec.decompress(dec.unconsumed_tail, step)
-        elif pos < n:
-            inp = bytes(raw_mv[pos : pos + 65_536])
-            pos += len(inp)
-            out = dec.decompress(inp, step)
-        else:
-            # M-4: Drain pending zlib output remaining after all input bytes were consumed (e.g. 262,165 zero bytes!).
-            out = dec.decompress(b"", step)
-            if not out and not dec.eof:
-                out = dec.flush(step)
-            if not out and not dec.eof:
-                raise ValueError("truncated ZIP deflate stream")
-        if out:
-            total_out += len(out)
-            if total_out > cap:
+    try:
+        while not dec.eof:
+            _check_audit_abort(deadline, cancel_event)
+            room = cap - total_out + 1
+            if room <= 0:
                 raise ValueError("deliverable exceeds decompressed size limit")
-            crc = zlib.crc32(out, crc)
-            yield out
-    # Drain any final buffered bytes after `dec.eof` became True.
-    tail_out = dec.flush()
+            step = min(chunk_size, room)
+            if dec.unconsumed_tail:
+                out = dec.decompress(dec.unconsumed_tail, step)
+            elif pos < n:
+                inp = bytes(raw_mv[pos : pos + 65_536])
+                pos += len(inp)
+                out = dec.decompress(inp, step)
+            else:
+                # M-4: Drain pending zlib output remaining after all input bytes were consumed (e.g. 262,165 zero bytes!).
+                out = dec.decompress(b"", step)
+                if not out and not dec.eof:
+                    out = dec.flush(step)
+                if not out and not dec.eof:
+                    raise ValueError("truncated ZIP deflate stream")
+            if out:
+                total_out += len(out)
+                if total_out > cap:
+                    raise ValueError("deliverable exceeds decompressed size limit")
+                crc = zlib.crc32(out, crc)
+                yield out
+        # Drain any final buffered bytes after `dec.eof` became True.
+        tail_out = dec.flush()
+    except zlib.error as exc:
+        raise ValueError("corrupt ZIP deflate stream") from exc
     if tail_out:
         total_out += len(tail_out)
         if total_out > cap:
@@ -1650,6 +1664,80 @@ def _zip_write(zf: zipfile.ZipFile, name: str, data: str | bytes) -> None:
     zf.writestr(info, data.encode() if isinstance(data, str) else data)
 
 
+def _read_zip_parts_with_meta(
+    data: bytes,
+    *,
+    max_input_bytes: int = MAX_OFFICE_INPUT_BYTES,
+    max_entries: int = MAX_ARCHIVE_ENTRIES,
+    max_entry_bytes: int = MAX_ARCHIVE_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
+    max_ratio: int = MAX_ARCHIVE_RATIO,
+) -> tuple[dict[str, bytes], list[zipfile.ZipInfo], bytes]:
+    """Validate archive bounds, strict ZIP layout, and stream-verify every entry via ``iter_verified_zip_chunks``
+    in ONE single ZipFile open (catching forged ``file_size`` M-2, CRC mismatches, and trailing DEFLATE bytes).
+
+    Returns ``(parts, infos, archive_comment)`` so callers can also audit entry/archive comments and extra fields.
+    """
+    if not data:
+        raise ValueError("empty Office file")
+    if len(data) > max_input_bytes:
+        raise ValueError(f"Office file exceeds maximum input size ({max_input_bytes} bytes)")
+    if data[:4] != b"PK\x03\x04":
+        raise ValueError("corrupt or unreadable OOXML archive")
+    eocd = validate_zip_pre_open(data, max_entries=max_entries)
+    parts: dict[str, bytes] = {}
+    infos: list[zipfile.ZipInfo] = []
+    archive_comment = b""
+    seen_names: set[str] = set()
+    declared_total = 0
+    total = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            archive_comment = zf.comment
+            infos = zf.infolist()
+            if len(infos) > max_entries:
+                raise ValueError("Office archive exceeds maximum entry count")
+            validate_zip_strict_layout(data, infos, eocd=eocd)
+            for info in infos:
+                if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    raise ValueError(f"unsupported ZIP compression method: {info.compress_type}")
+                norm = posixpath.normpath(info.filename)
+                if info.filename.startswith("/") or norm == ".." or norm.startswith("../"):
+                    raise ValueError("Office archive contains unsafe path")
+                if info.file_size > max_entry_bytes:
+                    raise ValueError("Office archive entry exceeds size limit")
+                if (
+                    info.file_size > 1_000_000
+                    and info.compress_size > 0
+                    and (info.file_size / info.compress_size) > max_ratio
+                ):
+                    raise ValueError("Office archive exceeds compression ratio limit")
+                declared_total += info.file_size
+                if declared_total > max_total_bytes:
+                    raise ValueError("Office archive exceeds total decompressed size limit")
+                key_low = info.filename.lower()
+                if key_low in seen_names:
+                    raise ValueError(f"Office archive contains duplicate entry: {info.filename}")
+                seen_names.add(key_low)
+                raw = b"".join(
+                    iter_verified_zip_chunks(
+                        data,
+                        info,
+                        max_entry_bytes=max_entry_bytes,
+                        max_total_remaining=max_total_bytes - total,
+                    )
+                )
+                if len(raw) > max_entry_bytes:
+                    raise ValueError("Office archive entry exceeds size limit")
+                total += len(raw)
+                if total > max_total_bytes:
+                    raise ValueError("Office archive exceeds total decompressed size limit")
+                parts[info.filename] = raw
+    except (zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError, OSError) as exc:
+        raise ValueError("corrupt or unreadable OOXML archive") from exc
+    return parts, infos, archive_comment
+
+
 def _read_zip_parts(
     data: bytes,
     *,
@@ -1659,7 +1747,8 @@ def _read_zip_parts(
     max_total_bytes: int = MAX_ARCHIVE_TOTAL_BYTES,
     max_ratio: int = MAX_ARCHIVE_RATIO,
 ) -> dict[str, bytes]:
-    validate_office_input_bounds(
+    """Validate archive bounds, strict ZIP layout, and decompress every entry in ONE single ZipFile open."""
+    parts, _, _ = _read_zip_parts_with_meta(
         data,
         max_input_bytes=max_input_bytes,
         max_entries=max_entries,
@@ -1667,25 +1756,6 @@ def _read_zip_parts(
         max_total_bytes=max_total_bytes,
         max_ratio=max_ratio,
     )
-    parts: dict[str, bytes] = {}
-    seen_names: set[str] = set()
-    total = 0
-    try:
-        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
-            for info in zf.infolist():
-                key_low = info.filename.lower()
-                if key_low in seen_names:
-                    raise ValueError(f"Office archive contains duplicate entry: {info.filename}")
-                seen_names.add(key_low)
-                raw = zf.read(info.filename)
-                if len(raw) > max_entry_bytes:
-                    raise ValueError("Office archive entry exceeds size limit")
-                total += len(raw)
-                if total > max_total_bytes:
-                    raise ValueError("Office archive exceeds total decompressed size limit")
-                parts[info.filename] = raw
-    except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError) as exc:
-        raise ValueError("corrupt or unreadable OOXML archive") from exc
     return parts
 
 
@@ -1860,15 +1930,23 @@ def _merge_custom_props_xml(
     return _to_xml_bytes(root)
 
 
-def _extract_file_custom_properties(data: bytes, *, max_items: int | None = None) -> dict[str, str]:
-    """Read raw `docProps/custom.xml` from an input file (unverified file metadata, NOT authoritative Conclave state)."""
-    if data[:4] != b"PK\x03\x04":
-        return {}
+def _extract_file_custom_properties(
+    data: bytes = b"", *, max_items: int | None = None, parts: dict[str, bytes] | None = None
+) -> dict[str, str]:
+    """Read raw `docProps/custom.xml` from an input file or pre-read `parts` dict (unverified file metadata)."""
     try:
-        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
-            if "docProps/custom.xml" not in zf.namelist():
+        if parts is not None:
+            raw_xml = parts.get("docProps/custom.xml")
+            if raw_xml is None:
                 return {}
-            root = _parse_xml(zf.read("docProps/custom.xml"))
+            root = _parse_xml(raw_xml)
+        else:
+            if data[:4] != b"PK\x03\x04":
+                return {}
+            with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+                if "docProps/custom.xml" not in zf.namelist():
+                    return {}
+                root = _parse_xml(zf.read("docProps/custom.xml"))
     except Exception:  # noqa: BLE001
         return {}
     out: dict[str, str] = {}
@@ -5462,20 +5540,28 @@ def verify_office_output_invariants(
     original_bytes: bytes | None = None,
     fmt: str | None = None,
     expected_provenance: DeliverableProvenance | None = None,
-) -> None:
+    return_parts: bool = False,
+) -> tuple[dict[str, bytes], list[zipfile.ZipInfo], bytes] | None:
     """Comprehensive pure-XML post-verification run inside `sandbox-mcp` on executor-produced OOXML outputs
     (defense-in-depth for H1/N9/Issue 2/B1/B2):
-    - Enforces archive bounds and clean ZIP header (no prefix bytes)
+    - Enforces archive bounds, strict ZIP layout, and verified DEFLATE/CRC bounds in ONE single ZipFile pass
     - Re-runs `_sanitize_ooxml_parts` on a copy and REJECTS if any dangerous part, relationship, macro sheet,
       connection, queryTable, customUI, altChunk, external media/template, unsafe hyperlink, or Word DDE/INCLUDE
       field exists (part-name-agnostic & Transitional/Strict namespace-agnostic)
     - Audits EVERY SpreadsheetML/Excel-extension formula across ALL `*.xml` parts regardless of folder names
     - Verifies `docProps/custom.xml` Conclave provenance matches `expected_provenance`
-    - Verifies Purview/MIP `docMetadata/*` and `MSIP_Label_*` properties survived mutation."""
-    validate_office_input_bounds(out_bytes)
+    - Verifies Purview/MIP `docMetadata/*` and `MSIP_Label_*` properties survived mutation.
+
+    When ``return_parts=True``, returns ``(parts, infos, archive_comment)`` so the caller's DLP scan can inspect
+    the exact same verified entry bytes, comments, and extra fields without opening or decompressing the ZIP again.
+    """
+    if not out_bytes:
+        raise ValueError("empty Office file")
+    if len(out_bytes) > MAX_OFFICE_INPUT_BYTES:
+        raise ValueError(f"Office file exceeds maximum input size ({MAX_OFFICE_INPUT_BYTES} bytes)")
     if out_bytes[:4] != b"PK\x03\x04":
         raise ValueError("Office output is not a valid OOXML package")
-    parts = _read_zip_parts(out_bytes)
+    parts, infos, archive_comment = _read_zip_parts_with_meta(out_bytes)
 
     # 1. Zero dangerous parts, relationships, macro sheets, connections, customUI, altChunk, or Word DDE fields!
     removed = _sanitize_ooxml_parts(dict(parts))
@@ -5487,8 +5573,9 @@ def verify_office_output_invariants(
         raise ValueError("workbook contains disallowed formulas")
 
     # 3. Verify server-issued Conclave provenance properties match expected_provenance!
+    out_props: dict[str, str] | None = None
     if expected_provenance is not None:
-        props = _extract_file_custom_properties(out_bytes)
+        out_props = _extract_file_custom_properties(parts=parts)
         expected_map = {
             "ConclaveSpaceId": expected_provenance.space_id,
             "ConclaveEpoch": str(expected_provenance.epoch),
@@ -5497,7 +5584,7 @@ def verify_office_output_invariants(
             "ConclaveWatermark": expected_provenance.watermark,
         }
         for k, exp_v in expected_map.items():
-            if props.get(k) != exp_v:
+            if out_props.get(k) != exp_v:
                 raise ValueError("Office output provenance mismatch")
 
     # 4. Verify Purview/MIP metadata & MSIP_Label_* properties survived mutation!
@@ -5507,8 +5594,9 @@ def verify_office_output_invariants(
         for op_name in orig_parts:
             if op_name.startswith("docMetadata/") and op_name not in parts:
                 raise ValueError("Office output stripped sensitivity label metadata")
-        orig_props = _extract_file_custom_properties(original_bytes)
-        out_props = _extract_file_custom_properties(out_bytes)
+        orig_props = _extract_file_custom_properties(parts=orig_parts)
+        if out_props is None:
+            out_props = _extract_file_custom_properties(parts=parts)
         for pk, pv in orig_props.items():
             if pk.startswith("MSIP_Label_") and out_props.get(pk) != pv:
                 raise ValueError("Office output stripped sensitivity label metadata")
@@ -5537,6 +5625,8 @@ def verify_office_output_invariants(
     if new_struct_bad:
         sp, reason = min(new_struct_bad)
         raise ValueError(f"Office output slide {sp} failed OOXML structural check: {reason}")
+
+    return (parts, infos, archive_comment) if return_parts else None
 
 
 def _pptx_slide_structural_defects(parts: dict[str, bytes]) -> set[tuple[str, str]]:

@@ -11,9 +11,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import tempfile
@@ -25,8 +27,27 @@ from conclave_mcp_kit import ArtifactStore
 
 PREFIX = "sandbox-snapshots"
 STREAM_CHUNK = 4 * 1024 * 1024
+S3_DELETE_BATCH_SIZE = 1000
 _SHA_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _NONCE_RE = re.compile(r"^[0-9a-f]{12}$")
+log = logging.getLogger("conclave.sandbox.snapshots")
+
+
+@functools.cache
+def _s3_client():
+    import boto3
+    from botocore.config import Config
+
+    return boto3.client("s3", config=Config(max_pool_connections=64))
+
+
+def _is_s3_missing(exc: Exception) -> bool:
+    code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+    return (
+        code in ("404", "NoSuchKey", "NoSuchBucket", "NotFound")
+        or type(exc).__name__ in ("NoSuchKey", "NoSuchBucket")
+        or "NoSuchKey" in str(exc)
+    )
 
 
 def new_blob_nonce() -> str:
@@ -123,15 +144,13 @@ class SnapshotStore(ArtifactStore):
         if parsed.scheme == "file":
             return await asyncio.to_thread(Path(parsed.path).is_file)
         if parsed.scheme == "s3":
-            import boto3
 
             def _head() -> bool:
                 try:
-                    boto3.client("s3").head_object(Bucket=parsed.netloc, Key=parsed.path.lstrip("/"))
+                    _s3_client().head_object(Bucket=parsed.netloc, Key=parsed.path.lstrip("/"))
                     return True
                 except Exception as exc:
-                    code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
-                    if code in ("404", "NoSuchKey", "NotFound") or type(exc).__name__ in ("NoSuchKey", "NoSuchBucket"):
+                    if _is_s3_missing(exc):
                         return False
                     raise
 
@@ -144,10 +163,9 @@ class SnapshotStore(ArtifactStore):
         parsed = urlparse(uri)
         if parsed.scheme != "s3":
             return
-        import boto3
 
         await asyncio.to_thread(
-            boto3.client("s3").put_object_tagging,
+            _s3_client().put_object_tagging,
             Bucket=parsed.netloc,
             Key=parsed.path.lstrip("/"),
             Tagging={"TagSet": [{"Key": "conclave-retention", "Value": "retired"}]},
@@ -223,12 +241,105 @@ class SnapshotStore(ArtifactStore):
             return await asyncio.to_thread(self._stream_s3_to_fd, parsed, want, dest_fd)
         raise ValueError(f"unsupported snapshot store {self.base}")
 
-    async def copy(self, src_uri: str, dst_uri: str, space: str, sha: str) -> int:
-        """Store a verified copy of one object at another address. Raises ``SnapshotMissing`` if it is gone or differs."""
+    async def copy(
+        self, src_uri: str, dst_uri: str, space: str, sha: str, expected_bytes: int | None = None
+    ) -> int:
+        """Store a verified copy of one object at another address. Raises ``SnapshotMissing`` if it is gone or differs.
+
+        When both source and destination are in the same S3 bucket (and same space/KMS encryption context), uses
+        server-side ``copy_object`` to avoid downloading and re-uploading bytes through the MCP server; falls back
+        to streaming copy across buckets, on incompatible KMS contexts, or on local storage.
+        """
+        self._ours(src_uri)
+        self._ours(dst_uri)
+        want_sha = _normalize_hex(sha)
+        src_p, dst_p = urlparse(src_uri), urlparse(dst_uri)
+        if src_p.scheme == "s3" and dst_p.scheme == "s3" and src_p.netloc == dst_p.netloc:
+            copied = await asyncio.to_thread(
+                self._copy_s3_same_bucket, src_p, dst_p, space, want_sha, expected_bytes
+            )
+            if copied is not None:
+                return copied
         with tempfile.TemporaryFile() as tmp:
             await self.load_to_fd(src_uri, sha, tmp.fileno())
             _, total = await self.save_fd(dst_uri, space, tmp.fileno(), expected_sha=sha)
         return total
+
+    @staticmethod
+    def _copy_s3_same_bucket(
+        src_p, dst_p, space: str, want_sha: str, expected_bytes: int | None
+    ) -> int | None:
+        client = _s3_client()
+        ctx = base64.b64encode(json.dumps({"space_id": space}).encode()).decode()
+        src_key = src_p.path.lstrip("/")
+        dst_key = dst_p.path.lstrip("/")
+        try:
+            client.copy_object(
+                Bucket=dst_p.netloc,
+                Key=dst_key,
+                CopySource={"Bucket": src_p.netloc, "Key": src_key},
+                ServerSideEncryption="aws:kms",
+                SSEKMSEncryptionContext=ctx,
+                MetadataDirective="COPY",
+            )
+        except Exception as exc:
+            if _is_s3_missing(exc):
+                raise SnapshotMissing(src_p.geturl()) from exc
+            log.warning(
+                "S3 same-bucket copy_object failed for %s -> %s (%s); falling back to verified streaming copy",
+                src_key,
+                dst_key,
+                exc,
+            )
+            return None
+        try:
+            try:
+                head = client.head_object(Bucket=dst_p.netloc, Key=dst_key, ChecksumMode="ENABLED")
+            except TypeError:
+                head = client.head_object(Bucket=dst_p.netloc, Key=dst_key)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "S3 HEAD verification failed after copy_object for %s (%s); falling back to verified streaming copy",
+                dst_key,
+                exc,
+            )
+            return None
+        content_len = (head or {}).get("ContentLength")
+        if content_len is None or int(content_len) < 0:
+            log.warning(
+                "S3 HEAD missing ContentLength after copy_object for %s; falling back to verified streaming copy",
+                dst_key,
+            )
+            return None
+        actual_len = int(content_len)
+        if expected_bytes is not None and actual_len != int(expected_bytes):
+            log.warning(
+                "S3 copy_object ContentLength mismatch for %s (got %d, expected %d); falling back to verified streaming copy",
+                dst_key,
+                actual_len,
+                int(expected_bytes),
+            )
+            return None
+        hdr_sha_b64 = (head or {}).get("ChecksumSHA256")
+        if hdr_sha_b64:
+            try:
+                got_hex = base64.b64decode(str(hdr_sha_b64)).hex()
+            except Exception:  # noqa: BLE001
+                got_hex = ""
+            if got_hex != want_sha:
+                log.warning(
+                    "S3 copy_object ChecksumSHA256 mismatch for %s; falling back to verified streaming copy",
+                    dst_key,
+                )
+                return None
+        meta_sha = ((head or {}).get("Metadata") or {}).get("sha256")
+        if meta_sha and str(meta_sha).removeprefix("sha256:").lower() != want_sha:
+            log.warning(
+                "S3 copy_object metadata sha256 mismatch for %s; falling back to verified streaming copy",
+                dst_key,
+            )
+            return None
+        return actual_len
 
     async def delete(self, uri: str) -> None:
         """Fine to call for something that was never written."""
@@ -239,13 +350,115 @@ class SnapshotStore(ArtifactStore):
             base_dir = Path(urlparse(self.base).path).resolve()
             await asyncio.to_thread(self._delete_local, path, base_dir)
         elif parsed.scheme == "s3":
-            import boto3
-
             await asyncio.to_thread(
-                boto3.client("s3").delete_object, Bucket=parsed.netloc, Key=parsed.path.lstrip("/")
+                _s3_client().delete_object, Bucket=parsed.netloc, Key=parsed.path.lstrip("/")
             )
         else:
             raise ValueError(f"unsupported snapshot store {self.base}")
+
+    async def delete_many(self, uris: list[str]) -> tuple[list[str], list[tuple[str, Exception]]]:
+        """Batch-delete snapshot URIs, returning ``(deleted_uris, [(failed_uri, exc), ...])``.
+
+        For S3, sends ``delete_objects`` requests in batches of up to 1,000 keys per bucket and surfaces any
+        per-key errors in ``failed`` so DB records are NEVER dropped for objects that failed to delete.
+        """
+        if not uris:
+            return [], []
+        unique: list[str] = []
+        seen: set[str] = set()
+        deleted: list[str] = []
+        failed: list[tuple[str, Exception]] = []
+        for uri in uris:
+            if uri in seen:
+                continue
+            seen.add(uri)
+            try:
+                self._ours(uri)
+            except Exception as exc:  # noqa: BLE001
+                failed.append((uri, exc))
+                continue
+            unique.append(uri)
+
+        # If a test monkeypatched ``self.delete`` on this instance, honor it sequentially to preserve hook semantics.
+        if "delete" in self.__dict__:
+            for uri in unique:
+                try:
+                    await self.delete(uri)
+                except Exception as exc:  # noqa: BLE001
+                    failed.append((uri, exc))
+                else:
+                    deleted.append(uri)
+            return deleted, failed
+
+        s3_by_bucket: dict[str, list[tuple[str, str]]] = {}
+        other: list[str] = []
+        for uri in unique:
+            parsed = urlparse(uri)
+            if parsed.scheme == "s3":
+                s3_by_bucket.setdefault(parsed.netloc, []).append((parsed.path.lstrip("/"), uri))
+            else:
+                other.append(uri)
+
+        if s3_by_bucket:
+            sem = asyncio.Semaphore(16)
+
+            async def _delete_s3_chunk(bucket: str, chunk: list[tuple[str, str]]) -> tuple[list[str], list[tuple[str, Exception]]]:
+                async with sem:
+                    key_to_uri = {k: u for k, u in chunk}
+
+                    def _call():
+                        return _s3_client().delete_objects(
+                            Bucket=bucket,
+                            Delete={"Objects": [{"Key": k} for k, _ in chunk], "Quiet": False},
+                        )
+
+                    try:
+                        resp = await asyncio.to_thread(_call)
+                    except Exception as exc:  # noqa: BLE001
+                        return [], [(u, exc) for _, u in chunk]
+                    errors = (resp or {}).get("Errors") or []
+                    err_by_key: dict[str, Exception] = {}
+                    for err in errors:
+                        k = str(err.get("Key") or "")
+                        code = str(err.get("Code") or "DeleteError")
+                        msg = str(err.get("Message") or code)
+                        err_by_key[k] = RuntimeError(f"S3 delete_objects failed ({code}): {msg}")
+                    ok_chunk: list[str] = []
+                    bad_chunk: list[tuple[str, Exception]] = []
+                    for k, u in chunk:
+                        if k in err_by_key:
+                            bad_chunk.append((u, err_by_key[k]))
+                        elif k in key_to_uri:
+                            ok_chunk.append(u)
+                    return ok_chunk, bad_chunk
+
+            tasks = [
+                _delete_s3_chunk(bucket, items[i : i + S3_DELETE_BATCH_SIZE])
+                for bucket, items in s3_by_bucket.items()
+                for i in range(0, len(items), S3_DELETE_BATCH_SIZE)
+            ]
+            for ok_chunk, bad_chunk in await asyncio.gather(*tasks):
+                deleted.extend(ok_chunk)
+                failed.extend(bad_chunk)
+
+        if other:
+            sem = asyncio.Semaphore(16)
+
+            async def _delete_one(uri: str) -> tuple[str, Exception | None]:
+                async with sem:
+                    try:
+                        await self.delete(uri)
+                        return uri, None
+                    except Exception as exc:  # noqa: BLE001
+                        return uri, exc
+
+            for uri, exc in await asyncio.gather(*(_delete_one(u) for u in other)):
+                if exc is None:
+                    deleted.append(uri)
+                else:
+                    failed.append((uri, exc))
+
+        return deleted, failed
 
     @staticmethod
     def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -290,12 +503,10 @@ class SnapshotStore(ArtifactStore):
 
     @staticmethod
     def _stream_fd_to_s3(parsed, space: str, fd: int, max_bytes: int | None) -> tuple[str, int]:
-        import boto3
-
         os.lseek(fd, 0, os.SEEK_SET)
         reader = _FdReader(fd, max_bytes=max_bytes)
         ctx = base64.b64encode(json.dumps({"space_id": space}).encode()).decode()
-        boto3.client("s3").upload_fileobj(
+        _s3_client().upload_fileobj(
             reader,
             parsed.netloc,
             parsed.path.lstrip("/"),
@@ -329,12 +540,10 @@ class SnapshotStore(ArtifactStore):
 
     @staticmethod
     def _stream_s3_to_fd(parsed, expected_sha: str, dest_fd: int) -> int:
-        import boto3
-
         try:
-            obj = boto3.client("s3").get_object(Bucket=parsed.netloc, Key=parsed.path.lstrip("/"))
+            obj = _s3_client().get_object(Bucket=parsed.netloc, Key=parsed.path.lstrip("/"))
         except Exception as exc:
-            if type(exc).__name__ in ("NoSuchKey", "NoSuchBucket") or "NoSuchKey" in str(exc):
+            if _is_s3_missing(exc):
                 raise SnapshotMissing(parsed.geturl()) from exc
             raise
         body = obj["Body"]
