@@ -195,9 +195,8 @@ async def test_revocation_stops_the_sandbox(core, stack, world, task):
     core.post(f"{s}/v1/entitlements/events", json={"principal_id": "ben", "group_id": "credit", "op": "add"}).raise_for_status()
 
 
-async def test_snapshot_blocks_credentials_and_export_enforces_content_bound_policy_and_deny_regex(core, stack, world, task):
-    s = stack["session"].url
-    # Seed a platform_admin and compliance_admin for testing live platform_config & approval_policy.
+def compliance_person(core, s) -> None:
+    """Someone who may set approval rules and the platform's configuration."""
     core.post(
         f"{s}/v1/principals",
         json={"principal_id": "sb_comp", "display_name": "Comp", "barrier": "public", "is_compliance": True, "groups": ["research"]},
@@ -205,6 +204,12 @@ async def test_snapshot_blocks_credentials_and_export_enforces_content_bound_pol
     core.post(
         f"{s}/v1/roles", json={"principal_id": "sb_comp", "role": "compliance_admin", "scope_id": "*"}
     ).raise_for_status()
+
+
+async def test_snapshot_blocks_credentials_and_export_enforces_content_bound_policy_and_deny_regex(core, stack, world, task):
+    s = stack["session"].url
+    # Seed a platform_admin and compliance_admin for testing live platform_config & approval_policy.
+    compliance_person(core, s)
 
     # 1. Snapshot refuses credential-bearing files (cannot bypass _scan_export via snapshot).
     t_cred = task()
@@ -893,6 +898,7 @@ async def test_office_audit_security_controls_h1_h2_h4_m1_m5_m9(core, stack, wor
     import zipfile
 
     s = stack["session"].url
+    compliance_person(core, s)
     t = task()
     credit_art = await artifact(
         core, stack, "room", epoch_of(core, stack, "room"), [world["credit"]], "positions.csv", CSV.encode()

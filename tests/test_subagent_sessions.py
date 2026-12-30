@@ -443,7 +443,7 @@ async def test_a_lead_copies_files_out_of_a_subagent_that_is_done(env, core, wor
     assert (await env.session(kept["session_id"]))["state"] == "closed" and not any(p.exists() for p in mine)
 
 
-async def test_who_cannot_copy_from_a_subagent(env, world):
+async def test_who_cannot_copy_from_a_subagent(env, core, stack, world):
     env.start()
     root, stranger = env.lead(), env.lead()
     one, two = env.sub(root), env.sub(root)
@@ -453,7 +453,8 @@ async def test_who_cannot_copy_from_a_subagent(env, world):
         r = await env.call(task, "copy_from_subagent", subagent=sub, paths=list(paths), **more)
         assert r.is_error and why in _text(r), _text(r)
 
-    await refused(two, "only a lead", one)
+    denied = core.post(f"{stack["broker"].url}/v1/task-tokens", json={"task_id": two, "tool": "sandbox.copy_from_subagent"})
+    assert denied.status_code == 403 and "delegated task" in denied.text  # a helper never gets as far as the sandbox
     await refused(stranger, "no saved files", one)  # the same person and room, but not its run
     await refused(root, "no saved files", env.sub(root))
     await refused(root, "no saved files", root)

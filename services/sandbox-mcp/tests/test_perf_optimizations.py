@@ -1663,7 +1663,8 @@ async def test_seed_copy_cancels_sibling_tasks_before_releasing_parent_hold():
 
 
 async def test_512mi_memory_bound_defaults_and_asset_prefetch_budget(monkeypatch):
-    import importlib
+    import importlib.util
+    import sys
 
     from sandbox_mcp import office_worker as ow_mod
     from sandbox_mcp import server as srv_mod
@@ -1672,8 +1673,13 @@ async def test_512mi_memory_bound_defaults_and_asset_prefetch_budget(monkeypatch
     monkeypatch.delenv("CONCLAVE_OFFICE_MAX_CONCURRENT", raising=False)
     monkeypatch.delenv("CONCLAVE_OFFICE_MAX_CONCURRENT_WORKERS", raising=False)
     monkeypatch.delenv("CONCLAVE_EXPORT_AUDIT_CONCURRENCY", raising=False)
-    importlib.reload(ow_mod)
-    assert ow_mod.MAX_CONCURRENT_WORKERS == 2
+    # A second copy, read as it is at start-up. Reloading the real one would leave the server catching an error class that
+    # is no longer the one raised, for every test after this.
+    spec = importlib.util.spec_from_file_location("sandbox_mcp.office_worker_fresh", ow_mod.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, fresh)
+    spec.loader.exec_module(fresh)
+    assert fresh.MAX_CONCURRENT_WORKERS == 2
 
     # Pre-fetch aggregate budget check rejects oversized artifact sets BEFORE downloading ANY blob bytes!
     get_calls: list[str] = []
