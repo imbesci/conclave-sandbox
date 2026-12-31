@@ -1269,7 +1269,9 @@ def test_pass2_formula_linear_time_and_pdf_table_wrapping_symbols():
     without losing trailing columns and transliterate ≥ / Δ / − / → cleanly instead of '?'."""
     import time
 
-    from sandbox_mcp.deliverables import DeliverableProvenance, _is_safe_excel_formula, build_ic_memo_pdf
+    from sandbox_mcp.deliverables import build_ic_memo_pdf
+    from sandbox_mcp.office import DeliverableProvenance
+    from sandbox_mcp.office import is_safe_excel_formula as _is_safe_excel_formula
 
     t0 = time.perf_counter()
     assert _is_safe_excel_formula("=" + "9" * 40 + "!") is False

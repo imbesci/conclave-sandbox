@@ -414,7 +414,8 @@ async def test_a30_a_name_that_is_not_text_is_named_and_a_broken_save_keeps_the_
     """A30: such a file is reported, the rest is saved, and no save error replaces what the step printed."""
     import os
 
-    from sandbox_mcp.backends.base import Backend, readable_name
+    from sandbox_mcp.backends.base import Backend
+    from sandbox_mcp.backends.fs_ops import readable_name
 
     assert readable_name("Bericht_\udcfcber.txt") == "Bericht_\ufffdber.txt"
     assert readable_name("Bericht über.txt") is None

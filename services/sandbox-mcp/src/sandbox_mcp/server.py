@@ -62,7 +62,7 @@ from sandbox_mcp.backends import Backend, SandboxPathError, backend_from_env, sa
 
 log = logging.getLogger("conclave.sandbox.server")
 from sandbox_mcp.config import Limits
-from sandbox_mcp.deliverables import DeliverableProvenance, build_ic_memo_pdf
+from sandbox_mcp.deliverables import build_ic_memo_pdf
 from sandbox_mcp.office import (
     _ZIP_EOCD_SIG,
     _ZIP_TAIL_SCAN_BYTES,
@@ -72,6 +72,7 @@ from sandbox_mcp.office import (
     MAX_ARCHIVE_TOTAL_BYTES,
     MAX_INSPECT_JSON_BYTES,
     MAX_OFFICE_INPUT_BYTES,
+    DeliverableProvenance,
     ZipTailBuffer,
     audit_odf_flat_xml,
     audit_ooxml_zip_stream,
