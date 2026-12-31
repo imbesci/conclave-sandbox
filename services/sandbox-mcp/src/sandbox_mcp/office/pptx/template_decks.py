@@ -18,8 +18,7 @@ from sandbox_mcp.office.pptx.text_edits import _pptx_ordered_slide_parts
 from sandbox_mcp.office.sanitizing.parts import _sanitize_ooxml_parts
 from sandbox_mcp.office.zip_files.checking import validate_office_input_bounds
 from sandbox_mcp.office.zip_files.parts import _read_zip_parts
-from sandbox_mcp.pptx_builder.assets import BrandLogoAsset, SlideImageAsset
-from sandbox_mcp.pptx_builder.icons import PackIconContext
+from sandbox_mcp.pptx_builder.assets import BrandLogoAsset, PackIconContext, SlideAssets, SlideImageAsset
 from sandbox_mcp.pptx_builder.provenance_slide import build_provenance_appendix_slide
 from sandbox_mcp.pptx_builder.template_content import build_template_content_slide
 from sandbox_mcp.pptx_builder.template_cover import build_template_cover_slide, build_template_divider_slide
@@ -115,7 +114,12 @@ class _TemplateDeck:
             if self.catalog.icons
             else None
         )
-        self.media_counter = [last_media_number(self.parts)]
+        self.assets = SlideAssets(
+            media_counter=[last_media_number(self.parts)],
+            custom_fonts=plan.custom_fonts,
+            pack_icons=self.pack_icons,
+            warnings=plan.warnings,
+        )
         self.layouts_used: list[str] = []
         self.slide_num = 1
         self.divider_num = 0
@@ -269,7 +273,6 @@ class _TemplateDeck:
     def _add_content(
         self, section: dict[str, Any], layout: LayoutSpec, image: SlideImageAsset | None, notes: str | None
     ) -> None:
-        media: list[tuple[str, bytes]] = []
         slide = build_template_content_slide(
             layout=layout,
             section=section,
@@ -278,16 +281,12 @@ class _TemplateDeck:
             total_slides=self.plan.total_slides,
             watermark=self.plan.footer,
             theme=self.theme,
-            media_out=media,
-            media_counter=self.media_counter,
+            assets=self.assets,
             logo=self._logo_on(layout),
             slide_image=image,
-            custom_fonts=self.plan.custom_fonts,
             styling_mode=self.catalog.styling_mode,
-            warnings=self.plan.warnings,
-            pack_icon_ctx=self.pack_icons,
         )
-        self.parts.update(media)
+        self.parts.update(self.assets.media_out)
         self._add_slide(slide, layout, notes)
 
     def _add_slide(

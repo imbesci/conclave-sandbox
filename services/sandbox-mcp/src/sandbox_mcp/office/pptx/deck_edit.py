@@ -12,7 +12,7 @@ from sandbox_mcp.office.sanitizing.parts import _sanitize_ooxml_parts
 from sandbox_mcp.office.xml_basics import _parse_xml, _to_xml_bytes
 from sandbox_mcp.office.zip_files.checking import validate_office_input_bounds
 from sandbox_mcp.office.zip_files.parts import _read_zip_parts
-from sandbox_mcp.pptx_builder.icons import PackIconContext
+from sandbox_mcp.pptx_builder.assets import PackIconContext
 from sandbox_mcp.pptx_templates.inspecting import inspect_pptx_template
 from sandbox_mcp.pptx_templates.part_names import normalize_template_content_types
 

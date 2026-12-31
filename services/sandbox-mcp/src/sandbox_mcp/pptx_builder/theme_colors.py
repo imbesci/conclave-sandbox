@@ -22,6 +22,11 @@ def _canvas_scale(theme: DeckTheme) -> float:
     return max(0.75, min(2.0, min(theme.slide_w / SLIDE_W, theme.slide_h / SLIDE_H)))
 
 
+def _is_tinted(theme: DeckTheme) -> bool:
+    """Whether the slides have a light color that is not quite white, so that cards and charts must stand out."""
+    return not theme.is_dark and relative_luminance(theme.bg) < 0.86
+
+
 def _sc(emu: int, s: float) -> int:
     return round(emu * s)
 

@@ -1,51 +1,67 @@
 from __future__ import annotations
 
-from sandbox_mcp.pptx_builder.text_fit import _estimate_fit_font_sz, _estimate_text_block_h_emu
-from sandbox_mcp.pptx_builder.theme_colors import _fs, _sc
-from sandbox_mcp.pptx_templates.layouts import PlaceholderSpec
+from typing import Any
+
+from sandbox_mcp.pptx_builder.logos import _add_logo
+from sandbox_mcp.pptx_builder.shapes import _inherited_para, _placeholder_shape
+from sandbox_mcp.pptx_builder.slide_pen import SlidePen
+from sandbox_mcp.pptx_builder.text_fit import _estimate_text_block_h_emu
+from sandbox_mcp.pptx_templates.layouts import LayoutSpec, PlaceholderSpec
 
 
-def _safe_placeholder_title_sz(
-    ph: PlaceholderSpec, text: str, *, scale: float, is_cover: bool = False
-) -> int | None:
-    """Return a capped explicit `sz` ONLY if a native placeholder title would overflow `(ph.cx, ph.cy)` at typical
+def _fill_placeholder(pen: SlidePen, placeholder: PlaceholderSpec, paragraphs: list[str]) -> None:
+    pen.shapes.append(_placeholder_shape(pen.seq, placeholder, paragraphs, norm_autofit=True))
+
+
+def _fill_title(pen: SlidePen, placeholder: PlaceholderSpec, text: str, *, is_cover: bool) -> None:
+    size = _title_size(pen, placeholder, text, is_cover=is_cover)
+    _fill_placeholder(pen, placeholder, [_inherited_para(text, sz=size)])
+
+
+def _fill_footer(pen: SlidePen, placeholder: PlaceholderSpec, text: str) -> None:
+    _fill_placeholder(pen, placeholder, [_inherited_para(text, sz=_footer_size(pen, placeholder, text))])
+
+
+def _title_size(pen: SlidePen, placeholder: PlaceholderSpec, text: str, *, is_cover: bool) -> int | None:
+    """Return a capped explicit `sz` ONLY if a native placeholder title would overflow at typical
     PowerPoint heading sizes; otherwise return `None` to inherit the layout's native font size untouched."""
-    if ph.cx <= 0 or ph.cy <= 0 or not text:
+    if placeholder.cx <= 0 or placeholder.cy <= 0 or not text:
         return None
-    assumed_sz = _fs(4000 if is_cover else 2800, scale)
-    est_h = _estimate_text_block_h_emu(
-        [text], max(200_000, ph.cx - _sc(180_000, scale)), sz_hundredths=assumed_sz, line_mult=1.18, bold=True
-    )
-    if est_h <= int(ph.cy * 0.94):
+    usual = 4000 if is_cover else 2800
+    w = max(200_000, placeholder.cx - pen.emu(180_000))
+    needed = _estimate_text_block_h_emu([text], w, sz_hundredths=pen.pt(usual), line_mult=1.18, bold=True)
+    if needed <= int(placeholder.cy * 0.94):
         return None
-    return _estimate_fit_font_sz(
-        [text],
-        max(200_000, ph.cx - _sc(180_000, scale)),
-        max(200_000, ph.cy - _sc(80_000, scale)),
-        base_sz=assumed_sz,
-        min_sz=_fs(1400, scale),
-        line_mult=1.15,
-        extra_para_pt=0.0,
-        bold=True,
-    )
+    h = max(200_000, placeholder.cy - pen.emu(80_000))
+    return pen.fit([text], w, h, base=usual, least=1400, line=1.15, bold=True)
 
 
-def _safe_placeholder_footer_sz(ph: PlaceholderSpec, text: str, *, scale: float) -> int | None:
+def _footer_size(pen: SlidePen, placeholder: PlaceholderSpec, text: str) -> int | None:
     """Ensure narrow template footer placeholders never wrap past their single-line height."""
-    if ph.cx <= 0 or ph.cy <= 0 or not text:
+    if placeholder.cx <= 0 or placeholder.cy <= 0 or not text:
         return None
-    avail_w = max(200_000, ph.cx - _sc(180_000, scale))
-    avail_h = max(140_000, ph.cy - _sc(60_000, scale))
-    assumed_sz = _fs(1000, scale)
-    est_h = _estimate_text_block_h_emu([text], avail_w, sz_hundredths=assumed_sz, line_mult=1.18)
-    if est_h <= avail_h:
+    w = max(200_000, placeholder.cx - pen.emu(180_000))
+    h = max(140_000, placeholder.cy - pen.emu(60_000))
+    if _estimate_text_block_h_emu([text], w, sz_hundredths=pen.pt(1000), line_mult=1.18) <= h:
         return None
-    return _estimate_fit_font_sz(
-        [text],
-        avail_w,
-        avail_h,
-        base_sz=assumed_sz,
-        min_sz=_fs(750, scale),
-        line_mult=1.14,
-        extra_para_pt=0.0,
-    )
+    return pen.fit([text], w, h, base=1000, least=750, line=1.14)
+
+
+def _is_at_the_bottom(pen: SlidePen, placeholder: PlaceholderSpec | None) -> bool:
+    """Some templates have the footer or the date elsewhere, where it would be in the way."""
+    return placeholder is not None and (placeholder.y <= 0 or placeholder.y >= int(pen.theme.slide_h * 0.78))
+
+
+def _add_logo_beside_placeholders(
+    pen: SlidePen,
+    logo: Any,
+    layout: LayoutSpec,
+    placeholders: tuple[PlaceholderSpec | None, ...],
+    *,
+    is_cover: bool,
+    slide_label: str,
+    others: tuple[tuple[int, int, int, int], ...] = (),
+) -> None:
+    taken = tuple((p.x, p.y, p.cx, p.cy) for p in placeholders if p and p.cx > 0 and p.cy > 0)
+    avoid = (*layout.master_pic_boxes, *layout.master_footer_boxes, *taken, *others)
+    _add_logo(pen, logo, is_cover=is_cover, avoid=avoid, slide_label=slide_label)

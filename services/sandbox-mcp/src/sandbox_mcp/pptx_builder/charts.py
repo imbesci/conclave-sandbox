@@ -7,9 +7,8 @@ from sandbox_mcp.pptx_builder.chart_data import _clean_series, _read_chart_data
 from sandbox_mcp.pptx_builder.chart_drawing import _draw_chart, _save_figure
 from sandbox_mcp.pptx_builder.chart_fonts import _register_brand_fonts
 from sandbox_mcp.pptx_builder.number_format import _fmt_val
-from sandbox_mcp.pptx_builder.theme_colors import _canvas_scale
+from sandbox_mcp.pptx_builder.theme_colors import _canvas_scale, _is_tinted
 from sandbox_mcp.pptx_builder.themes import DeckTheme
-from sandbox_mcp.pptx_templates.colors import relative_luminance
 
 
 def _render_chart_png(
@@ -43,8 +42,7 @@ def _render_chart_png(
     w_in = max(3.6, width_emu / 914_400.0)
     h_in = max(2.2, height_emu / 914_400.0)
     cs = max(1.0, min(1.5, _canvas_scale(theme)))
-    bg_is_tinted = (not theme.is_dark) and (relative_luminance(theme.bg) < 0.86)
-    chart_bg_hex = theme.surface if bg_is_tinted else theme.bg
+    chart_bg_hex = theme.surface if _is_tinted(theme) else theme.bg
     bg_c = f"#{chart_bg_hex}"
     fg_c = f"#{theme.text}"
     muted_c = f"#{theme.muted}"

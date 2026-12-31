@@ -2,31 +2,25 @@ from __future__ import annotations
 
 from typing import Any
 
-from sandbox_mcp.pptx_builder.assets import BrandLogoAsset, SlideImageAsset
-from sandbox_mcp.pptx_builder.icons import PackIconContext
-from sandbox_mcp.pptx_builder.pictures import _place_logo
+from sandbox_mcp.pptx_builder.assets import BrandLogoAsset, SlideAssets, SlideImageAsset
+from sandbox_mcp.pptx_builder.layout_theme import _effective_layout_theme
 from sandbox_mcp.pptx_builder.sections import _normalize_section
-from sandbox_mcp.pptx_builder.shapes import (
-    _inherited_para,
-    _placeholder_shape,
-    _rect_shape,
-    _ShapeSeq,
-    _slide_shell,
+from sandbox_mcp.pptx_builder.shapes import _inherited_para, _placeholder_shape
+from sandbox_mcp.pptx_builder.slide_body import _add_slide_body
+from sandbox_mcp.pptx_builder.slide_pen import Box, SlidePen
+from sandbox_mcp.pptx_builder.template_footer import _add_own_footer
+from sandbox_mcp.pptx_builder.template_header import _add_own_header
+from sandbox_mcp.pptx_builder.template_text import (
+    _add_logo_beside_placeholders,
+    _fill_footer,
+    _fill_placeholder,
+    _fill_title,
+    _is_at_the_bottom,
 )
-from sandbox_mcp.pptx_builder.slide_body import _render_slide_body_components
-from sandbox_mcp.pptx_builder.template_content_parts import (
-    _add_kicker_pill,
-    _add_subheading,
-    _add_template_footer,
-    _effective_layout_theme,
-    _fill_two_columns,
-    _synthesize_header,
-)
-from sandbox_mcp.pptx_builder.template_text import _safe_placeholder_footer_sz, _safe_placeholder_title_sz
-from sandbox_mcp.pptx_builder.text_fit import _estimate_fit_font_sz
-from sandbox_mcp.pptx_builder.theme_colors import _canvas_scale, _fs, _sc
 from sandbox_mcp.pptx_builder.themes import DeckTheme
-from sandbox_mcp.pptx_templates.layouts import LayoutSpec
+from sandbox_mcp.pptx_templates.layouts import LayoutSpec, PlaceholderSpec
+
+_RICH_PARTS = ("metrics", "chart", "table", "icon_items", "steps", "callout")
 
 
 def build_template_content_slide(
@@ -38,203 +32,128 @@ def build_template_content_slide(
     total_slides: int,
     watermark: str,
     theme: DeckTheme,
-    media_out: list[tuple[str, bytes]],
-    media_counter: list[int],
+    assets: SlideAssets | None = None,
     logo: BrandLogoAsset | None = None,
     slide_image: SlideImageAsset | None = None,
-    custom_fonts: list[tuple[str, bytes]] | None = None,
     styling_mode: str = "theme_master",
-    warnings: list[str] | None = None,
-    pack_icon_ctx: PackIconContext | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
     """Build a content slide inheriting the corporate Slide Layout's master chrome, placeholders, and safe content box."""
     sec = _normalize_section(section)
-    seq = _ShapeSeq()
-    s = _canvas_scale(theme)
-    sw, sh = theme.slide_w, theme.slide_h
-    extra_rels: list[tuple[str, str]] = []
-    shapes: list[str] = []
-
-    title_ph = layout.find_placeholder("title", "ctrTitle")
-    col_pairs = layout.column_placeholder_pairs()
-    body_phs = [b for _, b in col_pairs]
-    raw_ftr_ph = layout.find_placeholder("ftr")
-    raw_sld_num_ph = layout.find_placeholder("sldNum")
-    ftr_ph = (
-        raw_ftr_ph
-        if (raw_ftr_ph is not None and (raw_ftr_ph.y <= 0 or raw_ftr_ph.y >= int(sh * 0.78)))
-        else None
-    )
-    sld_num_ph = (
-        raw_sld_num_ph
-        if (raw_sld_num_ph is not None and (raw_sld_num_ph.y <= 0 or raw_sld_num_ph.y >= int(sh * 0.78)))
-        else None
+    own_look = styling_mode == "slide_shapes"
+    pen = SlidePen(theme if own_look else _effective_layout_theme(layout, theme), assets)
+    title_place = layout.find_placeholder("title", "ctrTitle")
+    footer_place, number_place = (
+        place if _is_at_the_bottom(pen, place) else None
+        for place in (layout.find_placeholder("ftr"), layout.find_placeholder("sldNum"))
     )
 
-    eff_theme = theme if styling_mode == "slide_shapes" else _effective_layout_theme(layout, theme)
-
-    synth_title_box: tuple[int, int, int, int] | None = None
-    synth_header_bottom: int | None = None
-    mx = max(_sc(457_200, s), int(sw * 0.052))
-    cw = sw - 2 * mx
-
-    if title_ph is not None:
-        heading_text = f"{sec['kicker'].upper()} — {sec['heading']}" if sec["kicker"] else sec["heading"]
-        t_sz = _safe_placeholder_title_sz(title_ph, heading_text, scale=s, is_cover=False)
-        shapes.append(
-            _placeholder_shape(seq, title_ph, [_inherited_para(heading_text, sz=t_sz)], norm_autofit=True)
-        )
+    own_header: tuple[Box, int] | None = None
+    if title_place is not None:
+        title = f"{sec['kicker'].upper()} — {sec['heading']}" if sec["kicker"] else sec["heading"]
+        _fill_title(pen, title_place, title, is_cover=False)
     else:
-        synth_title_box, hdr_cur_y = _synthesize_header(sec, seq, s, sh, shapes, eff_theme, mx, cw)
-        rule_h = _sc(14_000, s)
-        pill_h = _sc(36_000, s)
-        shapes.append(
-            _rect_shape(
-                seq, "HeaderRule", mx, hdr_cur_y + (pill_h - rule_h) // 2, cw, rule_h, fill=eff_theme.border
-            )
-        )
-        _add_kicker_pill(seq, s, shapes, eff_theme, mx, hdr_cur_y, pill_h)
-        synth_header_bottom = hdr_cur_y + pill_h + _sc(145_000, s)
-
-    if logo is not None:
-        avoid_list: list[tuple[int, int, int, int]] = list(layout.master_pic_boxes) + list(
-            layout.master_footer_boxes
-        )
-        for ph_avoid in (title_ph, ftr_ph, sld_num_ph):
-            if ph_avoid is not None and ph_avoid.cx > 0 and ph_avoid.cy > 0:
-                avoid_list.append((ph_avoid.x, ph_avoid.y, ph_avoid.cx, ph_avoid.cy))
-        if title_ph is None and synth_title_box is not None:
-            avoid_list.append(synth_title_box)
-        if layout.content_box[2] > 0 and layout.content_box[3] > 0:
-            avoid_list.append(layout.content_box)
-        logo_xml, _ = _place_logo(
-            seq,
-            logo,
-            extra_rels,
-            slide_w=sw,
-            slide_h=sh,
-            position=theme.logo_position,
-            width_in=theme.logo_width_in * s,
-            is_cover=False,
-            avoid_boxes=tuple(avoid_list),
-            warnings=warnings,
-            slide_label=f"slide {slide_num}",
-        )
-        if logo_xml:
-            shapes.append(logo_xml)
-
-    has_rich = bool(
-        sec["metrics"]
-        or sec["chart"]
-        or sec["table"]
-        or sec["icon_items"]
-        or sec["steps"]
-        or sec["callout"]
-        or slide_image
+        own_header = _add_own_header(pen, sec)
+    content_box = layout.content_box
+    others = [own_header[0]] if own_header else []
+    if content_box[2] > 0 and content_box[3] > 0:
+        others.append(content_box)
+    _add_logo_beside_placeholders(
+        pen,
+        logo,
+        layout,
+        (title_place, footer_place, number_place),
+        is_cover=False,
+        slide_label=f"slide {slide_num}",
+        others=tuple(others),
     )
-    has_col_icons = any(isinstance(c, dict) and c.get("icon") for c in sec["columns"])
-    pure_bullets_or_text = (not has_rich) and (not sec["columns"]) and bool(sec["bullets"] or sec["text"])
-    pure_two_col = (not has_rich) and len(sec["columns"]) == 2 and (not has_col_icons) and len(col_pairs) >= 2
 
-    body_bottom_used = layout.content_box[1] + layout.content_box[3]
-    if pure_bullets_or_text and len(body_phs) >= 1 and not sec["subtitle"]:
-        paras: list[str] = []
-        if sec["text"]:
-            paras.append(_inherited_para(sec["text"], bold_lead=True))
-        for b in sec["bullets"]:
-            paras.append(_inherited_para(b, bold_lead=True))
-        shapes.append(_placeholder_shape(seq, body_phs[0], paras, norm_autofit=True))
-    elif pure_two_col and not sec["subtitle"]:
-        _fill_two_columns(sec, seq, shapes, col_pairs)
-    else:
-        bx, by, bw, bh = layout.content_box
-        bot_limit = by + bh
-        if synth_header_bottom is not None:
-            bx = mx
-            bw = cw
-            by = synth_header_bottom
-            bot_limit = (
-                min(int(sh * 0.90), *(mf[1] - _sc(130_000, s) for mf in layout.master_footer_boxes))
-                if layout.master_footer_boxes
-                else int(sh * 0.90)
-            )
-            bh = max(_sc(1_000_000, s), bot_limit - by)
+    body_bottom = content_box[1] + content_box[3]
+    if not _fill_body_placeholders(pen, layout, sec, has_image=slide_image is not None):
+        if own_header:
+            box = _box_under_own_header(pen, layout, own_header[1])
         else:
-            if title_ph is not None and title_ph.cy > 0 and title_ph.y + title_ph.cy < int(sh * 0.45):
-                min_by = title_ph.y + title_ph.cy + _sc(95_000, s)
-                if by < min_by:
-                    by = min_by
-                    bh = max(_sc(900_000, s), bot_limit - by)
-            if sec["subtitle"]:
-                sub_h = min(_sc(340_000, s), int(bh * 0.10))
-                sub_sz = _estimate_fit_font_sz(
-                    [sec["subtitle"]],
-                    bw,
-                    sub_h,
-                    base_sz=_fs(1150, s),
-                    min_sz=_fs(900, s),
-                    line_mult=1.18,
-                    extra_para_pt=0.0,
-                )
-                _add_subheading(sec, seq, shapes, eff_theme, bx, by, bw, sub_h, sub_sz)
-                by += sub_h + _sc(75_000, s)
-                bh = max(_sc(800_000, s), bot_limit - by)
+            box = _box_under_title(pen, title_place, sec["subtitle"], Box(*content_box))
+        body_bottom = box.bottom
+        _add_slide_body(pen, sec, box, slide_image)
 
-        body_bottom_used = by + bh
-        shapes.extend(
-            _render_slide_body_components(
-                seq,
-                sec,
-                box_x=bx,
-                box_y=by,
-                box_w=bw,
-                box_h=bh,
-                theme=eff_theme,
-                media_out=media_out,
-                media_counter=media_counter,
-                extra_rels=extra_rels,
-                slide_image=slide_image,
-                custom_fonts=custom_fonts,
-                pack_icon_ctx=pack_icon_ctx,
-                warnings=warnings,
-            )
-        )
+    footer = theme.footer_text or (f"{deck_title}  ·  {watermark}" if watermark else deck_title)
+    if footer_place is not None and footer:
+        _fill_footer(pen, footer_place, footer[:130])
+    elif footer and (theme.footer_text or title_place is None or not layout.placeholders):
+        page = f"{slide_num} / {total_slides}" if total_slides > 0 and number_place is None else ""
+        _add_own_footer(pen, layout, footer, page, body_bottom)
+    if number_place is not None and total_slides > 0:
+        pen.shapes.append(_placeholder_shape(pen.seq, number_place, [_slide_number_xml(slide_num)]))
 
-    footer_lbl = theme.footer_text or (f"{deck_title}  ·  {watermark}" if watermark else deck_title)
-    if ftr_ph is not None and footer_lbl:
-        ftr_txt = footer_lbl[:130]
-        ftr_sz = _safe_placeholder_footer_sz(ftr_ph, ftr_txt, scale=s)
-        shapes.append(
-            _placeholder_shape(seq, ftr_ph, [_inherited_para(ftr_txt, sz=ftr_sz)], norm_autofit=True)
-        )
-    elif footer_lbl and (theme.footer_text or title_ph is None or not layout.placeholders):
-        _add_template_footer(
-            layout,
-            slide_num,
-            total_slides,
-            seq,
-            s,
-            sw,
-            sh,
-            shapes,
-            sld_num_ph,
-            eff_theme,
-            mx,
-            body_bottom_used,
-            footer_lbl,
-        )
-    if sld_num_ph is not None and total_slides > 0:
-        fld_para = (
-            '<a:p><a:fld id="{B6F15528-F159-4107-2D04-8519D502C07D}" type="slidenum">'
-            f'<a:rPr lang="en-US" smtClean="0"/><a:t>{slide_num}</a:t></a:fld></a:p>'
-        )
-        shapes.append(_placeholder_shape(seq, sld_num_ph, [fld_para]))
+    background = sec["override_bg"]
+    if background is None and own_look and pen.theme.bg.upper() != (layout.bg_hex or "FFFFFF").upper():
+        background = pen.theme.bg
+    return pen.slide(background)
 
-    final_bg = sec["override_bg"]
-    if (
-        final_bg is None
-        and styling_mode == "slide_shapes"
-        and eff_theme.bg.upper() != (layout.bg_hex or "FFFFFF").upper()
-    ):
-        final_bg = eff_theme.bg
-    return _slide_shell(shapes, bg_hex=final_bg), extra_rels
+
+def _slide_number_xml(number: int) -> str:
+    return (
+        '<a:p><a:fld id="{B6F15528-F159-4107-2D04-8519D502C07D}" type="slidenum">'
+        f'<a:rPr lang="en-US" smtClean="0"/><a:t>{number}</a:t></a:fld></a:p>'
+    )
+
+
+def _fill_body_placeholders(
+    pen: SlidePen, layout: LayoutSpec, sec: dict[str, Any], *, has_image: bool
+) -> bool:
+    """Plain text and two plain columns go in the layout's own places. Returns whether they did."""
+    if has_image or sec["subtitle"] or any(sec[name] for name in _RICH_PARTS):
+        return False
+    places = layout.column_placeholder_pairs()
+    columns = sec["columns"]
+    if not columns and (sec["bullets"] or sec["text"]) and places:
+        texts = [sec["text"], *sec["bullets"]] if sec["text"] else sec["bullets"]
+        _fill_placeholder(pen, places[0][1], [_inherited_para(text, bold_lead=True) for text in texts])
+        return True
+    if len(columns) == 2 and len(places) >= 2 and not any(column.get("icon") for column in columns):
+        for column, (heading_place, body_place) in zip(columns, places):
+            _fill_column(pen, column, heading_place, body_place)
+        return True
+    return False
+
+
+def _fill_column(
+    pen: SlidePen, column: dict[str, Any], heading_place: PlaceholderSpec | None, body_place: PlaceholderSpec
+) -> None:
+    heading = str(column.get("heading") or column.get("title") or "").strip()
+    text = str(column.get("text") or column.get("body") or "").strip()
+    paragraphs = []
+    if heading and heading_place is not None:
+        _fill_placeholder(pen, heading_place, [_inherited_para(heading)])
+    elif heading:
+        paragraphs.append(_inherited_para(f"**{heading}**", bold_lead=True))
+    if text:
+        paragraphs.append(_inherited_para(text, bold_lead=True))
+    level = 1 if heading and heading_place is None else 0
+    for bullet in column.get("bullets") or column.get("items") or []:
+        if str(bullet).strip():
+            paragraphs.append(_inherited_para(str(bullet).strip(), bold_lead=True, level=level))
+    _fill_placeholder(pen, body_place, paragraphs)
+
+
+def _box_under_own_header(pen: SlidePen, layout: LayoutSpec, top: int) -> Box:
+    bottom = int(pen.theme.slide_h * 0.90)
+    if layout.master_footer_boxes:
+        bottom = min(bottom, *(box[1] - pen.emu(130_000) for box in layout.master_footer_boxes))
+    w = pen.theme.slide_w - 2 * pen.margin
+    return Box(pen.margin, top, w, max(pen.emu(1_000_000), bottom - top))
+
+
+def _box_under_title(pen: SlidePen, title: PlaceholderSpec | None, subtitle: str, box: Box) -> Box:
+    bottom = box.bottom
+    if title is not None and title.cy > 0 and title.y + title.cy < int(pen.theme.slide_h * 0.45):
+        top = title.y + title.cy + pen.emu(95_000)
+        if box.y < top:
+            box = box._replace(y=top, h=max(pen.emu(900_000), bottom - top))
+    if subtitle:
+        h = min(pen.emu(340_000), int(box.h * 0.10))
+        size = pen.fit([subtitle], box.w, h, base=1150, least=900, line=1.18)
+        pen.text("SlideSubtitle", box._replace(h=h), [pen.note(subtitle, size)])
+        top = box.y + h + pen.emu(75_000)
+        box = box._replace(y=top, h=max(pen.emu(800_000), bottom - top))
+    return box

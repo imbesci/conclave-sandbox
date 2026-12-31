@@ -2,283 +2,104 @@ from __future__ import annotations
 
 from typing import Any
 
-from sandbox_mcp.pptx_builder.colors import _tone_color, _tone_scheme
-from sandbox_mcp.pptx_builder.icons import PackIconContext, _emit_icon_shapes
-from sandbox_mcp.pptx_builder.shapes import _para, _rect_shape, _ShapeSeq, _text_shape
-from sandbox_mcp.pptx_builder.text_fit import _estimate_fit_font_sz, _estimate_text_block_h_emu
-from sandbox_mcp.pptx_builder.theme_colors import _canvas_scale, _fs, _sc
-from sandbox_mcp.pptx_builder.themes import DeckTheme
+from sandbox_mcp.pptx_builder.card_text import CardText, _card_tone, _first_text, _read_bullets
+from sandbox_mcp.pptx_builder.icons import _icon_shapes
+from sandbox_mcp.pptx_builder.slide_pen import Box, SlidePen
 from sandbox_mcp.pptx_icons.names import resolve_icon_name
 
 
-def _tallest_card(cards, s, card_w, max_need):
-    for item in cards:
-        hdr = str(item.get("heading") or item.get("title") or item.get("label") or "").strip()
-        desc = str(item.get("text") or item.get("body") or item.get("description") or "").strip()
-        raw_b = item.get("bullets") or item.get("points") or []
-        bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
-        est = (
-            _sc(820_000, s)
-            + _estimate_text_block_h_emu(
-                [hdr], card_w - _sc(320_000, s), sz_hundredths=_fs(1400, s), bold=True
-            )
-            + _estimate_text_block_h_emu(
-                ([desc] if desc else []) + bullets, card_w - _sc(340_000, s), sz_hundredths=_fs(1200, s)
-            )
-            + _sc(360_000, s)
-        )
-        max_need = max(max_need, est)
-    return max_need
-
-
-def _add_card_background(
-    seq: _ShapeSeq, theme: DeckTheme, s, card_w, card_h, shapes: list[str], idx, cx, cy
-) -> None:
-    shapes.append(
-        _rect_shape(
-            seq,
-            f"GridCard_{idx}",
-            cx,
-            cy,
-            card_w,
-            card_h,
-            fill=theme.surface,
-            border=theme.border,
-            border_w=_sc(9525, s),
-            rounded=True,
-            radius_adj=4500,
-        )
-    )
-
-
-def _add_card_content(
-    seq: _ShapeSeq,
-    theme: DeckTheme,
-    s,
-    rows_n,
-    card_w,
-    card_h,
-    hdr,
-    desc,
-    bullets,
-    shapes: list[str],
-    idx,
-    cx,
-    cy,
-    tone_clr,
-    tone_sch,
-    ic_sz,
-) -> None:
-    if rows_n == 2:
-        gh_w = max(400_000, card_w - _sc(310_000, s) - ic_sz - _sc(120_000, s))
-        gh_sz = _estimate_fit_font_sz(
-            [hdr], gh_w, ic_sz + _sc(40_000, s), base_sz=_fs(1350, s), min_sz=_fs(1050, s), bold=True
-        )
-        shapes.append(
-            _text_shape(
-                seq,
-                f"GridHdr_{idx}",
-                cx + _sc(165_000, s) + ic_sz + _sc(120_000, s),
-                cy + _sc(150_000, s),
-                gh_w,
-                ic_sz + _sc(40_000, s),
-                [
-                    _para(
-                        hdr,
-                        sz=gh_sz,
-                        color=theme.title,
-                        bold=True,
-                        parse_bold=False,
-                        font=theme.heading_font,
-                    )
-                ],
-                anchor="ctr",
-            )
-        )
-        text_y = cy + _sc(165_000, s) + ic_sz + _sc(85_000, s)
-        paras: list[str] = []
-    else:
-        text_y = cy + _sc(165_000, s) + ic_sz + _sc(125_000, s)
-        paras = [
-            _para(
-                hdr,
-                sz=_fs(1450, s),
-                color=theme.title,
-                bold=True,
-                spc_aft=_fs(700, s),
-                parse_bold=False,
-                font=theme.heading_font,
-            )
-        ]
-
-    body_h = max(_sc(400_000, s), (cy + card_h) - text_y - _sc(115_000, s))
-    fit_sz = _estimate_fit_font_sz(
-        ([desc] if desc else []) + bullets,
-        max(300_000, card_w - _sc(330_000, s)),
-        body_h,
-        base_sz=_fs(1150 if rows_n == 2 else 1250, s),
-        min_sz=_fs(900, s),
-        extra_para_pt=5.5 * s,
-    )
-    if desc:
-        paras.append(
-            _para(
-                desc,
-                sz=fit_sz,
-                color=theme.text,
-                bold_color=theme.title,
-                spc_aft=_fs(550, s),
-                ln_spc_pct=120_000,
-                font=theme.body_font,
-            )
-        )
-    for b in bullets:
-        paras.append(
-            _para(
-                b,
-                sz=fit_sz,
-                color=theme.text,
-                bold_color=theme.title,
-                spc_aft=_fs(450, s),
-                ln_spc_pct=116_000,
-                bullet_color=tone_clr,
-                bullet_scheme=tone_sch,
-                font=theme.body_font,
-                theme=theme,
-            )
-        )
-    shapes.append(
-        _text_shape(
-            seq,
-            f"GridBody_{idx}",
-            cx,
-            text_y,
-            card_w,
-            max(_sc(300_000, s), (cy + card_h) - text_y),
-            paras,
-            l_ins=_sc(165_000, s),
-            r_ins=_sc(155_000, s),
-            t_ins=_sc(40_000, s),
-            b_ins=_sc(115_000, s),
-            anchor="t",
-        )
-    )
-
-
-def _render_icon_grid(
-    seq: _ShapeSeq,
-    items: list[dict[str, Any]],
-    x: int,
-    y: int,
-    w: int,
-    h: int,
-    theme: DeckTheme,
-    *,
-    pack_icon_ctx: PackIconContext | None = None,
-    extra_rels: list[tuple[str, str]] | None = None,
-    media_out: list[tuple[str, bytes]] | None = None,
-    media_counter: list[int] | None = None,
-    warnings: list[str] | None = None,
-) -> list[str]:
+def _add_icon_grid(pen: SlidePen, items: list[dict[str, Any]], area: Box) -> None:
     """Render a 2–6 card executive icon grid (2x1, 3x1, 4x1, 2x2, 3x2) with themed vector or corporate pack icons."""
-    cards = items[:6]
-    if not cards:
-        return []
-    s = _canvas_scale(theme)
-    n = len(cards)
-    if n <= 3:
-        cols_n, rows_n = n, 1
-    elif n == 4:
-        cols_n, rows_n = 2, 2
+    items = items[:6]
+    columns = {4: 2}.get(len(items), min(3, len(items)))
+    rows = 1 if len(items) <= 3 else 2
+    cards = [
+        CardText(
+            heading=_first_text(item, ("heading", "title", "label"), f"Pillar {i + 1}"),
+            text=_first_text(item, ("text", "body", "description")),
+            bullets=_read_bullets(item, ("bullets", "points")),
+        )
+        for i, item in enumerate(items)
+    ]
+    gap = pen.emu(210_000)
+    w = (area.w - gap * (columns - 1)) // columns
+    h = (area.h - gap * (rows - 1)) // rows
+    y = area.y
+    if rows == 1:
+        needed = max(_grid_card_height(pen, card, w) for card in cards)
+        if needed < int(area.h * 0.76):
+            h = max(int(area.h * 0.56), min(area.h, needed + pen.emu(200_000)))
+            y = area.y + max(0, (area.h - h) // 2)
+    for i, (card, item) in enumerate(zip(cards, items)):
+        box = Box(area.x + i % columns * (w + gap), y + i // columns * (h + gap), w, h)
+        _add_grid_card(pen, i, card, item, box, is_low=rows == 2)
+
+
+def _grid_card_height(pen: SlidePen, card: CardText, w: int) -> int:
+    return (
+        pen.emu(820_000)
+        + pen.height([card.heading], w - pen.emu(320_000), pen.pt(1400), bold=True)
+        + pen.height(card.lines, w - pen.emu(340_000), pen.pt(1200))
+        + pen.emu(360_000)
+    )
+
+
+def _add_grid_card(
+    pen: SlidePen, i: int, card: CardText, item: dict[str, Any], box: Box, *, is_low: bool
+) -> None:
+    """A low card has its heading beside the icon, a high one under it."""
+    tone = _card_tone(pen.theme, item.get("tone"), i, is_accent=i % 2 == 0)
+    pen.card(f"GridCard_{i}", box, radius=4500)
+    bar = Box(box.x + pen.emu(90_000), box.y, max(100_000, box.w - pen.emu(180_000)), pen.emu(44_000))
+    pen.rect(f"GridBar_{i}", bar, tone.color, tone.scheme)
+    left = pen.emu(165_000)
+    icon_size = min(pen.emu(460_000), max(pen.emu(300_000), int(box.h * 0.24)))
+    pen.shapes.extend(
+        _icon_shapes(
+            pen,
+            f"GridIcon_{i}",
+            item.get("icon") or card.heading,
+            box.x + left,
+            box.y + pen.emu(155_000),
+            icon_size,
+            color=tone.icon_color(pen.theme),
+            badge=True,
+            fallback=resolve_icon_name(card.heading) or "layers",
+        )
+    )
+    heading: list[str] = []
+    if is_low:
+        _add_heading_beside_icon(pen, i, card.heading, box, icon_size)
+        body_y = box.y + left + icon_size + pen.emu(85_000)
     else:
-        cols_n, rows_n = 3, 2
+        body_y = box.y + left + icon_size + pen.emu(125_000)
+        heading = [pen.heading(card.heading, pen.pt(1450), spc_aft=pen.pt(700))]
+    size = pen.fit(
+        card.lines,
+        max(300_000, box.w - pen.emu(330_000)),
+        max(pen.emu(400_000), box.bottom - body_y - pen.emu(115_000)),
+        base=1150 if is_low else 1250,
+        least=900,
+        gap=5.5,
+    )
+    text = [pen.body(card.text, size, after=pen.pt(550), spacing=120_000)] if card.text else []
+    bullets = pen.bullets(
+        card.bullets, size, after=450, spacing=116_000, color=tone.color, scheme=tone.scheme
+    )
+    pen.text(
+        f"GridBody_{i}",
+        Box(box.x, body_y, box.w, max(pen.emu(300_000), box.bottom - body_y)),
+        heading + text + bullets,
+        insets=(left, pen.emu(40_000), pen.emu(155_000), pen.emu(115_000)),
+    )
 
-    gap_x = _sc(210_000, s)
-    gap_y = _sc(210_000, s)
-    card_w = (w - gap_x * (cols_n - 1)) // cols_n
-    card_h = (h - gap_y * (rows_n - 1)) // rows_n
-    y_start = y
-    if rows_n == 1:
-        max_need = 0
-        max_need = _tallest_card(cards, s, card_w, max_need)
-        if max_need < int(h * 0.76):
-            card_h = max(int(h * 0.56), min(h, max_need + _sc(200_000, s)))
-            y_start = y + max(0, (h - card_h) // 2)
 
-    shapes: list[str] = []
-    for idx, item in enumerate(cards):
-        ri = idx // cols_n
-        ci = idx % cols_n
-        cx = x + ci * (card_w + gap_x)
-        cy = y_start + ri * (card_h + gap_y)
-
-        hdr = str(
-            item.get("heading") or item.get("title") or item.get("label") or f"Pillar {idx + 1}"
-        ).strip()
-        desc = str(item.get("text") or item.get("body") or item.get("description") or "").strip()
-        raw_b = item.get("bullets") or item.get("points") or []
-        bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
-        tone_clr = (
-            _tone_color(theme, item.get("tone"))
-            if item.get("tone")
-            else (theme.accent if idx % 2 == 0 else theme.chart_palette[idx % len(theme.chart_palette)])
-        )
-        tone_sch = _tone_scheme(theme, item.get("tone")) if (item.get("tone") or idx == 0) else None
-        raw_icon = item.get("icon") or hdr
-        fallback_ic = resolve_icon_name(hdr) or "layers"
-
-        _add_card_background(seq, theme, s, card_w, card_h, shapes, idx, cx, cy)
-        shapes.append(
-            _rect_shape(
-                seq,
-                f"GridBar_{idx}",
-                cx + _sc(90_000, s),
-                cy,
-                max(100_000, card_w - _sc(180_000, s)),
-                _sc(44_000, s),
-                fill=tone_clr,
-                fill_scheme=tone_sch,
-                theme=theme,
-            )
-        )
-
-        ic_sz = min(_sc(460_000, s), max(_sc(300_000, s), int(card_h * 0.24)))
-        ic_clr = f"scheme:{tone_sch}" if (tone_sch and theme.use_scheme_clr) else tone_clr
-        shapes.extend(
-            _emit_icon_shapes(
-                seq,
-                raw_icon,
-                cx + _sc(165_000, s),
-                cy + _sc(155_000, s),
-                ic_sz,
-                color=ic_clr,
-                badge_fill=theme.accent_soft,
-                name_prefix=f"GridIcon_{idx}",
-                fallback_builtin=fallback_ic,
-                pack_icon_ctx=pack_icon_ctx,
-                extra_rels=extra_rels,
-                media_out=media_out,
-                media_counter=media_counter,
-                warnings=warnings,
-            )
-        )
-
-        _add_card_content(
-            seq,
-            theme,
-            s,
-            rows_n,
-            card_w,
-            card_h,
-            hdr,
-            desc,
-            bullets,
-            shapes,
-            idx,
-            cx,
-            cy,
-            tone_clr,
-            tone_sch,
-            ic_sz,
-        )
-    return shapes
+def _add_heading_beside_icon(pen: SlidePen, i: int, heading: str, box: Box, icon_size: int) -> None:
+    heading_box = Box(
+        box.x + pen.emu(165_000) + icon_size + pen.emu(120_000),
+        box.y + pen.emu(150_000),
+        max(400_000, box.w - pen.emu(310_000) - icon_size - pen.emu(120_000)),
+        icon_size + pen.emu(40_000),
+    )
+    size = pen.fit([heading], heading_box.w, heading_box.h, base=1350, least=1050, bold=True)
+    pen.text(f"GridHdr_{i}", heading_box, [pen.heading(heading, size)], anchor="ctr")

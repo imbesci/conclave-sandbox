@@ -12,7 +12,7 @@ from sandbox_mcp.office.pptx.slide_parts import _pick_layout_for_section
 from sandbox_mcp.office.pptx.text_edits import _extract_op_image_bytes
 from sandbox_mcp.office.xlsx.cell_operations import _OpSpec
 from sandbox_mcp.office.xml_names import _NS_REL, _REL_SLIDE_LAYOUT
-from sandbox_mcp.pptx_builder.assets import SlideImageAsset
+from sandbox_mcp.pptx_builder.assets import SlideAssets, SlideImageAsset
 from sandbox_mcp.pptx_builder.content_slide import build_modern_content_slide
 from sandbox_mcp.pptx_builder.divider_slide import build_section_divider_slide
 from sandbox_mcp.pptx_builder.sections import _normalize_section
@@ -104,7 +104,9 @@ def _build_content(
     section = dict(op)
     if not section.get("heading") and not section.get("title"):
         section["heading"] = heading
-    media: list[tuple[str, bytes]] = []
+    assets = SlideAssets(
+        media_counter=[last_media_number(deck.parts)], pack_icons=deck.pack_icons, warnings=deck.warnings
+    )
     content = {
         "section": section,
         "deck_title": deck.title or heading,
@@ -112,17 +114,14 @@ def _build_content(
         "total_slides": len(deck.slides) + 1,
         "watermark": deck.watermark,
         "theme": theme,
-        "media_out": media,
-        "media_counter": [last_media_number(deck.parts)],
+        "assets": assets,
         "slide_image": image,
-        "pack_icon_ctx": deck.pack_icons,
-        "warnings": deck.warnings,
     }
     if layout is not None:
         slide = build_template_content_slide(layout=layout, styling_mode=deck.catalog.styling_mode, **content)
     else:
         slide = build_modern_content_slide(**content)
-    deck.parts.update(media)
+    deck.parts.update(assets.media_out)
     return slide
 
 

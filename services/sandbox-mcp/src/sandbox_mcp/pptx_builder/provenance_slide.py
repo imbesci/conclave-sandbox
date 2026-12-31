@@ -62,8 +62,6 @@ def build_provenance_appendix_slide(
             total_slides=total_slides,
             watermark=watermark,
             theme=theme,
-            media_out=[],
-            media_counter=[0],
             styling_mode=styling_mode,
         )
     return build_modern_content_slide(
@@ -73,6 +71,4 @@ def build_provenance_appendix_slide(
         total_slides=total_slides,
         watermark=watermark,
         theme=theme,
-        media_out=[],
-        media_counter=[0],
     )

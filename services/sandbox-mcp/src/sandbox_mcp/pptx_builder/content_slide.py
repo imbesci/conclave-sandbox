@@ -2,105 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from sandbox_mcp.pptx_builder.assets import BrandLogoAsset, SlideImageAsset
-from sandbox_mcp.pptx_builder.icons import PackIconContext
-from sandbox_mcp.pptx_builder.pictures import _place_logo
+from sandbox_mcp.pptx_builder.assets import BrandLogoAsset, SlideAssets, SlideImageAsset
+from sandbox_mcp.pptx_builder.logos import _add_logo
 from sandbox_mcp.pptx_builder.sections import _normalize_section
-from sandbox_mcp.pptx_builder.shapes import _para, _rect_shape, _ShapeSeq, _slide_shell, _text_shape
-from sandbox_mcp.pptx_builder.slide_body import _render_slide_body_components
-from sandbox_mcp.pptx_builder.text_fit import _estimate_fit_font_sz
-from sandbox_mcp.pptx_builder.theme_colors import _canvas_scale, _fs, _sc
+from sandbox_mcp.pptx_builder.slide_body import _add_slide_body
+from sandbox_mcp.pptx_builder.slide_pen import Box, SlidePen
 from sandbox_mcp.pptx_builder.themes import DeckTheme
-
-
-def _add_header(theme: DeckTheme, sec, seq, s, sh, mx, cw, hdr_rule_y, shapes: list[str], hdr_w) -> None:
-    has_kicker = bool(sec["kicker"])
-    has_sub = bool(sec["subtitle"])
-    if has_kicker:
-        shapes.append(
-            _text_shape(
-                seq,
-                "Kicker",
-                mx,
-                int(sh * 0.024),
-                hdr_w,
-                _sc(210_000, s),
-                [
-                    _para(
-                        sec["kicker"].upper(),
-                        sz=_fs(950, s),
-                        color=theme.accent,
-                        bold=True,
-                        parse_bold=False,
-                        font=theme.heading_font,
-                        scheme_slot="accent1",
-                        theme=theme,
-                    )
-                ],
-            )
-        )
-    title_y = int(sh * 0.052) if has_kicker else int(sh * 0.034)
-    title_h = int(sh * 0.064) if has_sub else int(sh * 0.095)
-    title_sz = _estimate_fit_font_sz(
-        [sec["heading"]],
-        hdr_w,
-        title_h,
-        base_sz=_fs(2300 if len(sec["heading"]) <= 58 else 2000, s),
-        min_sz=_fs(1550, s),
-        line_mult=1.12,
-        extra_para_pt=0.0,
-        bold=True,
-    )
-    shapes.append(
-        _text_shape(
-            seq,
-            "SlideTitle",
-            mx,
-            title_y,
-            hdr_w,
-            title_h,
-            [
-                _para(
-                    sec["heading"],
-                    sz=title_sz,
-                    color=theme.title,
-                    bold=True,
-                    parse_bold=False,
-                    font=theme.heading_font,
-                )
-            ],
-            anchor="ctr" if not has_sub else "t",
-        )
-    )
-    if has_sub:
-        sub_y = max(int(sh * 0.116), title_y + title_h + _sc(25_000, s))
-        sub_h = max(_sc(280_000, s), hdr_rule_y - sub_y - _sc(45_000, s))
-        sub_sz = _estimate_fit_font_sz(
-            [sec["subtitle"]],
-            hdr_w,
-            sub_h,
-            base_sz=_fs(1200, s),
-            min_sz=_fs(950, s),
-            line_mult=1.16,
-            extra_para_pt=0.0,
-        )
-        shapes.append(
-            _text_shape(
-                seq,
-                "SlideSubtitle",
-                mx,
-                sub_y,
-                hdr_w,
-                sub_h,
-                [
-                    _para(
-                        sec["subtitle"], sz=sub_sz, color=theme.muted, parse_bold=False, font=theme.body_font
-                    )
-                ],
-                anchor="t",
-            )
-        )
-    shapes.append(_rect_shape(seq, "HeaderRule", mx, hdr_rule_y, cw, _sc(12_700, s), fill=theme.border))
 
 
 def build_modern_content_slide(
@@ -111,117 +18,58 @@ def build_modern_content_slide(
     total_slides: int,
     watermark: str,
     theme: DeckTheme,
-    media_out: list[tuple[str, bytes]],
-    media_counter: list[int],
+    assets: SlideAssets | None = None,
     logo: BrandLogoAsset | None = None,
     slide_image: SlideImageAsset | None = None,
-    custom_fonts: list[tuple[str, bytes]] | None = None,
-    pack_icon_ctx: PackIconContext | None = None,
-    warnings: list[str] | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
     """Build one standalone content slide, returning `(slide_xml, [(rel_id, media_rel_target), ...])`."""
     sec = _normalize_section(section)
-    seq = _ShapeSeq()
-    s = _canvas_scale(theme)
-    extra_rels: list[tuple[str, str]] = []
-    sw, sh = theme.slide_w, theme.slide_h
-    mx = max(_sc(457_200, s), int(sw * 0.052))
-    cw = sw - 2 * mx
-    hdr_rule_y = int(sh * 0.169)
-    body_top = int(sh * 0.190)
-    body_bot = int(sh * 0.913)
-    ftr_rule_y = int(sh * 0.927)
-    ftr_text_y = int(sh * 0.935)
+    pen = SlidePen(theme, assets)
+    slide_h = theme.slide_h
+    w = theme.slide_w - 2 * pen.margin
+    pen.rect("TopAccent", Box(0, 0, theme.slide_w, pen.emu(54_000)), theme.accent, "accent1")
+    reserved = _add_logo(pen, logo, is_cover=False)
+    _add_header(pen, sec, w, max(pen.emu(2_500_000), w - reserved))
+    top = int(slide_h * 0.190)
+    body = Box(pen.margin, top, w, max(pen.emu(1_000_000), int(slide_h * 0.913) - top))
+    _add_slide_body(pen, sec, body, slide_image)
+    footer = theme.footer_text or (f"{deck_title}  ·  {watermark}" if watermark else deck_title)
+    page = f"{slide_num} / {total_slides}" if total_slides > 0 else ""
+    _add_footer(pen, footer, page, w)
+    return pen.slide(sec["override_bg"] or theme.bg)
 
-    shapes: list[str] = [
-        _rect_shape(
-            seq, "TopAccent", 0, 0, sw, _sc(54_000, s), fill=theme.accent, fill_scheme="accent1", theme=theme
-        ),
-    ]
 
-    logo_xml, reserved_right = _place_logo(
-        seq,
-        logo,
-        extra_rels,
-        slide_w=sw,
-        slide_h=sh,
-        position=theme.logo_position,
-        width_in=theme.logo_width_in * s,
-        is_cover=False,
+def _add_header(pen: SlidePen, sec: dict[str, Any], w: int, text_w: int) -> None:
+    x, slide_h = pen.margin, pen.theme.slide_h
+    rule_y = int(slide_h * 0.169)
+    if sec["kicker"]:
+        kicker = pen.heading(sec["kicker"].upper(), pen.pt(950), pen.theme.accent, scheme_slot="accent1")
+        pen.text("Kicker", Box(x, int(slide_h * 0.024), text_w, pen.emu(210_000)), [kicker])
+    title_y = int(slide_h * (0.052 if sec["kicker"] else 0.034))
+    title_h = int(slide_h * (0.064 if sec["subtitle"] else 0.095))
+    base = 2300 if len(sec["heading"]) <= 58 else 2000
+    size = pen.fit([sec["heading"]], text_w, title_h, base=base, least=1550, line=1.12, bold=True)
+    title_box = Box(x, title_y, text_w, title_h)
+    pen.text(
+        "SlideTitle",
+        title_box,
+        [pen.heading(sec["heading"], size)],
+        anchor="t" if sec["subtitle"] else "ctr",
     )
-    if logo_xml:
-        shapes.append(logo_xml)
-    hdr_w = max(_sc(2_500_000, s), cw - reserved_right)
+    if sec["subtitle"]:
+        y = max(int(slide_h * 0.116), title_box.bottom + pen.emu(25_000))
+        h = max(pen.emu(280_000), rule_y - y - pen.emu(45_000))
+        size = pen.fit([sec["subtitle"]], text_w, h, base=1200, least=950, line=1.16)
+        pen.text("SlideSubtitle", Box(x, y, text_w, h), [pen.note(sec["subtitle"], size)])
+    pen.rect("HeaderRule", Box(x, rule_y, w, pen.emu(12_700)), pen.theme.border)
 
-    _add_header(theme, sec, seq, s, sh, mx, cw, hdr_rule_y, shapes, hdr_w)
 
-    shapes.extend(
-        _render_slide_body_components(
-            seq,
-            sec,
-            box_x=mx,
-            box_y=body_top,
-            box_w=cw,
-            box_h=max(_sc(1_000_000, s), body_bot - body_top),
-            theme=theme,
-            media_out=media_out,
-            media_counter=media_counter,
-            extra_rels=extra_rels,
-            slide_image=slide_image,
-            custom_fonts=custom_fonts,
-            pack_icon_ctx=pack_icon_ctx,
-            warnings=warnings,
-        )
-    )
-
-    shapes.append(_rect_shape(seq, "FooterRule", mx, ftr_rule_y, cw, _sc(9_525, s), fill=theme.border))
-    if theme.footer_text:
-        left_footer = theme.footer_text
-    else:
-        left_footer = f"{deck_title}  ·  {watermark}" if watermark else deck_title
-    shapes.append(
-        _text_shape(
-            seq,
-            "FooterLeft",
-            mx,
-            ftr_text_y,
-            cw - _sc(1_500_000, s),
-            _sc(260_000, s),
-            [
-                _para(
-                    left_footer[:130],
-                    sz=_fs(850, s),
-                    color=theme.footer,
-                    parse_bold=False,
-                    font=theme.body_font,
-                )
-            ],
-            anchor="ctr",
-        )
-    )
-    if total_slides > 0:
-        shapes.append(
-            _text_shape(
-                seq,
-                "FooterPage",
-                sw - mx - _sc(1_400_000, s),
-                ftr_text_y,
-                _sc(1_400_000, s),
-                _sc(260_000, s),
-                [
-                    _para(
-                        f"{slide_num} / {total_slides}",
-                        sz=_fs(850, s),
-                        color=theme.muted,
-                        bold=True,
-                        align="r",
-                        parse_bold=False,
-                        font=theme.heading_font,
-                    )
-                ],
-                anchor="ctr",
-            )
-        )
-
-    bg_override = sec["override_bg"] or theme.bg
-    return _slide_shell(shapes, bg_hex=bg_override), extra_rels
+def _add_footer(pen: SlidePen, footer: str, page: str, w: int) -> None:
+    theme, x = pen.theme, pen.margin
+    pen.rect("FooterRule", Box(x, int(theme.slide_h * 0.927), w, pen.emu(9_525)), theme.border)
+    y, h, page_w = int(theme.slide_h * 0.935), pen.emu(260_000), pen.emu(1_400_000)
+    left_box = Box(x, y, w - pen.emu(1_500_000), h)
+    pen.text("FooterLeft", left_box, [pen.note(footer[:130], pen.pt(850), theme.footer)], anchor="ctr")
+    if page:
+        number = pen.heading(page, pen.pt(850), theme.muted, align="r")
+        pen.text("FooterPage", Box(theme.slide_w - x - page_w, y, page_w, h), [number], anchor="ctr")

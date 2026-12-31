@@ -21,8 +21,8 @@ from sandbox_mcp.pptx_templates.icon_search import match_harvested_icon
 from sandbox_mcp.pptx_templates.package_paths import _rel_path_for
 from sandbox_mcp.pptx_templates.part_names import next_shape_id
 
-_SMALLEST_EMU = 120_000
-_LARGEST_EMU = 3_657_600
+_SMALLEST_ICON_EMU = 120_000
+_LARGEST_ICON_EMU = 3_657_600
 
 
 @dataclass(frozen=True)
@@ -62,10 +62,12 @@ def add_icon(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
 
 def _icon_square(deck: DeckEdit, op: _OpSpec) -> _Square:
     slide_w, slide_h = deck.catalog.slide_w, deck.catalog.slide_h
-    x = _safe_emu(op.get("x_in"), 0.7, min_emu=0, max_emu=max(0, slide_w - _SMALLEST_EMU), name="x_in")
-    y = _safe_emu(op.get("y_in"), 1.5, min_emu=0, max_emu=max(0, slide_h - _SMALLEST_EMU), name="y_in")
-    largest = min(_LARGEST_EMU, max(_SMALLEST_EMU, slide_w - x), max(_SMALLEST_EMU, slide_h - y))
-    size = _safe_emu(op.get("size_in"), 0.55, min_emu=_SMALLEST_EMU, max_emu=largest, name="size_in")
+    x = _safe_emu(op.get("x_in"), 0.7, min_emu=0, max_emu=max(0, slide_w - _SMALLEST_ICON_EMU), name="x_in")
+    y = _safe_emu(op.get("y_in"), 1.5, min_emu=0, max_emu=max(0, slide_h - _SMALLEST_ICON_EMU), name="y_in")
+    largest = min(
+        _LARGEST_ICON_EMU, max(_SMALLEST_ICON_EMU, slide_w - x), max(_SMALLEST_ICON_EMU, slide_h - y)
+    )
+    size = _safe_emu(op.get("size_in"), 0.55, min_emu=_SMALLEST_ICON_EMU, max_emu=largest, name="size_in")
     return _Square(x, y, size)
 
 

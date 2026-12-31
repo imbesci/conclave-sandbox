@@ -8,7 +8,7 @@ from sandbox_mcp.office.pptx.slide_parts import _safe_emu
 from sandbox_mcp.office.pptx.text_edits import _extract_op_image_bytes
 from sandbox_mcp.office.xlsx.cell_operations import _OpSpec
 
-_SMALLEST_EMU = 91_440
+_SMALLEST_IMAGE_EMU = 91_440
 
 
 def replace_image(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
@@ -32,8 +32,12 @@ def add_image(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
     image = _extract_op_image_bytes(op, "add_image", required=True)
     assert image is not None
     slide_w, slide_h = deck.catalog.slide_w, deck.catalog.slide_h
-    x_emu = _safe_emu(op.get("x_in"), 0.7, min_emu=0, max_emu=max(0, slide_w - _SMALLEST_EMU), name="x_in")
-    y_emu = _safe_emu(op.get("y_in"), 1.5, min_emu=0, max_emu=max(0, slide_h - _SMALLEST_EMU), name="y_in")
+    x_emu = _safe_emu(
+        op.get("x_in"), 0.7, min_emu=0, max_emu=max(0, slide_w - _SMALLEST_IMAGE_EMU), name="x_in"
+    )
+    y_emu = _safe_emu(
+        op.get("y_in"), 1.5, min_emu=0, max_emu=max(0, slide_h - _SMALLEST_IMAGE_EMU), name="y_in"
+    )
     media_part = _add_slide_picture(
         deck.parts,
         part,
@@ -51,5 +55,9 @@ def add_image(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
 
 def _size_emu(op: _OpSpec, name: str, default_in: float, room: int) -> int:
     return _safe_emu(
-        op.get(name), default_in, min_emu=_SMALLEST_EMU, max_emu=max(_SMALLEST_EMU, room), name=name
+        op.get(name),
+        default_in,
+        min_emu=_SMALLEST_IMAGE_EMU,
+        max_emu=max(_SMALLEST_IMAGE_EMU, room),
+        name=name,
     )

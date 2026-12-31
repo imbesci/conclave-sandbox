@@ -2,161 +2,93 @@ from __future__ import annotations
 
 from typing import Any
 
+from sandbox_mcp.pptx_builder.card_text import CardTone, _first_of
 from sandbox_mcp.pptx_builder.colors import _infer_delta_tone, _tone_color, _tone_scheme
-from sandbox_mcp.pptx_builder.icons import PackIconContext, _emit_icon_shapes
-from sandbox_mcp.pptx_builder.shapes import _para, _rect_shape, _ShapeSeq, _text_shape
-from sandbox_mcp.pptx_builder.text_fit import _estimate_fit_font_sz, _estimate_wrapped_lines
-from sandbox_mcp.pptx_builder.theme_colors import _canvas_scale, _fs, _sc
-from sandbox_mcp.pptx_builder.themes import DeckTheme
+from sandbox_mcp.pptx_builder.icons import _icon_shapes
+from sandbox_mcp.pptx_builder.slide_pen import Box, SlidePen
+from sandbox_mcp.pptx_builder.text_fit import _estimate_wrapped_lines
 
 
-def _render_kpi_strip(
-    seq: _ShapeSeq,
-    metrics: list[dict[str, Any]],
-    x: int,
-    y: int,
-    w: int,
-    h: int,
-    theme: DeckTheme,
-    *,
-    pack_icon_ctx: PackIconContext | None = None,
-    extra_rels: list[tuple[str, str]] | None = None,
-    media_out: list[tuple[str, bytes]] | None = None,
-    media_counter: list[int] | None = None,
-    warnings: list[str] | None = None,
+def _add_metrics(pen: SlidePen, metrics: list[dict[str, Any]], area: Box, *, are_all_there_is: bool) -> int:
+    """Add the key figures, and return the height they take: all of it when nothing else is on the slide."""
+    if not are_all_there_is:
+        h = min(pen.emu(1_320_000), max(pen.emu(880_000), int(area.h * 0.27)))
+        _add_kpi_strip(pen, metrics, area._replace(h=h))
+        return h + pen.emu(195_000)
+    if len(metrics) > 4:
+        half = (len(metrics) + 1) // 2
+        gap = pen.emu(200_000)
+        h = max(pen.emu(750_000), (area.h - gap) // 2)
+        _add_kpi_strip(pen, metrics[:half], area._replace(h=h))
+        _add_kpi_strip(pen, metrics[half:], area._replace(y=area.y + h + gap, h=h))
+    else:
+        h = min(pen.emu(2_200_000), max(pen.emu(950_000), area.h))
+        _add_kpi_strip(pen, metrics, area._replace(y=area.y + max(0, (area.h - h) // 2), h=h))
+    return area.h
+
+
+def _add_kpi_strip(pen: SlidePen, metrics: list[dict[str, Any]], area: Box) -> None:
+    metrics = metrics[:4]
+    gap = pen.emu(180_000)
+    w = (area.w - gap * (len(metrics) - 1)) // len(metrics)
+    for i, metric in enumerate(metrics):
+        _add_kpi_card(pen, i, metric, Box(area.x + i * (w + gap), area.y, w, area.h))
+
+
+def _add_kpi_card(pen: SlidePen, i: int, metric: dict[str, Any], box: Box) -> None:
+    label = str(_first_of(metric, ("label", "title", "name")) or "Metric").upper()
+    value = str(metric.get("value") if metric.get("value") is not None else "—")
+    change = str(_first_of(metric, ("delta", "change", "subtext", "detail")) or "").strip()
+    tone = _infer_delta_tone(change, metric.get("tone"))
+    colors = CardTone(_tone_color(pen.theme, tone), _tone_scheme(pen.theme, tone))
+    bar_h, bar_inset = pen.emu(46_000), pen.emu(110_000)
+    pen.card(f"KpiCard_{i}", box, radius=5500)
+    bar = Box(box.x + bar_inset, box.y, max(100_000, box.w - 2 * bar_inset), bar_h)
+    pen.rect(f"KpiBar_{i}", bar, colors.color, colors.scheme)
+
+    left, right = pen.emu(150_000), pen.emu(140_000)
+    if metric.get("icon"):
+        size = min(pen.emu(400_000), max(pen.emu(250_000), int(box.h * 0.28)))
+        x = box.x + box.w - size - pen.emu(130_000)
+        color = colors.icon_color(pen.theme)
+        shapes = _icon_shapes(
+            pen, f"KpiIcon_{i}", metric["icon"], x, box.y + pen.emu(120_000), size, color=color, badge=True
+        )
+        if shapes:
+            pen.shapes.extend(shapes)
+            right = size + pen.emu(190_000)
+    paragraphs = _kpi_paragraphs(
+        pen, label, value, change, tone, max(400_000, box.w - left - right), box.h - bar_h
+    )
+    pen.text(
+        f"KpiText_{i}",
+        Box(box.x, box.y + bar_h, box.w, max(200_000, box.h - bar_h)),
+        paragraphs,
+        insets=(left, pen.emu(95_000), right, pen.emu(95_000)),
+        anchor="ctr",
+    )
+
+
+def _kpi_paragraphs(
+    pen: SlidePen, label: str, value: str, change: str, tone: str | None, w: int, h: int
 ) -> list[str]:
-    cards = metrics[:4]
-    if not cards:
-        return []
-    s = _canvas_scale(theme)
-    gap = _sc(180_000, s)
-    n = len(cards)
-    card_w = (w - gap * (n - 1)) // n
-    bar_h = _sc(46_000, s)
-    bar_ins = _sc(110_000, s)
-    shapes: list[str] = []
-    for i, m in enumerate(cards):
-        cx = x + i * (card_w + gap)
-        lbl = str(m.get("label") or m.get("title") or m.get("name") or "Metric").upper()
-        val = str(m.get("value") if m.get("value") is not None else "—")
-        delta = str(m.get("delta") or m.get("change") or m.get("subtext") or m.get("detail") or "").strip()
-        tone = _infer_delta_tone(delta, m.get("tone"))
-        bar_clr = _tone_color(theme, tone)
-        bar_sch = _tone_scheme(theme, tone)
-        raw_icon = m.get("icon")
-
-        shapes.append(
-            _rect_shape(
-                seq,
-                f"KpiCard_{i}",
-                cx,
-                y,
-                card_w,
-                h,
-                fill=theme.surface,
-                border=theme.border,
-                border_w=_sc(9525, s),
-                rounded=True,
-                radius_adj=5500,
-            )
-        )
-        shapes.append(
-            _rect_shape(
-                seq,
-                f"KpiBar_{i}",
-                cx + bar_ins,
-                y,
-                max(100_000, card_w - 2 * bar_ins),
-                bar_h,
-                fill=bar_clr,
-                fill_scheme=bar_sch,
-                theme=theme,
-            )
-        )
-
-        l_ins = _sc(150_000, s)
-        r_ins = _sc(140_000, s)
-        if raw_icon:
-            ic_sz = min(_sc(400_000, s), max(_sc(250_000, s), int(h * 0.28)))
-            ic_x = cx + card_w - ic_sz - _sc(130_000, s)
-            ic_y = y + _sc(120_000, s)
-            ic_clr = f"scheme:{bar_sch}" if (bar_sch and theme.use_scheme_clr) else bar_clr
-            ic_shapes = _emit_icon_shapes(
-                seq,
-                raw_icon,
-                ic_x,
-                ic_y,
-                ic_sz,
-                color=ic_clr,
-                badge_fill=theme.accent_soft,
-                name_prefix=f"KpiIcon_{i}",
-                pack_icon_ctx=pack_icon_ctx,
-                extra_rels=extra_rels,
-                media_out=media_out,
-                media_counter=media_counter,
-                warnings=warnings,
-            )
-            if ic_shapes:
-                shapes.extend(ic_shapes)
-                r_ins = ic_sz + _sc(190_000, s)
-
-        text_w = max(400_000, card_w - l_ins - r_ins)
-        base_val_sz = _fs(2600 if len(val) <= 9 else (2200 if len(val) <= 13 else 1850), s)
-        val_sz = _estimate_fit_font_sz(
-            [val],
-            text_w,
-            max(int((h - bar_h) * 0.44), _sc(420_000, s)),
-            base_sz=base_val_sz,
-            min_sz=_fs(1350, s),
-            line_mult=1.12,
-            extra_para_pt=0.0,
-            bold=True,
-        )
-        lbl_sz = _fs(950, s)
-        delta_sz = _fs(1050, s)
-        if delta and _estimate_wrapped_lines(delta, text_w, sz_hundredths=delta_sz) > 2:
-            delta_sz = _fs(900, s)
-        paras = [
-            _para(
-                lbl,
-                sz=lbl_sz,
-                color=theme.muted,
-                bold=True,
-                spc_aft=_fs(550, s),
-                parse_bold=False,
-                font=theme.heading_font,
-            ),
-            _para(
-                val,
-                sz=val_sz,
-                color=theme.title,
-                bold=True,
-                spc_aft=_fs(400, s) if delta else 0,
-                parse_bold=False,
-                font=theme.heading_font,
-            ),
-        ]
-        if delta:
-            d_clr = _tone_color(theme, tone) if tone else theme.muted
-            paras.append(
-                _para(
-                    delta, sz=delta_sz, color=d_clr, bold=bool(tone), parse_bold=False, font=theme.body_font
-                )
-            )
-        shapes.append(
-            _text_shape(
-                seq,
-                f"KpiText_{i}",
-                cx,
-                y + bar_h,
-                card_w,
-                max(200_000, h - bar_h),
-                paras,
-                l_ins=l_ins,
-                r_ins=r_ins,
-                t_ins=_sc(95_000, s),
-                b_ins=_sc(95_000, s),
-                anchor="ctr",
-            )
-        )
-    return shapes
+    value_size = pen.fit(
+        [value],
+        w,
+        max(int(h * 0.44), pen.emu(420_000)),
+        base=2600 if len(value) <= 9 else (2200 if len(value) <= 13 else 1850),
+        least=1350,
+        line=1.12,
+        bold=True,
+    )
+    paragraphs = [
+        pen.heading(label, pen.pt(950), pen.theme.muted, spc_aft=pen.pt(550)),
+        pen.heading(value, value_size, spc_aft=pen.pt(400) if change else 0),
+    ]
+    if change:
+        size = pen.pt(1050)
+        if _estimate_wrapped_lines(change, w, sz_hundredths=size) > 2:
+            size = pen.pt(900)
+        color = _tone_color(pen.theme, tone) if tone else pen.theme.muted
+        paragraphs.append(pen.note(change, size, color, bold=bool(tone)))
+    return paragraphs

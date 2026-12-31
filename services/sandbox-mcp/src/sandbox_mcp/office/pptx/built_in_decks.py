@@ -16,6 +16,7 @@ from sandbox_mcp.office.pptx.finishing import finish_new_deck, tidy_media
 from sandbox_mcp.office.pptx.media import _pptx_slide_rels_xml
 from sandbox_mcp.office.pptx.notes import _write_notes_slide
 from sandbox_mcp.office.xml_names import _CT_PPTX_MAIN, _CT_SLIDE, _REL_SLIDE, _REL_SLIDE_MASTER
+from sandbox_mcp.pptx_builder.assets import SlideAssets, SlideImageAsset
 from sandbox_mcp.pptx_builder.content_slide import build_modern_content_slide
 from sandbox_mcp.pptx_builder.cover_slide import build_cover_slide
 from sandbox_mcp.pptx_builder.divider_slide import build_section_divider_slide
@@ -93,7 +94,7 @@ class _BuiltInDeck:
 
     def add_section(self, index: int, section: dict[str, Any]) -> None:
         image = _make_slide_image_asset(self.plan.images.get(index), section["image"])
-        slide_xml, rels = self._content_slide(section, slide_image=image, warnings=self.plan.warnings)
+        slide_xml, rels = self._content_slide(section, image, warnings=self.plan.warnings)
         self.slides.append((slide_xml, section["notes"], rels))
 
     def add_table(self, table: dict[str, Any]) -> None:
@@ -131,7 +132,12 @@ class _BuiltInDeck:
             self.plan, self.parts, self.theme, {"theme_applied": self.theme.name, "template_used": False}
         )
 
-    def _content_slide(self, section: dict[str, Any], **options: Any) -> tuple[str, list[tuple[str, str]]]:
+    def _content_slide(
+        self,
+        section: dict[str, Any],
+        image: SlideImageAsset | None = None,
+        warnings: list[str] | None = None,
+    ) -> tuple[str, list[tuple[str, str]]]:
         return build_modern_content_slide(
             section=section,
             deck_title=self.plan.title,
@@ -139,11 +145,14 @@ class _BuiltInDeck:
             total_slides=self.plan.total_slides,
             watermark=self.plan.footer,
             theme=self.theme,
-            media_out=self.media,
-            media_counter=self.media_counter,
+            assets=SlideAssets(
+                media_out=self.media,
+                media_counter=self.media_counter,
+                custom_fonts=self.plan.custom_fonts,
+                warnings=warnings,
+            ),
             logo=self.content_logo,
-            custom_fonts=self.plan.custom_fonts,
-            **options,
+            slide_image=image,
         )
 
 
