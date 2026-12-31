@@ -104,7 +104,10 @@ def test_binary_parts_large_exports_relationships_dates_and_formulas(tmp_path: P
             f"blocked: {good[:60]} ({safety.explain_unsafe_excel_formula(good)})"
         )
     assert safety.is_safe_excel_formula("Sheet1!#REF!", require_leading_equals=False)
-    assert new_functions._normalize_xlfn_formula("=FILTER(A1:A5,A1:A5>0)") == "=_xlfn._xlws.FILTER(A1:A5,A1:A5>0)"
+    assert (
+        new_functions._normalize_xlfn_formula("=FILTER(A1:A5,A1:A5>0)")
+        == "=_xlfn._xlws.FILTER(A1:A5,A1:A5>0)"
+    )
     assert new_functions._normalize_xlfn_formula("=NETWORKDAYS.INTL(A1,B1,1)") == "=NETWORKDAYS.INTL(A1,B1,1)"
 
     hdr_m5, end_m5 = rep.add_table(

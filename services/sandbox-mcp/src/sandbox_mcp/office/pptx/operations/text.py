@@ -5,6 +5,7 @@ from typing import Any
 
 from lxml import etree as LET
 
+from sandbox_mcp.office.operation_spec import OpSpec
 from sandbox_mcp.office.pptx.deck_edit import DeckEdit
 from sandbox_mcp.office.pptx.notes import _write_notes_slide
 from sandbox_mcp.office.pptx.shape_text import (
@@ -13,12 +14,11 @@ from sandbox_mcp.office.pptx.shape_text import (
     _shape_text_snapshot,
 )
 from sandbox_mcp.office.pptx.text_edits import _pptx_replace_txbody, _splice_pptx_paragraph_replace
-from sandbox_mcp.office.xlsx.cell_operations import _OpSpec
 from sandbox_mcp.office.xml_basics import _to_xml_bytes, strip_xml_ctrl
 from sandbox_mcp.office.xml_names import _NS_A, _NS_P
 
 
-def replace_text(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
+def replace_text(deck: DeckEdit, op: OpSpec) -> dict[str, Any]:
     find_s = str(op["find"])
     repl_s = strip_xml_ctrl(op["replace"])
     if not find_s:
@@ -79,7 +79,7 @@ def _replace_in_part(
     return paragraphs_changed
 
 
-def update_shape_text(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
+def update_shape_text(deck: DeckEdit, op: OpSpec) -> dict[str, Any]:
     slide_index, part = deck.slide_at(op["slide_index"])
     root = deck.read(part)
     source_id = str(op["source_id"]) if op.get("source_id") is not None else None
@@ -104,7 +104,7 @@ def _find_shape(root: LET._Element, source_id: str | None, shape_name: Any) -> L
     return None
 
 
-def _set_shape_text(deck: DeckEdit, op: _OpSpec, root: LET._Element, shape: LET._Element) -> None:
+def _set_shape_text(deck: DeckEdit, op: OpSpec, root: LET._Element, shape: LET._Element) -> None:
     before = _shape_text_snapshot(shape)
     text_body = shape.find(f"{{{_NS_P}}}txBody")
     if text_body is None:
@@ -128,7 +128,7 @@ def _set_shape_text(deck: DeckEdit, op: _OpSpec, root: LET._Element, shape: LET.
     )
 
 
-def update_table_cell(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
+def update_table_cell(deck: DeckEdit, op: OpSpec) -> dict[str, Any]:
     slide_index, part = deck.slide_at(op["slide_index"])
     root = deck.read(part)
     tables = root.findall(f".//{{{_NS_A}}}tbl")
@@ -151,7 +151,7 @@ def update_table_cell(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
     return {"slide_index": slide_index, "row": row, "col": col}
 
 
-def set_speaker_notes(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
+def set_speaker_notes(deck: DeckEdit, op: OpSpec) -> dict[str, Any]:
     slide_index, part = deck.slide_at(op["slide_index"])
     _write_notes_slide(deck.parts, part, str(op.get("notes") or ""))
     return {"slide_index": slide_index}

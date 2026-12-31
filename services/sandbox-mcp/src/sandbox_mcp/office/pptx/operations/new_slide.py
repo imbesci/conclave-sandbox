@@ -3,6 +3,7 @@ from __future__ import annotations
 import posixpath
 from typing import Any
 
+from sandbox_mcp.office.operation_spec import OpSpec
 from sandbox_mcp.office.pptx.assets import _make_slide_image_asset
 from sandbox_mcp.office.pptx.deck_edit import DeckEdit
 from sandbox_mcp.office.pptx.deck_plan import last_media_number
@@ -10,7 +11,6 @@ from sandbox_mcp.office.pptx.media import _REL_IMAGE, _ensure_pptx_media_content
 from sandbox_mcp.office.pptx.notes import _write_notes_slide
 from sandbox_mcp.office.pptx.slide_parts import _pick_layout_for_section
 from sandbox_mcp.office.pptx.text_edits import _extract_op_image_bytes
-from sandbox_mcp.office.xlsx.cell_operations import _OpSpec
 from sandbox_mcp.office.xml_names import _NS_REL, _REL_SLIDE_LAYOUT
 from sandbox_mcp.pptx_builder.assets import SlideAssets, SlideImageAsset
 from sandbox_mcp.pptx_builder.content_slide import build_modern_content_slide
@@ -27,7 +27,7 @@ from sandbox_mcp.pptx_templates.slide_cloning import register_new_slide
 _SlideXml = tuple[str, list[tuple[str, str]]]
 
 
-def add_slide(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
+def add_slide(deck: DeckEdit, op: OpSpec) -> dict[str, Any]:
     """Add a slide in the look of the deck: with one of its layouts where it has some, drawn otherwise."""
     image = _make_slide_image_asset(
         _extract_op_image_bytes(op, "add_slide"),
@@ -62,7 +62,7 @@ def add_slide(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
 
 
 def _choose_layout(
-    deck: DeckEdit, op: _OpSpec, section: dict[str, Any], *, has_image: bool
+    deck: DeckEdit, op: OpSpec, section: dict[str, Any], *, has_image: bool
 ) -> LayoutSpec | None:
     is_divider = section["layout_low"] == "section"
     asked_for_one = any(op.get(name) is not None for name in ("layout", "layout_name", "layout_index"))
@@ -79,7 +79,7 @@ def _choose_layout(
 
 
 def _build_divider(
-    deck: DeckEdit, op: _OpSpec, section: dict[str, Any], layout: LayoutSpec | None, theme: DeckTheme
+    deck: DeckEdit, op: OpSpec, section: dict[str, Any], layout: LayoutSpec | None, theme: DeckTheme
 ) -> _SlideXml:
     content = {
         "section_num": int(op.get("section_num", 1)),
@@ -95,7 +95,7 @@ def _build_divider(
 
 def _build_content(
     deck: DeckEdit,
-    op: _OpSpec,
+    op: OpSpec,
     layout: LayoutSpec | None,
     theme: DeckTheme,
     image: SlideImageAsset | None,

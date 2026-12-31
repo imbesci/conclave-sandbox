@@ -5,6 +5,7 @@ from typing import Any
 
 import extend_slides
 
+from sandbox_mcp.office.operation_spec import OpSpec
 from sandbox_mcp.office.pptx.deck_edit import DeckEdit
 from sandbox_mcp.office.pptx.finishing import zip_deck
 from sandbox_mcp.office.pptx.layout_checks import _qa_high_warnings, _safe_audit_pptx_layout
@@ -25,10 +26,9 @@ from sandbox_mcp.office.pptx.operations.text import (
 )
 from sandbox_mcp.office.provenance import DeliverableProvenance
 from sandbox_mcp.office.sanitizing.package import canonicalize_ooxml_zip
-from sandbox_mcp.office.xlsx.cell_operations import _OpSpec
 from sandbox_mcp.office.zip_files.checking import validate_office_input_bounds
 
-_OPERATIONS: dict[str, Callable[[DeckEdit, _OpSpec], dict[str, Any]]] = {
+_OPERATIONS: dict[str, Callable[[DeckEdit, OpSpec], dict[str, Any]]] = {
     "replace_text": replace_text,
     "update_shape_text": update_shape_text,
     "update_table_cell": update_table_cell,
@@ -56,7 +56,7 @@ def mutate_pptx(
     clean `delete_slide` pruning (M2), proper `notesMaster`/notesSlide management (M3),
     MIP preservation (H5), and macro/OLE stripping (M6)."""
     validate_office_input_bounds(data)
-    specs = [_OpSpec(i, spec) for i, spec in enumerate(operations)]
+    specs = [OpSpec(i, spec) for i, spec in enumerate(operations)]
     if extend_slides.detect_format(data) != "pptx":
         raise ValueError("in-place mutation requires OOXML .pptx")
     extend_slides.parse_bundle(data, {"includeNotes": True})

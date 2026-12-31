@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from sandbox_mcp.office.operation_spec import OpSpec
 from sandbox_mcp.office.pptx.deck_edit import DeckEdit
 from sandbox_mcp.office.pptx.inline_edits import _apply_inline_slide_edits
 from sandbox_mcp.office.pptx.notes import _write_notes_slide
 from sandbox_mcp.office.pptx.pictures import _clone_edit_warnings
 from sandbox_mcp.office.pptx.removing import _remove_slide_and_prune
 from sandbox_mcp.office.pptx.text_edits import _extract_op_image_bytes
-from sandbox_mcp.office.xlsx.cell_operations import _OpSpec
 from sandbox_mcp.office.xml_basics import _to_xml_bytes
 from sandbox_mcp.office.xml_names import _NS_P
 from sandbox_mcp.pptx_templates.inspecting import inspect_pptx_template
@@ -17,7 +17,7 @@ from sandbox_mcp.pptx_templates.template_parts import _remove_section_lst
 from sandbox_mcp.pptx_templates.theme_writing import update_pptx_theme_part
 
 
-def duplicate_slide(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
+def duplicate_slide(deck: DeckEdit, op: OpSpec) -> dict[str, Any]:
     source_index, source_part = deck.slide_at(op["slide_index"])
     insert_at = op.get("insert_at")
     new_part, _ = clone_pptx_slide(
@@ -42,7 +42,7 @@ def duplicate_slide(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
     return {"source_slide_index": source_index, "slide_part": new_part, "edits": edit_report}
 
 
-def delete_slide(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
+def delete_slide(deck: DeckEdit, op: OpSpec) -> dict[str, Any]:
     slide_index, _ = deck.slide_at(op["slide_index"])
     if len(deck.slides) <= 1:
         raise ValueError("cannot delete the last remaining slide")
@@ -52,7 +52,7 @@ def delete_slide(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
     return {"deleted_slide_index": slide_index}
 
 
-def reorder_slides(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
+def reorder_slides(deck: DeckEdit, op: OpSpec) -> dict[str, Any]:
     new_order = [int(i) for i in op["order"]]
     if sorted(new_order) != list(range(len(deck.slides))):
         raise ValueError("reorder_slides order must be a permutation of 0..slide_count-1")
@@ -70,7 +70,7 @@ def reorder_slides(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
     return {"order": new_order}
 
 
-def update_theme(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
+def update_theme(deck: DeckEdit, op: OpSpec) -> dict[str, Any]:
     theme_part = update_pptx_theme_part(
         deck.parts,
         colors=op.get("colors") if isinstance(op.get("colors"), dict) else None,

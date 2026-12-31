@@ -19,9 +19,9 @@ from sandbox_mcp.office.docx.paragraph_edits import (
     _splice_word_paragraph_replace,
     _splice_word_tracked_deletion,
 )
+from sandbox_mcp.office.operation_spec import OpSpec
 from sandbox_mcp.office.provenance import DeliverableProvenance
 from sandbox_mcp.office.sanitizing.package import canonicalize_ooxml_zip
-from sandbox_mcp.office.xlsx.cell_operations import _OpSpec
 from sandbox_mcp.office.xml_basics import _parse_xml, _to_xml_bytes, strip_xml_ctrl
 from sandbox_mcp.office.xml_names import _NS_W, _NS_XML
 from sandbox_mcp.office.zip_files.checking import validate_office_input_bounds
@@ -244,7 +244,7 @@ def mutate_docx(
     targets + exact content verification (C2, C3, N2, Issue 4), run-level splicing (H6), MIP preservation (H5),
     and macro/OLE/DDE stripping (M6, N5)."""
     validate_office_input_bounds(data)
-    operations = [_OpSpec(i, spec) for i, spec in enumerate(operations)]
+    operations = [OpSpec(i, spec) for i, spec in enumerate(operations)]
     initial_bundle = extend_pages.parse_bundle(data, {"includeRevisions": True})
     block_id_map = {
         str(b["id"]): b for b in (initial_bundle.get("blocks") or []) if isinstance(b, dict) and b.get("id")

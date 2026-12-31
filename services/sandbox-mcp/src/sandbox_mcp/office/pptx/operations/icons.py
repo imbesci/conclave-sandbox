@@ -5,11 +5,11 @@ from typing import Any
 
 from lxml import etree as LET
 
+from sandbox_mcp.office.operation_spec import OpSpec
 from sandbox_mcp.office.pptx.deck_edit import DeckEdit
 from sandbox_mcp.office.pptx.deck_plan import last_media_number
 from sandbox_mcp.office.pptx.media import _REL_IMAGE, _ensure_pptx_media_content_types
 from sandbox_mcp.office.pptx.slide_parts import _insert_into_sp_tree, _safe_emu
-from sandbox_mcp.office.xlsx.cell_operations import _OpSpec
 from sandbox_mcp.office.xml_basics import _parse_xml, _to_xml_bytes
 from sandbox_mcp.office.xml_names import _NS_A, _NS_OREL, _NS_P, _NS_REL
 from sandbox_mcp.pptx_builder.shapes import _ShapeSeq
@@ -32,7 +32,7 @@ class _Square:
     size: int
 
 
-def add_icon(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
+def add_icon(deck: DeckEdit, op: OpSpec) -> dict[str, Any]:
     """Add an icon of the slide pack, or a built-in one when the pack has none that matches."""
     slide_index, part = deck.slide_at(op["slide_index"])
     asked = str(op.get("icon") or "").strip()
@@ -60,7 +60,7 @@ def add_icon(deck: DeckEdit, op: _OpSpec) -> dict[str, Any]:
     return {"slide_index": slide_index, "icon": built_in}
 
 
-def _icon_square(deck: DeckEdit, op: _OpSpec) -> _Square:
+def _icon_square(deck: DeckEdit, op: OpSpec) -> _Square:
     slide_w, slide_h = deck.catalog.slide_w, deck.catalog.slide_h
     x = _safe_emu(op.get("x_in"), 0.7, min_emu=0, max_emu=max(0, slide_w - _SMALLEST_ICON_EMU), name="x_in")
     y = _safe_emu(op.get("y_in"), 1.5, min_emu=0, max_emu=max(0, slide_h - _SMALLEST_ICON_EMU), name="y_in")
@@ -129,7 +129,7 @@ def _add_pack_icon(
 
 def _add_built_in_icon(
     deck: DeckEdit,
-    op: _OpSpec,
+    op: OpSpec,
     sp_tree: LET._Element,
     icon: str,
     square: _Square,

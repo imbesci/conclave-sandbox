@@ -1,34 +1,53 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import duke_sheets
 
-from sandbox_mcp.office.formulas.references import _parse_col_1based
+from sandbox_mcp.office.audit.xlsx_parts import _audit_xlsx_xml_formulas
+from sandbox_mcp.office.formulas.workbook_audit import _audit_workbook_formulas
+from sandbox_mcp.office.operation_spec import OpSpec
 from sandbox_mcp.office.provenance import DeliverableProvenance
-from sandbox_mcp.office.xlsx.cell_operations import (
-    _apply_append_rows,
-    _apply_format_range,
-    _apply_set_cell,
-    _apply_set_cells,
-    _OpSpec,
+from sandbox_mcp.office.sanitizing.package import canonicalize_ooxml_zip
+from sandbox_mcp.office.xlsx.cells import _calc_stats_dict, _duke_save_bytes
+from sandbox_mcp.office.xlsx.operations.cells import append_rows, set_cell, set_cells
+from sandbox_mcp.office.xlsx.operations.formatting import (
+    clear_fill,
+    freeze_panes,
+    merge_cells,
+    set_cell_style,
+    set_column_width,
+    set_range_style,
+    set_row_height,
+    unmerge_cells,
 )
-from sandbox_mcp.office.xlsx.cells import _calc_stats_dict, _duke_save_bytes, _resolve_duke_sheet
-from sandbox_mcp.office.xlsx.layout_operations import (
-    _apply_column_width,
-    _apply_layout_operation,
-    _apply_row_height,
-    _sorted_rows,
-)
-from sandbox_mcp.office.xlsx.saving_edits import (
-    _finish_edited_workbook,
-    _open_workbook,
-    _patch_saved_workbook,
-    _recalculate_and_save,
-)
-from sandbox_mcp.office.xlsx.styles import _normalize_duke_style
-from sandbox_mcp.office.xml_basics import col_letter
+from sandbox_mcp.office.xlsx.operations.sheets import add_sheet, define_name, remove_sheet, rename_sheet
+from sandbox_mcp.office.xlsx.operations.sorting import sort_rows
+from sandbox_mcp.office.xlsx.provenance_sheet import _write_provenance_sheet
+from sandbox_mcp.office.xlsx.saved_file_edits import apply_freezes_and_names
+from sandbox_mcp.office.xlsx.workbook_edit import WorkbookEdit
 from sandbox_mcp.office.zip_files.checking import validate_office_input_bounds
+from sandbox_mcp.office.zip_files.parts import _read_zip_parts
+
+_WORKBOOK_OPERATIONS: dict[str, Callable[[WorkbookEdit, OpSpec], dict[str, Any]]] = {
+    "set_cell": set_cell,
+    "set_cells": set_cells,
+    "append_rows": append_rows,
+    "sort_rows": sort_rows,
+    "clear_fill": clear_fill,
+    "set_cell_style": set_cell_style,
+    "set_range_style": set_range_style,
+    "set_column_width": set_column_width,
+    "set_row_height": set_row_height,
+    "merge_cells": merge_cells,
+    "unmerge_cells": unmerge_cells,
+    "freeze_panes": freeze_panes,
+    "add_sheet": add_sheet,
+    "remove_sheet": remove_sheet,
+    "rename_sheet": rename_sheet,
+    "define_name": define_name,
+}
 
 
 def mutate_xlsx(
@@ -43,166 +62,64 @@ def mutate_xlsx(
     (including defined names, conditional formatting & data validation), safe rename/remove/add_sheet handling,
     Purview/MIP label preservation, and live recalculation (C1, H3, H5, M4, N1, N4, N8, N10)."""
     validate_office_input_bounds(data)
-    operations = [_OpSpec(i, spec) for i, spec in enumerate(operations)]
-    wb, existing_safe_names = _open_workbook(data)
-
-    rename_new_to_internal: dict[str, str] = {}
-    internal_to_final: dict[str, str] = {}
-    formula_rename_map: dict[str, str] = {}
-    sheet_freezes: list[tuple[str, int, int]] = []
-    neutralized_formulas: list[dict[str, str]] = []
-    applied: list[dict[str, Any]] = []
-
-    def _effective_sheet_names() -> list[str]:
-        return [internal_to_final.get(s, s) for s in wb.sheet_names]
-
-    def _resolve_logical_sheet(sheet_ref: str | int | None) -> duke_sheets.Worksheet:
-        if sheet_ref is None or isinstance(sheet_ref, int):
-            return _resolve_duke_sheet(wb, sheet_ref)
-        s_name = str(sheet_ref)
-        if s_name in rename_new_to_internal:
-            internal = rename_new_to_internal[s_name]
-            if internal in wb.sheet_names:
-                return wb.get_sheet(internal)
-        if s_name in wb.sheet_names and s_name not in internal_to_final:
-            return wb.get_sheet(s_name)
-        raise ValueError("requested worksheet not found")
-
-    for idx, op_spec in enumerate(operations):
-        op = str(op_spec.get("op") or "").strip().lower()
-        if op in ("set_cell", "update_cell"):
-            _apply_set_cell(
-                existing_safe_names,
-                internal_to_final,
-                neutralized_formulas,
-                applied,
-                idx,
-                op_spec,
-                _resolve_logical_sheet,
-            )
-        elif op == "set_cells":
-            _apply_set_cells(
-                existing_safe_names,
-                internal_to_final,
-                neutralized_formulas,
-                applied,
-                idx,
-                op_spec,
-                op,
-                _resolve_logical_sheet,
-            )
-        elif op == "append_rows":
-            _apply_append_rows(
-                existing_safe_names,
-                internal_to_final,
-                neutralized_formulas,
-                applied,
-                idx,
-                op_spec,
-                op,
-                _resolve_logical_sheet,
-            )
-        elif op == "clear_fill":
-            _apply_format_range(internal_to_final, applied, idx, op_spec, op, _resolve_logical_sheet)
-        elif op == "sort_rows":
-            ws = _resolve_logical_sheet(op_spec.get("sheet"))
-            start_row = int(op_spec["start_row"])
-            end_row = int(op_spec["end_row"])
-            if start_row < 1 or end_row < start_row:
-                raise ValueError(f"invalid sort_rows row range: {start_row}..{end_row}")
-            if end_row - start_row + 1 > 20_000:
-                raise ValueError("sort_rows range exceeds 20,000 rows")
-            col_raw = op_spec.get("sort_by_column", op_spec.get("column", op_spec.get("col")))
-            sort_col_1 = _parse_col_1based(col_raw)
-            order_raw = str(op_spec.get("order") or "asc").strip().lower()
-            if order_raw in ("asc", "ascending"):
-                descending = False
-            elif order_raw in ("desc", "descending"):
-                descending = True
-            else:
-                raise ValueError(f"invalid sort_rows order: {order_raw!r} (use 'asc' or 'desc')")
-            ur = ws.used_range
-            if ur is None:
-                applied.append(
-                    {
-                        "index": idx,
-                        "op": op,
-                        "sheet": internal_to_final.get(ws.name, ws.name),
-                        "rows_sorted": 0,
-                    }
-                )
-                continue
-            sorted_rows = _sorted_rows(
-                wb,
-                existing_safe_names,
-                neutralized_formulas,
-                op_spec,
-                ws,
-                ur,
-                start_row,
-                end_row,
-                sort_col_1,
-                descending,
-            )
-            applied.append(
-                {
-                    "index": idx,
-                    "op": op,
-                    "sheet": internal_to_final.get(ws.name, ws.name),
-                    "start_row": start_row,
-                    "end_row": end_row,
-                    "sort_by_column": col_letter(sort_col_1),
-                    "order": "desc" if descending else "asc",
-                    "rows_sorted": len(sorted_rows),
-                }
-            )
-        elif op == "set_cell_style":
-            ws = _resolve_logical_sheet(op_spec.get("sheet"))
-            cell = str(op_spec["cell"]).strip().upper()
-            ws.set_cell_style(cell, _normalize_duke_style(op_spec["style"]))
-            applied.append(
-                {"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "cell": cell}
-            )
-        elif op == "set_range_style":
-            ws = _resolve_logical_sheet(op_spec.get("sheet"))
-            rng = str(op_spec["range"]).strip().upper()
-            ws.set_range_style(rng, _normalize_duke_style(op_spec["style"]))
-            applied.append(
-                {"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "range": rng}
-            )
-        elif op == "set_column_width":
-            _apply_column_width(internal_to_final, applied, idx, op_spec, op, _resolve_logical_sheet)
-        elif op == "set_row_height":
-            _apply_row_height(internal_to_final, applied, idx, op_spec, op, _resolve_logical_sheet)
-        else:
-            sheet_freezes = _apply_layout_operation(
-                wb,
-                existing_safe_names,
-                rename_new_to_internal,
-                internal_to_final,
-                formula_rename_map,
-                sheet_freezes,
-                applied,
-                idx,
-                op_spec,
-                op,
-                _resolve_logical_sheet,
-                _effective_sheet_names,
-            )
-
-    calc_stats, raw_bytes = _recalculate_and_save(
-        provenance, title, update_provenance_sheet, wb, _effective_sheet_names
+    specs = [OpSpec(i, spec) for i, spec in enumerate(operations)]
+    edit = WorkbookEdit(data)
+    applied = [_apply_to_workbook(edit, spec) for spec in specs]
+    if _audit_workbook_formulas(edit.workbook):
+        raise ValueError("workbook contains disallowed formulas")
+    if provenance is not None and update_provenance_sheet:
+        _write_provenance_sheet(
+            edit.workbook,
+            title or "Workbook",
+            provenance,
+            prefer_existing_provenance=False,
+            reserved_names=edit.sheet_names(),
+        )
+    saved, calculation = _calculate_and_save(edit)
+    if _audit_xlsx_xml_formulas(_read_zip_parts(saved)):
+        raise ValueError("workbook contains disallowed formulas")
+    final_bytes = canonicalize_ooxml_zip(
+        saved,
+        title=title,
+        provenance=provenance,
+        template="mutated_xlsx",
+        processor="extend-hq/duke-sheets",
+        ensure_calc_on_load=True,
+        preserve_from_original=data,
     )
+    report: dict[str, Any] = {
+        "family": "excel",
+        "processor": "extend-hq/duke-sheets",
+        "operations_applied": applied,
+        "sheet_names": list(duke_sheets.Workbook.from_bytes(final_bytes).sheet_names),
+        "calculation": calculation,
+    }
+    if edit.neutralized:
+        report["neutralized_formulas"] = edit.neutralized
+    return final_bytes, report
 
-    if internal_to_final or sheet_freezes:
-        raw_bytes = _patch_saved_workbook(internal_to_final, formula_rename_map, sheet_freezes, raw_bytes)
 
-        if internal_to_final:
-            recalc_wb = duke_sheets.Workbook.from_bytes(raw_bytes)
-            calc_stats = _calc_stats_dict(recalc_wb.calculate())
-            if not sheet_freezes:
-                raw_bytes = _duke_save_bytes(recalc_wb)
+def _apply_to_workbook(edit: WorkbookEdit, spec: OpSpec) -> dict[str, Any]:
+    name = str(spec.get("op") or "").strip().lower()
+    if name == "update_cell":
+        name = "set_cell"
+    operation = _WORKBOOK_OPERATIONS.get(name)
+    if operation is None:
+        raise ValueError(
+            f"unsupported Excel mutation op: {name}. Supported ops: {', '.join(_WORKBOOK_OPERATIONS)}"
+        )
+    return {"index": spec.index, "op": name, **operation(edit, spec)}
 
-    return _finish_edited_workbook(
-        data, provenance, title, neutralized_formulas, applied, calc_stats, raw_bytes
-    )
+
+def _calculate_and_save(edit: WorkbookEdit) -> tuple[bytes, dict[str, Any]]:
+    calculation = _calc_stats_dict(edit.workbook.calculate())
+    saved = _duke_save_bytes(edit.workbook)
+    if not (edit.final_names or edit.freezes):
+        return saved, calculation
+    saved = apply_freezes_and_names(edit, saved)
+    if edit.final_names:
+        renamed = duke_sheets.Workbook.from_bytes(saved)
+        calculation = _calc_stats_dict(renamed.calculate())
+        if not edit.freezes:
+            saved = _duke_save_bytes(renamed)
+    return saved, calculation
