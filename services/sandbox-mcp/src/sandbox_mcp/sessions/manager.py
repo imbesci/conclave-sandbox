@@ -17,6 +17,7 @@ from sandbox_mcp.sessions.copying import WorkspaceCopying
 from sandbox_mcp.sessions.health import SandboxHealth
 from sandbox_mcp.sessions.inputs import SessionInputs
 from sandbox_mcp.sessions.leasing import Leasing
+from sandbox_mcp.sessions.periodic_saves import PeriodicSaves
 from sandbox_mcp.sessions.python_cells import PythonCells
 from sandbox_mcp.sessions.python_worker import PythonWorker
 from sandbox_mcp.sessions.restoring import WorkspaceRestoring
@@ -40,6 +41,7 @@ class SessionManager(
     WorkspaceRestoring,
     PythonWorker,
     WorkspaceSaving,
+    PeriodicSaves,
     SessionInputs,
     WorkspaceCopying,
     PythonCells,
