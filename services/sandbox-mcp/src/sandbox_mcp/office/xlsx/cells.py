@@ -6,8 +6,8 @@ from typing import Any
 
 import duke_sheets
 
+from sandbox_mcp.office.formulas.new_functions import _normalize_xlfn_formula
 from sandbox_mcp.office.formulas.safety import is_safe_excel_formula
-from sandbox_mcp.office.formulas.tokens import _normalize_xlfn_formula
 from sandbox_mcp.office.xml_basics import escape_spreadsheet_text, is_number, strip_xml_ctrl
 from sandbox_mcp.office.xml_names import _INVALID_SHEET_CHARS_RE
 

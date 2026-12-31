@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 
-from sandbox_mcp.sandbox_helpers.formula_names import _lex_formula_parts
+from sandbox_mcp.sandbox_helpers.formula_parts import _lex_formula_parts
 from sandbox_mcp.sandbox_helpers.formula_rules import _DYNAMIC_ARRAY_FUNCS
 
 

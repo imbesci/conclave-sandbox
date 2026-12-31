@@ -2,77 +2,28 @@ from __future__ import annotations
 
 import re
 
-from sandbox_mcp.office.formulas.function_names import (
-    _XLFN_NO_AUTOPREFIX,
-    _XLFN_SAFE_FUNCTIONS,
-    _XLWS_SAFE_FUNCTIONS,
-)
+from sandbox_mcp.office.formulas.quoted import quote_end
+from sandbox_mcp.office.formulas.table_references import _scan_struct_ref
 from sandbox_mcp.office.xml_names import _INVALID_SHEET_CHARS_RE
 
-_CELL_REF_RE = re.compile(r"^\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6}$", re.IGNORECASE)
-
-
+_CELL_REF_RE = re.compile(r"\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})")
 _COL_ONLY_RE = re.compile(r"^\$?[A-Z]{1,3}$", re.IGNORECASE)
-
-
 _ROW_ONLY_RE = re.compile(r"^\$[1-9][0-9]{0,6}$")
-
-
 _NUM_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
-
-
 _ERROR_LIT_RE = re.compile(r"^#(?:N/A|REF!|DIV/0!|VALUE!|NAME\?|NUM!|NULL!|CALC!|SPILL!)", re.IGNORECASE)
-
-
 _UNQUOTED_IDENT_RE = re.compile(r"^(?:[^\W\d]|[_$])(?:\w|[.$])*")
-
-
-_STRUCT_REF_EXT_RE = re.compile(r"https?://|ftp://|file:|\\\\|//|\||[A-Za-z]:[\\/]", re.IGNORECASE)
-
-
-_AFTER_STRUCT_BANG_RE = re.compile(r"^\s*[^+\-*/&,)=<>^;{}\s\[\]]+!")
-
-
-def _scan_struct_ref(body: str, start: int, *, allow_empty: bool = False) -> int | None:
-    """Scan a balanced Excel structured table reference `[...]` (max depth 2, honoring `'` escapes)
-    while rejecting external workbook refs (`[book.xlsx]Sheet1!A1`), URLs, UNC paths, and pipes."""
-    n = len(body)
-    if start >= n or body[start] != "[":
-        return None
-    i = start + 1
-    depth = 1
-    buf: list[str] = []
-    while i < n and depth > 0:
-        ch = body[i]
-        if ch == "'" and i + 1 < n and body[i + 1] in ("'", "[", "]", "#", "@"):
-            buf.append(body[i + 1])
-            i += 2
-            continue
-        if ch == "[":
-            depth += 1
-            if depth > 2:
-                return None
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "]":
-            depth -= 1
-            if depth > 0:
-                buf.append(ch)
-            i += 1
-            continue
-        if ch in ("\n", "\r", "|"):
-            return None
-        buf.append(ch)
-        i += 1
-    if depth != 0:
-        return None
-    inner = "".join(buf)
-    if (not inner and not allow_empty) or _STRUCT_REF_EXT_RE.search(inner):
-        return None
-    if _AFTER_STRUCT_BANG_RE.match(body[i:]):
-        return None
-    return i
+_TWO_SIGN_OPERATORS = ("<>", "<=", ">=")
+_SIGN_KINDS = {
+    "(": "LPAREN",
+    ")": "RPAREN",
+    ",": "COMMA",
+    ":": "COLON",
+    "{": "LBRACE",
+    "}": "RBRACE",
+    ";": "SEMI",
+    "%": "PERCENT",
+    **dict.fromkeys("+-*/^&=<>", "OP"),
+}
 
 
 def _col_to_index(col_s: str) -> int:
@@ -83,14 +34,120 @@ def _col_to_index(col_s: str) -> int:
 
 
 def _is_valid_cell_ref(tok: str) -> bool:
-    if not _CELL_REF_RE.fullmatch(tok):
+    match = _CELL_REF_RE.fullmatch(tok)
+    if not match:
         return False
-    m = re.fullmatch(r"\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})", tok)
-    if not m:
+    return 1 <= _col_to_index(match.group(1)) <= 16_384 and 1 <= int(match.group(2)) <= 1_048_576
+
+
+def _word_token(word: str) -> tuple[str, str]:
+    """The token for a word that is not a sheet, a table or a function."""
+    upper = word.upper()
+    if upper in ("TRUE", "FALSE"):
+        return ("BOOL", upper)
+    if _is_valid_cell_ref(word):
+        return ("REF", upper)
+    if _ROW_ONLY_RE.fullmatch(word):
+        return ("ROW", word)
+    if _COL_ONLY_RE.fullmatch(word):
+        return ("COL", upper)
+    return ("IDENT", word)
+
+
+def _sheet_names_are_safe(names: str) -> bool:
+    if not names or "//" in names or "\\" in names:
         return False
-    col_n = _col_to_index(m.group(1))
-    row_n = int(m.group(2))
-    return 1 <= col_n <= 16_384 and 1 <= row_n <= 1_048_576
+    parts = names.split(":") if names.count(":") == 1 else [names]
+    return all(part and not _INVALID_SHEET_CHARS_RE.search(part) for part in parts)
+
+
+class FormulaLexer:
+    """Reads a formula from left to right; each `_read_…` method adds a token, or returns False if it is not allowed."""
+
+    def __init__(self, body: str, allow_pivot_quoted_names: bool) -> None:
+        self.body = body
+        self.allow_pivot_quoted_names = allow_pivot_quoted_names
+        self.tokens: list[tuple[str, str]] = []
+        self.at = 0
+
+    def read_all(self) -> list[tuple[str, str]] | None:
+        while self.at < len(self.body):
+            if self.body[self.at].isspace():
+                self.at += 1
+            elif not self._read_token():
+                return None
+        return self.tokens
+
+    def _read_token(self) -> bool:
+        char = self.body[self.at]
+        if char == "[":
+            return self._read_table_reference()
+        if char == '"':
+            end = quote_end(self.body, self.at)
+            return end is not None and self._add("STRING", end)
+        if char == "'":
+            return self._read_quoted_name()
+        if self.body[self.at : self.at + 2] in _TWO_SIGN_OPERATORS:
+            return self._add("OP", self.at + 2)
+        if char in _SIGN_KINDS:
+            return self._add(_SIGN_KINDS[char], self.at + 1)
+        if char == "#":
+            return self._read_error_or_spill()
+        if char.isdigit() or (char == "." and self.body[self.at + 1 : self.at + 2].isdigit()):
+            number = _NUM_RE.match(self.body[self.at :])
+            return number is not None and self._add("NUMBER", self.at + number.end())
+        return self._read_word()
+
+    def _add(self, kind: str, end: int, text: str | None = None) -> bool:
+        """Take everything up to `end` as one token. `text` is given if it differs from what the formula says."""
+        self.tokens.append((kind, self.body[self.at : end] if text is None else text))
+        self.at = end
+        return True
+
+    def _read_table_reference(self) -> bool:
+        if self.body[self.at : self.at + 2] not in ("[@", "[#", "[["):
+            return False
+        end = _scan_struct_ref(self.body, self.at)
+        return end is not None and self._add("REF", end)
+
+    def _read_quoted_name(self) -> bool:
+        end = quote_end(self.body, self.at)
+        if end is None:
+            return False
+        name = self.body[self.at + 1 : end - 1].replace("''", "'")
+        if self.body[end : end + 1] == "!":
+            return _sheet_names_are_safe(name) and self._add("SHEET", end + 1)
+        if not self.allow_pivot_quoted_names or not name or "://" in name or "\\" in name:
+            return False
+        return self._add("IDENT", end, name)
+
+    def _read_error_or_spill(self) -> bool:
+        error = _ERROR_LIT_RE.match(self.body[self.at :])
+        if error:
+            return self._add("ERROR", self.at + error.end(), error.group(0).upper())
+        kind, text = self.tokens[-1] if self.tokens else ("", "")
+        if kind != "REF" or text.endswith("#"):
+            return False
+        self.tokens[-1] = ("REF", text + "#")
+        self.at += 1
+        return True
+
+    def _read_word(self) -> bool:
+        match = _UNQUOTED_IDENT_RE.match(self.body[self.at :])
+        if not match:
+            return False
+        word = match.group(0)
+        end = self.at + len(word)
+        next_char = self.body[end : end + 1]
+        if next_char == "!":
+            return not _INVALID_SHEET_CHARS_RE.search(word) and self._add("SHEET", end + 1)
+        if next_char == "[":
+            table_end = _scan_struct_ref(self.body, end, allow_empty=True)
+            return table_end is not None and self._add("REF", table_end)
+        if self.body[end:].lstrip().startswith("("):
+            return self._add("FUNC", end, word.upper())
+        kind, text = _word_token(word)
+        return self._add(kind, end, text)
 
 
 def _tokenize_excel_formula(
@@ -99,205 +156,4 @@ def _tokenize_excel_formula(
     allow_pivot_quoted_names: bool = False,
 ) -> list[tuple[str, str]] | None:
     """Lex an Excel formula body (without leading `=`) into typed tokens. Returns None on illegal syntax."""
-    tokens: list[tuple[str, str]] = []
-    i = 0
-    n = len(body)
-    while i < n:
-        ch = body[i]
-        if ch.isspace():
-            i += 1
-            continue
-        if ch == "|":
-            return None
-        if ch == "[":
-            if body[i : i + 2] not in ("[@", "[#", "[["):
-                return None
-            after = _scan_struct_ref(body, i)
-            if after is None:
-                return None
-            tokens.append(("REF", body[i:after]))
-            i = after
-            continue
-        if ch == "]":
-            return None
-        if ch == '"':
-            j = i + 1
-            while j < n:
-                if body[j] == '"':
-                    if j + 1 < n and body[j + 1] == '"':
-                        j += 2
-                        continue
-                    break
-                j += 1
-            if j >= n or body[j] != '"':
-                return None
-            tokens.append(("STRING", body[i : j + 1]))
-            i = j + 1
-            continue
-        if ch == "'":
-            j = i + 1
-            while j < n:
-                if body[j] == "'":
-                    if j + 1 < n and body[j + 1] == "'":
-                        j += 2
-                        continue
-                    break
-                j += 1
-            if j >= n or body[j] != "'":
-                return None
-            inner = body[i + 1 : j].replace("''", "'")
-            if j + 1 < n and body[j + 1] == "!":
-                if not inner or "//" in inner or "\\" in inner or "://" in inner:
-                    return None
-                sheet_parts = inner.split(":") if inner.count(":") == 1 else [inner]
-                if any(not sp or _INVALID_SHEET_CHARS_RE.search(sp) for sp in sheet_parts):
-                    return None
-                tokens.append(("SHEET", body[i : j + 2]))
-                i = j + 2
-                continue
-            if allow_pivot_quoted_names:
-                if not inner or "://" in inner or "\\" in inner:
-                    return None
-                tokens.append(("IDENT", inner))
-                i = j + 1
-                continue
-            return None
-        if ch == "%":
-            tokens.append(("PERCENT", "%"))
-            i += 1
-            continue
-        if ch in "{};":
-            kind = {"{": "LBRACE", "}": "RBRACE", ";": "SEMI"}[ch]
-            tokens.append((kind, ch))
-            i += 1
-            continue
-        if body[i : i + 2] in ("<>", "<=", ">="):
-            tokens.append(("OP", body[i : i + 2]))
-            i += 2
-            continue
-        if ch in "+-*/^&=<>,:()":
-            kind = {"(": "LPAREN", ")": "RPAREN", ",": "COMMA", ":": "COLON"}.get(ch, "OP")
-            tokens.append((kind, ch))
-            i += 1
-            continue
-        if ch == "#":
-            if (
-                tokens
-                and tokens[-1][0] == "REF"
-                and not tokens[-1][1].endswith("#")
-                and not _ERROR_LIT_RE.match(body[i:])
-            ):
-                tokens[-1] = ("REF", tokens[-1][1] + "#")
-                i += 1
-                continue
-            em = _ERROR_LIT_RE.match(body[i:])
-            if not em:
-                return None
-            tokens.append(("ERROR", em.group(0).upper()))
-            i += len(em.group(0))
-            continue
-        if ch.isdigit() or (ch == "." and i + 1 < n and body[i + 1].isdigit()):
-            m = _NUM_RE.match(body[i:])
-            if not m:
-                return None
-            tokens.append(("NUMBER", m.group(0)))
-            i += len(m.group(0))
-            continue
-        m = _UNQUOTED_IDENT_RE.match(body[i:])
-        if m:
-            ident = m.group(0)
-            end = i + len(ident)
-            if end < n and body[end] == "!":
-                if _INVALID_SHEET_CHARS_RE.search(ident) or "\\" in ident:
-                    return None
-                tokens.append(("SHEET", ident + "!"))
-                i = end + 1
-                continue
-            if end < n and body[end] == "[":
-                after = _scan_struct_ref(body, end, allow_empty=True)
-                if after is None:
-                    return None
-                tokens.append(("REF", body[i:after]))
-                i = after
-                continue
-            k = end
-            while k < n and body[k].isspace():
-                k += 1
-            if k < n and body[k] == "(":
-                tokens.append(("FUNC", ident.upper()))
-                i = end
-                continue
-            if ident.upper() in ("TRUE", "FALSE"):
-                tokens.append(("BOOL", ident.upper()))
-            elif _is_valid_cell_ref(ident):
-                tokens.append(("REF", ident.upper()))
-            elif _ROW_ONLY_RE.fullmatch(ident):
-                tokens.append(("ROW", ident))
-            elif _COL_ONLY_RE.fullmatch(ident):
-                tokens.append(("COL", ident.upper()))
-            else:
-                tokens.append(("IDENT", ident))
-            i = end
-            continue
-        return None
-    return tokens
-
-
-def _normalize_xlfn_formula(expr: str) -> str:
-    """Prefix Excel 2013+/365 future functions (`IFS`, `IFNA`, `XLOOKUP`, etc.) with `_xlfn.` on write
-    while leaving string literals untouched so Excel evaluates them without `#NAME?` (N8)."""
-    if not expr.startswith("="):
-        return expr
-    body = expr[1:]
-    out: list[str] = ["="]
-    i = 0
-    n = len(body)
-    while i < n:
-        ch = body[i]
-        if ch == '"':
-            j = i + 1
-            while j < n:
-                if body[j] == '"':
-                    if j + 1 < n and body[j + 1] == '"':
-                        j += 2
-                        continue
-                    break
-                j += 1
-            out.append(body[i : j + 1])
-            i = j + 1
-            continue
-        if ch == "'":
-            j = i + 1
-            while j < n:
-                if body[j] == "'":
-                    if j + 1 < n and body[j + 1] == "'":
-                        j += 2
-                        continue
-                    break
-                j += 1
-            out.append(body[i : j + 1])
-            i = j + 1
-            continue
-        m = _UNQUOTED_IDENT_RE.match(body[i:])
-        if m:
-            ident = m.group(0)
-            end = i + len(ident)
-            k = end
-            while k < n and body[k].isspace():
-                k += 1
-            if k < n and body[k] == "(" and ident.upper() in _XLWS_SAFE_FUNCTIONS:
-                out.append(f"_xlfn._xlws.{ident.upper()}")
-            elif (
-                k < n
-                and body[k] == "("
-                and ident.upper() in _XLFN_SAFE_FUNCTIONS
-                and ident.upper() not in _XLFN_NO_AUTOPREFIX
-            ):
-                out.append(f"_xlfn.{ident.upper()}")
-            else:
-                out.append(ident)
-            i = end
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    return FormulaLexer(body, allow_pivot_quoted_names).read_all()
