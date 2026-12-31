@@ -110,6 +110,29 @@ class _SafeXmlGuardStream(XmlGuardChecks):
                 self._tag_tail = b""
         return pos
 
+    def _scan_comment(self, buf, lt):
+        if buf[lt : lt + 4] == b"<!--":
+            self._in_comment = True
+            pos = lt + 4
+        elif buf[lt : lt + 9] == b"<![CDATA[":
+            self._in_cdata = True
+            pos = lt + 9
+        elif buf[lt : lt + 2] == b"<?":
+            self._pi_count += 1
+            if self._pi_count > _MAX_XML_PIS:
+                raise ValueError("excessive XML processing instructions")
+            self._in_pi = True
+            self._tag_len = 2
+            pos = lt + 2
+        else:
+            self._in_tag = True
+            self._in_quote = b""
+            self._tag_len = 1
+            self._tag_xmlns = 0
+            self._tag_tail = b""
+            pos = self._advance_open_tag(buf, lt + 1)
+        return pos
+
     def _scan_states(self, norm_bytes: bytes) -> None:
         """H-2 + L-3 + M-4: Strictly O(N) forward state machine for comments, CDATA, PIs, and tags, caching the
         next `<!--`, `<![CDATA[`, and `<?` offsets so absent markers are never rescanned quadratically."""
@@ -194,26 +217,7 @@ class _SafeXmlGuardStream(XmlGuardChecks):
                     if b"<!--".startswith(tail) or b"<![CDATA[".startswith(tail) or b"<?".startswith(tail):
                         self._open_carry = tail
                         return
-                if buf[lt : lt + 4] == b"<!--":
-                    self._in_comment = True
-                    pos = lt + 4
-                elif buf[lt : lt + 9] == b"<![CDATA[":
-                    self._in_cdata = True
-                    pos = lt + 9
-                elif buf[lt : lt + 2] == b"<?":
-                    self._pi_count += 1
-                    if self._pi_count > _MAX_XML_PIS:
-                        raise ValueError("excessive XML processing instructions")
-                    self._in_pi = True
-                    self._tag_len = 2
-                    pos = lt + 2
-                else:
-                    self._in_tag = True
-                    self._in_quote = b""
-                    self._tag_len = 1
-                    self._tag_xmlns = 0
-                    self._tag_tail = b""
-                    pos = self._advance_open_tag(buf, lt + 1)
+                pos = self._scan_comment(buf, lt)
 
     def read(self, size: int = -1) -> bytes:
         _check_audit_abort(self._deadline, self._cancel)

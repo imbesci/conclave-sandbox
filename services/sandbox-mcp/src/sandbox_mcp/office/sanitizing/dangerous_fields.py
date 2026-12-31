@@ -14,6 +14,33 @@ def _is_wordml_node(el: LET._Element) -> bool:
     return "wordprocessingml" in uri
 
 
+def _enclosing_run(node: LET._Element, stop_at: LET._Element) -> LET._Element:
+    cur = node
+    while cur is not None and cur is not stop_at:
+        if _local_name(cur.tag) == "r" and _is_wordml_node(cur):
+            return cur
+        cur = cur.getparent()
+    return node
+
+
+def _is_inside_word_ins(node: LET._Element, stop_at: LET._Element) -> bool:
+    cur = node.getparent()
+    while cur is not None and cur is not stop_at:
+        if _local_name(cur.tag) in ("ins", "moveTo") and _is_wordml_node(cur):
+            return True
+        cur = cur.getparent()
+    return False
+
+
+def _is_inside_word_del(node: LET._Element, stop_at: LET._Element) -> bool:
+    cur = node.getparent()
+    while cur is not None and cur is not stop_at:
+        if _local_name(cur.tag) in ("del", "moveFrom") and _is_wordml_node(cur):
+            return True
+        cur = cur.getparent()
+    return False
+
+
 def _neutralize_dangerous_word_fields(xml_bytes: bytes) -> tuple[bytes | None, int]:
     """Strip DDE/DDEAUTO/INCLUDEPICTURE/INCLUDETEXT/LINK/IMPORT/unsafe-HYPERLINK fields from ANY Word XML
     part (Transitional OR ISO-Strict namespaces), including complex fields nested inside inline wrappers
@@ -38,30 +65,6 @@ def _neutralize_dangerous_word_fields(xml_bytes: bytes) -> tuple[bytes | None, i
                 if parent is not None:
                     parent.remove(el)
                     removed_count += 1
-
-    def _enclosing_run(node: LET._Element, stop_at: LET._Element) -> LET._Element:
-        cur = node
-        while cur is not None and cur is not stop_at:
-            if _local_name(cur.tag) == "r" and _is_wordml_node(cur):
-                return cur
-            cur = cur.getparent()
-        return node
-
-    def _is_inside_word_ins(node: LET._Element, stop_at: LET._Element) -> bool:
-        cur = node.getparent()
-        while cur is not None and cur is not stop_at:
-            if _local_name(cur.tag) in ("ins", "moveTo") and _is_wordml_node(cur):
-                return True
-            cur = cur.getparent()
-        return False
-
-    def _is_inside_word_del(node: LET._Element, stop_at: LET._Element) -> bool:
-        cur = node.getparent()
-        while cur is not None and cur is not stop_at:
-            if _local_name(cur.tag) in ("del", "moveFrom") and _is_wordml_node(cur):
-                return True
-            cur = cur.getparent()
-        return False
 
     for p in list(root.iter()):
         if _local_name(p.tag) != "p" or not _is_wordml_node(p):

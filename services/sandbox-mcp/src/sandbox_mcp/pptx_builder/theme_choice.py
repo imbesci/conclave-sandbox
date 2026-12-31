@@ -110,39 +110,7 @@ def theme_from_template_catalog(cat: TemplateCatalog) -> DeckTheme:
     )
 
 
-def _apply_theme_overrides(explicit_dict: dict[str, Any], base) -> DeckTheme:
-    if not explicit_dict:
-        return base
-
-    color_keys = {
-        "primary",
-        "secondary",
-        "accent",
-        "bg",
-        "background",
-        "surface",
-        "border",
-        "title",
-        "text",
-        "muted",
-        "footer",
-        "cover_bg",
-        "cover_panel",
-        "cover_sub",
-        "cover_meta",
-        "table_hdr_bg",
-        "table_hdr_fg",
-        "table_zebra",
-        "table_total_bg",
-        "positive",
-        "negative",
-        "warning",
-        "chart_palette",
-        "is_dark",
-        "dark",
-    }
-    has_color_ov = any(k in explicit_dict for k in color_keys)
-
+def _build_overridden_theme(explicit_dict: dict[str, Any], base, has_color_ov) -> DeckTheme:
     h_font = _clean_font_name(
         explicit_dict.get("heading_font") or explicit_dict.get("major_font") or explicit_dict.get("font"),
         base.heading_font,
@@ -216,6 +184,42 @@ def _apply_theme_overrides(explicit_dict: dict[str, Any], base) -> DeckTheme:
         slide_w=base.slide_w,
         slide_h=base.slide_h,
     )
+
+
+def _apply_theme_overrides(explicit_dict: dict[str, Any], base) -> DeckTheme:
+    if not explicit_dict:
+        return base
+
+    color_keys = {
+        "primary",
+        "secondary",
+        "accent",
+        "bg",
+        "background",
+        "surface",
+        "border",
+        "title",
+        "text",
+        "muted",
+        "footer",
+        "cover_bg",
+        "cover_panel",
+        "cover_sub",
+        "cover_meta",
+        "table_hdr_bg",
+        "table_hdr_fg",
+        "table_zebra",
+        "table_total_bg",
+        "positive",
+        "negative",
+        "warning",
+        "chart_palette",
+        "is_dark",
+        "dark",
+    }
+    has_color_ov = any(k in explicit_dict for k in color_keys)
+
+    return _build_overridden_theme(explicit_dict, base, has_color_ov)
 
 
 def resolve_theme(

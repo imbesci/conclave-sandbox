@@ -119,6 +119,80 @@ def _register_brand_slots(
         )
 
 
+async def _fetch_artifacts_in_batches(
+    core: CoreClient | None,
+    backend: Backend | None,
+    call: Call,
+    held: SessionLease,
+    budget: dict[str, Any],
+    unique_fetches: dict[tuple[str, str], dict[str, Any]],
+    fetched: dict[tuple[str, str], Any],
+):
+    art_meta_map: dict[tuple[str, str], dict | None] = {}
+    art_fkeys = [k for k, v in unique_fetches.items() if not v["is_pack"] and v["art_id"]]
+    if art_fkeys:
+        meta_sem = asyncio.Semaphore(4)
+
+        async def _lookup_art_meta(fkey: tuple[str, str], aid: str) -> tuple[tuple[str, str], Any]:
+            async with meta_sem:
+                try:
+                    return fkey, await loadable(core, call, aid)
+                except Exception as exc:
+                    return fkey, exc
+
+        for fkey, mres in await asyncio.gather(
+            *(_lookup_art_meta(k, str(unique_fetches[k]["art_id"])) for k in art_fkeys)
+        ):
+            if isinstance(mres, Exception):
+                fetched[fkey] = mres
+            elif not mres:
+                fetched[fkey] = FileNotFoundError(
+                    f"{unique_fetches[fkey]['kind_label']} artifact isn't available here"
+                )
+            else:
+                art_meta_map[fkey] = mres
+
+    pre_caller_bytes = 0
+    pre_pack_bytes = 0
+    for fkey, spec in unique_fetches.items():
+        if fkey in fetched:
+            continue
+        if spec["is_pack"]:
+            st_sz = _stat_local_uri_file(spec["uri"])
+            if st_sz is not None:
+                if st_sz > spec["max_bytes"]:
+                    fetched[fkey] = ValueError(
+                        f"{spec['kind_label']} exceeds maximum size ({spec['max_bytes']} bytes)"
+                    )
+                    continue
+                pre_pack_bytes += st_sz
+        elif spec["art_id"]:
+            art_m = art_meta_map.get(fkey)
+            decl = art_m.get("size_bytes") if isinstance(art_m, dict) else None
+            if isinstance(decl, int) and decl >= 0:
+                if decl > spec["max_bytes"]:
+                    fetched[fkey] = ValueError(
+                        f"{spec['kind_label']} exceeds maximum size ({spec['max_bytes']} bytes)"
+                    )
+                    continue
+                pre_caller_bytes += decl
+        elif spec["path"]:
+            st_sz = _stat_local_sandbox_file(backend, held, spec["path"])
+            if st_sz is not None:
+                if st_sz > spec["max_bytes"]:
+                    fetched[fkey] = ValueError(
+                        f"{spec['kind_label']} exceeds maximum size ({spec['max_bytes']} bytes)"
+                    )
+                    continue
+                pre_caller_bytes += st_sz
+
+    if pre_caller_bytes > budget["max_total_bytes"]:
+        raise ValueError(
+            f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
+        )
+    return art_meta_map, pre_pack_bytes
+
+
 async def _fetch_unique_assets(
     core: CoreClient | None,
     backend: Backend | None,
@@ -131,68 +205,9 @@ async def _fetch_unique_assets(
     fetched: dict[tuple[str, str], Any],
 ) -> None:
     if unique_fetches:
-        art_meta_map: dict[tuple[str, str], dict | None] = {}
-        art_fkeys = [k for k, v in unique_fetches.items() if not v["is_pack"] and v["art_id"]]
-        if art_fkeys:
-            meta_sem = asyncio.Semaphore(4)
-
-            async def _lookup_art_meta(fkey: tuple[str, str], aid: str) -> tuple[tuple[str, str], Any]:
-                async with meta_sem:
-                    try:
-                        return fkey, await loadable(core, call, aid)
-                    except Exception as exc:
-                        return fkey, exc
-
-            for fkey, mres in await asyncio.gather(
-                *(_lookup_art_meta(k, str(unique_fetches[k]["art_id"])) for k in art_fkeys)
-            ):
-                if isinstance(mres, Exception):
-                    fetched[fkey] = mres
-                elif not mres:
-                    fetched[fkey] = FileNotFoundError(
-                        f"{unique_fetches[fkey]['kind_label']} artifact isn't available here"
-                    )
-                else:
-                    art_meta_map[fkey] = mres
-
-        pre_caller_bytes = 0
-        pre_pack_bytes = 0
-        for fkey, spec in unique_fetches.items():
-            if fkey in fetched:
-                continue
-            if spec["is_pack"]:
-                st_sz = _stat_local_uri_file(spec["uri"])
-                if st_sz is not None:
-                    if st_sz > spec["max_bytes"]:
-                        fetched[fkey] = ValueError(
-                            f"{spec['kind_label']} exceeds maximum size ({spec['max_bytes']} bytes)"
-                        )
-                        continue
-                    pre_pack_bytes += st_sz
-            elif spec["art_id"]:
-                art_m = art_meta_map.get(fkey)
-                decl = art_m.get("size_bytes") if isinstance(art_m, dict) else None
-                if isinstance(decl, int) and decl >= 0:
-                    if decl > spec["max_bytes"]:
-                        fetched[fkey] = ValueError(
-                            f"{spec['kind_label']} exceeds maximum size ({spec['max_bytes']} bytes)"
-                        )
-                        continue
-                    pre_caller_bytes += decl
-            elif spec["path"]:
-                st_sz = _stat_local_sandbox_file(backend, held, spec["path"])
-                if st_sz is not None:
-                    if st_sz > spec["max_bytes"]:
-                        fetched[fkey] = ValueError(
-                            f"{spec['kind_label']} exceeds maximum size ({spec['max_bytes']} bytes)"
-                        )
-                        continue
-                    pre_caller_bytes += st_sz
-
-        if pre_caller_bytes > budget["max_total_bytes"]:
-            raise ValueError(
-                f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
-            )
+        art_meta_map, pre_pack_bytes = await _fetch_artifacts_in_batches(
+            core, backend, call, held, budget, unique_fetches, fetched
+        )
         if pre_pack_bytes > pack_budget["max_total_bytes"]:
             raise ValueError(
                 f"total attached assets exceed maximum aggregate size ({pack_budget['max_total_bytes']} bytes)"
@@ -241,6 +256,45 @@ async def _fetch_unique_assets(
                 fetched[fkey] = res
 
 
+def _place_one_asset(
+    budget: dict[str, Any], pack_budget: dict[str, Any], _track_loaded, pack_labels_all, slot, res, fkey
+):
+    if slot["is_pack"]:
+        data_b: bytes = res
+        if len(data_b) > slot["max_bytes"]:
+            raise ValueError(f"{slot['kind_label']} exceeds maximum size ({slot['max_bytes']} bytes)")
+        pcache = pack_budget["cache"]
+        if fkey in pcache:
+            bkey = pcache[fkey]
+        else:
+            if pack_budget["total_bytes"] + len(data_b) > pack_budget["max_total_bytes"]:
+                raise ValueError(
+                    f"total attached assets exceed maximum aggregate size ({pack_budget['max_total_bytes']} bytes)"
+                )
+            pack_budget["total_bytes"] += len(data_b)
+            bkey = f"pk{len(pcache)}"
+            pcache[fkey] = bkey
+        name = slot["display_name"]
+        _track_loaded(data_b, name, pack_labels_all, None, None, bkey)
+    else:
+        data_b, name, lbls, art_rec = res
+        if len(data_b) > slot["max_bytes"]:
+            raise ValueError(f"{slot['kind_label']} exceeds maximum size ({slot['max_bytes']} bytes)")
+        ccache = budget["cache"]
+        if fkey in ccache:
+            bkey = ccache[fkey]
+        else:
+            if budget["total_bytes"] + len(data_b) > budget["max_total_bytes"]:
+                raise ValueError(
+                    f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
+                )
+            budget["total_bytes"] += len(data_b)
+            bkey = f"b{len(ccache)}"
+            ccache[fkey] = bkey
+        _track_loaded(data_b, name, lbls, art_rec, slot.get("art_id"), bkey)
+    return data_b, bkey, name
+
+
 async def _place_fetched_assets(
     slide_pack_rec: dict[str, Any] | None,
     budget: dict[str, Any],
@@ -280,39 +334,9 @@ async def _place_fetched_assets(
             if isinstance(res, Exception):
                 raise res
             role = slot["role"]
-            if slot["is_pack"]:
-                data_b: bytes = res
-                if len(data_b) > slot["max_bytes"]:
-                    raise ValueError(f"{slot['kind_label']} exceeds maximum size ({slot['max_bytes']} bytes)")
-                pcache = pack_budget["cache"]
-                if fkey in pcache:
-                    bkey = pcache[fkey]
-                else:
-                    if pack_budget["total_bytes"] + len(data_b) > pack_budget["max_total_bytes"]:
-                        raise ValueError(
-                            f"total attached assets exceed maximum aggregate size ({pack_budget['max_total_bytes']} bytes)"
-                        )
-                    pack_budget["total_bytes"] += len(data_b)
-                    bkey = f"pk{len(pcache)}"
-                    pcache[fkey] = bkey
-                name = slot["display_name"]
-                _track_loaded(data_b, name, pack_labels_all, None, None, bkey)
-            else:
-                data_b, name, lbls, art_rec = res
-                if len(data_b) > slot["max_bytes"]:
-                    raise ValueError(f"{slot['kind_label']} exceeds maximum size ({slot['max_bytes']} bytes)")
-                ccache = budget["cache"]
-                if fkey in ccache:
-                    bkey = ccache[fkey]
-                else:
-                    if budget["total_bytes"] + len(data_b) > budget["max_total_bytes"]:
-                        raise ValueError(
-                            f"total attached assets exceed maximum aggregate size ({budget['max_total_bytes']} bytes)"
-                        )
-                    budget["total_bytes"] += len(data_b)
-                    bkey = f"b{len(ccache)}"
-                    ccache[fkey] = bkey
-                _track_loaded(data_b, name, lbls, art_rec, slot.get("art_id"), bkey)
+            data_b, bkey, name = _place_one_asset(
+                budget, pack_budget, _track_loaded, pack_labels_all, slot, res, fkey
+            )
 
             sha16 = hashlib.sha256(data_b).hexdigest()[:16]
             if role == "template":

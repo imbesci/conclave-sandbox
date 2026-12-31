@@ -4,146 +4,16 @@ import contextlib
 import hmac
 import json
 import os
-import selectors
 import signal
 import socket
 import stat
-import struct
 import time
 
-from sandbox_mcp.py_worker.streams import _memory_mb, _Stream
+from sandbox_mcp.py_worker.cell_watch import _CellWatch
+from sandbox_mcp.py_worker.streams import _Stream
 
 
 class CellRuns:
-    def _wait_for_cell(
-        self,
-        conn: socket.socket,
-        req: dict,
-        pipes,
-        streams,
-        begin_marker,
-        head,
-        pending_done: dict | None,
-        quiesce_nonce: str | None,
-        outcome: dict | None,
-        stop,
-        killed_at,
-        asked_at,
-        limit,
-        deadline,
-    ):
-        begun = 0.0
-        buf = b""
-        with selectors.DefaultSelector() as sel:
-            try:
-                socket.send_fds(self.chan, [struct.pack("!I", len(head))], [w for _r, w in pipes])
-                self.chan.sendall(head)
-            except OSError:
-                pass
-            for _r, w in pipes:
-                os.close(w)
-            for s in streams:
-                sel.register(s.fd, selectors.EVENT_READ, s)
-            for s in self.old:
-                sel.register(s.fd, selectors.EVENT_READ, s)
-            sel.register(self.chan, selectors.EVENT_READ, "done")
-            sel.register(self.lsock, selectors.EVENT_READ, "new")
-            sel.register(conn, selectors.EVENT_READ, "client")
-            next_memory = 0.0
-            while outcome is None:
-                now = time.monotonic()
-                for key, _ in sel.select(0.2):
-                    if isinstance(key.data, _Stream):
-                        if not key.data.read():
-                            sel.unregister(key.data.fd)
-                    elif key.data == "done":
-                        try:
-                            part = self.chan.recv(65536)
-                        except OSError:
-                            part = b""
-                        if not part:
-                            sel.unregister(self.chan)
-                            continue
-                        buf += part
-                        while b"\n" in buf and outcome is None:
-                            line, buf = buf.split(b"\n", 1)
-                            if not begun and line == begin_marker:
-                                begun = now
-                                deadline = now + limit
-                                continue
-                            msg = self._parse_runner_msg(line)
-                            if not msg:
-                                continue
-                            ev = msg.get("event")
-                            if ev == "done" and quiesce_nonce is None:
-                                pending_done = self._outcome(msg)
-                                if pending_done is not None:
-                                    quiesce_nonce = os.urandom(8).hex()
-                                    with contextlib.suppress(OSError):
-                                        self.chan.sendall(f"Q:{quiesce_nonce}\n".encode())
-                            elif (
-                                ev == "quiesced"
-                                and quiesce_nonce
-                                and msg.get("nonce") == quiesce_nonce
-                                and pending_done is not None
-                            ):
-                                if self.runner:
-                                    with contextlib.suppress(OSError):
-                                        os.kill(self.runner, signal.SIGSTOP)
-                                        self.runner_stopped = True
-                                self._kill_stray_children()
-                                for s in streams:
-                                    s.read()
-                                if streams[0].open or streams[1].open:
-                                    stop, killed_at = "tampered", now
-                                    self.runner_stopped = False
-                                    self.signal_runner(signal.SIGKILL)
-                                    pending_done = None
-                                    quiesce_nonce = None
-                                    break
-                                outcome = pending_done
-                        if len(buf) > 1_000_000:
-                            buf = b""
-                    elif key.data == "new":
-                        if self.accept(running=req["cell"]) == "interrupt" and not stop:
-                            stop, asked_at = "asked", now
-                            self.signal_runner(signal.SIGINT)
-                    elif key.data == "client":
-                        try:
-                            gone = conn.recv(4096) == b""
-                        except OSError:
-                            gone = True
-                        if gone:
-                            sel.unregister(conn)
-                            if not stop:
-                                stop, asked_at = "asked", now
-                                self.signal_runner(signal.SIGINT)
-                if outcome is not None:
-                    break
-                why = self.runner_gone()
-                if why:
-                    outcome = {"died": why}
-                    break
-                now = time.monotonic()
-                if not stop and now > deadline:
-                    stop, asked_at = "time", now
-                    pending_done = None
-                    quiesce_nonce = None
-                    self.signal_runner(signal.SIGINT)
-                if stop and not killed_at and now > asked_at + float(self.cfg.get("grace", 5)):
-                    killed_at = now
-                    self.signal_runner(signal.SIGKILL)
-                if now > next_memory:
-                    next_memory = now + 0.5
-                    if not killed_at and _memory_mb(self.runner, self._descendants()) > float(
-                        self.cfg.get("memory_mb", 1e9)
-                    ):
-                        stop, killed_at = "memory", now
-                        pending_done = None
-                        quiesce_nonce = None
-                        self.signal_runner(signal.SIGKILL)
-        return outcome, stop, begun
-
     def _finish_cell_reply(self, started, lost, streams, outcome: dict | None, stop, begun) -> dict:
         if "died" not in outcome and self.runner and not self.runner_stopped:
             with contextlib.suppress(OSError):
@@ -194,31 +64,11 @@ class CellRuns:
         begin_nonce = os.urandom(8).hex()
         begin_marker = f"begin:{begin_nonce}".encode()
         head = json.dumps({"cell": req["cell"], "code": req["code"], "begin": begin_nonce}).encode()
-        pending_done: dict | None = None
-        quiesce_nonce: str | None = None
-        outcome: dict | None = None
-        stop = ""
-        killed_at = asked_at = 0.0
         limit = float(req["timeout"])
         deadline = started + (min(max(limit, 5.0), 15.0) if self.cells else 120.0)
-        outcome, stop, begun = self._wait_for_cell(
-            conn,
-            req,
-            pipes,
-            streams,
-            begin_marker,
-            head,
-            pending_done,
-            quiesce_nonce,
-            outcome,
-            stop,
-            killed_at,
-            asked_at,
-            limit,
-            deadline,
-        )
-
-        return self._finish_cell_reply(started, lost, streams, outcome, stop, begun)
+        watch = _CellWatch(self, conn, req["cell"], streams, begin_marker, limit, deadline)
+        watch.run(pipes, head)
+        return self._finish_cell_reply(started, lost, streams, watch.outcome, watch.stop, watch.begun)
 
     @staticmethod
     def _keep(s: _Stream) -> bool:

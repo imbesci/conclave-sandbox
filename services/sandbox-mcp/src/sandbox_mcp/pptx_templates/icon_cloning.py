@@ -104,6 +104,42 @@ def _clean_and_place_clone(
     return xml_str, added_rels
 
 
+def _find_icon_shape(icon: HarvestedIcon, sp_tree) -> LET._Element | None:
+    target_el: LET._Element | None = None
+    if 0 <= icon.shape_ordinal < len(sp_tree):
+        cand_el = sp_tree[icon.shape_ordinal]
+        cand_cnv = _el_cnvpr(cand_el)
+        if cand_cnv is not None and (cand_cnv.get("id") or "").strip() == icon.shape_id:
+            target_el = cand_el
+    if target_el is None:
+        for child in sp_tree:
+            cnv = _el_cnvpr(child)
+            if cnv is not None and (cnv.get("id") or "").strip() == icon.shape_id:
+                target_el = child
+                break
+    return target_el
+
+
+def _copy_icon_media(
+    next_rel_id_fn: Callable[[], str],
+    media_out: list[tuple[str, bytes]],
+    media_counter: list[int],
+    media_cache: dict[str, str],
+    ext,
+    mbytes,
+):
+    digest = hashlib.sha256(mbytes).hexdigest()
+    if digest in media_cache:
+        dst_media = media_cache[digest]
+    else:
+        media_counter[0] += 1
+        dst_media = f"ppt/media/corp_icon_{media_counter[0]}{ext}"
+        media_cache[digest] = dst_media
+        media_out.append((dst_media, mbytes))
+    new_rid = next_rel_id_fn()
+    return dst_media, new_rid
+
+
 def clone_harvested_icon_xml(
     src_parts: dict[str, bytes],
     icon: HarvestedIcon,
@@ -141,18 +177,7 @@ def clone_harvested_icon_xml(
     if sp_tree is None:
         return None
 
-    target_el: LET._Element | None = None
-    if 0 <= icon.shape_ordinal < len(sp_tree):
-        cand_el = sp_tree[icon.shape_ordinal]
-        cand_cnv = _el_cnvpr(cand_el)
-        if cand_cnv is not None and (cand_cnv.get("id") or "").strip() == icon.shape_id:
-            target_el = cand_el
-    if target_el is None:
-        for child in sp_tree:
-            cnv = _el_cnvpr(child)
-            if cnv is not None and (cnv.get("id") or "").strip() == icon.shape_id:
-                target_el = child
-                break
+    target_el = _find_icon_shape(icon, sp_tree)
     if target_el is None or _el_has_disallowed_icon_xml(target_el):
         return None
 
@@ -193,15 +218,9 @@ def clone_harvested_icon_xml(
             mbytes = src_parts[src_media]
             if not mbytes or len(mbytes) > MAX_IMAGE_BYTES:
                 return None
-            digest = hashlib.sha256(mbytes).hexdigest()
-            if digest in media_cache:
-                dst_media = media_cache[digest]
-            else:
-                media_counter[0] += 1
-                dst_media = f"ppt/media/corp_icon_{media_counter[0]}{ext}"
-                media_cache[digest] = dst_media
-                media_out.append((dst_media, mbytes))
-            new_rid = next_rel_id_fn()
+            dst_media, new_rid = _copy_icon_media(
+                next_rel_id_fn, media_out, media_counter, media_cache, ext, mbytes
+            )
             rid_remap[old_rid] = new_rid
             el.attrib[r_embed_attr] = new_rid
             added_rels.append((new_rid, f"../media/{posixpath.basename(dst_media)}"))

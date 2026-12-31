@@ -7,6 +7,39 @@ from urllib.parse import urlparse
 from sandbox_mcp.snapshots.digests import S3_DELETE_BATCH_SIZE, _s3_client
 
 
+async def _delete_s3_chunk(
+    sem: asyncio.Semaphore, bucket: str, chunk: list[tuple[str, str]]
+) -> tuple[list[str], list[tuple[str, Exception]]]:
+    async with sem:
+        key_to_uri = {k: u for k, u in chunk}
+
+        def _call():
+            return _s3_client().delete_objects(
+                Bucket=bucket,
+                Delete={"Objects": [{"Key": k} for k, _ in chunk], "Quiet": False},
+            )
+
+        try:
+            resp = await asyncio.to_thread(_call)
+        except Exception as exc:
+            return [], [(u, exc) for _, u in chunk]
+        errors = (resp or {}).get("Errors") or []
+        err_by_key: dict[str, Exception] = {}
+        for err in errors:
+            k = str(err.get("Key") or "")
+            code = str(err.get("Code") or "DeleteError")
+            msg = str(err.get("Message") or code)
+            err_by_key[k] = RuntimeError(f"S3 delete_objects failed ({code}): {msg}")
+        ok_chunk: list[str] = []
+        bad_chunk: list[tuple[str, Exception]] = []
+        for k, u in chunk:
+            if k in err_by_key:
+                bad_chunk.append((u, err_by_key[k]))
+            elif k in key_to_uri:
+                ok_chunk.append(u)
+        return ok_chunk, bad_chunk
+
+
 class BlobDeleting:
     async def delete(self, uri: str) -> None:
         """Fine to call for something that was never written."""
@@ -68,40 +101,8 @@ class BlobDeleting:
         if s3_by_bucket:
             sem = asyncio.Semaphore(16)
 
-            async def _delete_s3_chunk(
-                bucket: str, chunk: list[tuple[str, str]]
-            ) -> tuple[list[str], list[tuple[str, Exception]]]:
-                async with sem:
-                    key_to_uri = {k: u for k, u in chunk}
-
-                    def _call():
-                        return _s3_client().delete_objects(
-                            Bucket=bucket,
-                            Delete={"Objects": [{"Key": k} for k, _ in chunk], "Quiet": False},
-                        )
-
-                    try:
-                        resp = await asyncio.to_thread(_call)
-                    except Exception as exc:
-                        return [], [(u, exc) for _, u in chunk]
-                    errors = (resp or {}).get("Errors") or []
-                    err_by_key: dict[str, Exception] = {}
-                    for err in errors:
-                        k = str(err.get("Key") or "")
-                        code = str(err.get("Code") or "DeleteError")
-                        msg = str(err.get("Message") or code)
-                        err_by_key[k] = RuntimeError(f"S3 delete_objects failed ({code}): {msg}")
-                    ok_chunk: list[str] = []
-                    bad_chunk: list[tuple[str, Exception]] = []
-                    for k, u in chunk:
-                        if k in err_by_key:
-                            bad_chunk.append((u, err_by_key[k]))
-                        elif k in key_to_uri:
-                            ok_chunk.append(u)
-                    return ok_chunk, bad_chunk
-
             tasks = [
-                _delete_s3_chunk(bucket, items[i : i + S3_DELETE_BATCH_SIZE])
+                _delete_s3_chunk(sem, bucket, items[i : i + S3_DELETE_BATCH_SIZE])
                 for bucket, items in s3_by_bucket.items()
                 for i in range(0, len(items), S3_DELETE_BATCH_SIZE)
             ]

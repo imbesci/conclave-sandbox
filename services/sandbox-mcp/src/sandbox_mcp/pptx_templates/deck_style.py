@@ -96,6 +96,33 @@ def _mark_icon_sheets(
             )
 
 
+def _count_slide_style(
+    clr_scheme,
+    clr_map,
+    fill_counter: Counter[str],
+    shape_fill_counter: Counter[str],
+    text_color_counter: Counter[str],
+    font_counter: Counter[str],
+    sroot,
+) -> None:
+    for srgb in sroot.findall(f".//{{{_NS_A}}}solidFill/{{{_NS_A}}}srgbClr")[:120]:
+        h = normalize_hex(srgb.get("val"))
+        if h and h not in ("FFFFFF", "000000"):
+            fill_counter[h] += 1
+    for sp_pr in sroot.findall(f".//{{{_NS_P}}}spPr")[:100]:
+        h = _extract_solid_fill_hex(sp_pr, clr_scheme, clr_map)
+        if h:
+            shape_fill_counter[h] += 1
+    for rpr in sroot.findall(f".//{{{_NS_A}}}rPr")[:120]:
+        h = _extract_solid_fill_hex(rpr, clr_scheme, clr_map)
+        if h:
+            text_color_counter[h] += 1
+    for lat in sroot.findall(f".//{{{_NS_A}}}latin")[:120]:
+        tf = (lat.get("typeface") or "").strip()[:64]
+        if tf and not tf.startswith("+"):
+            font_counter[tf] += 1
+
+
 def _detect_deck_style(
     parts: dict[str, bytes],
     theme_name,
@@ -145,22 +172,9 @@ def _detect_deck_style(
                 bg_counter[eff_sbg] += 1
                 if si >= 1:
                     content_bg_counter[eff_sbg] += 1
-            for srgb in sroot.findall(f".//{{{_NS_A}}}solidFill/{{{_NS_A}}}srgbClr")[:120]:
-                h = normalize_hex(srgb.get("val"))
-                if h and h not in ("FFFFFF", "000000"):
-                    fill_counter[h] += 1
-            for sp_pr in sroot.findall(f".//{{{_NS_P}}}spPr")[:100]:
-                h = _extract_solid_fill_hex(sp_pr, clr_scheme, clr_map)
-                if h:
-                    shape_fill_counter[h] += 1
-            for rpr in sroot.findall(f".//{{{_NS_A}}}rPr")[:120]:
-                h = _extract_solid_fill_hex(rpr, clr_scheme, clr_map)
-                if h:
-                    text_color_counter[h] += 1
-            for lat in sroot.findall(f".//{{{_NS_A}}}latin")[:120]:
-                tf = (lat.get("typeface") or "").strip()[:64]
-                if tf and not tf.startswith("+"):
-                    font_counter[tf] += 1
+            _count_slide_style(
+                clr_scheme, clr_map, fill_counter, shape_fill_counter, text_color_counter, font_counter, sroot
+            )
 
     detected_palette = [c for c, _ in fill_counter.most_common(10)]
     detected_bg = (

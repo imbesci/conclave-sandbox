@@ -56,97 +56,44 @@ def _wrap_text(text: str, width: int = 86) -> list[str]:
     return lines or [""]
 
 
-def build_ic_memo_pdf(
-    *,
-    title: str,
-    subtitle: str = "",
-    sections: list[dict[str, Any]] | None = None,
-    tables: list[dict[str, Any]] | None = None,
-    provenance: DeliverableProvenance,
+def _start_page(
+    title: str, subtitle: str, provenance: DeliverableProvenance, pdf, first: bool
+) -> tuple[list[str], int]:
+    cmds: list[str] = []
+    if first:
+        cmds.append("0.118 0.247 0.620 rg 0 712 612 80 re f")
+        cmds.append(f"1 1 1 rg {pdf.show('F2', 18, 40, 755, title[:80])}")
+        cmds.append(
+            f"0.82 0.88 0.98 rg {pdf.show('F1', 10, 40, 732, (subtitle or 'Investment Committee Memo · Conclave Verified')[:100])}"
+        )
+        cmds.append(
+            f"0.42 0.45 0.50 rg {pdf.show('F1', 8, 40, 694, provenance.watermark[:120], must_show=False)}"
+        )
+        return cmds, 668
+    cmds.append("0.118 0.247 0.620 rg 0 756 612 36 re f")
+    cmds.append(f"1 1 1 rg {pdf.show('F2', 11, 40, 770, title[:80] + ' (continued)')}")
+    return cmds, 732
+
+
+def _finish_page(
+    provenance: DeliverableProvenance, pdf, cmds: list[str], page_num: int, total_pages: int
 ) -> bytes:
-    """Generate a multi-page PDF 1.4 Investment Committee Memo with automatic page breaks,
-    per-page Conclave provenance watermarks, and `/Info` metadata (M9, H4)."""
-    pages_cmds: list[list[str]] = []
-    pdf = _PdfText()
+    footer = [
+        "0.93 0.95 0.98 rg 36 28 540 36 re f",
+        f"0.118 0.247 0.620 rg {pdf.show('F2', 8, 44, 50, provenance.watermark[:105], must_show=False)}",
+        (
+            f"0.35 0.38 0.42 rg BT /F1 8 Tf 44 37 Td "
+            f"({_pdf_escape(f'Page {page_num}/{total_pages} · Generated {provenance.generated_at} · Conclave Compliance Envelope')}) Tj ET"
+        ),
+    ]
+    return "\n".join(cmds + footer).encode("ascii")
 
-    def _start_page(first: bool) -> tuple[list[str], int]:
-        cmds: list[str] = []
-        if first:
-            cmds.append("0.118 0.247 0.620 rg 0 712 612 80 re f")
-            cmds.append(f"1 1 1 rg {pdf.show('F2', 18, 40, 755, title[:80])}")
-            cmds.append(
-                f"0.82 0.88 0.98 rg {pdf.show('F1', 10, 40, 732, (subtitle or 'Investment Committee Memo · Conclave Verified')[:100])}"
-            )
-            cmds.append(
-                f"0.42 0.45 0.50 rg {pdf.show('F1', 8, 40, 694, provenance.watermark[:120], must_show=False)}"
-            )
-            return cmds, 668
-        cmds.append("0.118 0.247 0.620 rg 0 756 612 36 re f")
-        cmds.append(f"1 1 1 rg {pdf.show('F2', 11, 40, 770, title[:80] + ' (continued)')}")
-        return cmds, 732
 
-    def _finish_page(cmds: list[str], page_num: int, total_pages: int) -> bytes:
-        footer = [
-            "0.93 0.95 0.98 rg 36 28 540 36 re f",
-            f"0.118 0.247 0.620 rg {pdf.show('F2', 8, 44, 50, provenance.watermark[:105], must_show=False)}",
-            (
-                f"0.35 0.38 0.42 rg BT /F1 8 Tf 44 37 Td "
-                f"({_pdf_escape(f'Page {page_num}/{total_pages} · Generated {provenance.generated_at} · Conclave Compliance Envelope')}) Tj ET"
-            ),
-        ]
-        return "\n".join(cmds + footer).encode("ascii")
-
-    cur_cmds, y = _start_page(first=True)
-
-    def ensure_space(needed: int) -> None:
-        nonlocal cur_cmds, y
-        if y - needed < 82:
-            pages_cmds.append(cur_cmds)
-            cur_cmds, y = _start_page(first=False)
-
-    for sec in sections or [
-        {"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}
-    ]:
-        ensure_space(32)
-        heading = str(sec.get("heading") or "Section")
-        cur_cmds.append(f"0.118 0.247 0.620 rg {pdf.show('F2', 12, 40, y, heading[:90])}")
-        y -= 16
-        if sec.get("text"):
-            for ln in _wrap_text(str(sec["text"]), 88):
-                ensure_space(15)
-                cur_cmds.append(f"0.15 0.16 0.18 rg {pdf.show('F1', 10, 44, y, ln)}")
-                y -= 13
-        for b in sec.get("bullets") or []:
-            for idx, ln in enumerate(_wrap_text(str(b), 84)):
-                ensure_space(15)
-                prefix = "- " if idx == 0 else "  "
-                cur_cmds.append(f"0.15 0.16 0.18 rg {pdf.show('F1', 10, 48, y, prefix + ln)}")
-                y -= 13
-        y -= 10
-
-    for tbl in tables or []:
-        ensure_space(42)
-        tname = str(tbl.get("name") or "Financial Summary")
-        cur_cmds.append(f"0.118 0.247 0.620 rg {pdf.show('F2', 12, 40, y, tname[:90])}")
-        y -= 16
-        cols = [str(c) for c in (tbl.get("columns") or [])]
-        if cols:
-            for ln in _wrap_text(" | ".join(cols), 92):
-                ensure_space(14)
-                cur_cmds.append(f"0.118 0.247 0.620 rg {pdf.show('F2', 9, 44, y, ln)}")
-                y -= 13
-        for row in _table_cells(tbl.get("rows") or []):
-            row_str = " | ".join(row)
-            for idx, ln in enumerate(_wrap_text(row_str, 92)):
-                ensure_space(13)
-                prefix = "  " if idx > 0 else ""
-                cur_cmds.append(f"0.15 0.16 0.18 rg {pdf.show('F1', 9, 44, y, prefix + ln)}")
-                y -= 12
-        y -= 10
-
-    pages_cmds.append(cur_cmds)
+def _assemble_pdf(title: str, provenance: DeliverableProvenance, pages_cmds: list[list[str]], pdf) -> bytes:
     total_pages = len(pages_cmds)
-    page_streams = [_finish_page(c, idx, total_pages) for idx, c in enumerate(pages_cmds, start=1)]
+    page_streams = [
+        _finish_page(provenance, pdf, c, idx, total_pages) for idx, c in enumerate(pages_cmds, start=1)
+    ]
     digest = hashlib.sha256(b"".join(page_streams)).hexdigest()[:16]
 
     page_obj_ids = [5 + 2 * i for i in range(total_pages)]
@@ -205,3 +152,68 @@ def build_ic_memo_pdf(
         )
     )
     return out.getvalue()
+
+
+def build_ic_memo_pdf(
+    *,
+    title: str,
+    subtitle: str = "",
+    sections: list[dict[str, Any]] | None = None,
+    tables: list[dict[str, Any]] | None = None,
+    provenance: DeliverableProvenance,
+) -> bytes:
+    """Generate a multi-page PDF 1.4 Investment Committee Memo with automatic page breaks,
+    per-page Conclave provenance watermarks, and `/Info` metadata (M9, H4)."""
+    pages_cmds: list[list[str]] = []
+    pdf = _PdfText()
+
+    cur_cmds, y = _start_page(title, subtitle, provenance, pdf, first=True)
+
+    def ensure_space(needed: int) -> None:
+        nonlocal cur_cmds, y
+        if y - needed < 82:
+            pages_cmds.append(cur_cmds)
+            cur_cmds, y = _start_page(title, subtitle, provenance, pdf, first=False)
+
+    for sec in sections or [
+        {"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}
+    ]:
+        ensure_space(32)
+        heading = str(sec.get("heading") or "Section")
+        cur_cmds.append(f"0.118 0.247 0.620 rg {pdf.show('F2', 12, 40, y, heading[:90])}")
+        y -= 16
+        if sec.get("text"):
+            for ln in _wrap_text(str(sec["text"]), 88):
+                ensure_space(15)
+                cur_cmds.append(f"0.15 0.16 0.18 rg {pdf.show('F1', 10, 44, y, ln)}")
+                y -= 13
+        for b in sec.get("bullets") or []:
+            for idx, ln in enumerate(_wrap_text(str(b), 84)):
+                ensure_space(15)
+                prefix = "- " if idx == 0 else "  "
+                cur_cmds.append(f"0.15 0.16 0.18 rg {pdf.show('F1', 10, 48, y, prefix + ln)}")
+                y -= 13
+        y -= 10
+
+    for tbl in tables or []:
+        ensure_space(42)
+        tname = str(tbl.get("name") or "Financial Summary")
+        cur_cmds.append(f"0.118 0.247 0.620 rg {pdf.show('F2', 12, 40, y, tname[:90])}")
+        y -= 16
+        cols = [str(c) for c in (tbl.get("columns") or [])]
+        if cols:
+            for ln in _wrap_text(" | ".join(cols), 92):
+                ensure_space(14)
+                cur_cmds.append(f"0.118 0.247 0.620 rg {pdf.show('F2', 9, 44, y, ln)}")
+                y -= 13
+        for row in _table_cells(tbl.get("rows") or []):
+            row_str = " | ".join(row)
+            for idx, ln in enumerate(_wrap_text(row_str, 92)):
+                ensure_space(13)
+                prefix = "  " if idx > 0 else ""
+                cur_cmds.append(f"0.15 0.16 0.18 rg {pdf.show('F1', 9, 44, y, prefix + ln)}")
+                y -= 12
+        y -= 10
+
+    pages_cmds.append(cur_cmds)
+    return _assemble_pdf(title, provenance, pages_cmds, pdf)

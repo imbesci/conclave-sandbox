@@ -37,6 +37,47 @@ def _clone_edit_warnings(
     return warns
 
 
+def _add_replacement_picture(
+    parts: dict[str, bytes], slide_part: str, root, blip, old_rids: set[str], new_media
+) -> str:
+    s_rels_path = _pptx_rel_path_for(slide_part)
+    s_rels_root = _parse_xml(parts.get(s_rels_path, _PPTX_SLIDE_RELS.encode()))
+    new_rid = _next_pptx_rel_id(s_rels_root)
+    LET.SubElement(
+        s_rels_root,
+        f"{{{_NS_REL}}}Relationship",
+        {"Id": new_rid, "Type": _REL_IMAGE, "Target": _pptx_rel_target_between(slide_part, new_media)},
+    )
+
+    blip.set(f"{{{_NS_OREL}}}embed", new_rid)
+    parts[slide_part] = _to_xml_bytes(root)
+
+    still_used_on_slide: set[str] = set()
+    for el in root.iter():
+        for ak, av in el.attrib.items():
+            if av in old_rids and "relationships" in _ns_uri(ak).lower():
+                still_used_on_slide.add(av)
+    removable_rids = old_rids - still_used_on_slide
+    candidate_old_media: list[str] = []
+    if removable_rids:
+        for rel in list(s_rels_root.findall(f"{{{_NS_REL}}}Relationship")):
+            if rel.get("Id") in removable_rids:
+                if (rel.get("TargetMode") or "").lower() != "external":
+                    res = _resolve_ooxml_rel_target(slide_part, (rel.get("Target") or "").split("#", 1)[0])
+                    if res and res.startswith("ppt/media/"):
+                        candidate_old_media.append(res)
+                s_rels_root.remove(rel)
+    parts[s_rels_path] = _to_xml_bytes(s_rels_root)
+
+    if candidate_old_media:
+        still_ref = _referenced_targets_across_rels(parts, exclude_rels=set())
+        for old_m in candidate_old_media:
+            if old_m != new_media and old_m not in still_ref:
+                parts.pop(old_m, None)
+
+    return new_media
+
+
 def _replace_slide_picture(
     parts: dict[str, bytes],
     slide_part: str,
@@ -112,42 +153,7 @@ def _replace_slide_picture(
     parts[new_media] = image_bytes
     _ensure_pptx_media_content_types(parts)
 
-    s_rels_path = _pptx_rel_path_for(slide_part)
-    s_rels_root = _parse_xml(parts.get(s_rels_path, _PPTX_SLIDE_RELS.encode()))
-    new_rid = _next_pptx_rel_id(s_rels_root)
-    LET.SubElement(
-        s_rels_root,
-        f"{{{_NS_REL}}}Relationship",
-        {"Id": new_rid, "Type": _REL_IMAGE, "Target": _pptx_rel_target_between(slide_part, new_media)},
-    )
-
-    blip.set(f"{{{_NS_OREL}}}embed", new_rid)
-    parts[slide_part] = _to_xml_bytes(root)
-
-    still_used_on_slide: set[str] = set()
-    for el in root.iter():
-        for ak, av in el.attrib.items():
-            if av in old_rids and "relationships" in _ns_uri(ak).lower():
-                still_used_on_slide.add(av)
-    removable_rids = old_rids - still_used_on_slide
-    candidate_old_media: list[str] = []
-    if removable_rids:
-        for rel in list(s_rels_root.findall(f"{{{_NS_REL}}}Relationship")):
-            if rel.get("Id") in removable_rids:
-                if (rel.get("TargetMode") or "").lower() != "external":
-                    res = _resolve_ooxml_rel_target(slide_part, (rel.get("Target") or "").split("#", 1)[0])
-                    if res and res.startswith("ppt/media/"):
-                        candidate_old_media.append(res)
-                s_rels_root.remove(rel)
-    parts[s_rels_path] = _to_xml_bytes(s_rels_root)
-
-    if candidate_old_media:
-        still_ref = _referenced_targets_across_rels(parts, exclude_rels=set())
-        for old_m in candidate_old_media:
-            if old_m != new_media and old_m not in still_ref:
-                parts.pop(old_m, None)
-
-    return new_media
+    return _add_replacement_picture(parts, slide_part, root, blip, old_rids, new_media)
 
 
 def _add_slide_picture(

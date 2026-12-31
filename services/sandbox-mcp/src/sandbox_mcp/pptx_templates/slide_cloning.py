@@ -89,13 +89,13 @@ def _clone_part_tree(
     return dst_part
 
 
-def _copy_slide_relationships(
+def _copy_rels_and_targets(
     parts: dict[str, bytes],
     source_slide_part: str,
     copy_notes: bool,
     preserve_slide_links: bool,
     new_slide_part,
-) -> None:
+) -> set[str]:
     src_rels_path = _rel_path_for(source_slide_part)
     new_rels_root = LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
     dropped_rids: set[str] = set()
@@ -182,6 +182,19 @@ def _copy_slide_relationships(
                     {"Id": rid, "Type": rtype, "Target": new_tgt},
                 )
     parts[_rel_path_for(new_slide_part)] = _to_xml_bytes(new_rels_root)
+    return dropped_rids
+
+
+def _copy_slide_relationships(
+    parts: dict[str, bytes],
+    source_slide_part: str,
+    copy_notes: bool,
+    preserve_slide_links: bool,
+    new_slide_part,
+) -> None:
+    dropped_rids = _copy_rels_and_targets(
+        parts, source_slide_part, copy_notes, preserve_slide_links, new_slide_part
+    )
     if dropped_rids:
         s_root = _parse_xml(parts[new_slide_part])
         s_changed = False

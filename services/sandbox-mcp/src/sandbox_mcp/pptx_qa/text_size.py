@@ -143,6 +143,61 @@ def _estimate_paragraph_height_pt(
     return total_h_pt, min_sz, max_sz
 
 
+class _InheritedStyle:
+    """The size, weight, alignment and colour found so far; the first one found is kept."""
+
+    def __init__(self, clr_scheme: dict[str, str] | None, clr_map: dict[str, str] | None) -> None:
+        self.clr_scheme, self.clr_map = clr_scheme, clr_map
+        self.size: int | None = None
+        self.bold: bool | None = None
+        self.align: str | None = None
+        self.color: str | None = None
+
+    def is_complete(self) -> bool:
+        return self.size is not None and self.align is not None and self.color is not None
+
+    def read_shape(self, sp: LET._Element) -> None:
+        for ppr_tag in (f".//{{{_NS_A}}}lvl1pPr", f".//{{{_NS_A}}}p/{{{_NS_A}}}pPr"):
+            ppr = sp.find(ppr_tag)
+            if ppr is not None and self.align is None and ppr.get("algn"):
+                self.align = ppr.get("algn")
+        for rpr_tag in (
+            f".//{{{_NS_A}}}lvl1pPr/{{{_NS_A}}}defRPr",
+            f".//{{{_NS_A}}}p/{{{_NS_A}}}r/{{{_NS_A}}}rPr",
+            f".//{{{_NS_A}}}rPr",
+            f".//{{{_NS_A}}}endParaRPr",
+        ):
+            rpr = sp.find(rpr_tag)
+            if rpr is None:
+                continue
+            if self.size is None:
+                sv = _safe_int(rpr.get("sz"), 0)
+                if sv > 0:
+                    self.size = sv
+            if self.bold is None and rpr.get("b") is not None:
+                self.bold = rpr.get("b") == "1"
+            if self.color is None and self.clr_scheme is not None and self.clr_map is not None:
+                hx = _extract_solid_fill_hex(rpr, self.clr_scheme, self.clr_map)
+                if hx:
+                    self.color = hx
+
+    def read_master_level(self, lvl1: LET._Element) -> None:
+        if self.align is None and lvl1.get("algn"):
+            self.align = lvl1.get("algn")
+        def_rpr = lvl1.find(f"{{{_NS_A}}}defRPr")
+        if def_rpr is not None:
+            if self.size is None:
+                sv = _safe_int(def_rpr.get("sz"), 0)
+                if sv > 0:
+                    self.size = sv
+            if self.bold is None and def_rpr.get("b") is not None:
+                self.bold = def_rpr.get("b") == "1"
+            if self.color is None and self.clr_scheme is not None and self.clr_map is not None:
+                hx = _extract_solid_fill_hex(def_rpr, self.clr_scheme, self.clr_map)
+                if hx:
+                    self.color = hx
+
+
 def _extract_placeholder_default_style(
     layout_root: LET._Element | None,
     master_root: LET._Element | None,
@@ -162,39 +217,9 @@ def _extract_placeholder_default_style(
        Office masters number footer/date/sldNum placeholders differently (`idx=3` on master vs
        `idx=11` on layouts) (H3a).
     """
-    sz_found: int | None = None
-    bold_found: bool | None = None
-    algn_found: str | None = None
-    fg_found: str | None = None
-
-    def _read_sp_style(sp: LET._Element) -> None:
-        nonlocal sz_found, bold_found, algn_found, fg_found
-        for ppr_tag in (f".//{{{_NS_A}}}lvl1pPr", f".//{{{_NS_A}}}p/{{{_NS_A}}}pPr"):
-            ppr = sp.find(ppr_tag)
-            if ppr is not None and algn_found is None and ppr.get("algn"):
-                algn_found = ppr.get("algn")
-        for rpr_tag in (
-            f".//{{{_NS_A}}}lvl1pPr/{{{_NS_A}}}defRPr",
-            f".//{{{_NS_A}}}p/{{{_NS_A}}}r/{{{_NS_A}}}rPr",
-            f".//{{{_NS_A}}}rPr",
-            f".//{{{_NS_A}}}endParaRPr",
-        ):
-            rpr = sp.find(rpr_tag)
-            if rpr is None:
-                continue
-            if sz_found is None:
-                sv = _safe_int(rpr.get("sz"), 0)
-                if sv > 0:
-                    sz_found = sv
-            if bold_found is None and rpr.get("b") is not None:
-                bold_found = rpr.get("b") == "1"
-            if fg_found is None and clr_scheme is not None and clr_map is not None:
-                hx = _extract_solid_fill_hex(rpr, clr_scheme, clr_map)
-                if hx:
-                    fg_found = hx
-
+    found = _InheritedStyle(clr_scheme, clr_map)
     for exact_idx, roots in ((True, (layout_root, master_root)), (False, (master_root,))):
-        if sz_found is not None and algn_found is not None and fg_found is not None:
+        if found.is_complete():
             break
         for root in roots:
             if root is None:
@@ -209,9 +234,9 @@ def _extract_placeholder_default_style(
                     continue
                 if exact_idx and pidx != ph_idx:
                     continue
-                _read_sp_style(sp)
+                found.read_shape(sp)
 
-    if master_root is not None and (sz_found is None or algn_found is None or fg_found is None):
+    if master_root is not None and not found.is_complete():
         tx_styles = master_root.find(f"{{{_NS_P}}}txStyles")
         if tx_styles is not None:
             st_tag = (
@@ -223,20 +248,7 @@ def _extract_placeholder_default_style(
             if st_el is not None:
                 lvl1 = st_el.find(f"{{{_NS_A}}}lvl1pPr")
                 if lvl1 is not None:
-                    if algn_found is None and lvl1.get("algn"):
-                        algn_found = lvl1.get("algn")
-                    def_rpr = lvl1.find(f"{{{_NS_A}}}defRPr")
-                    if def_rpr is not None:
-                        if sz_found is None:
-                            sv = _safe_int(def_rpr.get("sz"), 0)
-                            if sv > 0:
-                                sz_found = sv
-                        if bold_found is None and def_rpr.get("b") is not None:
-                            bold_found = def_rpr.get("b") == "1"
-                        if fg_found is None and clr_scheme is not None and clr_map is not None:
-                            hx = _extract_solid_fill_hex(def_rpr, clr_scheme, clr_map)
-                            if hx:
-                                fg_found = hx
+                    found.read_master_level(lvl1)
 
     defaults = {
         "ctrTitle": (int(4400 * scale), True),
@@ -250,10 +262,10 @@ def _extract_placeholder_default_style(
     }
     def_sz, def_bold = defaults.get(ph_type, (int(1400 * scale), False))
     return (
-        sz_found if sz_found is not None else def_sz,
-        bold_found if bold_found is not None else def_bold,
-        algn_found,
-        fg_found,
+        found.size if found.size is not None else def_sz,
+        found.bold if found.bold is not None else def_bold,
+        found.align,
+        found.color,
     )
 
 

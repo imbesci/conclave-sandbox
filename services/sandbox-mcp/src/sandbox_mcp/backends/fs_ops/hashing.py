@@ -87,6 +87,63 @@ def hash_file(work: str, rel_path: str, exp_sz: int, exp_mt: int, limit: int) ->
         os.close(parent_fd)
 
 
+def walk(hard_cap, over_limit, seen, dfd: int, prefix: str) -> None:
+    if len(seen) >= hard_cap:
+        return
+    try:
+        with os.scandir(dfd) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return
+    for e in entries:
+        if len(seen) >= hard_cap:
+            break
+        name = e.name
+        if (not prefix and name == ".conclave") or name == "__pycache__":
+            continue
+        shown = readable_name(name)
+        if shown is not None:
+            over_limit.append([f"{prefix}/{shown}" if prefix else shown, UNREADABLE_NAME])
+            continue
+        try:
+            st = os.lstat(name, dir_fd=dfd)
+        except OSError:
+            continue
+        rel = f"{prefix}/{name}" if prefix else name
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            except OSError:
+                continue
+            try:
+                walk(hard_cap, over_limit, seen, sub, rel)
+            finally:
+                os.close(sub)
+        elif stat.S_ISREG(st.st_mode):
+            seen.append((rel, st.st_size, st.st_mtime_ns, st.st_mode & 0o777, st.st_dev, st.st_ino))
+
+
+def _walk_work_folder(work: str, max_files: int):
+    now_ns = time.time_ns()
+    hard_cap = max(max_files * 4, 20_000)
+    seen: list[tuple[str, int, int, int, int, int]] = []
+    over_limit: list[list[str]] = []
+
+    root_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        walk(hard_cap, over_limit, seen, root_fd, "")
+    finally:
+        os.close(root_fd)
+
+    if len(seen) > max_files:
+        seen.sort(key=lambda x: (x[1], x[0]))
+        for rel, *_ in seen[max_files:]:
+            over_limit.append([rel, "exceeds file count limit"])
+        seen = seen[:max_files]
+    seen.sort(key=lambda x: x[0])
+    return now_ns, seen, over_limit
+
+
 def scan_work(
     work: str,
     known_compact: dict[str, list[int]],
@@ -115,58 +172,7 @@ def scan_work(
     if ended or check_mark(work, control_dir, expected_mark) != "ok":
         return lost
 
-    now_ns = time.time_ns()
-    hard_cap = max(max_files * 4, 20_000)
-    seen: list[tuple[str, int, int, int, int, int]] = []
-    over_limit: list[list[str]] = []
-
-    def walk(dfd: int, prefix: str) -> None:
-        if len(seen) >= hard_cap:
-            return
-        try:
-            with os.scandir(dfd) as it:
-                entries = sorted(it, key=lambda e: e.name)
-        except OSError:
-            return
-        for e in entries:
-            if len(seen) >= hard_cap:
-                break
-            name = e.name
-            if (not prefix and name == ".conclave") or name == "__pycache__":
-                continue
-            shown = readable_name(name)
-            if shown is not None:
-                over_limit.append([f"{prefix}/{shown}" if prefix else shown, UNREADABLE_NAME])
-                continue
-            try:
-                st = os.lstat(name, dir_fd=dfd)
-            except OSError:
-                continue
-            rel = f"{prefix}/{name}" if prefix else name
-            if stat.S_ISDIR(st.st_mode):
-                try:
-                    sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
-                except OSError:
-                    continue
-                try:
-                    walk(sub, rel)
-                finally:
-                    os.close(sub)
-            elif stat.S_ISREG(st.st_mode):
-                seen.append((rel, st.st_size, st.st_mtime_ns, st.st_mode & 0o777, st.st_dev, st.st_ino))
-
-    root_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        walk(root_fd, "")
-    finally:
-        os.close(root_fd)
-
-    if len(seen) > max_files:
-        seen.sort(key=lambda x: (x[1], x[0]))
-        for rel, *_ in seen[max_files:]:
-            over_limit.append([rel, "exceeds file count limit"])
-        seen = seen[:max_files]
-    seen.sort(key=lambda x: x[0])
+    now_ns, seen, over_limit = _walk_work_folder(work, max_files)
 
     unchanged: list[str] = []
     candidates: list[tuple[str, int, int, int, int, int]] = []

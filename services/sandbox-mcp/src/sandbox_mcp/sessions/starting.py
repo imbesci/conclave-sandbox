@@ -59,6 +59,81 @@ class SandboxStarting:
             )
         return f"All Python sandboxes are currently in use (position #{place} in queue). Please try again shortly."
 
+    async def _claim_warm_worker(
+        self, sess: dict, box: dict, call: Call | None, sandbox_id, handle: dict | None
+    ) -> dict | None:
+        w = await self.store.worker(sandbox_id)
+        health, why = await self._sandbox_healthy(box, worker=w)
+        if health != "healthy":
+            raise _WarmSandboxDead(f"warm sandbox unavailable ({why})")
+        assert handle is not None
+        await self._lifecycle(
+            sess,
+            "sandbox.claimed",
+            call=call,
+            sandbox_id=sandbox_id,
+            detail={"template": box["template"], "backend": box["backend"]},
+        )
+        ws_mark = str((w or {}).get("workspace_mark") or "")
+        if not ws_mark:
+            ws_mark = secrets.token_hex(16)
+            await self.backend.write_workspace_mark(handle, ws_mark)
+            if w:
+                await self.store.set_workspace_mark(sandbox_id, ws_mark)
+        if not w:
+            w = await self._start_worker(sandbox_id, handle, gen=1, ws_mark=ws_mark)
+        self._note_healthy(sandbox_id)
+        self._trigger_warm_refill()
+        return w
+
+    async def _restore_saved_work(self, sess: dict, session_id, handle: dict | None, w: dict | None) -> None:
+        if sess.get("snapshot_uri") and sess.get("snapshot_sha"):
+            on_progress = self._make_switch_progress(session_id)
+
+            async def _ping_restore() -> None:
+                tick = min(20.0, max(0.2, float(self.limits.supervisor_quiet_seconds) / 4.0))
+                while True:
+                    await asyncio.sleep(tick)
+                    if w and handle:
+                        with contextlib.suppress(Exception):
+                            await self.worker.ping(
+                                handle, str(w["control_key"]), int(w["generation"]), wait=5
+                            )
+
+            pinger = asyncio.create_task(_ping_restore())
+            try:
+                if str(sess["snapshot_uri"]).endswith(".json"):
+                    restored, missing = await self._restore_manifest(sess, handle, on_progress=on_progress)
+                    if missing:
+                        if not restored:
+                            await self.store.clear_broken_snapshot(session_id)
+                            await self.store.set_notice(
+                                session_id,
+                                "Saved files from the previous sandbox were no longer available; started with a clean workspace.",
+                            )
+                        else:
+                            shown = ", ".join(missing[:8]) + (
+                                f" (+{len(missing) - 8} more)" if len(missing) > 8 else ""
+                            )
+                            await self.store.set_notice(
+                                session_id,
+                                f"Restored {len(restored)} saved file(s), but {len(missing)} file(s) were missing from storage "
+                                f"and could not be restored: {shown}. Python restarted so variables were lost.",
+                            )
+                else:
+                    archive = await self.snapshots.load(sess["snapshot_uri"], sess["snapshot_sha"])
+                    await self.backend.unpack(handle, archive, on_progress=on_progress)
+            except SnapshotMissing:
+                await self.store.clear_broken_snapshot(session_id)
+                await self.store.set_notice(
+                    session_id,
+                    "Saved files from the previous sandbox were no longer available; started with a clean workspace.",
+                )
+            finally:
+                pinger.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pinger
+
     async def _bring_up(self, sess: dict, box: dict, *, call: Call | None = None) -> None:
         """Create (if not from warm pool), write workspace marker, start Python worker, restore saved files, mark ready."""
         session_id = sess["session_id"]
@@ -84,77 +159,9 @@ class SandboxStarting:
                 w = await self._start_worker(sandbox_id, handle, gen=1, ws_mark=ws_mark)
                 self._note_healthy(sandbox_id)
             else:
-                w = await self.store.worker(sandbox_id)
-                health, why = await self._sandbox_healthy(box, worker=w)
-                if health != "healthy":
-                    raise _WarmSandboxDead(f"warm sandbox unavailable ({why})")
-                assert handle is not None
-                await self._lifecycle(
-                    sess,
-                    "sandbox.claimed",
-                    call=call,
-                    sandbox_id=sandbox_id,
-                    detail={"template": box["template"], "backend": box["backend"]},
-                )
-                ws_mark = str((w or {}).get("workspace_mark") or "")
-                if not ws_mark:
-                    ws_mark = secrets.token_hex(16)
-                    await self.backend.write_workspace_mark(handle, ws_mark)
-                    if w:
-                        await self.store.set_workspace_mark(sandbox_id, ws_mark)
-                if not w:
-                    w = await self._start_worker(sandbox_id, handle, gen=1, ws_mark=ws_mark)
-                self._note_healthy(sandbox_id)
-                self._trigger_warm_refill()
+                w = await self._claim_warm_worker(sess, box, call, sandbox_id, handle)
 
-            if sess.get("snapshot_uri") and sess.get("snapshot_sha"):
-                on_progress = self._make_switch_progress(session_id)
-
-                async def _ping_restore() -> None:
-                    tick = min(20.0, max(0.2, float(self.limits.supervisor_quiet_seconds) / 4.0))
-                    while True:
-                        await asyncio.sleep(tick)
-                        if w and handle:
-                            with contextlib.suppress(Exception):
-                                await self.worker.ping(
-                                    handle, str(w["control_key"]), int(w["generation"]), wait=5
-                                )
-
-                pinger = asyncio.create_task(_ping_restore())
-                try:
-                    if str(sess["snapshot_uri"]).endswith(".json"):
-                        restored, missing = await self._restore_manifest(
-                            sess, handle, on_progress=on_progress
-                        )
-                        if missing:
-                            if not restored:
-                                await self.store.clear_broken_snapshot(session_id)
-                                await self.store.set_notice(
-                                    session_id,
-                                    "Saved files from the previous sandbox were no longer available; started with a clean workspace.",
-                                )
-                            else:
-                                shown = ", ".join(missing[:8]) + (
-                                    f" (+{len(missing) - 8} more)" if len(missing) > 8 else ""
-                                )
-                                await self.store.set_notice(
-                                    session_id,
-                                    f"Restored {len(restored)} saved file(s), but {len(missing)} file(s) were missing from storage "
-                                    f"and could not be restored: {shown}. Python restarted so variables were lost.",
-                                )
-                    else:
-                        archive = await self.snapshots.load(sess["snapshot_uri"], sess["snapshot_sha"])
-                        await self.backend.unpack(handle, archive, on_progress=on_progress)
-                except SnapshotMissing:
-                    await self.store.clear_broken_snapshot(session_id)
-                    await self.store.set_notice(
-                        session_id,
-                        "Saved files from the previous sandbox were no longer available; started with a clean workspace.",
-                    )
-                finally:
-                    pinger.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await pinger
+            await self._restore_saved_work(sess, session_id, handle, w)
 
             if not await self.store.started(session_id, self.holder):
                 await self._destroy_box(sandbox_id, handle, call=call)

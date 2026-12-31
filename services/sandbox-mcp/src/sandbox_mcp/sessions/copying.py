@@ -74,6 +74,79 @@ class WorkspaceCopying:
         )
         return got
 
+    async def _choose_saved_copy(
+        self, call: Call, held: SessionLease, parent: dict | None, whose: str, wanted, nothing, hold
+    ):
+        info = await self.store.save_info(parent["session_id"]) if hold else None
+        parent = await self.store.session(parent["session_id"])
+        if not info or not parent or parent["state"] not in OPEN:
+            raise FileNotFoundError(nothing)
+        parent_labels = list(parent["label_ids"])
+        scope = await self.core.sandbox_scope(call.claims.task_id, parent_labels)
+        if not scope.get("allowed"):
+            raise PermissionError(f"{whose}'s session holds data this task may not read")
+        missing = [p for p in wanted if not info.snapshot_manifest.get(p)]
+        if missing:
+            raise FileNotFoundError(f"not among {whose}'s saved files: {', '.join(missing[:10])}")
+        specs = [self._seed_spec(p, info.snapshot_manifest[p], whose) for p in wanted]
+
+        await self.taint(call, held, parent_labels)
+        await self.store.copy_inputs(parent["session_id"], held.session_id)
+        return parent, info, specs
+
+    async def _copy_blobs_to_room(
+        self, held: SessionLease, parent: dict | None, sess, nothing, info, specs
+    ) -> None:
+        space, epoch = str(sess["space_id"]), int(sess["epoch"])
+        copies: dict[str, str] = {}
+        copy_jobs: list[tuple[str, str, str, str, int]] = []
+        blobs_to_register: list[tuple[str, str, int]] = []
+        for spec in specs:
+            path, sha = spec["path"], spec["sha256"]
+            if sha not in copies:
+                source = self._blob_uri(parent, info.snapshot_manifest[path])
+                copy_uri = self.snapshots.blob_place(
+                    space, epoch, held.session_id, sha, nonce=new_blob_nonce()
+                )
+                copies[sha] = copy_uri
+                size_b = max(0, spec["bytes"])
+                blobs_to_register.append((sha, copy_uri, size_b))
+                copy_jobs.append((path, sha, source, copy_uri, size_b))
+            spec["uri"] = copies[sha]
+
+        if blobs_to_register:
+            await self.store.register_blobs(held.session_id, blobs_to_register)
+
+        copy_sem = asyncio.Semaphore(_S3_CONCURRENCY)
+
+        async def _copy_one(path: str, sha: str, source: str, copy_uri: str, expected_bytes: int) -> str:
+            async with copy_sem:
+                try:
+                    await self._retry(
+                        lambda s=source, c=copy_uri, h=sha, b=expected_bytes: self.snapshots.copy(
+                            s, c, space, h, b
+                        )
+                    )
+                except SnapshotMissing as exc:
+                    raise FileNotFoundError(f"{path} is no longer in storage") from exc
+                return copy_uri
+
+        copy_tasks = [asyncio.create_task(_copy_one(p, h, s, c, b)) for p, h, s, c, b in copy_jobs]
+        try:
+            copied_uris = list(await asyncio.gather(*copy_tasks))
+        except BaseException:
+            for task in copy_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*copy_tasks, return_exceptions=True)
+            raise
+        if copied_uris:
+            await self.store.mark_blobs_uploaded(held.session_id, copied_uris)
+
+        still = await self.store.session(parent["session_id"])
+        if not still or still["state"] not in OPEN:
+            raise FileNotFoundError(nothing)
+
     async def _copy_saved(
         self,
         call: Call,
@@ -100,71 +173,11 @@ class WorkspaceCopying:
             raise FileNotFoundError(nothing)
 
         async with self._hold_saved(parent["session_id"], call.claims.task_id, tool, whose) as hold:
-            info = await self.store.save_info(parent["session_id"]) if hold else None
-            parent = await self.store.session(parent["session_id"])
-            if not info or not parent or parent["state"] not in OPEN:
-                raise FileNotFoundError(nothing)
-            parent_labels = list(parent["label_ids"])
-            scope = await self.core.sandbox_scope(call.claims.task_id, parent_labels)
-            if not scope.get("allowed"):
-                raise PermissionError(f"{whose}'s session holds data this task may not read")
-            missing = [p for p in wanted if not info.snapshot_manifest.get(p)]
-            if missing:
-                raise FileNotFoundError(f"not among {whose}'s saved files: {', '.join(missing[:10])}")
-            specs = [self._seed_spec(p, info.snapshot_manifest[p], whose) for p in wanted]
+            parent, info, specs = await self._choose_saved_copy(
+                call, held, parent, whose, wanted, nothing, hold
+            )
 
-            await self.taint(call, held, parent_labels)
-            await self.store.copy_inputs(parent["session_id"], held.session_id)
-
-            space, epoch = str(sess["space_id"]), int(sess["epoch"])
-            copies: dict[str, str] = {}
-            copy_jobs: list[tuple[str, str, str, str, int]] = []
-            blobs_to_register: list[tuple[str, str, int]] = []
-            for spec in specs:
-                path, sha = spec["path"], spec["sha256"]
-                if sha not in copies:
-                    source = self._blob_uri(parent, info.snapshot_manifest[path])
-                    copy_uri = self.snapshots.blob_place(
-                        space, epoch, held.session_id, sha, nonce=new_blob_nonce()
-                    )
-                    copies[sha] = copy_uri
-                    size_b = max(0, spec["bytes"])
-                    blobs_to_register.append((sha, copy_uri, size_b))
-                    copy_jobs.append((path, sha, source, copy_uri, size_b))
-                spec["uri"] = copies[sha]
-
-            if blobs_to_register:
-                await self.store.register_blobs(held.session_id, blobs_to_register)
-
-            copy_sem = asyncio.Semaphore(_S3_CONCURRENCY)
-
-            async def _copy_one(path: str, sha: str, source: str, copy_uri: str, expected_bytes: int) -> str:
-                async with copy_sem:
-                    try:
-                        await self._retry(
-                            lambda s=source, c=copy_uri, h=sha, b=expected_bytes: self.snapshots.copy(
-                                s, c, space, h, b
-                            )
-                        )
-                    except SnapshotMissing as exc:
-                        raise FileNotFoundError(f"{path} is no longer in storage") from exc
-                    return copy_uri
-
-            copy_tasks = [asyncio.create_task(_copy_one(p, h, s, c, b)) for p, h, s, c, b in copy_jobs]
-            try:
-                copied_uris = list(await asyncio.gather(*copy_tasks))
-            except BaseException:
-                for task in copy_tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*copy_tasks, return_exceptions=True)
-                raise
-            if copied_uris:
-                await self.store.mark_blobs_uploaded(held.session_id, copied_uris)
-
-            still = await self.store.session(parent["session_id"])
-            if not still or still["state"] not in OPEN:
-                raise FileNotFoundError(nothing)
+            await self._copy_blobs_to_room(held, parent, sess, nothing, info, specs)
 
         if into:
             specs = [{**s, "path": posixpath.normpath(posixpath.join(into, s["path"]))} for s in specs]

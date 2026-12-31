@@ -16,7 +16,7 @@ These rules are required for every change, whether a person or an agent makes it
 
 **Functions**
 
-- One function is one step. Aim for under 40 lines, and split a new or changed function before it reaches 100.
+- One function is one step. Aim for under 40 lines, and split it before it reaches 100. `tests/house_rules` fails at 100. Tests are not counted.
 - A long job reads as a short list of named steps. Return early instead of nesting.
 - State that several steps need is one named object, not ten parameters that travel together.
 - Name each shared shape once and import it. Don't write the same type out twice.

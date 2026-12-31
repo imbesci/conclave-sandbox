@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 from sandbox_mcp.sandbox_helpers.cells import (
     Formula,
@@ -14,7 +15,57 @@ from sandbox_mcp.sandbox_helpers.formula_rules import _CELL_COL_TMPL_RE, _ROW_TM
 from sandbox_mcp.sandbox_helpers.tables import _tabularize
 
 
+class _TableOptions(NamedTuple):
+    formats: dict[str | int, str] | None
+    formulas: dict[str | int, str] | None
+    total_row: bool | list[str | int]
+    total_formulas: dict[str | int, str] | None
+    total_label: str
+    zebra: bool
+
+
 class ReportTables:
+    def _write_total_cells(
+        self,
+        start_col: int,
+        total_label: str,
+        ws,
+        st,
+        cols,
+        number_format_of: Callable[[int, str], str | None],
+        tot_r,
+        planned_total_expr: dict[int, str],
+    ) -> None:
+        for j, col_name in enumerate(cols):
+            col_idx = start_col + j
+            cell = ws.cell(row=tot_r, column=col_idx)
+            cell.font = st["total_font"]
+            cell.fill = st["total_fill"]
+            cell.border = st["total_border"]
+            if j == 0:
+                cell = _assign_cell(ws, tot_r, col_idx, total_label)
+                cell.font = st["total_font"]
+                cell.fill = st["total_fill"]
+                cell.border = st["total_border"]
+                cell.alignment = st["align_left"]
+            else:
+                if j in planned_total_expr:
+                    cell = _assign_cell(
+                        ws,
+                        tot_r,
+                        col_idx,
+                        planned_total_expr[j],
+                        allow_formula=True,
+                        da_cells=self._da_cells,
+                    )
+                    cell.font = st["total_font"]
+                    cell.fill = st["total_fill"]
+                    cell.border = st["total_border"]
+                cell.alignment = st["align_right"]
+                nf = _excel_fmt(number_format_of(j, col_name))
+                if nf:
+                    cell.number_format = nf
+
     def _add_total_row(
         self,
         start_col: int,
@@ -90,37 +141,91 @@ class ReportTables:
                 if not progressed:
                     break
 
-        for j, col_name in enumerate(cols):
-            col_idx = start_col + j
-            cell = ws.cell(row=tot_r, column=col_idx)
-            cell.font = st["total_font"]
-            cell.fill = st["total_fill"]
-            cell.border = st["total_border"]
-            if j == 0:
-                cell = _assign_cell(ws, tot_r, col_idx, total_label)
-                cell.font = st["total_font"]
-                cell.fill = st["total_fill"]
-                cell.border = st["total_border"]
-                cell.alignment = st["align_left"]
-            else:
-                if j in planned_total_expr:
-                    cell = _assign_cell(
-                        ws,
-                        tot_r,
-                        col_idx,
-                        planned_total_expr[j],
-                        allow_formula=True,
-                        da_cells=self._da_cells,
-                    )
-                    cell.font = st["total_font"]
-                    cell.fill = st["total_fill"]
-                    cell.border = st["total_border"]
-                cell.alignment = st["align_right"]
+        self._write_total_cells(
+            start_col,
+            total_label,
+            ws,
+            st,
+            cols,
+            lambda j, col_name: _lookup(fmt_map, j, col_name),
+            tot_r,
+            planned_total_expr,
+        )
+        return tot_r
+
+    def _write_table_body(
+        self, ws, st, start_col: int, header_row: int, cols, rows, options: _TableOptions
+    ) -> tuple[int, int]:
+        fmt_map = options.formats or {}
+        formula_map = options.formulas or {}
+
+        def _lookup(mapping: dict[str | int, str], j: int, col_name: str) -> str | None:
+            if col_name in mapping:
+                return mapping[col_name]
+            if j in mapping:
+                return mapping[j]
+            return None
+
+        data_start = header_row + 1
+        numeric_cols: set[int] = set()
+        col_numbers: dict[int, list[float]] = {}
+
+        for i, row_vals in enumerate(rows):
+            cur_r = data_start + i
+            ws.row_dimensions[cur_r].height = 19
+            is_zebra = options.zebra and (i % 2 == 1)
+            for j, col_name in enumerate(cols):
+                tmpl = _lookup(formula_map, j, col_name)
+                if tmpl is not None:
+                    expr = _render_row_formula(tmpl, cur_r)
+                    raw_val: Any = Formula(expr)
+                    is_num = True
+                else:
+                    raw_val = row_vals[j] if j < len(row_vals) else None
+                    is_num = _is_numeric(raw_val)
+                    if is_num:
+                        col_numbers.setdefault(j, []).append(float(raw_val))
+                if is_num:
+                    numeric_cols.add(j)
+                cell = _assign_cell(
+                    ws,
+                    cur_r,
+                    start_col + j,
+                    raw_val,
+                    allow_formula=isinstance(raw_val, Formula),
+                    da_cells=self._da_cells,
+                )
+                cell.font = st["body_font"]
+                cell.border = st["body_border"]
+                cell.alignment = st["align_right"] if is_num else st["align_left"]
+                if is_zebra:
+                    cell.fill = st["zebra_fill"]
                 nf = _excel_fmt(_lookup(fmt_map, j, col_name))
                 if nf:
                     cell.number_format = nf
-        last_row = tot_r
-        return last_row
+
+        last_row = data_start + len(rows) - 1 if rows else header_row
+
+        if options.total_row and rows:
+            last_row = self._add_total_row(
+                start_col,
+                options.total_row,
+                options.total_formulas,
+                options.total_label,
+                ws,
+                st,
+                cols,
+                fmt_map,
+                formula_map,
+                data_start,
+                numeric_cols,
+                col_numbers,
+                _lookup,
+                last_row,
+            )
+
+        self._cursors[ws.title] = max(self._cursors.get(ws.title, 1), last_row + 2)
+        return header_row, last_row
 
     def add_table(
         self,
@@ -169,73 +274,5 @@ class ReportTables:
         if freeze_header:
             ws.freeze_panes = ws.cell(row=header_row + 1, column=start_col + 1).coordinate
 
-        fmt_map = formats or {}
-        formula_map = formulas or {}
-
-        def _lookup(mapping: dict[str | int, str], j: int, col_name: str) -> str | None:
-            if col_name in mapping:
-                return mapping[col_name]
-            if j in mapping:
-                return mapping[j]
-            return None
-
-        data_start = header_row + 1
-        numeric_cols: set[int] = set()
-        col_numbers: dict[int, list[float]] = {}
-
-        for i, row_vals in enumerate(rows):
-            cur_r = data_start + i
-            ws.row_dimensions[cur_r].height = 19
-            is_zebra = zebra and (i % 2 == 1)
-            for j, col_name in enumerate(cols):
-                tmpl = _lookup(formula_map, j, col_name)
-                if tmpl is not None:
-                    expr = _render_row_formula(tmpl, cur_r)
-                    raw_val: Any = Formula(expr)
-                    is_num = True
-                else:
-                    raw_val = row_vals[j] if j < len(row_vals) else None
-                    is_num = _is_numeric(raw_val)
-                    if is_num:
-                        col_numbers.setdefault(j, []).append(float(raw_val))
-                if is_num:
-                    numeric_cols.add(j)
-                cell = _assign_cell(
-                    ws,
-                    cur_r,
-                    start_col + j,
-                    raw_val,
-                    allow_formula=isinstance(raw_val, Formula),
-                    da_cells=self._da_cells,
-                )
-                cell.font = st["body_font"]
-                cell.border = st["body_border"]
-                cell.alignment = st["align_right"] if is_num else st["align_left"]
-                if is_zebra:
-                    cell.fill = st["zebra_fill"]
-                nf = _excel_fmt(_lookup(fmt_map, j, col_name))
-                if nf:
-                    cell.number_format = nf
-
-        last_row = data_start + len(rows) - 1 if rows else header_row
-
-        if total_row and rows:
-            last_row = self._add_total_row(
-                start_col,
-                total_row,
-                total_formulas,
-                total_label,
-                ws,
-                st,
-                cols,
-                fmt_map,
-                formula_map,
-                data_start,
-                numeric_cols,
-                col_numbers,
-                _lookup,
-                last_row,
-            )
-
-        self._cursors[ws.title] = max(self._cursors.get(ws.title, 1), last_row + 2)
-        return header_row, last_row
+        options = _TableOptions(formats, formulas, total_row, total_formulas, total_label, zebra)
+        return self._write_table_body(ws, st, start_col, header_row, cols, rows, options)

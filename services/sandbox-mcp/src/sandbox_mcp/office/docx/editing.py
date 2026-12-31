@@ -101,6 +101,25 @@ def _resolve_targets(
     return resolved_targets
 
 
+def _set_table_cell(op_spec, op, target_el: LET._Element | None, applied: list[dict[str, Any]], idx) -> None:
+    if target_el is None or target_el.tag != f"{{{_NS_W}}}tbl":
+        raise ValueError("update_table_cell target is not a table")
+    trs = target_el.findall(f"{{{_NS_W}}}tr")
+    row_i, col_i = int(op_spec["row"]), int(op_spec["col"])
+    if row_i < 0 or row_i >= len(trs):
+        raise ValueError("table row out of range")
+    tcs = trs[row_i].findall(f"{{{_NS_W}}}tc")
+    if col_i < 0 or col_i >= len(tcs):
+        raise ValueError("table col out of range")
+    tc = tcs[col_i]
+    p = tc.find(f"{{{_NS_W}}}p")
+    if p is None:
+        tc.append(_make_docx_paragraph(str(op_spec["text"])))
+    else:
+        _replace_word_paragraph_full(p, str(op_spec["text"]))
+    applied.append({"index": idx, "op": op, "row": row_i, "col": col_i})
+
+
 def _apply_structural_operation(
     parts,
     body,
@@ -134,22 +153,7 @@ def _apply_structural_operation(
         applied.append({"index": idx, "op": op, "rows": len(rows)})
 
     elif op == "update_table_cell":
-        if target_el is None or target_el.tag != f"{{{_NS_W}}}tbl":
-            raise ValueError("update_table_cell target is not a table")
-        trs = target_el.findall(f"{{{_NS_W}}}tr")
-        row_i, col_i = int(op_spec["row"]), int(op_spec["col"])
-        if row_i < 0 or row_i >= len(trs):
-            raise ValueError("table row out of range")
-        tcs = trs[row_i].findall(f"{{{_NS_W}}}tc")
-        if col_i < 0 or col_i >= len(tcs):
-            raise ValueError("table col out of range")
-        tc = tcs[col_i]
-        p = tc.find(f"{{{_NS_W}}}p")
-        if p is None:
-            tc.append(_make_docx_paragraph(str(op_spec["text"])))
-        else:
-            _replace_word_paragraph_full(p, str(op_spec["text"]))
-        applied.append({"index": idx, "op": op, "row": row_i, "col": col_i})
+        _set_table_cell(op_spec, op, target_el, applied, idx)
 
     elif op == "add_tracked_insertion":
         if target_el is None or target_el.tag != f"{{{_NS_W}}}p":

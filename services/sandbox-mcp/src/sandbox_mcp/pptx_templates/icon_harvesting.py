@@ -52,6 +52,75 @@ def _extract_slide_heading(sroot: LET._Element) -> str:
     return best[1] if best else ""
 
 
+def _add_icon_candidate(
+    candidates: list[dict[str, Any]], child_ord, child, tag, box, cnv, sid, aspect
+) -> None:
+    descr = _clean_icon_text(cnv.get("descr"), 200)
+    title_attr = _clean_icon_text(cnv.get("title"), 80)
+    raw_name = _clean_icon_text(cnv.get("name"), 80)
+    meaningful_name = raw_name if _is_meaningful_name(raw_name) else ""
+
+    kind: str | None = None
+    if tag == "pic":
+        bf = child.find(f"{{{_NS_P}}}blipFill")
+        blip = bf.find(f"{{{_NS_A}}}blip") if bf is not None else None
+        if blip is None or not (blip.get(f"{{{_NS_OREL}}}embed") or "").strip():
+            return
+        has_svg = blip.find(f".//{{{_NS_ASVG}}}svgBlip") is not None
+        kind = "svg_picture" if has_svg else "raster_picture"
+    elif tag == "grpSp":
+        has_visual = (
+            child.find(f".//{{{_NS_A}}}custGeom") is not None
+            or child.find(f".//{{{_NS_A}}}prstGeom") is not None
+            or child.find(f".//{{{_NS_P}}}pic") is not None
+        )
+        if not has_visual:
+            return
+        kind = "vector_group"
+        if not descr and not title_attr and not meaningful_name:
+            for sub_cnv in child.findall(f".//{{{_NS_P}}}cNvPr"):
+                if sub_cnv is cnv:
+                    continue
+                sd = _clean_icon_text(sub_cnv.get("descr"), 200)
+                st = _clean_icon_text(sub_cnv.get("title"), 80)
+                sn = _clean_icon_text(sub_cnv.get("name"), 80)
+                if sd and not descr:
+                    descr = sd
+                if st and not title_attr:
+                    title_attr = st
+                if _is_meaningful_name(sn) and not meaningful_name:
+                    meaningful_name = sn
+                if descr or title_attr:
+                    break
+        grp_txt = _el_plain_text(child)
+        if grp_txt and 2 <= len(grp_txt) <= 48 and not title_attr and not meaningful_name:
+            meaningful_name = grp_txt
+    else:
+        sp_pr = child.find(f"{{{_NS_P}}}spPr")
+        has_cust = sp_pr is not None and sp_pr.find(f"{{{_NS_A}}}custGeom") is not None
+        prst_el = sp_pr.find(f"{{{_NS_A}}}prstGeom") if sp_pr is not None else None
+        prst = (prst_el.get("prst") or "") if prst_el is not None else ""
+        if not has_cust and (not prst or (prst in _TRIVIAL_PRST_GEOMS and not descr and not title_attr)):
+            return
+        txt = _el_plain_text(child)
+        if len(txt) > 3:
+            return
+        kind = "vector_shape"
+
+    candidates.append(
+        {
+            "sid": sid,
+            "ordinal": child_ord,
+            "kind": kind,
+            "box": box,
+            "aspect": aspect,
+            "descr": descr,
+            "title": title_attr,
+            "name": meaningful_name,
+        }
+    )
+
+
 def _collect_icon_candidates(
     parts: dict[str, bytes],
     slide_w: int,
@@ -102,70 +171,7 @@ def _collect_icon_candidates(
         if not _el_icon_media_safe(child, parts, spath, slide_rels):
             continue
 
-        descr = _clean_icon_text(cnv.get("descr"), 200)
-        title_attr = _clean_icon_text(cnv.get("title"), 80)
-        raw_name = _clean_icon_text(cnv.get("name"), 80)
-        meaningful_name = raw_name if _is_meaningful_name(raw_name) else ""
-
-        kind: str | None = None
-        if tag == "pic":
-            bf = child.find(f"{{{_NS_P}}}blipFill")
-            blip = bf.find(f"{{{_NS_A}}}blip") if bf is not None else None
-            if blip is None or not (blip.get(f"{{{_NS_OREL}}}embed") or "").strip():
-                continue
-            has_svg = blip.find(f".//{{{_NS_ASVG}}}svgBlip") is not None
-            kind = "svg_picture" if has_svg else "raster_picture"
-        elif tag == "grpSp":
-            has_visual = (
-                child.find(f".//{{{_NS_A}}}custGeom") is not None
-                or child.find(f".//{{{_NS_A}}}prstGeom") is not None
-                or child.find(f".//{{{_NS_P}}}pic") is not None
-            )
-            if not has_visual:
-                continue
-            kind = "vector_group"
-            if not descr and not title_attr and not meaningful_name:
-                for sub_cnv in child.findall(f".//{{{_NS_P}}}cNvPr"):
-                    if sub_cnv is cnv:
-                        continue
-                    sd = _clean_icon_text(sub_cnv.get("descr"), 200)
-                    st = _clean_icon_text(sub_cnv.get("title"), 80)
-                    sn = _clean_icon_text(sub_cnv.get("name"), 80)
-                    if sd and not descr:
-                        descr = sd
-                    if st and not title_attr:
-                        title_attr = st
-                    if _is_meaningful_name(sn) and not meaningful_name:
-                        meaningful_name = sn
-                    if descr or title_attr:
-                        break
-            grp_txt = _el_plain_text(child)
-            if grp_txt and 2 <= len(grp_txt) <= 48 and not title_attr and not meaningful_name:
-                meaningful_name = grp_txt
-        else:
-            sp_pr = child.find(f"{{{_NS_P}}}spPr")
-            has_cust = sp_pr is not None and sp_pr.find(f"{{{_NS_A}}}custGeom") is not None
-            prst_el = sp_pr.find(f"{{{_NS_A}}}prstGeom") if sp_pr is not None else None
-            prst = (prst_el.get("prst") or "") if prst_el is not None else ""
-            if not has_cust and (not prst or (prst in _TRIVIAL_PRST_GEOMS and not descr and not title_attr)):
-                continue
-            txt = _el_plain_text(child)
-            if len(txt) > 3:
-                continue
-            kind = "vector_shape"
-
-        candidates.append(
-            {
-                "sid": sid,
-                "ordinal": child_ord,
-                "kind": kind,
-                "box": box,
-                "aspect": aspect,
-                "descr": descr,
-                "title": title_attr,
-                "name": meaningful_name,
-            }
-        )
+        _add_icon_candidate(candidates, child_ord, child, tag, box, cnv, sid, aspect)
 
 
 def _record_slide_icons(

@@ -45,6 +45,33 @@ _DA_METADATA_XML = (
 )
 
 
+def _add_metadata_content_type(path: str, ns_ct, entries, by_name, _parse, _dump) -> None:
+    import zipfile
+
+    ct_root = _parse(by_name["[Content_Types].xml"])
+    has_ct = any(ov.get("PartName") == "/xl/metadata.xml" for ov in ct_root.findall(f"{{{ns_ct}}}Override"))
+    if not has_ct:
+        ov_el = ct_root.makeelement(
+            f"{{{ns_ct}}}Override",
+            {
+                "PartName": "/xl/metadata.xml",
+                "ContentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml",
+            },
+        )
+        ct_root.append(ov_el)
+        by_name["[Content_Types].xml"] = _dump(ct_root)
+
+    tmp_out = path + ".tmp"
+    with zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        written: set[str] = set()
+        for info, _orig in entries:
+            zout.writestr(info, by_name[info.filename])
+            written.add(info.filename)
+        if "xl/metadata.xml" not in written:
+            zout.writestr("xl/metadata.xml", by_name["xl/metadata.xml"])
+    os.replace(tmp_out, path)
+
+
 def _inject_dynamic_array_metadata(path: str, da_cells: set[tuple[str, str]]) -> None:
     """Add Excel 365 dynamic-array `xl/metadata.xml` (`XLDAPR`) and `cm="1"` attributes on spilling cells (M-3)."""
     import zipfile
@@ -134,25 +161,4 @@ def _inject_dynamic_array_metadata(path: str, da_cells: set[tuple[str, str]]) ->
         rels_root.append(rel_el)
         by_name["xl/_rels/workbook.xml.rels"] = _dump(rels_root)
 
-    ct_root = _parse(by_name["[Content_Types].xml"])
-    has_ct = any(ov.get("PartName") == "/xl/metadata.xml" for ov in ct_root.findall(f"{{{ns_ct}}}Override"))
-    if not has_ct:
-        ov_el = ct_root.makeelement(
-            f"{{{ns_ct}}}Override",
-            {
-                "PartName": "/xl/metadata.xml",
-                "ContentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml",
-            },
-        )
-        ct_root.append(ov_el)
-        by_name["[Content_Types].xml"] = _dump(ct_root)
-
-    tmp_out = path + ".tmp"
-    with zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        written: set[str] = set()
-        for info, _orig in entries:
-            zout.writestr(info, by_name[info.filename])
-            written.add(info.filename)
-        if "xl/metadata.xml" not in written:
-            zout.writestr("xl/metadata.xml", by_name["xl/metadata.xml"])
-    os.replace(tmp_out, path)
+    _add_metadata_content_type(path, ns_ct, entries, by_name, _parse, _dump)

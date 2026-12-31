@@ -9,12 +9,7 @@ from sandbox_mcp.sandbox_helpers.formula_rules import (
 )
 
 
-def _formula_is_unsafe(expr: str) -> bool:
-    """Lexical scanner rejecting network/DDE/external-workbook/command/dynamic-eval formulas while properly
-    handling quoted strings, quoted sheet names, `_xlfn.`/`_xll.` prefixes, and structured table refs."""
-    out: list[str] = []
-    i = 0
-    n = len(expr)
+def _scan_formula_tokens(expr: str, out: list[str], i, n):
     while i < n:
         ch = expr[i]
         if ch == '"':
@@ -100,6 +95,17 @@ def _formula_is_unsafe(expr: str) -> bool:
         else:
             out.append(ch)
             i += 1
+
+
+def _formula_is_unsafe(expr: str) -> bool:
+    """Lexical scanner rejecting network/DDE/external-workbook/command/dynamic-eval formulas while properly
+    handling quoted strings, quoted sheet names, `_xlfn.`/`_xll.` prefixes, and structured table refs."""
+    out: list[str] = []
+    i = 0
+    n = len(expr)
+    decided = _scan_formula_tokens(expr, out, i, n)
+    if decided is not None:
+        return decided
     stripped = "".join(out)
     if "##" in stripped:
         return True

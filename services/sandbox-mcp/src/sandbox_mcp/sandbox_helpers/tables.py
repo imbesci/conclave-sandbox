@@ -4,6 +4,91 @@ from collections.abc import Iterable
 from typing import Any
 
 
+def _index_to_columns(frame, idx):
+    idx_type = type(idx).__name__
+    if idx_type == "MultiIndex":
+        idx_names = list(getattr(idx, "names", ()))
+        has_name = any(n is not None for n in idx_names)
+        has_non_int = any(
+            getattr(getattr(lvl, "dtype", None), "kind", "O") not in ("i", "u")
+            for lvl in getattr(idx, "levels", ())
+        )
+        should_reset = has_name or has_non_int
+    elif idx_type == "RangeIndex":
+        should_reset = getattr(idx, "name", None) is not None
+    else:
+        has_name = getattr(idx, "name", None) is not None
+        dtype_kind = getattr(getattr(idx, "dtype", None), "kind", "O")
+        should_reset = has_name or (len(idx) > 0 and dtype_kind not in ("i", "u"))
+    if should_reset:
+        existing_cols = set(frame.columns)
+        if idx_type == "MultiIndex":
+            keep_levels: list[int] = []
+            for k, nm in enumerate(getattr(idx, "names", ())):
+                if nm is not None and nm in existing_cols:
+                    try:
+                        if list(idx.get_level_values(k)) == list(frame[nm]):
+                            continue
+                    except Exception:
+                        pass
+                keep_levels.append(k)
+            if keep_levels:
+                drop_levels = [k for k in range(len(getattr(idx, "names", ()))) if k not in keep_levels]
+                frame = frame.copy()
+                if drop_levels:
+                    frame.index = frame.index.droplevel(drop_levels)
+                used = set(existing_cols)
+                if type(frame.index).__name__ == "MultiIndex":
+                    new_names: list[str] = []
+                    for k, nm in enumerate(getattr(frame.index, "names", ())):
+                        cand = str(nm) if nm is not None else f"level_{k}"
+                        base = cand
+                        n_i = 2
+                        while cand in used:
+                            cand = f"{base}_{n_i}"
+                            n_i += 1
+                        used.add(cand)
+                        new_names.append(cand)
+                    frame.index = frame.index.set_names(new_names)
+                else:
+                    nm = getattr(frame.index, "name", None)
+                    if nm is not None and nm in existing_cols:
+                        cand = f"{nm}_index"
+                        n_i = 2
+                        while cand in existing_cols:
+                            cand = f"{nm}_index_{n_i}"
+                            n_i += 1
+                        frame.index = frame.index.rename(cand)
+                frame = frame.reset_index()
+        else:
+            nm = getattr(idx, "name", None)
+            if nm is not None and nm in existing_cols:
+                try:
+                    same_col = list(idx) == list(frame[nm])
+                except Exception:
+                    same_col = False
+                if not same_col:
+                    cand = f"{nm}_index"
+                    n_i = 2
+                    while cand in existing_cols:
+                        cand = f"{nm}_index_{n_i}"
+                        n_i += 1
+                    frame = frame.copy()
+                    frame.index = frame.index.rename(cand)
+                    frame = frame.reset_index()
+            else:
+                if nm is None and "index" in existing_cols:
+                    cand = "index_1"
+                    n_i = 2
+                    while cand in existing_cols:
+                        cand = f"index_{n_i}"
+                        n_i += 1
+                    frame = frame.copy()
+                    frame.index = frame.index.rename(cand)
+                frame = frame.reset_index()
+    return frame
+
+
 def _tabularize(data: Any, headers: list[str] | None = None) -> tuple[list[str], list[list[Any]]]:
     """Normalize a DataFrame, Series, column dict, list of dicts, or list of sequences into ``(headers, rows)``."""
     if hasattr(data, "to_frame") and not hasattr(data, "columns"):
@@ -12,89 +97,7 @@ def _tabularize(data: Any, headers: list[str] | None = None) -> tuple[list[str],
         frame = data
         idx = getattr(frame, "index", None)
         if headers is None and idx is not None:
-            idx_type = type(idx).__name__
-            if idx_type == "MultiIndex":
-                idx_names = list(getattr(idx, "names", ()))
-                has_name = any(n is not None for n in idx_names)
-                has_non_int = any(
-                    getattr(getattr(lvl, "dtype", None), "kind", "O") not in ("i", "u")
-                    for lvl in getattr(idx, "levels", ())
-                )
-                should_reset = has_name or has_non_int
-            elif idx_type == "RangeIndex":
-                should_reset = getattr(idx, "name", None) is not None
-            else:
-                has_name = getattr(idx, "name", None) is not None
-                dtype_kind = getattr(getattr(idx, "dtype", None), "kind", "O")
-                should_reset = has_name or (len(idx) > 0 and dtype_kind not in ("i", "u"))
-            if should_reset:
-                existing_cols = set(frame.columns)
-                if idx_type == "MultiIndex":
-                    keep_levels: list[int] = []
-                    for k, nm in enumerate(getattr(idx, "names", ())):
-                        if nm is not None and nm in existing_cols:
-                            try:
-                                if list(idx.get_level_values(k)) == list(frame[nm]):
-                                    continue
-                            except Exception:
-                                pass
-                        keep_levels.append(k)
-                    if keep_levels:
-                        drop_levels = [
-                            k for k in range(len(getattr(idx, "names", ()))) if k not in keep_levels
-                        ]
-                        frame = frame.copy()
-                        if drop_levels:
-                            frame.index = frame.index.droplevel(drop_levels)
-                        used = set(existing_cols)
-                        if type(frame.index).__name__ == "MultiIndex":
-                            new_names: list[str] = []
-                            for k, nm in enumerate(getattr(frame.index, "names", ())):
-                                cand = str(nm) if nm is not None else f"level_{k}"
-                                base = cand
-                                n_i = 2
-                                while cand in used:
-                                    cand = f"{base}_{n_i}"
-                                    n_i += 1
-                                used.add(cand)
-                                new_names.append(cand)
-                            frame.index = frame.index.set_names(new_names)
-                        else:
-                            nm = getattr(frame.index, "name", None)
-                            if nm is not None and nm in existing_cols:
-                                cand = f"{nm}_index"
-                                n_i = 2
-                                while cand in existing_cols:
-                                    cand = f"{nm}_index_{n_i}"
-                                    n_i += 1
-                                frame.index = frame.index.rename(cand)
-                        frame = frame.reset_index()
-                else:
-                    nm = getattr(idx, "name", None)
-                    if nm is not None and nm in existing_cols:
-                        try:
-                            same_col = list(idx) == list(frame[nm])
-                        except Exception:
-                            same_col = False
-                        if not same_col:
-                            cand = f"{nm}_index"
-                            n_i = 2
-                            while cand in existing_cols:
-                                cand = f"{nm}_index_{n_i}"
-                                n_i += 1
-                            frame = frame.copy()
-                            frame.index = frame.index.rename(cand)
-                            frame = frame.reset_index()
-                    else:
-                        if nm is None and "index" in existing_cols:
-                            cand = "index_1"
-                            n_i = 2
-                            while cand in existing_cols:
-                                cand = f"index_{n_i}"
-                                n_i += 1
-                            frame = frame.copy()
-                            frame.index = frame.index.rename(cand)
-                        frame = frame.reset_index()
+            frame = _index_to_columns(frame, idx)
         cols = [str(c) for c in (headers if headers is not None else list(frame.columns))]
         rows = [list(r) for r in frame.itertuples(index=False, name=None)]
         return cols, rows

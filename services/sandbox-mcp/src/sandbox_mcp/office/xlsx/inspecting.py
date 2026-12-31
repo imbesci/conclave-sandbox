@@ -39,28 +39,15 @@ def _open_csv(data: bytes) -> duke_sheets.Workbook:
     return wb
 
 
-def inspect_xlsx(
-    data: bytes,
-    *,
-    filename: str | None = None,
-    sheet_name: str | None = None,
-    max_rows: int = 100,
-    max_cols: int = 30,
-    recalculate: bool = True,
-) -> dict[str, Any]:
-    """Inspect an Excel/CSV workbook using Extend-HQ DukeSheets with strict total-output budget (M7)."""
-    validate_office_input_bounds(data)
-    if (filename or "").lower().endswith(".csv"):
-        wb = _open_csv(data)
-    else:
-        wb = duke_sheets.Workbook.from_bytes(data)
-
-    calc_stats = _calc_stats_dict(wb.calculate()) if recalculate else None
-    all_sheet_names = list(wb.sheet_names)
-    target_names = [sheet_name] if sheet_name else all_sheet_names[:MAX_INSPECT_SHEETS]
-    sheets_out: list[dict[str, Any]] = []
-    formula_errors: list[dict[str, Any]] = []
-    truncated = not sheet_name and len(all_sheet_names) > MAX_INSPECT_SHEETS
+def _describe_sheets(
+    max_rows: int,
+    max_cols: int,
+    wb,
+    target_names,
+    sheets_out: list[dict[str, Any]],
+    formula_errors: list[dict[str, Any]],
+    truncated,
+):
     used_chars = 0
 
     for sname in target_names:
@@ -132,6 +119,32 @@ def inspect_xlsx(
                 "rows": rows_out,
             }
         )
+    return truncated
+
+
+def inspect_xlsx(
+    data: bytes,
+    *,
+    filename: str | None = None,
+    sheet_name: str | None = None,
+    max_rows: int = 100,
+    max_cols: int = 30,
+    recalculate: bool = True,
+) -> dict[str, Any]:
+    """Inspect an Excel/CSV workbook using Extend-HQ DukeSheets with strict total-output budget (M7)."""
+    validate_office_input_bounds(data)
+    if (filename or "").lower().endswith(".csv"):
+        wb = _open_csv(data)
+    else:
+        wb = duke_sheets.Workbook.from_bytes(data)
+
+    calc_stats = _calc_stats_dict(wb.calculate()) if recalculate else None
+    all_sheet_names = list(wb.sheet_names)
+    target_names = [sheet_name] if sheet_name else all_sheet_names[:MAX_INSPECT_SHEETS]
+    sheets_out: list[dict[str, Any]] = []
+    formula_errors: list[dict[str, Any]] = []
+    truncated = not sheet_name and len(all_sheet_names) > MAX_INSPECT_SHEETS
+    truncated = _describe_sheets(max_rows, max_cols, wb, target_names, sheets_out, formula_errors, truncated)
 
     nr_defs = [{"name": n, "refers_to": r[:200]} for n, r in _extract_named_range_defs(wb)[:50]]
     out = {

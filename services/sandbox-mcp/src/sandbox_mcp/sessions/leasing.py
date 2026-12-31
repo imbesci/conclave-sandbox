@@ -236,6 +236,37 @@ class Leasing:
         ):
             raise SessionBusy("This Python session is temporarily unreachable; please try again in a moment.")
 
+    async def _replace_lost_sandbox(self, sb, fresh) -> dict:
+        self._clear_healthy(fresh.get("sandbox_id"))
+        await self.store.lose_sandbox(
+            fresh["session_id"],
+            self._lost_sandbox_notice(fresh),
+            sandbox_id=fresh.get("sandbox_id"),
+        )
+        if sb and sb.get("sandbox_id"):
+            with contextlib.suppress(Exception):
+                await self._destroy_box(
+                    sb["sandbox_id"],
+                    sb.get("handle") or self.backend.handle_for(sb["sandbox_id"]),
+                )
+        sess = await self.store.session(fresh["session_id"]) or fresh
+        return sess
+
+    async def _pick_idle_session(self, scope: dict, sess: dict, info, full, sub):
+        victim = (
+            None
+            if info.get("own_run")
+            else await self.store.pick_idle(
+                scope["requested_by"],
+                full,
+                self.holder,
+                self.limits,
+                exclude_root_task_id=sess["root_task_id"] if sub else None,
+                exclude_scope_key=scope.get("parent_scope_key") if sub else None,
+            )
+        )
+        return victim
+
     async def _acquire_lease(
         self,
         call: Call,
@@ -262,19 +293,7 @@ class Leasing:
                 if decided is not None:
                     return decided
                 if fresh:
-                    self._clear_healthy(fresh.get("sandbox_id"))
-                    await self.store.lose_sandbox(
-                        fresh["session_id"],
-                        self._lost_sandbox_notice(fresh),
-                        sandbox_id=fresh.get("sandbox_id"),
-                    )
-                    if sb and sb.get("sandbox_id"):
-                        with contextlib.suppress(Exception):
-                            await self._destroy_box(
-                                sb["sandbox_id"],
-                                sb.get("handle") or self.backend.handle_for(sb["sandbox_id"]),
-                            )
-                    sess = await self.store.session(fresh["session_id"]) or fresh
+                    sess = await self._replace_lost_sandbox(sb, fresh)
                 wait_delay = 0.025
                 continue
 
@@ -325,18 +344,7 @@ class Leasing:
                             wait_delay = 0.025
                             continue
                     sub = sess["session_kind"] == "sub"
-                    victim = (
-                        None
-                        if info.get("own_run")
-                        else await self.store.pick_idle(
-                            scope["requested_by"],
-                            full,
-                            self.holder,
-                            self.limits,
-                            exclude_root_task_id=sess["root_task_id"] if sub else None,
-                            exclude_scope_key=scope.get("parent_scope_key") if sub else None,
-                        )
-                    )
+                    victim = await self._pick_idle_session(scope, sess, info, full, sub)
                     if victim:
                         await self._finish_stop(victim)
                         wait_delay = 0.025

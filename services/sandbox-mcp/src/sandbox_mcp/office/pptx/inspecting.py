@@ -13,24 +13,7 @@ from sandbox_mcp.office.zip_files.properties import _extract_file_custom_propert
 from sandbox_mcp.pptx_templates.inspecting import inspect_pptx_template as _inspect_pptx_template
 
 
-def inspect_pptx(
-    data: bytes,
-    *,
-    include_notes: bool = True,
-    include_charts: bool = True,
-    export_html: bool = False,
-    table_format: Literal["html", "markdown", "csv"] = "markdown",
-    max_slides: int = MAX_INSPECT_SLIDES,
-    template_only: bool = False,
-) -> dict[str, Any]:
-    """Inspect a PowerPoint (`.pptx`/`.potx`/`.ppt`/`.odp`/`.odg`) deck using Extend-HQ `extend_slides`
-    with strict total-output budget while preserving `template_info` (M6, M7)."""
-    validate_office_input_bounds(data)
-    fmt = extend_slides.detect_format(data)
-    bundle = extend_slides.parse_bundle(
-        data, {"includeNotes": include_notes, "includeCharts": include_charts}
-    )
-
+def _describe_slides(data: bytes, max_slides: int, template_only: bool, fmt, bundle) -> dict[str, Any]:
     tinfo_dict: dict[str, Any] | None = None
     if data[:4] == b"PK\x03\x04":
         try:
@@ -110,6 +93,28 @@ def inspect_pptx(
     }
     if tinfo_dict is not None:
         out["template_info"] = tinfo_dict
+    return out
+
+
+def inspect_pptx(
+    data: bytes,
+    *,
+    include_notes: bool = True,
+    include_charts: bool = True,
+    export_html: bool = False,
+    table_format: Literal["html", "markdown", "csv"] = "markdown",
+    max_slides: int = MAX_INSPECT_SLIDES,
+    template_only: bool = False,
+) -> dict[str, Any]:
+    """Inspect a PowerPoint (`.pptx`/`.potx`/`.ppt`/`.odp`/`.odg`) deck using Extend-HQ `extend_slides`
+    with strict total-output budget while preserving `template_info` (M6, M7)."""
+    validate_office_input_bounds(data)
+    fmt = extend_slides.detect_format(data)
+    bundle = extend_slides.parse_bundle(
+        data, {"includeNotes": include_notes, "includeCharts": include_charts}
+    )
+
+    out = _describe_slides(data, max_slides, template_only, fmt, bundle)
     if export_html and not template_only:
         exported = extend_slides.export(
             {

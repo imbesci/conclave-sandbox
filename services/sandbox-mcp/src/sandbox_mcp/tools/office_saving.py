@@ -14,6 +14,33 @@ from sandbox_mcp.tools.office_run import MadeFile, OfficeRun, ToolStoppedError
 from sandbox_mcp.tools.results import _redact_evidence_text, _save_refused, out
 
 
+async def _record_office_event(
+    run: OfficeRun,
+    made: MadeFile,
+    tool_name: str,
+    event_detail: dict[str, Any],
+    call,
+    held,
+    data,
+    fmt,
+    new_artifact_id: str | None,
+) -> None:
+    await run.services.store.event(
+        held.sandbox_id,
+        held.session_id,
+        call.claims.task_id,
+        tool_name,
+        {
+            **event_detail,
+            "artifact_id": new_artifact_id,
+            "format": fmt,
+            "bytes": len(data),
+            "sources": made.cited[:50],
+        },
+        root_task_id=call.claims.root_task,
+    )
+
+
 async def _finalize_office_output(
     run: OfficeRun,
     made: MadeFile,
@@ -67,20 +94,7 @@ async def _finalize_office_output(
         new_artifact_id = await _save_in_room(
             run, made, fname, content_sha256, artifact_title, parent_artifact_id
         )
-    await run.services.store.event(
-        held.sandbox_id,
-        held.session_id,
-        call.claims.task_id,
-        tool_name,
-        {
-            **event_detail,
-            "artifact_id": new_artifact_id,
-            "format": fmt,
-            "bytes": len(data),
-            "sources": made.cited[:50],
-        },
-        root_task_id=call.claims.root_task,
-    )
+    await _record_office_event(run, made, tool_name, event_detail, call, held, data, fmt, new_artifact_id)
     extra_rx = run.extra_rx
     evidence: dict[str, Any] = {
         "kind": "sandbox_cell",

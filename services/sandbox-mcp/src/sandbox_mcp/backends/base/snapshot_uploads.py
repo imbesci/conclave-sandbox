@@ -174,47 +174,16 @@ class SnapshotUploads:
                 await on_progress()
             return True
 
-    async def upload_work_files_batch(
+    async def _upload_batches(
         self,
         handle: dict,
-        entries: list[dict],
-        *,
-        max_bytes: int,
         snapshots: SnapshotStore,
         space: str,
-        on_progress: Callable[[], Awaitable[None]] | None = None,
-        retry: Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]] | None = None,
+        on_progress: Callable[[], Awaitable[None]] | None,
+        retry: Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]] | None,
+        results: dict[str, tuple[str, str]],
+        batches: list[list[dict]],
     ) -> dict[str, tuple[str, str]]:
-        """Pack small files out of the sandbox in size-limited gzipped tar batches over the exec channel."""
-        if not entries:
-            return {}
-        results: dict[str, tuple[str, str]] = {}
-        valid: list[dict] = []
-        for entry in entries:
-            sha = str(entry["sha256"])
-            sz = int(entry["bytes"])
-            if sz > max_bytes:
-                results[sha] = ("unstable", "exceeds file size limit")
-                continue
-            rel = safe_user_path(str(entry["path"]))
-            valid.append(
-                {**entry, "path": rel, "bytes": sz, "mtime_ns": int(entry["mtime_ns"]), "sha256": sha}
-            )
-
-        batches: list[list[dict]] = []
-        cur_batch: list[dict] = []
-        cur_bytes = 0
-        for item in valid:
-            sz = int(item["bytes"])
-            if cur_batch and (cur_bytes + sz > PART_BYTES or len(cur_batch) >= BATCH_MAX_FILES):
-                batches.append(cur_batch)
-                cur_batch = []
-                cur_bytes = 0
-            cur_batch.append(item)
-            cur_bytes += sz
-        if cur_batch:
-            batches.append(cur_batch)
-
         upload_sem = asyncio.Semaphore(_S3_BATCH_CONCURRENCY)
         for batch in batches:
             r = await self._run_fs_op_raw(
@@ -299,3 +268,46 @@ class SnapshotUploads:
             if on_progress is not None:
                 await on_progress()
         return results
+
+    async def upload_work_files_batch(
+        self,
+        handle: dict,
+        entries: list[dict],
+        *,
+        max_bytes: int,
+        snapshots: SnapshotStore,
+        space: str,
+        on_progress: Callable[[], Awaitable[None]] | None = None,
+        retry: Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]] | None = None,
+    ) -> dict[str, tuple[str, str]]:
+        """Pack small files out of the sandbox in size-limited gzipped tar batches over the exec channel."""
+        if not entries:
+            return {}
+        results: dict[str, tuple[str, str]] = {}
+        valid: list[dict] = []
+        for entry in entries:
+            sha = str(entry["sha256"])
+            sz = int(entry["bytes"])
+            if sz > max_bytes:
+                results[sha] = ("unstable", "exceeds file size limit")
+                continue
+            rel = safe_user_path(str(entry["path"]))
+            valid.append(
+                {**entry, "path": rel, "bytes": sz, "mtime_ns": int(entry["mtime_ns"]), "sha256": sha}
+            )
+
+        batches: list[list[dict]] = []
+        cur_batch: list[dict] = []
+        cur_bytes = 0
+        for item in valid:
+            sz = int(item["bytes"])
+            if cur_batch and (cur_bytes + sz > PART_BYTES or len(cur_batch) >= BATCH_MAX_FILES):
+                batches.append(cur_batch)
+                cur_batch = []
+                cur_bytes = 0
+            cur_batch.append(item)
+            cur_bytes += sz
+        if cur_batch:
+            batches.append(cur_batch)
+
+        return await self._upload_batches(handle, snapshots, space, on_progress, retry, results, batches)

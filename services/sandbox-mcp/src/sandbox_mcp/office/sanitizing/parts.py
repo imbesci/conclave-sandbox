@@ -117,12 +117,15 @@ def _remove_dangerous_parts(
     return allowed_chart_xlsx
 
 
-def _remove_dangerous_relationships(
-    parts: dict[str, bytes], removed: list[str], allowed_chart_xlsx: set[str], _resolve_rel_target
+def _strip_dangerous_rels(
+    parts: dict[str, bytes],
+    removed: list[str],
+    allowed_chart_xlsx: set[str],
+    _resolve_rel_target,
+    removed_rids_by_owner: dict[str, set[str]],
+    stripped_rel_targets: set[str],
+    remaining_rel_targets: set[str],
 ) -> None:
-    removed_rids_by_owner: dict[str, set[str]] = {}
-    stripped_rel_targets: set[str] = set()
-    remaining_rel_targets: set[str] = set()
     for rpath in list(parts.keys()):
         if not rpath.lower().endswith(".rels"):
             continue
@@ -198,6 +201,23 @@ def _remove_dangerous_relationships(
                 remaining_rel_targets.add(resolved_target)
         if changed:
             parts[rpath] = _to_xml_bytes(r_root)
+
+
+def _remove_dangerous_relationships(
+    parts: dict[str, bytes], removed: list[str], allowed_chart_xlsx: set[str], _resolve_rel_target
+) -> None:
+    removed_rids_by_owner: dict[str, set[str]] = {}
+    stripped_rel_targets: set[str] = set()
+    remaining_rel_targets: set[str] = set()
+    _strip_dangerous_rels(
+        parts,
+        removed,
+        allowed_chart_xlsx,
+        _resolve_rel_target,
+        removed_rids_by_owner,
+        stripped_rel_targets,
+        remaining_rel_targets,
+    )
 
     for orphan in sorted(stripped_rel_targets - remaining_rel_targets):
         if (

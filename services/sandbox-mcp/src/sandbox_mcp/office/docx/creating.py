@@ -73,43 +73,9 @@ def _add_word_comment_to_parts(
     return cid
 
 
-def create_docx(
-    *,
-    title: str,
-    subtitle: str = "",
-    sections: list[dict[str, Any]] | None = None,
-    tables: list[dict[str, Any]] | None = None,
-    comments: list[dict[str, Any]] | None = None,
-    provenance: DeliverableProvenance,
-    template: str = "memo_docx",
-) -> tuple[bytes, dict[str, Any]]:
-    """Create a styled, provenance-watermarked `.docx` verified round-trip via Extend-HQ `extend_pages`."""
-    doc = LET.Element(f"{{{_NS_W}}}document", nsmap={"w": _NS_W, "r": _NS_OREL})
-    body = LET.SubElement(doc, f"{{{_NS_W}}}body")
-
-    body.append(_make_docx_paragraph(title, style="Title"))
-    body.append(_make_docx_paragraph(subtitle or "Conclave Verified Memorandum", style="Subtitle"))
-    body.append(_make_docx_paragraph(provenance.watermark, style="Watermark"))
-
-    for sec in sections or [
-        {"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}
-    ]:
-        heading = str(sec.get("heading") or "Section")
-        level = int(sec.get("level", 1))
-        body.append(_make_docx_paragraph(heading, style="Heading2" if level >= 2 else "Heading1"))
-        if sec.get("text"):
-            body.append(_make_docx_paragraph(str(sec["text"]), style="Normal"))
-        for b in sec.get("bullets") or []:
-            body.append(_make_docx_paragraph(f"• {b}", style="ListBullet"))
-
-    for tbl in tables or []:
-        if tbl.get("name"):
-            body.append(_make_docx_paragraph(str(tbl["name"]), style="Heading2"))
-        cols = [str(c) for c in (tbl.get("columns") or [])]
-        rows = list(tbl.get("rows") or [])
-        if cols:
-            body.append(_make_docx_table(cols, rows))
-
+def _build_package_parts(
+    comments: list[dict[str, Any]] | None, provenance: DeliverableProvenance, body
+) -> dict[str, bytes]:
     body.append(_make_docx_paragraph("Conclave Data Provenance & Audit Trail", style="Heading1"))
     prov_table_rows = [
         ["Space ID", provenance.space_id],
@@ -184,6 +150,47 @@ def create_docx(
                     str(c.get("author") or "Conclave Agent"),
                     provenance.generated_at,
                 )
+    return parts
+
+
+def create_docx(
+    *,
+    title: str,
+    subtitle: str = "",
+    sections: list[dict[str, Any]] | None = None,
+    tables: list[dict[str, Any]] | None = None,
+    comments: list[dict[str, Any]] | None = None,
+    provenance: DeliverableProvenance,
+    template: str = "memo_docx",
+) -> tuple[bytes, dict[str, Any]]:
+    """Create a styled, provenance-watermarked `.docx` verified round-trip via Extend-HQ `extend_pages`."""
+    doc = LET.Element(f"{{{_NS_W}}}document", nsmap={"w": _NS_W, "r": _NS_OREL})
+    body = LET.SubElement(doc, f"{{{_NS_W}}}body")
+
+    body.append(_make_docx_paragraph(title, style="Title"))
+    body.append(_make_docx_paragraph(subtitle or "Conclave Verified Memorandum", style="Subtitle"))
+    body.append(_make_docx_paragraph(provenance.watermark, style="Watermark"))
+
+    for sec in sections or [
+        {"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}
+    ]:
+        heading = str(sec.get("heading") or "Section")
+        level = int(sec.get("level", 1))
+        body.append(_make_docx_paragraph(heading, style="Heading2" if level >= 2 else "Heading1"))
+        if sec.get("text"):
+            body.append(_make_docx_paragraph(str(sec["text"]), style="Normal"))
+        for b in sec.get("bullets") or []:
+            body.append(_make_docx_paragraph(f"• {b}", style="ListBullet"))
+
+    for tbl in tables or []:
+        if tbl.get("name"):
+            body.append(_make_docx_paragraph(str(tbl["name"]), style="Heading2"))
+        cols = [str(c) for c in (tbl.get("columns") or [])]
+        rows = list(tbl.get("rows") or [])
+        if cols:
+            body.append(_make_docx_table(cols, rows))
+
+    parts = _build_package_parts(comments, provenance, body)
 
     parts["word/document.xml"] = _to_xml_bytes(doc)
     raw_bytes = _write_zip_parts(parts)

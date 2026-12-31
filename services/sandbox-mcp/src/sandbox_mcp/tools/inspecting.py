@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import logging
 import posixpath
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from conclave_mcp_kit import ArtifactStore, CoreClient, refused, text_result
 from mcp.types import CallToolResult, ImageContent
@@ -23,10 +23,18 @@ from sandbox_mcp.tools.worker_results import _cap_server_inspect_payload, _sanit
 
 log = logging.getLogger("conclave.sandbox.server")
 
+PREVIEW_SLIDES_DESCRIPTION = (
+    "Render approximate offline PNG/JPEG slide previews of a PowerPoint (.pptx/.potx) deck AND run automated "
+    "geometric/visual QA (checking text overflow, title/body/table overlap, edge clipping, WCAG contrast, "
+    "invisible accents, and table cramping). Previews are an offline raster approximation (useful for spotting "
+    "layout, spacing, clipping, and color issues; font substitution, rotation, picture backgrounds, and native "
+    "XML charts are approximate). Call this after `office_create(format='pptx')` or `office_mutate` to inspect "
+    "your slides before delivering. Renders up to 6 slides per call; pass 0-based `slides` (e.g. `[6, 7, 8]`) "
+    "to inspect remaining slides in longer decks."
+)
 
-async def _preview_answer(
-    core: CoreClient | None, store: SandboxStore | None, call, held, src_name, labels, res_obj
-) -> CallToolResult:
+
+def _preview_blocks(src_name, res_obj):
     img_blocks: list[ImageContent] = []
     rendered_meta: list[dict[str, Any]] = []
     dropped_slides: list[dict[str, Any]] = []
@@ -95,6 +103,13 @@ async def _preview_answer(
             "aspect": str(raw_sz.get("aspect") or "")[:32],
         },
     }
+    return img_blocks, summary_payload
+
+
+async def _preview_answer(
+    core: CoreClient | None, store: SandboxStore | None, call, held, src_name, labels, res_obj
+) -> CallToolResult:
+    img_blocks, summary_payload = _preview_blocks(src_name, res_obj)
     qa_clean = _sanitize_qa_report(res_obj.get("qa"))
     if qa_clean is not None:
         summary_payload["qa"] = qa_clean
@@ -126,6 +141,184 @@ async def _preview_answer(
     )
 
 
+class _OfficeServices(NamedTuple):
+    core: CoreClient | None
+    backend: Backend | None
+    store: SandboxStore | None
+    artifacts: ArtifactStore | None
+    guard: Any
+    sessions: Any
+
+
+async def _run_office_read(
+    services: _OfficeServices,
+    tool_name: str,
+    worker_op: str,
+    *,
+    path: str | None,
+    artifact_id: str | None,
+    action_label: str,
+    worker_params: dict[str, Any],
+    event_detail: dict[str, Any] | None = None,
+    with_evidence: bool = False,
+) -> CallToolResult:
+    core, backend, store, artifacts, guard, sessions = services
+    try:
+        call = await guard.check(tool_name)
+        async with sessions.use(call, tool_name) as held:
+            data, src_name, pre_labels, art = await _load_office_input(
+                core, backend, artifacts, sessions, call, held, path, artifact_id, taint_now=False
+            )
+            gate_args: dict[str, Any] = {"name": src_name, "bytes": len(data)}
+            if artifact_id:
+                gate_args["artifact_id"] = artifact_id
+            else:
+                gate_args["path"] = src_name
+            gated = await _check_gate(
+                core, call, f"sandbox.{tool_name}", gate_args, pre_labels, action_label=action_label
+            )
+            if gated is not None:
+                return gated
+
+            await sessions.taint(call, held, art["label_ids"] if art else None)
+            if art and artifact_id:
+                await sessions.record_input(
+                    held, artifact_id, str(art["name"]), str(art["name"]), list(art["label_ids"])
+                )
+            labels = await sessions.sync_reads(call, held)
+            try:
+                await _run_in_fresh_thread(validate_office_input_bounds, data)
+                worker_res = await run_office_in_executor(
+                    backend,
+                    held.handle,
+                    worker_op,
+                    data=data,
+                    params={"filename": src_name, **worker_params},
+                )
+                result_obj = _cap_server_inspect_payload(worker_res["result"])
+            except (ValueError, OfficeWorkerError) as exc:
+                return await labeled_error(core, call, labels, f"{action_label} failed: {exc}")
+
+            await store.event(
+                held.sandbox_id,
+                held.session_id,
+                call.claims.task_id,
+                tool_name,
+                {"source": src_name, **(event_detail or {"bytes": len(data)})},
+                root_task_id=call.claims.root_task,
+            )
+            if not with_evidence:
+                return await out(core, call, held, labels, {**result_obj, "source": src_name})
+            rt_cfg = await core.runtime_config(max_age=2.0)
+            extra_rx = str(rt_cfg.get("export_deny_regex") or "")
+            safe_src = _redact_evidence_text(src_name, 300, extra_rx)
+            ev = {
+                "kind": "sandbox_cell",
+                "title": _redact_evidence_text(
+                    f"Office inspect {posixpath.basename(src_name)}", 200, extra_rx
+                ),
+                "inputs": [safe_src],
+                "code": _redact_evidence_text(f"# Extend-HQ Office Inspect on {src_name}", 500, extra_rx),
+                "stdout": _redact_evidence_text(
+                    f"Inspected {posixpath.basename(src_name)} ({len(data)} bytes)", 500, extra_rx
+                ),
+                "exit_code": 0,
+            }
+            return await out(
+                core,
+                call,
+                held,
+                labels,
+                {**result_obj, "source": src_name},
+                object_ref=f"office:inspect:{_name(src_name, None)}",
+                evidence=ev,
+            )
+    except (PermissionError, SandboxPathError) as exc:
+        return refused(exc)
+    except (SessionBusy, FileNotFoundError, ValueError) as exc:
+        return text_result(str(exc), is_error=True)
+
+
+async def _office_preview_slides(
+    services: _OfficeServices,
+    path: str | None,
+    artifact_id: str | None,
+    slides: list[int] | None,
+    include_qa: bool,
+) -> CallToolResult:
+    core, backend, store, artifacts, guard, sessions = services
+    try:
+        call = await guard.check("office_preview_slides")
+        async with sessions.use(call, "office_preview_slides") as held:
+            data, src_name, pre_labels, art = await _load_office_input(
+                core, backend, artifacts, sessions, call, held, path, artifact_id, taint_now=False
+            )
+            gate_args: dict[str, Any] = {"name": src_name, "bytes": len(data)}
+            if artifact_id:
+                gate_args["artifact_id"] = artifact_id
+            else:
+                gate_args["path"] = src_name
+            gated = await _check_gate(
+                core,
+                call,
+                "sandbox.office_preview_slides",
+                gate_args,
+                pre_labels,
+                action_label="office preview slides",
+            )
+            if gated is not None:
+                return gated
+
+            await sessions.taint(call, held, art["label_ids"] if art else None)
+            if art and artifact_id:
+                await sessions.record_input(
+                    held, artifact_id, str(art["name"]), str(art["name"]), list(art["label_ids"])
+                )
+            labels = await sessions.sync_reads(call, held)
+            norm_slides: list[int] | None = None
+            if slides is not None:
+                norm_slides = []
+                for s_i in slides[:12]:
+                    if isinstance(s_i, bool) or not isinstance(s_i, int):
+                        return await labeled_error(
+                            core, call, labels, "slides must be a list of 0-based integer slide indices"
+                        )
+                    if s_i < 0:
+                        return await labeled_error(core, call, labels, "slides indices must be non-negative")
+                    norm_slides.append(s_i)
+            try:
+                await _run_in_fresh_thread(validate_office_input_bounds, data)
+                worker_res = await run_office_in_executor(
+                    backend,
+                    held.handle,
+                    "preview_slides",
+                    data=data,
+                    params={
+                        "filename": src_name,
+                        "slides": norm_slides,
+                        "max_slides": 6,
+                        "width_px": 1200,
+                        "include_qa": bool(include_qa),
+                    },
+                )
+                res_obj = worker_res.get("result")
+            except (ValueError, OfficeWorkerError) as exc:
+                return await labeled_error(core, call, labels, f"office preview slides failed: {exc}")
+            if not isinstance(res_obj, dict):
+                return await labeled_error(
+                    core,
+                    call,
+                    labels,
+                    "office preview slides failed: preview worker returned invalid payload",
+                )
+
+            return await _preview_answer(core, store, call, held, src_name, labels, res_obj)
+    except (PermissionError, SandboxPathError) as exc:
+        return refused(exc)
+    except (SessionBusy, FileNotFoundError, ValueError) as exc:
+        return text_result(str(exc), is_error=True)
+
+
 def add_inspecting_tools(
     server,
     core: CoreClient | None,
@@ -135,91 +328,7 @@ def add_inspecting_tools(
     guard,
     sessions,
 ) -> None:
-    async def _run_office_read(
-        tool_name: str,
-        worker_op: str,
-        *,
-        path: str | None,
-        artifact_id: str | None,
-        action_label: str,
-        worker_params: dict[str, Any],
-        event_detail: dict[str, Any] | None = None,
-        with_evidence: bool = False,
-    ) -> CallToolResult:
-        try:
-            call = await guard.check(tool_name)
-            async with sessions.use(call, tool_name) as held:
-                data, src_name, pre_labels, art = await _load_office_input(
-                    core, backend, artifacts, sessions, call, held, path, artifact_id, taint_now=False
-                )
-                gate_args: dict[str, Any] = {"name": src_name, "bytes": len(data)}
-                if artifact_id:
-                    gate_args["artifact_id"] = artifact_id
-                else:
-                    gate_args["path"] = src_name
-                gated = await _check_gate(
-                    core, call, f"sandbox.{tool_name}", gate_args, pre_labels, action_label=action_label
-                )
-                if gated is not None:
-                    return gated
-
-                await sessions.taint(call, held, art["label_ids"] if art else None)
-                if art and artifact_id:
-                    await sessions.record_input(
-                        held, artifact_id, str(art["name"]), str(art["name"]), list(art["label_ids"])
-                    )
-                labels = await sessions.sync_reads(call, held)
-                try:
-                    await _run_in_fresh_thread(validate_office_input_bounds, data)
-                    worker_res = await run_office_in_executor(
-                        backend,
-                        held.handle,
-                        worker_op,
-                        data=data,
-                        params={"filename": src_name, **worker_params},
-                    )
-                    result_obj = _cap_server_inspect_payload(worker_res["result"])
-                except (ValueError, OfficeWorkerError) as exc:
-                    return await labeled_error(core, call, labels, f"{action_label} failed: {exc}")
-
-                await store.event(
-                    held.sandbox_id,
-                    held.session_id,
-                    call.claims.task_id,
-                    tool_name,
-                    {"source": src_name, **(event_detail or {"bytes": len(data)})},
-                    root_task_id=call.claims.root_task,
-                )
-                if not with_evidence:
-                    return await out(core, call, held, labels, {**result_obj, "source": src_name})
-                rt_cfg = await core.runtime_config(max_age=2.0)
-                extra_rx = str(rt_cfg.get("export_deny_regex") or "")
-                safe_src = _redact_evidence_text(src_name, 300, extra_rx)
-                ev = {
-                    "kind": "sandbox_cell",
-                    "title": _redact_evidence_text(
-                        f"Office inspect {posixpath.basename(src_name)}", 200, extra_rx
-                    ),
-                    "inputs": [safe_src],
-                    "code": _redact_evidence_text(f"# Extend-HQ Office Inspect on {src_name}", 500, extra_rx),
-                    "stdout": _redact_evidence_text(
-                        f"Inspected {posixpath.basename(src_name)} ({len(data)} bytes)", 500, extra_rx
-                    ),
-                    "exit_code": 0,
-                }
-                return await out(
-                    core,
-                    call,
-                    held,
-                    labels,
-                    {**result_obj, "source": src_name},
-                    object_ref=f"office:inspect:{_name(src_name, None)}",
-                    evidence=ev,
-                )
-        except (PermissionError, SandboxPathError) as exc:
-            return refused(exc)
-        except (SessionBusy, FileNotFoundError, ValueError) as exc:
-            return text_result(str(exc), is_error=True)
+    services = _OfficeServices(core, backend, store, artifacts, guard, sessions)
 
     @server.tool(
         name="office_inspect",
@@ -243,6 +352,7 @@ def add_inspecting_tools(
         template_only: bool = False,
     ) -> CallToolResult:
         return await _run_office_read(
+            services,
             "office_inspect",
             "inspect",
             path=path,
@@ -261,15 +371,7 @@ def add_inspecting_tools(
 
     @server.tool(
         name="office_preview_slides",
-        description=(
-            "Render approximate offline PNG/JPEG slide previews of a PowerPoint (.pptx/.potx) deck AND run automated "
-            "geometric/visual QA (checking text overflow, title/body/table overlap, edge clipping, WCAG contrast, "
-            "invisible accents, and table cramping). Previews are an offline raster approximation (useful for spotting "
-            "layout, spacing, clipping, and color issues; font substitution, rotation, picture backgrounds, and native "
-            "XML charts are approximate). Call this after `office_create(format='pptx')` or `office_mutate` to inspect "
-            "your slides before delivering. Renders up to 6 slides per call; pass 0-based `slides` (e.g. `[6, 7, 8]`) "
-            "to inspect remaining slides in longer decks."
-        ),
+        description=PREVIEW_SLIDES_DESCRIPTION,
     )
     async def office_preview_slides(
         path: str | None = None,
@@ -277,78 +379,7 @@ def add_inspecting_tools(
         slides: list[int] | None = None,
         include_qa: bool = True,
     ) -> CallToolResult:
-        try:
-            call = await guard.check("office_preview_slides")
-            async with sessions.use(call, "office_preview_slides") as held:
-                data, src_name, pre_labels, art = await _load_office_input(
-                    core, backend, artifacts, sessions, call, held, path, artifact_id, taint_now=False
-                )
-                gate_args: dict[str, Any] = {"name": src_name, "bytes": len(data)}
-                if artifact_id:
-                    gate_args["artifact_id"] = artifact_id
-                else:
-                    gate_args["path"] = src_name
-                gated = await _check_gate(
-                    core,
-                    call,
-                    "sandbox.office_preview_slides",
-                    gate_args,
-                    pre_labels,
-                    action_label="office preview slides",
-                )
-                if gated is not None:
-                    return gated
-
-                await sessions.taint(call, held, art["label_ids"] if art else None)
-                if art and artifact_id:
-                    await sessions.record_input(
-                        held, artifact_id, str(art["name"]), str(art["name"]), list(art["label_ids"])
-                    )
-                labels = await sessions.sync_reads(call, held)
-                norm_slides: list[int] | None = None
-                if slides is not None:
-                    norm_slides = []
-                    for s_i in slides[:12]:
-                        if isinstance(s_i, bool) or not isinstance(s_i, int):
-                            return await labeled_error(
-                                core, call, labels, "slides must be a list of 0-based integer slide indices"
-                            )
-                        if s_i < 0:
-                            return await labeled_error(
-                                core, call, labels, "slides indices must be non-negative"
-                            )
-                        norm_slides.append(s_i)
-                try:
-                    await _run_in_fresh_thread(validate_office_input_bounds, data)
-                    worker_res = await run_office_in_executor(
-                        backend,
-                        held.handle,
-                        "preview_slides",
-                        data=data,
-                        params={
-                            "filename": src_name,
-                            "slides": norm_slides,
-                            "max_slides": 6,
-                            "width_px": 1200,
-                            "include_qa": bool(include_qa),
-                        },
-                    )
-                    res_obj = worker_res.get("result")
-                except (ValueError, OfficeWorkerError) as exc:
-                    return await labeled_error(core, call, labels, f"office preview slides failed: {exc}")
-                if not isinstance(res_obj, dict):
-                    return await labeled_error(
-                        core,
-                        call,
-                        labels,
-                        "office preview slides failed: preview worker returned invalid payload",
-                    )
-
-                return await _preview_answer(core, store, call, held, src_name, labels, res_obj)
-        except (PermissionError, SandboxPathError) as exc:
-            return refused(exc)
-        except (SessionBusy, FileNotFoundError, ValueError) as exc:
-            return text_result(str(exc), is_error=True)
+        return await _office_preview_slides(services, path, artifact_id, slides, include_qa)
 
     @server.tool(
         name="office_export_html",
@@ -366,6 +397,7 @@ def add_inspecting_tools(
         sheet_name: str | None = None,
     ) -> CallToolResult:
         return await _run_office_read(
+            services,
             "office_export_html",
             "export_content",
             path=path,

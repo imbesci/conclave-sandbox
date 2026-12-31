@@ -14,20 +14,52 @@ from sandbox_mcp.office.audit.xml_guard_limits import _check_xml_name_len, _reco
 from sandbox_mcp.office.sanitizing.relationships import _local_name, _owner_part_from_rels_path
 
 
-def _parse_content_types_stream(
+def _check_element_limits(ct_seen_tags: set[Any], ct_seen_attrs: set[Any], el):
+    if el.tag not in ct_seen_tags:
+        _check_xml_name_len(el.tag)
+        ct_seen_tags.add(el.tag)
+        if len(ct_seen_tags) > 256:
+            raise ValueError("excessive distinct XML tag names in [Content_Types].xml")
+    for ak in el.attrib:
+        if ak not in ct_seen_attrs:
+            _check_xml_name_len(ak)
+            ct_seen_attrs.add(ak)
+            if len(ct_seen_attrs) > 256:
+                raise ValueError("excessive distinct XML attribute names in [Content_Types].xml")
+    loc = _local_name(el.tag)
+    return loc
+
+
+def _note_bad_content_type(bad_cts: list[str], el, ct_val) -> None:
+    if any(
+        bad in ct_val
+        for bad in (
+            "word.document.macroenabled",
+            "presentation.macroenabled",
+            "excel.sheet.macroenabled",
+            "macrosheet",
+            "dialogsheet",
+            "vbaproject",
+            "activex",
+            "connections+xml",
+            "querytable+xml",
+        )
+    ):
+        bad_cts.append(f"ct:{el.get('PartName') or el.get('Extension') or ct_val}")
+
+
+def _scan_content_types(
     stream: Any,
-    *,
-    deadline: float | None = None,
-    cancel_event: threading.Event | None = None,
-    seen_ns_prefixes: set[str] | None = None,
-    seen_ns_uris: set[str] | None = None,
+    deadline: float | None,
+    cancel_event: threading.Event | None,
+    seen_ns_prefixes: set[str] | None,
+    seen_ns_uris: set[str] | None,
+    xml_parts: set[str],
+    xml_exts: set[str],
+    non_xml_parts: set[str],
 ) -> dict[str, Any]:
-    """Stream-parse `[Content_Types].xml` in O(1) RAM (entity- & UTF-16-aware, catching M-1 `.xlsb` bypasses)."""
     from urllib.parse import unquote
 
-    xml_parts: set[str] = set()
-    xml_exts: set[str] = set()
-    non_xml_parts: set[str] = set()
     non_xml_exts: set[str] = set()
     ct_by_part: dict[str, str] = {}
     ct_by_ext: dict[str, str] = {}
@@ -57,18 +89,7 @@ def _parse_content_types_stream(
         if ev == "start-ns":
             _record_xml_ns(el, seen_ns_prefixes, seen_ns_uris)
             continue
-        if el.tag not in ct_seen_tags:
-            _check_xml_name_len(el.tag)
-            ct_seen_tags.add(el.tag)
-            if len(ct_seen_tags) > 256:
-                raise ValueError("excessive distinct XML tag names in [Content_Types].xml")
-        for ak in el.attrib:
-            if ak not in ct_seen_attrs:
-                _check_xml_name_len(ak)
-                ct_seen_attrs.add(ak)
-                if len(ct_seen_attrs) > 256:
-                    raise ValueError("excessive distinct XML attribute names in [Content_Types].xml")
-        loc = _local_name(el.tag)
+        loc = _check_element_limits(ct_seen_tags, ct_seen_attrs, el)
         if loc in ("Override", "Default"):
             if len(ct_by_part) + len(ct_by_ext) >= _MAX_AUDIT_RELS:
                 raise ValueError("excessive [Content_Types].xml entries")
@@ -80,21 +101,7 @@ def _parse_content_types_stream(
                 or "ms-excel.worksheet" in ct_val
             ):
                 has_binary_workbook = True
-            if any(
-                bad in ct_val
-                for bad in (
-                    "word.document.macroenabled",
-                    "presentation.macroenabled",
-                    "excel.sheet.macroenabled",
-                    "macrosheet",
-                    "dialogsheet",
-                    "vbaproject",
-                    "activex",
-                    "connections+xml",
-                    "querytable+xml",
-                )
-            ):
-                bad_cts.append(f"ct:{el.get('PartName') or el.get('Extension') or ct_val}")
+            _note_bad_content_type(bad_cts, el, ct_val)
             if loc == "Override":
                 pn = unquote(el.get("PartName") or "").lstrip("/").lower()
                 if pn:
@@ -116,6 +123,24 @@ def _parse_content_types_stream(
         "bad_cts": bad_cts,
         "has_binary_workbook": has_binary_workbook,
     }
+
+
+def _parse_content_types_stream(
+    stream: Any,
+    *,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+    seen_ns_prefixes: set[str] | None = None,
+    seen_ns_uris: set[str] | None = None,
+) -> dict[str, Any]:
+    """Stream-parse `[Content_Types].xml` in O(1) RAM (entity- & UTF-16-aware, catching M-1 `.xlsb` bypasses)."""
+
+    xml_parts: set[str] = set()
+    xml_exts: set[str] = set()
+    non_xml_parts: set[str] = set()
+    return _scan_content_types(
+        stream, deadline, cancel_event, seen_ns_prefixes, seen_ns_uris, xml_parts, xml_exts, non_xml_parts
+    )
 
 
 def _iter_rels_stream(

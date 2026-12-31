@@ -5,55 +5,17 @@ from typing import Any
 from sandbox_mcp.pptx_templates.colors import normalize_hex
 
 
-def _normalize_section(raw: dict[str, Any]) -> dict[str, Any]:
-    """Forgivingly normalize common LLM section schemas including corporate icons, timelines, layouts & clones."""
-    if not isinstance(raw, dict):
-        return {
-            "heading": "Overview",
-            "subtitle": "",
-            "kicker": "",
-            "layout": "",
-            "layout_low": "",
-            "override_bg": None,
-            "text": "",
-            "bullets": [str(raw)],
-            "metrics": [],
-            "columns": [],
-            "icon_items": [],
-            "steps": [],
-            "table": None,
-            "chart": None,
-            "callout": None,
-            "image": None,
-            "clone_slide": None,
-            "replacements": None,
-            "shape_updates": None,
-            "table_updates": None,
-            "notes": None,
-        }
-
-    heading = str(
-        raw.get("heading") or raw.get("title") or raw.get("slide_title") or raw.get("name") or ""
-    ).strip()
-    subtitle = str(raw.get("subtitle") or raw.get("takeaway") or raw.get("subhead") or "").strip()
-    kicker = str(
-        raw.get("kicker") or raw.get("category") or raw.get("eyebrow") or raw.get("tag") or ""
-    ).strip()
-    raw_layout = raw.get("layout") if raw.get("layout") is not None else raw.get("layout_name")
-    if raw_layout is None and raw.get("layout_index") is not None:
-        raw_layout = raw.get("layout_index")
-    layout_val: str | int = raw_layout if isinstance(raw_layout, int) else str(raw_layout or "").strip()
-    layout_low = str(layout_val).lower()
-    text = str(raw.get("text") or raw.get("body") or raw.get("summary") or raw.get("paragraph") or "").strip()
-    notes = str(raw.get("notes") or raw.get("speaker_notes") or "").strip() or None
-
-    raw_bullets = raw.get("bullets") or raw.get("points") or raw.get("highlights")
-    bullets: list[str] = []
-    if isinstance(raw_bullets, list):
-        bullets = [str(b).strip() for b in raw_bullets if str(b).strip()]
-    elif isinstance(raw_bullets, str) and raw_bullets.strip():
-        bullets = [ln.lstrip("•-* ").strip() for ln in raw_bullets.splitlines() if ln.strip()]
-
+def _build_section(
+    raw: dict[str, Any],
+    heading,
+    subtitle,
+    kicker,
+    layout_val: str | int,
+    layout_low,
+    text,
+    notes,
+    bullets: list[str],
+) -> dict[str, Any]:
     metrics: list[dict[str, Any]] = []
     raw_metrics = raw.get("metrics") or raw.get("kpis") or raw.get("stats")
     if isinstance(raw_metrics, list):
@@ -138,3 +100,55 @@ def _normalize_section(raw: dict[str, Any]) -> dict[str, Any]:
         "notes": notes,
         "override_bg": normalize_hex(raw.get("override_bg") or raw.get("background")),
     }
+
+
+def _normalize_section(raw: dict[str, Any]) -> dict[str, Any]:
+    """Forgivingly normalize common LLM section schemas including corporate icons, timelines, layouts & clones."""
+    if not isinstance(raw, dict):
+        return {
+            "heading": "Overview",
+            "subtitle": "",
+            "kicker": "",
+            "layout": "",
+            "layout_low": "",
+            "override_bg": None,
+            "text": "",
+            "bullets": [str(raw)],
+            "metrics": [],
+            "columns": [],
+            "icon_items": [],
+            "steps": [],
+            "table": None,
+            "chart": None,
+            "callout": None,
+            "image": None,
+            "clone_slide": None,
+            "replacements": None,
+            "shape_updates": None,
+            "table_updates": None,
+            "notes": None,
+        }
+
+    heading = str(
+        raw.get("heading") or raw.get("title") or raw.get("slide_title") or raw.get("name") or ""
+    ).strip()
+    subtitle = str(raw.get("subtitle") or raw.get("takeaway") or raw.get("subhead") or "").strip()
+    kicker = str(
+        raw.get("kicker") or raw.get("category") or raw.get("eyebrow") or raw.get("tag") or ""
+    ).strip()
+    raw_layout = raw.get("layout") if raw.get("layout") is not None else raw.get("layout_name")
+    if raw_layout is None and raw.get("layout_index") is not None:
+        raw_layout = raw.get("layout_index")
+    layout_val: str | int = raw_layout if isinstance(raw_layout, int) else str(raw_layout or "").strip()
+    layout_low = str(layout_val).lower()
+    text = str(raw.get("text") or raw.get("body") or raw.get("summary") or raw.get("paragraph") or "").strip()
+    notes = str(raw.get("notes") or raw.get("speaker_notes") or "").strip() or None
+
+    raw_bullets = raw.get("bullets") or raw.get("points") or raw.get("highlights")
+    bullets: list[str] = []
+    if isinstance(raw_bullets, list):
+        bullets = [str(b).strip() for b in raw_bullets if str(b).strip()]
+    elif isinstance(raw_bullets, str) and raw_bullets.strip():
+        bullets = [ln.lstrip("•-* ").strip() for ln in raw_bullets.splitlines() if ln.strip()]
+
+    return _build_section(raw, heading, subtitle, kicker, layout_val, layout_low, text, notes, bullets)

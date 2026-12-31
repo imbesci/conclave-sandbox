@@ -38,31 +38,7 @@ def _remove_section_lst(pres_root: LET._Element) -> None:
             ext_el.remove(sec_lst)
 
 
-def _read_masters(
-    parts: dict[str, bytes], slide_h, pres_root: LET._Element | None, pres_rels: dict[str, tuple[str, str]]
-):
-    if "ppt/_rels/presentation.xml.rels" in parts:
-        try:
-            rroot = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
-            for rel in rroot.findall(f"{{{_NS_REL}}}Relationship"):
-                rid = rel.get("Id", "")
-                rtype = rel.get("Type", "")
-                tgt = _resolve_target("ppt/presentation.xml", rel.get("Target", ""))
-                if rid and tgt:
-                    pres_rels[rid] = (rtype, tgt)
-        except Exception:
-            pass
-
-    ordered_masters: list[str] = []
-    if pres_root is not None:
-        for sm_id in pres_root.findall(f"{{{_NS_P}}}sldMasterIdLst/{{{_NS_P}}}sldMasterId"):
-            rid = sm_id.get(f"{{{_NS_OREL}}}id", "")
-            if rid in pres_rels and pres_rels[rid][1] in parts and pres_rels[rid][1] not in ordered_masters:
-                ordered_masters.append(pres_rels[rid][1])
-    for k in sorted(parts):
-        if re.fullmatch(r"ppt/slideMasters/slideMaster\d+\.xml", k) and k not in ordered_masters:
-            ordered_masters.append(k)
-
+def _read_master_layouts(parts: dict[str, bytes], slide_h, ordered_masters: list[str]):
     fallback_themes = sorted(k for k in parts if re.fullmatch(r"ppt/theme/theme\d+\.xml", k))
     default_theme_part = fallback_themes[0] if fallback_themes else None
 
@@ -138,6 +114,34 @@ def _read_masters(
             "mroot": mroot,
         }
     return ordered_masters, default_theme_part, master_info, ordered_layout_parts, seen_layouts
+
+
+def _read_masters(
+    parts: dict[str, bytes], slide_h, pres_root: LET._Element | None, pres_rels: dict[str, tuple[str, str]]
+):
+    if "ppt/_rels/presentation.xml.rels" in parts:
+        try:
+            rroot = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
+            for rel in rroot.findall(f"{{{_NS_REL}}}Relationship"):
+                rid = rel.get("Id", "")
+                rtype = rel.get("Type", "")
+                tgt = _resolve_target("ppt/presentation.xml", rel.get("Target", ""))
+                if rid and tgt:
+                    pres_rels[rid] = (rtype, tgt)
+        except Exception:
+            pass
+
+    ordered_masters: list[str] = []
+    if pres_root is not None:
+        for sm_id in pres_root.findall(f"{{{_NS_P}}}sldMasterIdLst/{{{_NS_P}}}sldMasterId"):
+            rid = sm_id.get(f"{{{_NS_OREL}}}id", "")
+            if rid in pres_rels and pres_rels[rid][1] in parts and pres_rels[rid][1] not in ordered_masters:
+                ordered_masters.append(pres_rels[rid][1])
+    for k in sorted(parts):
+        if re.fullmatch(r"ppt/slideMasters/slideMaster\d+\.xml", k) and k not in ordered_masters:
+            ordered_masters.append(k)
+
+    return _read_master_layouts(parts, slide_h, ordered_masters)
 
 
 def _read_layouts(

@@ -94,7 +94,7 @@ class Upkeep(Heartbeats, WarmPool):
                         summary["errors"].append(f"ended:{sess['session_id']}:{exc}")
         return hb_healthy, hb_unknown
 
-    async def _clean_up_storage(self, summary: dict, hb_healthy: set[str]) -> None:
+    async def _stop_unused_sandboxes(self, summary: dict, hb_healthy: set[str]) -> None:
         for sess in await self.store.unused(self.limits):
             sid = sess["session_id"]
             sbid = str(sess.get("sandbox_id") or "")
@@ -138,6 +138,7 @@ class Upkeep(Heartbeats, WarmPool):
             except Exception as exc:
                 summary["errors"].append(f"legacy:{sb['sandbox_id']}:{exc}")
 
+    async def _delete_expired_work(self, summary: dict) -> None:
         seen_destroy: set[str] = set()
         for sb in [
             *(await self.store.surplus_clean(self.limits)),
@@ -198,6 +199,11 @@ class Upkeep(Heartbeats, WarmPool):
                     await asyncio.gather(*(_retire_man(u, exc) for u, exc in fail_mans))
         except Exception as exc:
             summary["errors"].append(f"gc_manifests:{exc}")
+
+    async def _clean_up_storage(self, summary: dict, hb_healthy: set[str]) -> None:
+        await self._stop_unused_sandboxes(summary, hb_healthy)
+
+        await self._delete_expired_work(summary)
 
     async def upkeep_once(self) -> dict:
         """One clean-up, blob/manifest GC, liveness check, and warm-pool pass (one replica at a time)."""

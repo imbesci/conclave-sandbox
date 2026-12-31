@@ -28,6 +28,64 @@ def _prov_from_dict(d: dict[str, Any] | None) -> DeliverableProvenance | None:
     )
 
 
+def _create_office_file(params, prov) -> dict[str, Any]:
+    if prov is None:
+        raise ValueError("missing provenance")
+    fmt = str(params.pop("format")).lower()
+    if fmt == "xlsx":
+        out_bytes, meta = create_xlsx(provenance=prov, **params)
+    elif fmt == "docx":
+        out_bytes, meta = create_docx(provenance=prov, **params)
+    elif fmt == "pptx":
+        raw_blobs = params.pop("asset_blobs_b64", None)
+        blob_map: dict[str, bytes] = (
+            {str(k): base64.b64decode(v) for k, v in raw_blobs.items()} if isinstance(raw_blobs, dict) else {}
+        )
+        tpl_b64 = params.pop("template_b64", None)
+        tpl_key = params.pop("template_key", None)
+        if tpl_key is not None and str(tpl_key) in blob_map:
+            params["template_bytes"] = blob_map[str(tpl_key)]
+        elif tpl_b64 is not None:
+            params["template_bytes"] = base64.b64decode(tpl_b64)
+        logo_b64 = params.pop("logo_b64", None)
+        logo_key = params.pop("logo_key", None)
+        if logo_key is not None and str(logo_key) in blob_map:
+            params["logo_bytes"] = blob_map[str(logo_key)]
+        elif logo_b64 is not None:
+            params["logo_bytes"] = base64.b64decode(logo_b64)
+        logo_dark_b64 = params.pop("logo_dark_b64", None)
+        logo_dark_key = params.pop("logo_dark_key", None)
+        if logo_dark_key is not None and str(logo_dark_key) in blob_map:
+            params["logo_dark_bytes"] = blob_map[str(logo_dark_key)]
+        elif logo_dark_b64 is not None:
+            params["logo_dark_bytes"] = base64.b64decode(logo_dark_b64)
+        simg_keys = params.pop("slide_image_keys", None)
+        simgs_b64 = params.pop("slide_images_b64", None)
+        if isinstance(simg_keys, dict):
+            params["slide_images"] = {
+                int(k): blob_map[str(v)] for k, v in simg_keys.items() if str(v) in blob_map
+            }
+        elif isinstance(simgs_b64, dict):
+            params["slide_images"] = {int(k): base64.b64decode(v) for k, v in simgs_b64.items()}
+        cfont_keys = params.pop("custom_font_keys", None)
+        cfonts_b64 = params.pop("custom_fonts_b64", None)
+        if isinstance(cfont_keys, list):
+            params["custom_fonts"] = [
+                (str(fn), blob_map[str(fk)]) for fn, fk in cfont_keys if str(fk) in blob_map
+            ]
+        elif isinstance(cfonts_b64, list):
+            params["custom_fonts"] = [(str(fn), base64.b64decode(fb)) for fn, fb in cfonts_b64]
+        out_bytes, meta = create_pptx(provenance=prov, **params)
+    else:
+        raise ValueError("unsupported format")
+    return {
+        "ok": True,
+        "data_b64": base64.b64encode(out_bytes).decode("ascii"),
+        "meta": meta,
+        "format": fmt,
+    }
+
+
 def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
     action = str(req["action"])
     params = dict(req.get("params") or {})
@@ -48,63 +106,7 @@ def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "result": export_office_content(data, **params)}
 
     if action == "create":
-        if prov is None:
-            raise ValueError("missing provenance")
-        fmt = str(params.pop("format")).lower()
-        if fmt == "xlsx":
-            out_bytes, meta = create_xlsx(provenance=prov, **params)
-        elif fmt == "docx":
-            out_bytes, meta = create_docx(provenance=prov, **params)
-        elif fmt == "pptx":
-            raw_blobs = params.pop("asset_blobs_b64", None)
-            blob_map: dict[str, bytes] = (
-                {str(k): base64.b64decode(v) for k, v in raw_blobs.items()}
-                if isinstance(raw_blobs, dict)
-                else {}
-            )
-            tpl_b64 = params.pop("template_b64", None)
-            tpl_key = params.pop("template_key", None)
-            if tpl_key is not None and str(tpl_key) in blob_map:
-                params["template_bytes"] = blob_map[str(tpl_key)]
-            elif tpl_b64 is not None:
-                params["template_bytes"] = base64.b64decode(tpl_b64)
-            logo_b64 = params.pop("logo_b64", None)
-            logo_key = params.pop("logo_key", None)
-            if logo_key is not None and str(logo_key) in blob_map:
-                params["logo_bytes"] = blob_map[str(logo_key)]
-            elif logo_b64 is not None:
-                params["logo_bytes"] = base64.b64decode(logo_b64)
-            logo_dark_b64 = params.pop("logo_dark_b64", None)
-            logo_dark_key = params.pop("logo_dark_key", None)
-            if logo_dark_key is not None and str(logo_dark_key) in blob_map:
-                params["logo_dark_bytes"] = blob_map[str(logo_dark_key)]
-            elif logo_dark_b64 is not None:
-                params["logo_dark_bytes"] = base64.b64decode(logo_dark_b64)
-            simg_keys = params.pop("slide_image_keys", None)
-            simgs_b64 = params.pop("slide_images_b64", None)
-            if isinstance(simg_keys, dict):
-                params["slide_images"] = {
-                    int(k): blob_map[str(v)] for k, v in simg_keys.items() if str(v) in blob_map
-                }
-            elif isinstance(simgs_b64, dict):
-                params["slide_images"] = {int(k): base64.b64decode(v) for k, v in simgs_b64.items()}
-            cfont_keys = params.pop("custom_font_keys", None)
-            cfonts_b64 = params.pop("custom_fonts_b64", None)
-            if isinstance(cfont_keys, list):
-                params["custom_fonts"] = [
-                    (str(fn), blob_map[str(fk)]) for fn, fk in cfont_keys if str(fk) in blob_map
-                ]
-            elif isinstance(cfonts_b64, list):
-                params["custom_fonts"] = [(str(fn), base64.b64decode(fb)) for fn, fb in cfonts_b64]
-            out_bytes, meta = create_pptx(provenance=prov, **params)
-        else:
-            raise ValueError("unsupported format")
-        return {
-            "ok": True,
-            "data_b64": base64.b64encode(out_bytes).decode("ascii"),
-            "meta": meta,
-            "format": fmt,
-        }
+        return _create_office_file(params, prov)
 
     if action == "mutate":
         filename = params.pop("filename", None)

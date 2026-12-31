@@ -80,24 +80,12 @@ def _audit_plain_zip_entries(
     return None
 
 
-def _find_dangerous_parts(
+def _scan_for_dangerous_parts(
     info_by_low: dict[str, zipfile.ZipInfo],
     rels_records: list[tuple[str, str | None, str, str, str, str]],
     allowed_chart_xlsx,
+    dangerous_part_prefixes,
 ):
-    dangerous_part_prefixes = (
-        "word/activex/",
-        "ppt/activex/",
-        "xl/activex/",
-        "word/embeddings/",
-        "ppt/embeddings/",
-        "xl/embeddings/",
-        "xl/externallinks/",
-        "xl/macrosheets/",
-        "xl/dialogsheets/",
-        "xl/querytables/",
-        "customui/",
-    )
     dangerous_exact = {
         "word/vbaproject.bin",
         "word/vbadata.xml",
@@ -184,6 +172,31 @@ def _find_dangerous_parts(
             return (
                 f"Office export blocked: disallowed active content or external relationships ({rpath}:{rid})"
             )
+
+
+def _find_dangerous_parts(
+    info_by_low: dict[str, zipfile.ZipInfo],
+    rels_records: list[tuple[str, str | None, str, str, str, str]],
+    allowed_chart_xlsx,
+):
+    dangerous_part_prefixes = (
+        "word/activex/",
+        "ppt/activex/",
+        "xl/activex/",
+        "word/embeddings/",
+        "ppt/embeddings/",
+        "xl/embeddings/",
+        "xl/externallinks/",
+        "xl/macrosheets/",
+        "xl/dialogsheets/",
+        "xl/querytables/",
+        "customui/",
+    )
+    decided = _scan_for_dangerous_parts(
+        info_by_low, rels_records, allowed_chart_xlsx, dangerous_part_prefixes
+    )
+    if decided is not None:
+        return decided
 
 
 def _read_content_types(
