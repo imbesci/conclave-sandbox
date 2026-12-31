@@ -170,6 +170,7 @@ async def test_pivot_tags_manifests_and_flat_open_documents(
 
     for _ in range(3):
         assert await cancelling._run_in_fresh_thread(_probe, 1, extra=2) == (3, "copied")
+        workers[-1].join(timeout=5)
         assert not workers[-1].is_alive()
     assert len({id(t) for t in workers}) == 3
     assert all(t.daemon and t is not threading.main_thread() for t in workers)
