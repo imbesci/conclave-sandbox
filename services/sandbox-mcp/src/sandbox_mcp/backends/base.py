@@ -26,10 +26,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .fs_ops import UNREADABLE_NAME, readable_name
+from sandbox_mcp.backends.fs_ops import UNREADABLE_NAME, readable_name
 
 if TYPE_CHECKING:
-    from ..snapshots import SnapshotStore
+    from sandbox_mcp.snapshots import SnapshotStore
 
 WORKDIR = "/work"
 MAX_OUTPUT = 20_000
@@ -927,7 +927,7 @@ class Backend(ABC):
         on_progress: Callable[[], Awaitable[None]] | None = None,
     ) -> tuple[list[str], list[str]]:
         """Restore small verified blobs into ``/work`` in size-limited gzipped tar batches over the exec channel."""
-        from ..snapshots import SnapshotMissing
+        from sandbox_mcp.snapshots import SnapshotMissing
 
         if not items:
             return [], []

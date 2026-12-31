@@ -34,12 +34,12 @@ import httpx
 from conclave_mcp_kit import CoreClient
 from conclave_mcp_kit.guard import Call
 
-from .backends import Backend, ExecHandshakeError, safe_user_path
-from .backends.base import SMALL_FILE_BYTES
-from .config import Limits
-from .snapshots import SnapshotMissing, SnapshotStore, digest, new_blob_nonce
-from .store import HOLDS_SANDBOX, OPEN, LiveWorker, SandboxStore
-from .worker import (
+from sandbox_mcp.backends import Backend, ExecHandshakeError, safe_user_path
+from sandbox_mcp.backends.base import SMALL_FILE_BYTES
+from sandbox_mcp.config import Limits
+from sandbox_mcp.snapshots import SnapshotMissing, SnapshotStore, digest, new_blob_nonce
+from sandbox_mcp.store import HOLDS_SANDBOX, OPEN, LiveWorker, SandboxStore
+from sandbox_mcp.worker import (
     GRACE,
     Worker,
     WorkerBusy,

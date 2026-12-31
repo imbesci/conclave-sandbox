@@ -25,8 +25,8 @@ from typing import Any
 
 from lxml import etree as LET
 
-from .pptx_icons import ICON_ALIASES as _BUILTIN_ICON_ALIASES
-from .pptx_icons import ICON_CATALOG as _BUILTIN_ICON_CATALOG
+from sandbox_mcp.pptx_icons import ICON_ALIASES as _BUILTIN_ICON_ALIASES
+from sandbox_mcp.pptx_icons import ICON_CATALOG as _BUILTIN_ICON_CATALOG
 
 _NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 _NS_REL = "http://schemas.openxmlformats.org/package/2006/relationships"

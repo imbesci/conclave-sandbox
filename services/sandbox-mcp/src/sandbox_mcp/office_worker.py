@@ -32,7 +32,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from .office import (
+from sandbox_mcp.office import (
     DeliverableProvenance,
     create_docx,
     create_pptx,

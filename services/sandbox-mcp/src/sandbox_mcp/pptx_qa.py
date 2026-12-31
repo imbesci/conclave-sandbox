@@ -18,7 +18,7 @@ from typing import Any
 
 from lxml import etree as LET
 
-from .pptx_templates import (
+from sandbox_mcp.pptx_templates import (
     _NS_A,
     _NS_OREL,
     _NS_P,

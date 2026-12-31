@@ -27,9 +27,8 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..snapshots import SnapshotChanged
-from . import fs_ops
-from .base import (
+from sandbox_mcp.backends import fs_ops
+from sandbox_mcp.backends.base import (
     TOO_MUCH,
     Backend,
     ExecHandshakeError,
@@ -38,9 +37,10 @@ from .base import (
     collect,
     safe_path,
 )
+from sandbox_mcp.snapshots import SnapshotChanged
 
 if TYPE_CHECKING:
-    from ..snapshots import SnapshotStore
+    from sandbox_mcp.snapshots import SnapshotStore
 
 log = logging.getLogger("conclave.sandbox.local")
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -709,7 +709,7 @@ class LocalBackend(Backend):
         on_progress=None,
     ) -> tuple[list[str], list[str]]:
         """In-process restore for local workspaces, invoking ``on_progress`` as each file finishes."""
-        from ..snapshots import SnapshotMissing
+        from sandbox_mcp.snapshots import SnapshotMissing
 
         restored: list[str] = []
         missing: list[str] = []

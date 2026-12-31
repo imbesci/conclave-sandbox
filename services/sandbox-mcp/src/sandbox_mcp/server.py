@@ -58,15 +58,12 @@ from conclave_mcp_kit.server import http_app as kit_http_app
 from conclave_mcp_kit.stores import connect_sync
 from mcp.types import CallToolResult, ImageContent, TextContent
 
-from .backends import Backend, SandboxPathError, backend_from_env, safe_user_path
+from sandbox_mcp.backends import Backend, SandboxPathError, backend_from_env, safe_user_path
 
 log = logging.getLogger("conclave.sandbox.server")
-from .config import Limits
-from .deliverables import (
-    DeliverableProvenance,
-    build_ic_memo_pdf,
-)
-from .office import (
+from sandbox_mcp.config import Limits
+from sandbox_mcp.deliverables import DeliverableProvenance, build_ic_memo_pdf
+from sandbox_mcp.office import (
     _ZIP_EOCD_SIG,
     _ZIP_TAIL_SCAN_BYTES,
     MAX_ARCHIVE_ENTRIES,
@@ -88,11 +85,11 @@ from .office import (
     validate_zip_strict_layout,
     verify_office_output_invariants,
 )
-from .office_worker import OfficeWorkerError, disable_process_dumpable, run_office_in_executor
-from .pptx_templates import search_harvested_icons, validate_font_bytes
-from .sessions import MAX_SEED_PATHS, SaveReport, SessionBusy, SessionLease, SessionManager
-from .snapshots import SnapshotStore
-from .store import SandboxStore
+from sandbox_mcp.office_worker import OfficeWorkerError, disable_process_dumpable, run_office_in_executor
+from sandbox_mcp.pptx_templates import search_harvested_icons, validate_font_bytes
+from sandbox_mcp.sessions import MAX_SEED_PATHS, SaveReport, SessionBusy, SessionLease, SessionManager
+from sandbox_mcp.snapshots import SnapshotStore
+from sandbox_mcp.store import SandboxStore
 
 SERVER = "sandbox"
 TEMPLATES = {"python"}

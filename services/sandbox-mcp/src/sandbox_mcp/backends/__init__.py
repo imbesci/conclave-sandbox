@@ -2,20 +2,27 @@ from __future__ import annotations
 
 import os
 
-from .base import Backend, ExecHandshakeError, ExecResult, SandboxPathError, safe_path, safe_user_path
+from sandbox_mcp.backends.base import (
+    Backend,
+    ExecHandshakeError,
+    ExecResult,
+    SandboxPathError,
+    safe_path,
+    safe_user_path,
+)
 
 
 def backend_from_env() -> Backend:
     kind = os.environ.get("CONCLAVE_SANDBOX_BACKEND", "local")
     if kind == "kubernetes":
-        from .kubernetes import KubernetesBackend
+        from sandbox_mcp.backends.kubernetes import KubernetesBackend
 
         return KubernetesBackend()
     if kind == "docker":
-        from .docker import DockerBackend
+        from sandbox_mcp.backends.docker import DockerBackend
 
         return DockerBackend()
-    from .local import LocalBackend
+    from sandbox_mcp.backends.local import LocalBackend
 
     return LocalBackend()
 

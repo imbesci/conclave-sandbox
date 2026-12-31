@@ -780,7 +780,7 @@ async def test_background_runs_yield_expiry_legacy_and_supervisor_recovery(
 
     mgr.limits = limits.with_(max_total=4, max_per_person=4, retention_days=7)
     from session_svc.app import db as core_db
-    from session_svc.tasks_api import _create_task_in_tx
+    from session_svc.tasks.tasks_api import _create_task_in_tx
 
     with core_db.tx() as conn:
         bg_task = _create_task_in_tx(

@@ -27,7 +27,7 @@ try:
 except ImportError:
     AsyncConnectionPool = None
 
-from .config import Limits
+from sandbox_mcp.config import Limits
 
 OPEN = ("waiting", "starting", "ready", "busy", "idle", "saving", "stopped")
 RUNNING = ("ready", "busy", "idle")

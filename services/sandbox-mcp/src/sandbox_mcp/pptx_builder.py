@@ -29,8 +29,8 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any
 
-from .pptx_icons import render_icon_shapes, resolve_icon_name
-from .pptx_templates import (
+from sandbox_mcp.pptx_icons import render_icon_shapes, resolve_icon_name
+from sandbox_mcp.pptx_templates import (
     HarvestedIcon,
     LayoutSpec,
     PlaceholderSpec,
@@ -1855,7 +1855,7 @@ def _render_chart_png(
     except Exception:
         return None
 
-    from .sandbox_helpers import waterfall_totals
+    from sandbox_mcp.sandbox_helpers import waterfall_totals
 
     marks: list[bool | None] = []
     ctype = str(chart.get("type") or "bar").strip().lower().replace("-", "_")

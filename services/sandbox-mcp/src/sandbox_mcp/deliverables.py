@@ -19,15 +19,10 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-from .office import (
-    DeliverableProvenance,
-    create_docx,
-    create_pptx,
-    create_xlsx,
-)
-from .office import escape_spreadsheet_text as _escape_spreadsheet_text
-from .office import is_safe_excel_formula as _is_safe_excel_formula
-from .pptx_builder import shown_decimals
+from sandbox_mcp.office import DeliverableProvenance, create_docx, create_pptx, create_xlsx
+from sandbox_mcp.office import escape_spreadsheet_text as _escape_spreadsheet_text
+from sandbox_mcp.office import is_safe_excel_formula as _is_safe_excel_formula
+from sandbox_mcp.pptx_builder import shown_decimals
 
 __all__ = [
     "DeliverableProvenance",

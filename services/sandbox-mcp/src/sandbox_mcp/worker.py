@@ -9,8 +9,8 @@ import shlex
 from functools import lru_cache
 from pathlib import Path
 
-from . import py_worker, sandbox_helpers
-from .backends import Backend
+from sandbox_mcp import py_worker, sandbox_helpers
+from sandbox_mcp.backends import Backend
 
 GRACE = 5
 PREWARM = [m for m in os.environ.get("CONCLAVE_SANDBOX_PREWARM", "numpy,pandas").split(",") if m]

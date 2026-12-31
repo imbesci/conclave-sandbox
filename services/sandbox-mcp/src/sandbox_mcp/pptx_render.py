@@ -23,13 +23,13 @@ from typing import Any
 
 from lxml import etree as LET
 
-from .pptx_qa import (
+from sandbox_mcp.pptx_qa import (
     _extract_placeholder_default_style,
     _ordered_slide_parts,
     _safe_int,
     audit_pptx_layout,
 )
-from .pptx_templates import (
+from sandbox_mcp.pptx_templates import (
     _NS_A,
     _NS_OREL,
     _NS_P,
