@@ -6,6 +6,7 @@ from sandbox_mcp.office.pptx.deck_edit import DeckEdit
 from sandbox_mcp.office.pptx.pictures import _add_slide_picture, _replace_slide_picture
 from sandbox_mcp.office.pptx.slide_parts import _safe_emu
 from sandbox_mcp.office.pptx.text_edits import _extract_op_image_bytes
+from sandbox_mcp.office.xlsx.cell_operations import _OpSpec
 
 _SMALLEST_EMU = 91_440
 

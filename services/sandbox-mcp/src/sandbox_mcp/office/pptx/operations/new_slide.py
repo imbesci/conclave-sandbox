@@ -10,6 +10,7 @@ from sandbox_mcp.office.pptx.media import _REL_IMAGE, _ensure_pptx_media_content
 from sandbox_mcp.office.pptx.notes import _write_notes_slide
 from sandbox_mcp.office.pptx.slide_parts import _pick_layout_for_section
 from sandbox_mcp.office.pptx.text_edits import _extract_op_image_bytes
+from sandbox_mcp.office.xlsx.cell_operations import _OpSpec
 from sandbox_mcp.office.xml_names import _NS_REL, _REL_SLIDE_LAYOUT
 from sandbox_mcp.pptx_builder.assets import SlideImageAsset
 from sandbox_mcp.pptx_builder.content_slide import build_modern_content_slide
