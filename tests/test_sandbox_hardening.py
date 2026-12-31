@@ -857,7 +857,7 @@ def _spawn_sandbox_server(
     if container_semantics:
         boot = (
             "import os, uvicorn\n"
-            "from sandbox_mcp.backends.local import LocalBackend\n"
+            "from sandbox_mcp.backends.local.backend import LocalBackend\n"
             "from sandbox_mcp.server import create, http_app\n"
             "class ContainerSimBackend(LocalBackend):\n"
             "    def runner_config(self, handle):\n"
