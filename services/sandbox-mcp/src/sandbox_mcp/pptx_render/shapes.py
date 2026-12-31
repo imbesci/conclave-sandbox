@@ -3,6 +3,7 @@ from __future__ import annotations
 from lxml import etree as LET
 
 from sandbox_mcp.pptx_qa.basics import _safe_int
+from sandbox_mcp.pptx_qa.deck_file import _placeholder_box
 from sandbox_mcp.pptx_qa.text_size import _extract_placeholder_default_style
 from sandbox_mcp.pptx_render.drawing import _draw_cust_geom
 from sandbox_mcp.pptx_render.painter import Placement, SlideLayer, SlidePainter
@@ -23,7 +24,8 @@ def _draw_shape(painter: SlidePainter, node: LET._Element, layer: SlideLayer, pl
         kind = (placeholder.get("type") or "obj").strip()
         index = placeholder.get("idx")
         if cx <= 0 or cy <= 0:
-            x, y, cx, cy = _inherited_bounds(painter, kind, index) or (x, y, cx, cy)
+            inherited = _placeholder_box(painter.look.placeholder_bounds, kind, index)
+            x, y, cx, cy = inherited or (x, y, cx, cy)
     if cx <= 0 or cy <= 0:
         return
     left, top, w, h = placement.box(painter.size, x, y, cx, cy)
@@ -32,17 +34,6 @@ def _draw_shape(painter: SlidePainter, node: LET._Element, layer: SlideLayer, pl
     text_body = node.find(f"{{{_NS_P}}}txBody")
     if text_body is not None:
         _draw_text_box(painter, text_body, box, _text_defaults(painter, kind, index))
-
-
-def _inherited_bounds(
-    painter: SlidePainter, kind: str, index: str | None
-) -> tuple[int, int, int, int] | None:
-    bounds = painter.look.placeholder_bounds
-    return (
-        bounds.get((kind, index))
-        or bounds.get((kind, None))
-        or (bounds.get(("body", None)) if kind == "obj" else None)
-    )
 
 
 def _text_defaults(painter: SlidePainter, kind: str | None, index: str | None) -> TextDefaults:

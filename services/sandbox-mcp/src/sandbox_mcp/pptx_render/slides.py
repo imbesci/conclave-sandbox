@@ -8,15 +8,16 @@ from typing import Any
 from lxml import etree as LET
 
 from sandbox_mcp.pptx_qa.basics import _safe_int
+from sandbox_mcp.pptx_qa.deck_file import DeckFile
 from sandbox_mcp.pptx_qa.layout_audit import audit_pptx_layout
 from sandbox_mcp.pptx_render.colors import _hex_to_rgba
-from sandbox_mcp.pptx_render.deck_file import DeckFile
 from sandbox_mcp.pptx_render.drawing import _rel_map_for
 from sandbox_mcp.pptx_render.encoding import _encode_bounded_preview_image
 from sandbox_mcp.pptx_render.limits import DEFAULT_PREVIEW_WIDTH, MAX_PREVIEW_SLIDES
 from sandbox_mcp.pptx_render.nodes import _draw_nodes
 from sandbox_mcp.pptx_render.painter import Placement, SlideLayer, SlidePainter
 from sandbox_mcp.pptx_render.sizing import PreviewSize, _preview_size
+from sandbox_mcp.pptx_render.slide_look import _look_of_slide
 from sandbox_mcp.pptx_templates.xml_names import _NS_P
 
 
@@ -75,11 +76,10 @@ def _render_slide(
 ) -> dict[str, Any] | None:
     from PIL import Image, ImageDraw
 
-    slide_root = deck.xml(deck.slides[index])
-    if slide_root is None:
+    slide = deck.slide(index)
+    if slide is None:
         return None
-    layout_part, master_part = deck.layout_and_master(deck.slides[index])
-    look = deck.look_of(slide_root, layout_part, master_part)
+    look = _look_of_slide(deck, slide)
     canvas = Image.new("RGBA", (size.width, size.height), _hex_to_rgba(look.background, 255))
     painter = SlidePainter(
         parts=deck.parts,
@@ -90,11 +90,11 @@ def _render_slide(
         draw=ImageDraw.Draw(canvas, "RGBA"),
         slide_number=str(index + 1),
     )
-    if _shows_master(slide_root):
-        if look.layout_root is None or _shows_master(look.layout_root):
-            _draw_layer(painter, look.master_root, master_part, skip_placeholders=True)
-        _draw_layer(painter, look.layout_root, layout_part, skip_placeholders=True)
-    _draw_layer(painter, slide_root, deck.slides[index], skip_placeholders=False)
+    if slide.shows_master:
+        _draw_layer(painter, slide.master_root, slide.master_part, skip_placeholders=True)
+    if slide.shows_layout:
+        _draw_layer(painter, slide.layout_root, slide.layout_part, skip_placeholders=True)
+    _draw_layer(painter, slide.root, slide.part, skip_placeholders=False)
     data, mime_type, width, height = _encode_bounded_preview_image(canvas.convert("RGB"), Image)
     return {
         "slide_index": index,
@@ -103,10 +103,6 @@ def _render_slide(
         "mime_type": mime_type,
         "data_b64": base64.b64encode(data).decode("ascii"),
     }
-
-
-def _shows_master(root: LET._Element) -> bool:
-    return (root.get("showMasterSp") or "1").strip().lower() not in ("0", "false")
 
 
 def _draw_layer(
