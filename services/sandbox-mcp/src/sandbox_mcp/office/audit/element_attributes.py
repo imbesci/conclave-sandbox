@@ -11,25 +11,12 @@ from sandbox_mcp.office.audit.ods_formulas import (
     _audit_smil_anim_formula,
     _normalize_ods_formula,
 )
+from sandbox_mcp.office.audit.part_audit import XmlPartAudit
 from sandbox_mcp.office.formulas.safety import explain_unsafe_excel_formula
 from sandbox_mcp.office.sanitizing.relationships import _local_name, _ns_uri
 
 
-def _check_element_attributes(
-    pname: str,
-    defined_entries: list[tuple[str, str, str]],
-    declared_names: set[str],
-    safe_names: set[str],
-    deferred_formulas: list[tuple[str, str | None, str, str]],
-    seen_deferred: set[tuple[str, str]] | None,
-    declared_names_lower: set[str] | None,
-    safe_names_lower: set[str] | None,
-    ancestors: list[tuple[str, str, str | None]],
-    el,
-    loc,
-    uri,
-    _record_violation,
-) -> None:
+def _check_element_attributes(part: XmlPartAudit, el, loc, uri) -> None:
     odf_types: list[str] = []
     odf_vals: list[str] = []
     el_odf_name = ""
@@ -52,16 +39,8 @@ def _check_element_attributes(
     )
     has_formula_type = any(t == "formula" for t in odf_types)
     if odf_vals and (has_formula_type or is_cf_entry_loc):
-        _check_odf_values(
-            pname,
-            deferred_formulas,
-            seen_deferred,
-            safe_names_lower,
-            _record_violation,
-            odf_vals,
-            has_formula_type,
-        )
-    in_odf_spreadsheet = any(a_loc == "spreadsheet" for a_loc, _, _ in ancestors)
+        _check_odf_values(part, odf_vals, has_formula_type)
+    in_odf_spreadsheet = any(a_loc == "spreadsheet" for a_loc, _, _ in part.ancestors)
     for ak, av in el.attrib.items():
         if not av:
             continue
@@ -73,40 +52,19 @@ def _check_element_attributes(
             if "animation" in a_uri or (not a_uri and "animation" in uri.lower()):
                 areason = _audit_smil_anim_formula(av)
                 if areason is not None:
-                    _record_violation({"kind": "odf_anim_formula", "part": pname, "reason": areason})
+                    part.report({"kind": "odf_anim_formula", "part": part.name, "reason": areason})
                 continue
             if (not in_odf_spreadsheet) and (av.strip().lower().startswith("ooow:") or loc == "sequence"):
                 wreason = _audit_ooow_formula(av, seq_name=el_odf_name)
                 if wreason is not None:
-                    _record_violation({"kind": "odf_writer_formula", "part": pname, "reason": wreason})
+                    part.report({"kind": "odf_writer_formula", "part": part.name, "reason": wreason})
                 continue
             ods_expr = _normalize_ods_formula(av)
             reason = explain_unsafe_excel_formula(
-                ods_expr, allowed_names_lower=safe_names_lower, require_leading_equals=True
+                ods_expr, allowed_names_lower=part.safe_names_lower, require_leading_equals=True
             )
-            _defer_or_report_ods_formula(
-                pname, deferred_formulas, seen_deferred, _record_violation, ods_expr, reason
-            )
+            _defer_or_report_ods_formula(part, ods_expr, reason)
         elif aloc == "expression" and loc == "named-expression":
-            _check_ods_named_expression(
-                pname,
-                defined_entries,
-                declared_names,
-                safe_names,
-                declared_names_lower,
-                safe_names_lower,
-                av,
-                _record_violation,
-                el_odf_name,
-            )
+            _check_ods_named_expression(part, av, el_odf_name)
         else:
-            _check_ods_condition(
-                pname,
-                deferred_formulas,
-                seen_deferred,
-                safe_names_lower,
-                loc,
-                av,
-                _record_violation,
-                aloc,
-            )
+            _check_ods_condition(part, loc, av, aloc)
