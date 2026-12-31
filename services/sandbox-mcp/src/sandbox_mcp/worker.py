@@ -7,10 +7,10 @@ import os
 import secrets
 import shlex
 from functools import lru_cache
-from pathlib import Path
 
-from sandbox_mcp import py_worker, sandbox_helpers
+from sandbox_mcp import py_worker
 from sandbox_mcp.backends import Backend
+from sandbox_mcp.shipped_source import shipped_source
 
 GRACE = 5
 PREWARM = [m for m in os.environ.get("CONCLAVE_SANDBOX_PREWARM", "numpy,pandas").split(",") if m]
@@ -52,12 +52,12 @@ class WorkerBusy(Exception):
 
 @lru_cache(maxsize=1)
 def _code() -> str:
-    return Path(py_worker.__file__).read_text()
+    return shipped_source("sandbox_mcp.py_worker")
 
 
 @lru_cache(maxsize=1)
 def _helpers_code() -> str:
-    return Path(sandbox_helpers.__file__).read_text()
+    return shipped_source("sandbox_mcp.sandbox_helpers")
 
 
 class Worker:

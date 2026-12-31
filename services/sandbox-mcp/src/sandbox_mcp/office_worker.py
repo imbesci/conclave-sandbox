@@ -319,10 +319,11 @@ def _prov_to_dict(prov: DeliverableProvenance | None) -> dict[str, Any] | None:
 @functools.lru_cache(maxsize=1)
 def _runtime_bundle_hash() -> str:
     """Deterministic SHA-256 of all Office runtime modules, used to validate pre-baked executor bytecode."""
-    here = Path(__file__).resolve().parent
+    from sandbox_mcp.shipped_source import shipped_source
+
     h = hashlib.sha256()
     for fname in sorted(_OFFICE_MODULES):
-        raw = (here / fname).read_bytes()
+        raw = shipped_source(f"sandbox_mcp.{Path(fname).stem}").encode("utf-8")
         h.update(fname.encode("utf-8") + b"\0" + str(len(raw)).encode("ascii") + b"\0" + raw)
     return h.hexdigest()
 
@@ -331,11 +332,12 @@ def _runtime_bundle_hash() -> str:
 def _runtime_bundle_b64() -> str:
     """Package `pptx_icons.py`, `pptx_templates.py`, `pptx_builder.py`, `sandbox_helpers.py`, `office.py`, and
     `office_worker.py` in memory for zero-disk execution inside executor sandboxes."""
-    here = Path(__file__).resolve().parent
+    from sandbox_mcp.shipped_source import shipped_source
+
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for fname in _OFFICE_MODULES:
-            zf.writestr(fname, (here / fname).read_bytes())
+            zf.writestr(fname, shipped_source(f"sandbox_mcp.{Path(fname).stem}"))
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 

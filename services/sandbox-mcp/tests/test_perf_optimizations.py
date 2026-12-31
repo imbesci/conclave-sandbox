@@ -470,16 +470,16 @@ async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path
     from sandbox_mcp import office_worker as ow_mod
     from sandbox_mcp.backends import base as base_mod
     from sandbox_mcp.backends.local import LocalBackend
+    from sandbox_mcp.shipped_source import shipped_source
 
     prebaked = tmp_path / "prebaked"
     pkg_dir = prebaked / "sandbox_mcp"
     pkg_dir.mkdir(parents=True)
 
-    src_pkg = Path(ow_mod.__file__).resolve().parent
-    shutil.copy(src_pkg / "backends" / "fs_ops.py", prebaked / "fs_ops.py")
+    (prebaked / "fs_ops.py").write_text(shipped_source("sandbox_mcp.backends.fs_ops"))
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     for fname in ow_mod._OFFICE_MODULES:
-        shutil.copy(src_pkg / fname, pkg_dir / fname)
+        (pkg_dir / fname).write_text(shipped_source(f"sandbox_mcp.{Path(fname).stem}"))
     os.chmod(pkg_dir, 0o555)
     os.chmod(prebaked, 0o555)
 

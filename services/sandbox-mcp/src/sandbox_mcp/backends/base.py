@@ -23,10 +23,10 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sandbox_mcp.backends.fs_ops import UNREADABLE_NAME, readable_name
+from sandbox_mcp.shipped_source import shipped_source
 
 if TYPE_CHECKING:
     from sandbox_mcp.snapshots import SnapshotStore
@@ -183,7 +183,7 @@ def _set_bounded_latch(
 
 @functools.lru_cache(maxsize=1)
 def _fs_ops_source() -> tuple[str, int, str]:
-    raw = Path(__file__).with_name("fs_ops.py").read_bytes()
+    raw = shipped_source("sandbox_mcp.backends.fs_ops").encode("utf-8")
     return raw.decode("utf-8"), len(raw), hashlib.sha256(raw).hexdigest()
 
 
