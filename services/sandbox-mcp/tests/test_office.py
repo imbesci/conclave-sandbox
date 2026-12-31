@@ -1525,7 +1525,7 @@ def test_issue2_verify_office_output_invariants_rejects_hostile_executor_outputs
 
     import json
 
-    from sandbox_mcp.export_checks.zip_xml import _scan_zip_xml
+    from sandbox_mcp.export_checks.zip_scan import _scan_zip_xml
     from sandbox_mcp.office.limits import MAX_INSPECT_JSON_BYTES
     from sandbox_mcp.tools.worker_results import _cap_server_inspect_payload
 

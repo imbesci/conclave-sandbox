@@ -4,7 +4,7 @@ import json
 import math
 from typing import Any
 
-from sandbox_mcp.export_checks.zip_xml import _scan_zip_xml
+from sandbox_mcp.export_checks.zip_scan import _scan_zip_xml
 from sandbox_mcp.office.audit.output_checks import verify_office_output_invariants
 from sandbox_mcp.office.limits import MAX_INSPECT_JSON_BYTES
 from sandbox_mcp.office.provenance import DeliverableProvenance

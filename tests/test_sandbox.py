@@ -1319,8 +1319,8 @@ async def test_port_audit_outer_dlp_scan_multipart_gzip_and_office_epoch_bounds(
     import lzma
     import tarfile
 
+    from sandbox_mcp.export_checks.payload_scan import _scan_payload
     from sandbox_mcp.export_checks.workspace_archives import _scan_tar_gz
-    from sandbox_mcp.export_checks.zip_xml import _scan_payload
     from sandbox_mcp.office.docx.creating import create_docx
     from sandbox_mcp.office.provenance import DeliverableProvenance
 

@@ -1959,7 +1959,7 @@ def test_scan_zip_xml_detects_utf32_secret_in_zip_extra_field():
     import io
     import zipfile
 
-    from sandbox_mcp.export_checks import zip_xml
+    from sandbox_mcp.export_checks import zip_scan
     from sandbox_mcp.office.zip_files import parts as office_parts
 
     secret = "AKIAIOSFODNN7EXAMPLE"
@@ -1973,10 +1973,10 @@ def test_scan_zip_xml_detects_utf32_secret_in_zip_extra_field():
         zf.writestr(zi, b"benign text")
     raw_zip = buf.getvalue()
 
-    assert zip_xml._scan_zip_xml(raw_zip) is not None
+    assert zip_scan._scan_zip_xml(raw_zip) is not None
     parts, infos, comment = office_parts._read_zip_parts_with_meta(raw_zip)
     assert (
-        zip_xml._scan_zip_xml(
+        zip_scan._scan_zip_xml(
             raw_zip, preloaded_parts=parts, preloaded_infos=infos, preloaded_comment=comment
         )
         is not None
@@ -2051,7 +2051,7 @@ def test_bomless_utf32_secret_blocked_across_all_dlp_paths():
     import io
     import zipfile
 
-    from sandbox_mcp.export_checks import xml_text, zip_xml
+    from sandbox_mcp.export_checks import xml_text, zip_scan
     from sandbox_mcp.office.zip_files import parts as office_parts
 
     secret_utf32 = b"x" + "AKIAIOSFODNN7EXAMPLE".encode("utf-32-le")
@@ -2064,10 +2064,10 @@ def test_bomless_utf32_secret_blocked_across_all_dlp_paths():
         zf.writestr("notes.bin", payload_with_eocd)
     raw_zip = buf.getvalue()
 
-    assert zip_xml._scan_zip_xml(raw_zip) is not None
+    assert zip_scan._scan_zip_xml(raw_zip) is not None
     parts, infos, comment = office_parts._read_zip_parts_with_meta(raw_zip)
     assert (
-        zip_xml._scan_zip_xml(
+        zip_scan._scan_zip_xml(
             raw_zip, preloaded_parts=parts, preloaded_infos=infos, preloaded_comment=comment
         )
         is not None

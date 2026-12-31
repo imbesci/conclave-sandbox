@@ -25,8 +25,8 @@ from sandbox_mcp.export_checks.limits import (
     _OLE2_MAGIC,
     _OOXML_EXPORT_EXTS,
 )
+from sandbox_mcp.export_checks.payload_scan import _scan_payload
 from sandbox_mcp.export_checks.workspace_archives import _inspect_tar_gz
-from sandbox_mcp.export_checks.zip_xml import _scan_payload
 from sandbox_mcp.office.audit.flat_odf import looks_like_flat_odf_bytes
 from sandbox_mcp.sessions.errors import SessionBusy
 from sandbox_mcp.store.store import SandboxStore

@@ -9,7 +9,8 @@ from lxml import etree as LET
 
 from sandbox_mcp.office.audit.limits import _MAX_AUDIT_RELS
 from sandbox_mcp.office.audit.streams import _clear_stream_element, _looks_like_xml_bytes
-from sandbox_mcp.office.audit.xml_guard import _check_xml_name_len, _record_xml_ns, _SafeXmlGuardStream
+from sandbox_mcp.office.audit.xml_guard import _SafeXmlGuardStream
+from sandbox_mcp.office.audit.xml_guard_limits import _check_xml_name_len, _record_xml_ns
 from sandbox_mcp.office.sanitizing.relationships import _local_name, _owner_part_from_rels_path
 
 

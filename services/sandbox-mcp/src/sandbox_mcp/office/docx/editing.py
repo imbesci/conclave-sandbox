@@ -21,7 +21,7 @@ from sandbox_mcp.office.docx.paragraph_edits import (
 )
 from sandbox_mcp.office.provenance import DeliverableProvenance
 from sandbox_mcp.office.sanitizing.package import canonicalize_ooxml_zip
-from sandbox_mcp.office.xlsx.editing import _OpSpec
+from sandbox_mcp.office.xlsx.cell_operations import _OpSpec
 from sandbox_mcp.office.xml_basics import _parse_xml, _to_xml_bytes, strip_xml_ctrl
 from sandbox_mcp.office.xml_names import _NS_W, _NS_XML
 from sandbox_mcp.office.zip_files.checking import validate_office_input_bounds

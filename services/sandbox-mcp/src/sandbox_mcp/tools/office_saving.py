@@ -11,7 +11,7 @@ from mcp.types import CallToolResult
 from sandbox_mcp.backends import Backend
 from sandbox_mcp.export_checks.cancelling import _run_in_fresh_thread
 from sandbox_mcp.export_checks.xml_text import _scan_export_normalized
-from sandbox_mcp.export_checks.zip_xml import _scan_zip_xml
+from sandbox_mcp.export_checks.zip_scan import _scan_zip_xml
 from sandbox_mcp.office.provenance import DeliverableProvenance
 from sandbox_mcp.sessions.models import SessionLease
 from sandbox_mcp.store.store import SandboxStore

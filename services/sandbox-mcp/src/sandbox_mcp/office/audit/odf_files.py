@@ -4,11 +4,8 @@ import io
 import threading
 from typing import Any
 
-from sandbox_mcp.office.audit.xml_parts import (
-    _finalize_xml_formula_audit,
-    _FirstViolationError,
-    _stream_audit_xml_part,
-)
+from sandbox_mcp.office.audit.violations import _FirstViolationError
+from sandbox_mcp.office.audit.xml_parts import _finalize_xml_formula_audit, _stream_audit_xml_part
 
 
 def audit_odf_flat_xml(

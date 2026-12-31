@@ -544,7 +544,7 @@ def test_v3_audit_regressions_export_limits_csv_prefix_xlsb_xlfn_sheetnames_and_
 
     import pandas as pd
     from sandbox_mcp.export_checks.file_kinds import _is_zip_bytes
-    from sandbox_mcp.export_checks.zip_xml import _scan_payload
+    from sandbox_mcp.export_checks.payload_scan import _scan_payload
     from sandbox_mcp.office.audit import xlsx_parts
     from sandbox_mcp.office.formulas import safety
     from sandbox_mcp.office.sanitizing import parts as office_parts
@@ -2154,7 +2154,7 @@ async def test_v8_audit_svg_rel_xml_forward_pax_zip_cd_snapshot_markup_and_ods()
     import zipfile
     import zlib
 
-    from sandbox_mcp.export_checks import archive_audit, tar_headers, workspace_archives, zip_xml
+    from sandbox_mcp.export_checks import archive_audit, payload_scan, tar_headers, workspace_archives
     from sandbox_mcp.office.zip_files import checking
 
     h1_buf = io.BytesIO()
@@ -2242,7 +2242,7 @@ async def test_v8_audit_svg_rel_xml_forward_pax_zip_cd_snapshot_markup_and_ods()
         tb.write(ti2.tobuf(format=tarfile.PAX_FORMAT))
         tb.write(b"hi" + b"\x00" * 510 + b"\x00" * 1024)
         if is_global or b"size=0" in pax_bytes:
-            assert zip_xml._scan_payload(tb.getvalue()) is not None
+            assert payload_scan._scan_payload(tb.getvalue()) is not None
         else:
             assert (
                 tar_headers._precheck_tar_bytes(tb.getvalue(), max_entries=100, max_entry_bytes=10_000)
@@ -2289,7 +2289,7 @@ async def test_v8_audit_svg_rel_xml_forward_pax_zip_cd_snapshot_markup_and_ods()
         + fn
     )
     eocd_m2 = struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 1, 1, len(cd), len(lfh) + len(cdata), 0)
-    blk_m2 = zip_xml._scan_payload(lfh + cdata + cd + eocd_m2)
+    blk_m2 = payload_scan._scan_payload(lfh + cdata + cd + eocd_m2)
     assert blk_m2 is not None and "credential" in blk_m2.lower(), (
         f"M-2 ZIP truncated file_size bypassed: {blk_m2}"
     )
@@ -2318,10 +2318,10 @@ async def test_v8_audit_svg_rel_xml_forward_pax_zip_cd_snapshot_markup_and_ods()
         b"x" * (262_144 - 11) + b"AKIAIOSF<!-- c -->ODNN7EXAMPLE",
         b"x" * (262_144 - 1) + b"<b/>" + b"y",
     ):
-        res_m3 = zip_xml._scan_payload(m3_blob)
+        res_m3 = payload_scan._scan_payload(m3_blob)
         if b"AKIA" in m3_blob:
             assert res_m3 is not None and "credential" in res_m3.lower(), f"M-3 missed: {m3_blob[:60]!r}"
-    assert zip_xml._scan_payload(b"&#" + b"9" * 5000 + b";") is None
+    assert payload_scan._scan_payload(b"&#" + b"9" * 5000 + b";") is None
 
     def _make_ods(body: str) -> bytes:
         ob = io.BytesIO()
@@ -2382,7 +2382,7 @@ async def test_v9_audit_utf16_zip64_deflate_odf_docx_math_snapshot_and_markup() 
     import tarfile
     import zipfile
 
-    from sandbox_mcp.export_checks import archive_audit, tar_headers, workspace_archives, zip_xml
+    from sandbox_mcp.export_checks import archive_audit, payload_scan, tar_headers, workspace_archives
     from sandbox_mcp.office.audit import xml_guard
     from sandbox_mcp.office.zip_files import end_record
 
@@ -2424,7 +2424,7 @@ async def test_v9_audit_utf16_zip64_deflate_odf_docx_math_snapshot_and_markup() 
         zf.writestr("empty.txt", b"")
         zf.writestr("zeros_262165.bin", b"\x00" * 262_165)
         zf.writestr("zeros_262300.bin", b"\x00" * 262_300)
-    assert zip_xml._scan_payload(z_m4.getvalue()) is None
+    assert payload_scan._scan_payload(z_m4.getvalue()) is None
     with zipfile.ZipFile(io.BytesIO(z_m4.getvalue()), "r") as zf:
         empty_info = zf.getinfo("empty.txt")
     fn_b = b"empty.xml"
@@ -2437,7 +2437,7 @@ async def test_v9_audit_utf16_zip64_deflate_odf_docx_math_snapshot_and_markup() 
     )
     eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(cd), len(lfh), 0)
     zero_raw_zip = lfh + cd + eocd
-    assert zip_xml._scan_payload(zero_raw_zip) is None
+    assert payload_scan._scan_payload(zero_raw_zip) is None
     assert empty_info.file_size == 0
 
     ods_real = io.BytesIO()
@@ -2573,11 +2573,11 @@ async def test_v9_audit_utf16_zip64_deflate_odf_docx_math_snapshot_and_markup() 
         b"5009 size=" + b"9" * 5000 + b"\n", is_global=False, max_entry_bytes=10_000_000
     )
     assert bad_pax_sz_err is not None
-    assert zip_xml._scan_payload(b'<?xml version="1.0" encoding="undefined"?><a/>') is None
-    assert zip_xml._scan_payload(b'<?xml version="1.0" encoding="idna"?><a/>') is None
-    assert zip_xml._scan_payload(gzip.compress(b'<?xml version="1.0" encoding="idna"?><a/>')) is None
+    assert payload_scan._scan_payload(b'<?xml version="1.0" encoding="undefined"?><a/>') is None
+    assert payload_scan._scan_payload(b'<?xml version="1.0" encoding="idna"?><a/>') is None
+    assert payload_scan._scan_payload(gzip.compress(b'<?xml version="1.0" encoding="idna"?><a/>')) is None
 
-    assert "credential" in (zip_xml._scan_payload(b'AKIAIOSF<b title="<a">ODNN7EXAMPLE" >') or "")
+    assert "credential" in (payload_scan._scan_payload(b'AKIAIOSF<b title="<a">ODNN7EXAMPLE" >') or "")
 
 
 def test_v10_audit_utf16_zip64_charrefs_odf_and_attr_formulas(tmp_path: Path) -> None:
@@ -2596,7 +2596,7 @@ def test_v10_audit_utf16_zip64_charrefs_odf_and_attr_formulas(tmp_path: Path) ->
     import tarfile
     import zipfile
 
-    from sandbox_mcp.export_checks import archive_audit, workspace_archives, zip_xml
+    from sandbox_mcp.export_checks import archive_audit, payload_scan, workspace_archives
     from sandbox_mcp.office.audit import flat_odf, xml_guard
     from sandbox_mcp.office.formulas import safety
     from sandbox_mcp.office.zip_files import checking, end_record
@@ -2630,7 +2630,7 @@ def test_v10_audit_utf16_zip64_charrefs_odf_and_attr_formulas(tmp_path: Path) ->
     valid_z64 = raw_z[:eocd_pos] + z64_eocd + z64_loc + raw_z[eocd_pos:]
     assert end_record.find_zip_eocd(valid_z64) is not None
     checking.validate_office_input_bounds(valid_z64)
-    assert zip_xml._scan_payload(valid_z64) is None
+    assert payload_scan._scan_payload(valid_z64) is None
     assert archive_audit._audit_exported_archive(valid_z64, False) is None
     bad_z64_eocd = struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, 0, 0, cd_sz, cd_off)
     bad_z64 = raw_z[:eocd_pos] + bad_z64_eocd + z64_loc + raw_z[eocd_pos:]
@@ -2642,7 +2642,9 @@ def test_v10_audit_utf16_zip64_charrefs_odf_and_attr_formulas(tmp_path: Path) ->
         b"&#" + b"0" * 100 + b"65;KIAIOSFODNN7EXAMPLE",
         b'AKIAIOSF<b title="\n<a">ODNN7EXAMPLE" >',
     ):
-        assert "credential" in (zip_xml._scan_payload(secret_payload) or ""), f"missed: {secret_payload!r}"
+        assert "credential" in (payload_scan._scan_payload(secret_payload) or ""), (
+            f"missed: {secret_payload!r}"
+        )
 
     many_nr = (
         '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
@@ -2828,7 +2830,7 @@ def test_v11_audit_xmlns_odf_decoy_cfvo_pivot_quadratic_and_lows(tmp_path: Path)
     import time
     import zipfile
 
-    from sandbox_mcp.export_checks import archive_audit, zip_xml
+    from sandbox_mcp.export_checks import archive_audit, payload_scan
     from sandbox_mcp.office.audit import xml_guard
     from sandbox_mcp.office.zip_files import end_record
 
@@ -2966,7 +2968,7 @@ def test_v11_audit_xmlns_odf_decoy_cfvo_pivot_quadratic_and_lows(tmp_path: Path)
 
     for blob in (b"<!---->" * 570_000, b"<?a?>" * 800_000):
         t0 = time.monotonic()
-        assert zip_xml._scan_payload(blob) is None
+        assert payload_scan._scan_payload(blob) is None
         assert (time.monotonic() - t0) < 2.5, f"quadratic slowdown on {blob[:10]!r}"
     t0 = time.monotonic()
     gs = xml_guard._SafeXmlGuardStream(io.BytesIO(b"<root>" + b"<!---->" * 250_000 + b"</root>"))
@@ -2974,13 +2976,13 @@ def test_v11_audit_xmlns_odf_decoy_cfvo_pivot_quadratic_and_lows(tmp_path: Path)
         pass
     assert (time.monotonic() - t0) < 2.0
 
-    assert "credential" in (zip_xml._scan_payload(b'AKIAIOSF<b title="x>y<a">ODNN7EXAMPLE" >') or "")
-    assert "credential" in (zip_xml._scan_payload(b"AKIAIOSF<b title='x>y<a'>ODNN7EXAMPLE' >") or "")
+    assert "credential" in (payload_scan._scan_payload(b'AKIAIOSF<b title="x>y<a">ODNN7EXAMPLE" >') or "")
+    assert "credential" in (payload_scan._scan_payload(b"AKIAIOSF<b title='x>y<a'>ODNN7EXAMPLE' >") or "")
 
     key = "AKIAIOSFODNN7EXAMPLE"
     encoded_key = "".join(f"&#{'0' * 450}{ord(c)};" for c in key).encode("ascii")
     padded_secret = (b"x" * (262_144 - len(encoded_key) // 2)) + encoded_key + (b"y" * 1024)
-    assert "credential" in (zip_xml._scan_payload(padded_secret) or "")
+    assert "credential" in (payload_scan._scan_payload(padded_secret) or "")
 
     fods_long_comment = (
         b"<?xml version='1.0' encoding='UTF-8'?>"
@@ -3065,7 +3067,7 @@ def test_v11_audit_xmlns_odf_decoy_cfvo_pivot_quadratic_and_lows(tmp_path: Path)
             ["bsdtar", "--format", "zip", "-cf", "-", "-C", str(tmp_path), "a.csv"]
         )
         assert end_record.find_zip_eocd(bsdtar_zip) is not None
-        assert zip_xml._scan_payload(bsdtar_zip) is None
+        assert payload_scan._scan_payload(bsdtar_zip) is None
         assert archive_audit._audit_exported_archive(bsdtar_zip, False) is None
     plain_z = io.BytesIO()
     with zipfile.ZipFile(plain_z, "w") as zf:
@@ -3101,7 +3103,14 @@ async def test_v12_audit_fresh_thread_redos_pivot_tags_manifest_and_flat_odf(
     from sandbox_mcp import server as srv_mod
     from sandbox_mcp.export_checks import cancelling, text_scanner, xml_text
     from sandbox_mcp.export_checks import limits as server_limits
-    from sandbox_mcp.office.audit import flat_odf, ods_conditions, ods_formulas, xlsx_parts, xml_guard
+    from sandbox_mcp.office.audit import (
+        flat_odf,
+        ods_conditions,
+        ods_formulas,
+        xlsx_parts,
+        xml_guard,
+        xml_guard_limits,
+    )
     from sandbox_mcp.office.audit import limits as office_limits
 
     files: dict[str, bytes] = {}
@@ -3272,13 +3281,13 @@ async def test_v12_audit_fresh_thread_redos_pivot_tags_manifest_and_flat_odf(
     assert await _export("ok.xlsx", _xlsx(f'<worksheet xmlns="{ss_ns}"/>')) is None
     assert await _snapshot({"./a.csv": b"a,b\n1,2\n"}) is None
 
-    many_pis = "".join(f"<?p{i}?>" for i in range(xml_guard._MAX_XML_PIS + 1))
+    many_pis = "".join(f"<?p{i}?>" for i in range(xml_guard_limits._MAX_XML_PIS + 1))
     assert "processing instructions" in (await _export("pi.xlsx", _xlsx(f"<r>{many_pis}</r>")) or "")
     assert (
         await _export("pi_ok.xlsx", _xlsx('<?mso-application progid="Excel.Sheet"?>' + "<?p?>" * 50 + "<r/>"))
         is None
     )
-    long_name = "t" * (xml_guard._MAX_XML_NAME_LEN + 1)
+    long_name = "t" * (xml_guard_limits._MAX_XML_NAME_LEN + 1)
     for bad_xml in (f"<r><{long_name}/></r>", f'<r {long_name}="1"/>', f'<x:{long_name} xmlns:x="urn:x"/>'):
         assert "oversized XML name" in (await _export("name.xlsx", _xlsx(bad_xml)) or "")
         for part in ("[Content_Types].xml", "_rels/.rels"):
@@ -3288,7 +3297,9 @@ async def test_v12_audit_fresh_thread_redos_pivot_tags_manifest_and_flat_odf(
                 part: bad_xml,
             }
             assert "oversized XML name" in (await _export("name.xlsx", _zip(pkg)) or ""), part
-    assert await _export("name_ok.xlsx", _xlsx(f"<r><{'t' * xml_guard._MAX_XML_NAME_LEN}/></r>")) is None
+    assert (
+        await _export("name_ok.xlsx", _xlsx(f"<r><{'t' * xml_guard_limits._MAX_XML_NAME_LEN}/></r>")) is None
+    )
 
     def _cond(expr: str) -> bytes:
         return _odf("spreadsheet", f"<table:content-validation table:condition={quoteattr(expr)}/>")

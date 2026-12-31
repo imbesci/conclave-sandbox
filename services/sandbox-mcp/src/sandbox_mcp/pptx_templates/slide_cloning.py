@@ -4,7 +4,6 @@ import re
 
 from lxml import etree as LET
 
-from sandbox_mcp.pptx_templates.inspecting import _remove_section_lst
 from sandbox_mcp.pptx_templates.package_paths import (
     _parse_xml,
     _rel_path_for,
@@ -18,6 +17,7 @@ from sandbox_mcp.pptx_templates.part_names import (
     next_numbered_part,
     next_rel_id,
 )
+from sandbox_mcp.pptx_templates.template_parts import _remove_section_lst
 from sandbox_mcp.pptx_templates.xml_names import (
     _CT_CHART,
     _CT_NOTES_SLIDE,

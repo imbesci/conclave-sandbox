@@ -4,7 +4,7 @@ import io
 import zipfile
 from typing import Literal
 
-from sandbox_mcp.office.audit.archives import is_tar_header_bytes
+from sandbox_mcp.office.audit.nested_archives import is_tar_header_bytes
 from sandbox_mcp.office.zip_files.end_record import has_aligned_zip_eocd
 
 

@@ -19,7 +19,7 @@ from sandbox_mcp.office.xml_names import (
     _REL_SLIDE_MASTER,
     _REL_THEME,
 )
-from sandbox_mcp.pptx_templates.inspecting import _remove_section_lst as _remove_pptx_section_lst
+from sandbox_mcp.pptx_templates.template_parts import _remove_section_lst as _remove_pptx_section_lst
 
 
 def _remove_slides_and_prune(parts: dict[str, bytes], entries: list[tuple[str, str, str]]) -> None:

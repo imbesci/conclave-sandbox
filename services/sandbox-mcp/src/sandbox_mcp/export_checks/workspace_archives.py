@@ -9,11 +9,11 @@ import zlib
 from sandbox_mcp.export_checks.cancelling import _check_server_abort
 from sandbox_mcp.export_checks.decompression import _BoundedDecompressStream
 from sandbox_mcp.export_checks.file_kinds import _compressed_kind, _is_tar_bytes
+from sandbox_mcp.export_checks.payload_scan import _scan_payload
 from sandbox_mcp.export_checks.streams import _PrefixStream
 from sandbox_mcp.export_checks.tar_headers import _TarDlpAbort, _TarHeaderGuardAbort
 from sandbox_mcp.export_checks.tar_members import _validate_tar_member_and_meta
 from sandbox_mcp.export_checks.xml_text import _scan_export_normalized
-from sandbox_mcp.export_checks.zip_xml import _scan_payload
 from sandbox_mcp.office.limits import MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_TOTAL_BYTES
 
 MAX_SNAPSHOT_MEMBERS = MAX_ARCHIVE_ENTRIES

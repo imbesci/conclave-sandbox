@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 from sandbox_mcp.office.audit.streams import _check_audit_abort
-from sandbox_mcp.office.audit.xml_guard import _MAX_XML_TAG_BYTES
+from sandbox_mcp.office.audit.xml_guard_limits import _MAX_XML_TAG_BYTES
 
 _XML_MISC_RE = re.compile(r"(?:[\ufeff \t\r\n]++|<!--(?:[^-]++|-(?!->))*+-->|<\?(?:[^?]++|\?(?!>))*+\?>)*+")
 

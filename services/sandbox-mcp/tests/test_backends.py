@@ -585,7 +585,7 @@ async def test_a29_batched_transfer_chunked_k8s_put_and_security(tmp_path, monke
 
     from kubernetes import client
     from kubernetes.stream import ws_client
-    from sandbox_mcp.backends.base import file_transfers, snapshot_transfers
+    from sandbox_mcp.backends.base import file_transfers, snapshot_restores, snapshot_uploads
     from sandbox_mcp.backends.base.results import ExecResult
     from sandbox_mcp.snapshots.store import SnapshotStore
 
@@ -663,7 +663,8 @@ async def test_a29_batched_transfer_chunked_k8s_put_and_security(tmp_path, monke
 
     try:
         monkeypatch.setattr(file_transfers, "PART_BYTES", 32_000)
-        monkeypatch.setattr(snapshot_transfers, "PART_BYTES", 32_000)
+        monkeypatch.setattr(snapshot_restores, "PART_BYTES", 32_000)
+        monkeypatch.setattr(snapshot_uploads, "PART_BYTES", 32_000)
         bind_target(h1)
         exec_count = 0
         big_data = os.urandom(90_000)
@@ -674,7 +675,8 @@ async def test_a29_batched_transfer_chunked_k8s_put_and_security(tmp_path, monke
         assert not any(p.name.startswith(".put-") for p in conclave_entries)
 
         monkeypatch.setattr(file_transfers, "PART_BYTES", 4_000_000)
-        monkeypatch.setattr(snapshot_transfers, "PART_BYTES", 4_000_000)
+        monkeypatch.setattr(snapshot_restores, "PART_BYTES", 4_000_000)
+        monkeypatch.setattr(snapshot_uploads, "PART_BYTES", 4_000_000)
         src_work = tmp_path / "boxes" / "a29-src" / "work"
         expected_small: dict[str, bytes] = {}
         for i in range(350):
@@ -949,7 +951,7 @@ async def test_fs_ops_error_messages_non_symlink_enotdir_and_non_ascii_mark(tmp_
     import os
     from pathlib import Path
 
-    from sandbox_mcp.backends.base import file_transfers, snapshot_transfers
+    from sandbox_mcp.backends.base import file_transfers, snapshot_restores, snapshot_uploads
     from sandbox_mcp.backends.base import limits as base_limits
     from sandbox_mcp.backends.base.backend import Backend
 
@@ -963,7 +965,8 @@ async def test_fs_ops_error_messages_non_symlink_enotdir_and_non_ascii_mark(tmp_
 
         orig_part = base_limits.PART_BYTES
         file_transfers.PART_BYTES = 16
-        snapshot_transfers.PART_BYTES = 16
+        snapshot_restores.PART_BYTES = 16
+        snapshot_uploads.PART_BYTES = 16
         try:
             with pytest.raises(RuntimeError, match="NotADirectoryError|FileExistsError"):
                 await local.put_file(h, "blocker/big.txt", b"x" * 64)
@@ -972,7 +975,8 @@ async def test_fs_ops_error_messages_non_symlink_enotdir_and_non_ascii_mark(tmp_
                 await local.put_file(h, "symdir/big.txt", b"x" * 64)
         finally:
             file_transfers.PART_BYTES = orig_part
-            snapshot_transfers.PART_BYTES = orig_part
+            snapshot_restores.PART_BYTES = orig_part
+            snapshot_uploads.PART_BYTES = orig_part
 
         mark_file = work / ".conclave" / "workspace_mark"
         mark_file.parent.mkdir(parents=True, exist_ok=True)
