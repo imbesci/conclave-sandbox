@@ -13,8 +13,6 @@ from sandbox_mcp.snapshots.digests import digest
 from sandbox_mcp.store.states import HOLDS_SANDBOX
 
 log = logging.getLogger("conclave.sandbox.sessions")
-
-
 _MAX_TRIES = 4
 _MAX_FILES = 5000
 

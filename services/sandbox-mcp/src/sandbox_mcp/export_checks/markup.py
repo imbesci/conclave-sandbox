@@ -3,8 +3,6 @@ from __future__ import annotations
 import re
 
 _FAST_SIMPLE_TAG_RE = re.compile(r"<[^<>]*>")
-
-
 _FAST_QTAG_RE = re.compile(r"""<[A-Za-z/?!][^<>'"]*(?:(?:"[^"<]*"|'[^'<]*')[^<>'"]*)*>""")
 
 
@@ -46,14 +44,8 @@ _HTML_OPEN_TAG_RE = re.compile(
 
 
 _HTML_ATTR_VALUE_RE = re.compile(rf"""[^{_HWS}/>][^{_HWS}/>=]*+[{_HWS}]*+=[{_HWS}]*+(["']?)""")
-
-
 _XML_OPEN_QUOTE_RE = re.compile(r"""<(?:[^"'>]++|"[^"]*+"|'[^']*+')*+(["']?)""")
-
-
 _CLOSED_COMMENT = r"<!--(?:-?>|(?:[^-]++|-(?!-!?>))*+--!?>)"
-
-
 _STATELESS_MARKUP_RE = re.compile(_CLOSED_COMMENT + "|" + _FAST_QTAG_RE.pattern)
 
 
@@ -65,8 +57,6 @@ _AGREED_MARKUP_RE = re.compile(
 
 
 _END_MARK = "\x00"
-
-
 _MAX_OPEN_TOKEN_CARRY = 1_024
 
 

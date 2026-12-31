@@ -10,11 +10,7 @@ from PIL import Image
 from sandbox_mcp.office.provenance import DeliverableProvenance
 
 _NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
-
-
 _NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
-
-
 _NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 
 

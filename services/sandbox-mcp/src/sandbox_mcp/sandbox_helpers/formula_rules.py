@@ -59,26 +59,12 @@ _UNSAFE_QUOTED_SHEET_RE = re.compile(
 
 
 _UNSAFE_FUNC_CALL_RE = re.compile(r"(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_.]*)\s*\(")
-
-
 _UNSAFE_STRUCT_EXT_RE = re.compile(r"https?://|ftp://|file:|\\\\|//|\||[A-Za-z]:[\\/]", re.IGNORECASE)
-
-
 _AFTER_BRACKET_BANG_RE = re.compile(r"^\s*[^+\-*/&,)=<>^;{}\s\[\]]+!")
-
-
 _ILLEGAL_XL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
-
-
 _ROW_TMPL_RE = re.compile(r"\{(?:r|row)([+-]\d+)?\}")
-
-
 _CELL_COL_TMPL_RE = re.compile(r"(?<![A-Za-z0-9_!'])\$?([A-Za-z]{1,3})\$?\{(?:r|row)\}")
-
-
 _RATIO_FORMATS = frozenset({"%", "%0", "%2", "%pts", "%pts0", "x", "x2", "bps"})
-
-
 _XLWS_PREFIX_FUNCS = frozenset({"FILTER", "SORT"})
 
 
@@ -179,9 +165,5 @@ _DYNAMIC_ARRAY_FUNCS = frozenset(
 
 
 _XLFN_IDENT_RE = re.compile(r"(?:[^\W\d]|[_$])(?:\w|[.$])*")
-
-
 _SPILL_CELL_REF_RE = re.compile(r"^\$?[A-Za-z]{1,3}\$?[1-9][0-9]{0,6}$")
-
-
 _ERROR_LITERAL_RE = re.compile(r"^#(?:N/A|REF!|DIV/0!|VALUE!|NAME\?|NUM!|NULL!|CALC!|SPILL!)", re.IGNORECASE)

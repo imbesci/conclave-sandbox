@@ -100,8 +100,6 @@ _STYLE_TOTAL_PCT = _normalize_duke_style(
 
 
 _STYLE_NUM = _normalize_duke_style({"font": {"size": 11, "name": "Calibri"}, "number_format": "#,##0.00"})
-
-
 _STYLE_PCT = _normalize_duke_style({"font": {"size": 11, "name": "Calibri"}, "number_format": "0.0%"})
 
 

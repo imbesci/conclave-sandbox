@@ -17,20 +17,10 @@ import re
 import uuid
 
 PREFIX = "sandbox-snapshots"
-
-
 STREAM_CHUNK = 4 * 1024 * 1024
-
-
 S3_DELETE_BATCH_SIZE = 1000
-
-
 _SHA_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
 _NONCE_RE = re.compile(r"^[0-9a-f]{12}$")
-
-
 log = logging.getLogger("conclave.sandbox.snapshots")
 
 

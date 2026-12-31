@@ -6,20 +6,10 @@ import hmac
 import json
 
 SOCKET = "s"
-
-
 MAX_REQUEST = 4_000_000
-
-
 MAX_NONCES = 200_000
-
-
 EXIT_NO_WORKER = 7
-
-
 EXIT_ENDED = 9
-
-
 EXIT_CUT = 10
 
 

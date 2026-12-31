@@ -8,8 +8,6 @@ from typing import Any
 from sandbox_mcp.shipped_source import shipped_source
 
 _PREBAKED_MISMATCH_EXIT = 77
-
-
 _PREBAKED_LATCH_MAX = 512
 
 

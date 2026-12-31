@@ -9,20 +9,10 @@ from sandbox_mcp.pptx_templates.package_paths import _parse_xml, _resolve_part_k
 from sandbox_mcp.pptx_templates.xml_names import _NS_A, _NS_OREL, _NS_P, _NS_REL
 
 _STD_SLIDE_W = 12_192_000
-
-
 _STD_SLIDE_H = 6_858_000
-
-
 _MAX_SHAPES_PER_SLIDE = 400
-
-
 _MAX_PAIRWISE_BOXES = 160
-
-
 _MAX_AUDITED_SLIDES = 80
-
-
 _WS_RE = re.compile(r"\s+")
 
 

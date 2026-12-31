@@ -33,17 +33,9 @@ from sandbox_mcp.pptx_builder.number_format import shown_decimals
 from sandbox_mcp.sandbox_helpers.column_meaning import adds_up
 
 _PCT_SIGN_RE = re.compile(r"%|(?<![a-z])pct(?![a-z])")
-
-
 _RATE_WORD_RE = re.compile(r"(?<![a-z])(?:rate|margin)s?(?![a-z])")
-
-
 _MONEY = r"(?:[$€£¥]|(?<![a-z])(?:usd|eur|gbp|jpy|chf|cad|aud)(?![a-z]))"
-
-
 _AMOUNT_RE = re.compile(rf"run[\s_-]*rate|margin[\s_-]*(?:loan|call|debt|balance)|margin.*{_MONEY}")
-
-
 _PLAIN_RATE_RE = re.compile(rf"(?:fx|forex|exchange|currency)[\s_-]*rate|{_MONEY}|(?<![a-z])bps?(?![a-z])")
 
 

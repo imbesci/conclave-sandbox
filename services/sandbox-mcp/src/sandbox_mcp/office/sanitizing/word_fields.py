@@ -29,14 +29,8 @@ _SAFE_WORD_FIELD_NAMES = frozenset(
 
 
 _SAFE_EXTERNAL_HYPERLINK_PREFIXES = ("https://", "http://", "mailto:", "#")
-
-
 _FIELD_TOKEN_RE = re.compile(r'"((?:\\.|[^"\\])*)"|(\S+)')
-
-
 _HYPERLINK_NOARG_SWITCHES = frozenset({"\\h", "\\m", "\\n"})
-
-
 _HYPERLINK_ONEARG_SWITCHES = frozenset({"\\l", "\\o", "\\t", "\\*"})
 
 

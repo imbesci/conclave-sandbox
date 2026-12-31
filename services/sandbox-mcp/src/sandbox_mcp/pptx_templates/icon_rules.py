@@ -3,11 +3,7 @@ from __future__ import annotations
 import re
 
 _ICON_MIN_EMU = 137_160
-
-
 _ICON_MAX_EMU = 2_286_000
-
-
 _MAX_HARVESTED_ICONS = 200
 
 
@@ -67,14 +63,8 @@ _GENERIC_SHAPE_NAME_RE = re.compile(
 
 
 _TRIVIAL_PRST_GEOMS = frozenset({"rect", "roundRect", "line", "straightConnector1", "accentBorderCallout1"})
-
-
 _SAFE_ICON_MEDIA_EXTS = frozenset({".svg", ".png", ".jpg", ".jpeg", ".gif"})
-
-
 _ICON_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-
-
 _ICON_WS_RE = re.compile(r"[\r\n\t]+")
 
 

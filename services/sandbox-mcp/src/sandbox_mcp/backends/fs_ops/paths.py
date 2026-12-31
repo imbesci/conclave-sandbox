@@ -4,8 +4,6 @@ import os
 import posixpath
 
 UNREADABLE_NAME = "its name isn't readable text; rename it to have it saved"
-
-
 STREAM_CHUNK = 1024 * 1024
 
 

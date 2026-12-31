@@ -10,8 +10,6 @@ from typing import Any
 from sandbox_mcp.pptx_templates.fonts import validate_font_bytes
 
 _BRAND_FONT_DIR: str | None = None
-
-
 _BRAND_FONT_FAMILIES: dict[str, str] = {}
 
 

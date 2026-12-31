@@ -17,24 +17,10 @@ import re
 from typing import TypeVar
 
 log = logging.getLogger("conclave.sandbox.sessions")
-
-
 SERVER = "sandbox"
-
-
 MAX_SEED_PATHS = 50
-
-
 AUDIT_SECONDS = 5.0
-
-
 AUDIT_ROUND_SECONDS = 30.0
-
-
 _S3_CONCURRENCY = 16
-
-
 SHA256 = re.compile(r"[0-9a-f]{64}")
-
-
 T = TypeVar("T")

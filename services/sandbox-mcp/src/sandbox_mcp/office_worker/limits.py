@@ -7,14 +7,8 @@ import resource
 import sys
 
 DEFAULT_WORKER_TIMEOUT_S = float(os.environ.get("CONCLAVE_OFFICE_WORKER_TIMEOUT_S", "30.0"))
-
-
 DEFAULT_WORKER_MEM_MB = int(os.environ.get("CONCLAVE_OFFICE_WORKER_MEM_MB", "384"))
-
-
 DEFAULT_WORKER_CPU_S = int(os.environ.get("CONCLAVE_OFFICE_WORKER_CPU_S", "30"))
-
-
 DEFAULT_WORKER_FSIZE_MB = int(os.environ.get("CONCLAVE_OFFICE_WORKER_FSIZE_MB", "64"))
 
 
@@ -30,8 +24,6 @@ MAX_CONCURRENT_WORKERS = max(
 
 
 _PREBAKED_MISMATCH_EXIT = 77
-
-
 _PREBAKED_LATCH_MAX = 512
 
 

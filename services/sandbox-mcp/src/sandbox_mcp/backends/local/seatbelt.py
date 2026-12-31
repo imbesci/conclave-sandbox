@@ -17,8 +17,6 @@ import shutil
 import sys
 
 log = logging.getLogger("conclave.sandbox.local")
-
-
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 

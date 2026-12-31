@@ -4,14 +4,8 @@ import html
 import re
 
 _PADDED_HEX_CHARREF_RE = re.compile(r"&#([xX])0+([0-9A-Fa-f]{1,7})(;?)")
-
-
 _PADDED_DEC_CHARREF_RE = re.compile(r"&#0+([0-9]{1,7})(;?)")
-
-
 _LONG_CHARREF_RE = re.compile(r"&#(?:[xX]0*[1-9A-Fa-f][0-9A-Fa-f]{7,}|0*[1-9][0-9]{7,});?")
-
-
 _TRAILING_PADDED_CHARREF_RE = re.compile(r"^&#([xX]?)0+([0-9A-Fa-f]{0,16})$")
 
 
@@ -21,8 +15,6 @@ _TRAILING_PARTIAL_ENTITY_RE = re.compile(
 
 
 _CDATA_DELIM_RE = re.compile(r"<!\[CDATA\[|\]\]>")
-
-
 _BOUNDARY_PREFIXES = ("<![CDATA[", "<!--", "-->", "]]>", "<?", "?>")
 
 

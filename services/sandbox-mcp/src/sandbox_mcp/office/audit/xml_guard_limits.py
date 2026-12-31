@@ -6,14 +6,8 @@ from typing import Any
 from sandbox_mcp.office.sanitizing.relationships import _local_name
 
 _MAX_XML_TAG_BYTES = 131_072
-
-
 _MAX_XML_DECL_BYTES = 8_192
-
-
 _XML_DTD_RE = re.compile(rb"<!\s*(?:doctype|entity)\b", re.IGNORECASE)
-
-
 _XML_DECL_ENC_RE = re.compile(rb"""\bencoding\s*=\s*["']([^"']{1,40})["']""", re.IGNORECASE)
 
 
@@ -34,29 +28,13 @@ _ALLOWED_XML_ENCODINGS = frozenset(
 
 
 _XML_QUOTE_DELIM_RE = re.compile(rb"""["'>]""")
-
-
 _MAX_DISTINCT_XML_TAGS = 2_048
-
-
 _MAX_DISTINCT_XML_ATTRS = 4_096
-
-
 _MAX_DISTINCT_XML_NS = 256
-
-
 _MAX_XML_NS_PREFIX_LEN = 256
-
-
 _MAX_XML_NS_URI_LEN = 4_096
-
-
 _MAX_XML_NAME_LEN = 1_024
-
-
 _MAX_XML_PIS = 10_000
-
-
 _MAX_ODF_MANIFEST_DOCTYPE_BYTES = 512
 
 

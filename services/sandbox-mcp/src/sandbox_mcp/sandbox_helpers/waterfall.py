@@ -6,8 +6,6 @@ from sandbox_mcp.sandbox_helpers.chart_style import chart_style, save_fig
 from sandbox_mcp.sandbox_helpers.number_text import _fmt_num
 
 _TOTAL_LABEL = re.compile(r"(sub-?total|total|ending)|(net|final|closing|close|end)$", re.IGNORECASE)
-
-
 _END_LABEL = re.compile(r"(net|final|closing|close|end|exit|pro[ -]?forma)\b", re.IGNORECASE)
 
 

@@ -117,17 +117,9 @@ _ODF_LITERAL_RE = re.compile(
 
 
 _ODF_LITERAL_OPEN_RE = re.compile(r"""["'\[]""")
-
-
 _CALL_RUN = r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]++)\s*+\("
-
-
 _CALL_RUN_RE = re.compile(_CALL_RUN)
-
-
 _CALL_NAME_START_RE = re.compile(r"\b[A-Za-z_]")
-
-
 _ODF_CALL_SCAN_RE = re.compile(_CALL_RUN + r"""|["'\[()]""")
 
 

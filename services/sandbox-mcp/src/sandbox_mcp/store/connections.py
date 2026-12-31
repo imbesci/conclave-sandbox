@@ -29,11 +29,7 @@ def state_url() -> str:
 
 
 _IAM_TOKEN_LOCK = threading.Lock()
-
-
 _IAM_TOKEN_CACHE: dict[tuple[str, int, str, str], tuple[str, float]] = {}
-
-
 _IAM_TOKEN_TTL_SECONDS = 600.0
 
 

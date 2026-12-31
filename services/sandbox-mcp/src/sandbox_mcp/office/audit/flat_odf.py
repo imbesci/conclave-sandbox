@@ -11,11 +11,7 @@ from sandbox_mcp.office.audit.streams import _check_audit_abort
 from sandbox_mcp.office.audit.xml_guard_limits import _MAX_XML_TAG_BYTES
 
 _XML_MISC_RE = re.compile(r"(?:[\ufeff \t\r\n]++|<!--(?:[^-]++|-(?!->))*+-->|<\?(?:[^?]++|\?(?!>))*+\?>)*+")
-
-
 _FLAT_ODF_MARKERS = ("urn:oasis:names:tc:opendocument", "application/vnd.oasis.opendocument")
-
-
 _XML_QUOTED = r""""[^"]*+"|'[^']*+'"""
 
 
@@ -27,14 +23,8 @@ _XML_DOCTYPE_RE = re.compile(
 
 
 _XML_START_TAG_RE = re.compile(rf"""<(?:[^"'>]++|{_XML_QUOTED})*+>""")
-
-
 _XML_ROOT_NAME_RE = re.compile(r"<(?:[^\s/>:]*:)?([^\s/>:]*)")
-
-
 _LEADING_ZERO_CHARREF_RE = re.compile(r"&#([xX]?)0+(?=[0-9A-Fa-f])")
-
-
 _XML_ENTITY_REF_RE = re.compile(r"&(?!amp;|lt;|gt;|quot;|apos;|#)[^\s;&]+;")
 
 

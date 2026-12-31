@@ -3,14 +3,8 @@ from __future__ import annotations
 import struct
 
 _ZIP_EOCD_SIG = b"PK\x05\x06"
-
-
 _ZIP_MAX_EOCD_SPAN = 65_557
-
-
 _ZIP_MAX_NUL_PADDING = 10_240
-
-
 _ZIP_TAIL_SCAN_BYTES = 76_800
 
 

@@ -4,14 +4,8 @@ import math
 import re
 
 _GRID = 24_000
-
-
 _SCALE = 1_000.0
-
-
 _KAPPA = 0.552284749831
-
-
 _HEX_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
 
 

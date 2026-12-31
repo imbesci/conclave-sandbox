@@ -12,11 +12,7 @@ from typing import Any
 from sandbox_mcp.sandbox_helpers.cells import _dedupe_columns
 
 CSV_SAMPLE_CHARS = 65_536
-
-
 _DOT_DECIMAL_RE = re.compile(r"[-+]?(?:\d+\.(?:\d{1,2}|\d{4,})|0\.\d+|\d{1,3}(?:,\d{3})+\.\d+)")
-
-
 _COMMA_DECIMAL_RE = re.compile(r"[-+]?(?:\d+,(?:\d{1,2}|\d{4,})|0,\d+|\d{1,3}(?:\.\d{3})+,\d+)")
 
 
