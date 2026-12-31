@@ -4,42 +4,24 @@ import hashlib
 from typing import Any
 
 import httpx
-from conclave_mcp_kit import ArtifactStore, CoreClient
-from conclave_mcp_kit.guard import Call
 from mcp.types import CallToolResult
 
-from sandbox_mcp.backends import Backend
 from sandbox_mcp.export_checks.cancelling import _run_in_fresh_thread
 from sandbox_mcp.export_checks.xml_text import _scan_export_normalized
 from sandbox_mcp.export_checks.zip_scan import _scan_zip_xml
-from sandbox_mcp.office.provenance import DeliverableProvenance
-from sandbox_mcp.sessions.models import SessionLease
-from sandbox_mcp.store.store import SandboxStore
 from sandbox_mcp.tools.approvals import _check_gate
-from sandbox_mcp.tools.provenance import _provenance_for
-from sandbox_mcp.tools.results import _redact_evidence_text, _save_refused, labeled_error, out
+from sandbox_mcp.tools.office_run import MadeFile, OfficeRun, ToolStoppedError
+from sandbox_mcp.tools.results import _redact_evidence_text, _save_refused, out
 
 
 async def _finalize_office_output(
-    core: CoreClient | None,
-    backend: Backend | None,
-    store: SandboxStore | None,
-    artifacts: ArtifactStore | None,
-    _mem_source_snapshots,
-    sessions,
-    call: Call,
-    held: SessionLease,
-    labels: list[int],
+    run: OfficeRun,
+    made: MadeFile,
     *,
     tool_name: str,
     action_label: str,
-    data: bytes,
-    fmt: str,
     dest: str,
     fname: str,
-    extra_rx: str,
-    created_iso: str,
-    prov: DeliverableProvenance,
     gate_args: dict[str, Any],
     export_artifact: bool,
     artifact_title: str | None,
@@ -52,20 +34,18 @@ async def _finalize_office_output(
     ev_extra: dict[str, Any] | None,
     payload_extra: dict[str, Any],
     object_ref: str,
-    cited: list[str] | None = None,
-    pre_scanned: bool = False,
+    pre_scanned: bool = True,
 ) -> CallToolResult:
+    """Ask for approval, save the file in the workspace and the room, and answer with its evidence."""
+    core, call, held = run.core, run.call, run.held
+    data, fmt = made.data, made.fmt
     if not pre_scanned:
-        scanner = _scan_zip_xml if fmt in ("docx", "xlsx", "pptx") else _scan_export_normalized
-        blocked = await _run_in_fresh_thread(scanner, data, extra_regex=extra_rx)
-        if blocked:
-            return await labeled_error(core, call, labels, blocked)
-
+        await _refuse_blocked_content(run, made)
     if export_artifact and parent_artifact_id is not None:
         try:
             await core.artifact(parent_artifact_id, task_id=call.claims.task_id, to_revise=True)
         except httpx.HTTPStatusError as exc:
-            return await _save_refused(core, call, labels, exc)
+            return await _save_refused(core, call, run.labels, exc)
 
     content_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
     gated = await _check_gate(
@@ -73,46 +53,21 @@ async def _finalize_office_output(
         call,
         f"sandbox.{tool_name}",
         {**gate_args, "bytes": len(data), "content_sha256": content_sha256},
-        labels,
+        run.labels,
         action_label=action_label,
         labeled_err=True,
     )
     if gated is not None:
         return gated
 
-    if cited is None:
-        _, cited = await _provenance_for(
-            core, store, _mem_source_snapshots, call, created_iso=created_iso, include_sources=True
-        )
-    await backend.put_file(held.handle, dest, data)
-    save_report = await sessions.save_workspace(held, interim=False, own_paths={dest})
-    artifact_ids: list[str] = []
+    await run.services.backend.put_file(held.handle, dest, data)
+    save_report = await run.services.sessions.save_workspace(held, interim=False, own_paths={dest})
     new_artifact_id: str | None = None
     if export_artifact:
-        uri = await artifacts.put(call.claims.space, call.claims.epoch, fname, data)
-        create_kw: dict[str, Any] = {
-            "space_id": call.claims.space,
-            "epoch": call.claims.epoch,
-            "task_id": call.claims.task_id,
-            "label_ids": labels,
-            "uri": uri,
-            "kind": fmt,
-            "name": fname,
-            "size_bytes": len(data),
-            "content_sha256": content_sha256,
-            "render_mode": fmt,
-            "revise_same_name": True,
-        }
-        if artifact_title is not None:
-            create_kw["title"] = artifact_title
-        if parent_artifact_id is not None:
-            create_kw["parent_artifact_id"] = parent_artifact_id
-        try:
-            new_artifact_id = await core.create_artifact(**create_kw)
-        except httpx.HTTPStatusError as exc:
-            return await _save_refused(core, call, labels, exc)
-        artifact_ids.append(new_artifact_id)
-    await store.event(
+        new_artifact_id = await _save_in_room(
+            run, made, fname, content_sha256, artifact_title, parent_artifact_id
+        )
+    await run.services.store.event(
         held.sandbox_id,
         held.session_id,
         call.claims.task_id,
@@ -122,44 +77,86 @@ async def _finalize_office_output(
             "artifact_id": new_artifact_id,
             "format": fmt,
             "bytes": len(data),
-            "sources": cited[:50],
+            "sources": made.cited[:50],
         },
         root_task_id=call.claims.root_task,
     )
-    ev_inputs = [*(ev_inputs_prefix or []), *cited][:20]
-    ev: dict[str, Any] = {
+    extra_rx = run.extra_rx
+    evidence: dict[str, Any] = {
         "kind": "sandbox_cell",
         "title": _redact_evidence_text(ev_title, 200, extra_rx),
         **(ev_extra or {}),
         "format": fmt,
         "artifact_id": new_artifact_id,
-        "watermark": _redact_evidence_text(prov.watermark, 500, extra_rx),
-        "inputs": [_redact_evidence_text(c, 200, extra_rx) for c in ev_inputs],
+        "watermark": _redact_evidence_text(made.prov.watermark, 500, extra_rx),
+        "inputs": [
+            _redact_evidence_text(c, 200, extra_rx) for c in [*(ev_inputs_prefix or []), *made.cited][:20]
+        ],
         "code": _redact_evidence_text(ev_code, 500, extra_rx),
         "stdout": _redact_evidence_text(
             f"{ev_stdout_prefix} ({len(data)} bytes, sha256={content_sha256[:23]}…)", 500, extra_rx
         ),
         "exit_code": 0,
     }
-    payload_out: dict[str, Any] = {
+    payload: dict[str, Any] = {
         **payload_extra,
         "name": fname,
         "format": fmt,
         "bytes": len(data),
         "content_sha256": content_sha256,
-        "watermark": prov.watermark,
-        "sources": cited,
+        "watermark": made.prov.watermark,
+        "sources": made.cited,
     }
     if new_artifact_id:
-        payload_out["artifact_id"] = new_artifact_id
+        payload["artifact_id"] = new_artifact_id
     return await out(
         core,
         call,
         held,
-        labels,
-        payload_out,
-        artifact_ids=artifact_ids or None,
+        run.labels,
+        payload,
+        artifact_ids=[new_artifact_id] if export_artifact else None,
         object_ref=object_ref,
-        evidence=ev,
+        evidence=evidence,
         save=save_report,
     )
+
+
+async def _refuse_blocked_content(run: OfficeRun, made: MadeFile) -> None:
+    scanner = _scan_zip_xml if made.fmt in ("docx", "xlsx", "pptx") else _scan_export_normalized
+    blocked = await _run_in_fresh_thread(scanner, made.data, extra_regex=run.extra_rx)
+    if blocked:
+        raise await run.refusal(blocked)
+
+
+async def _save_in_room(
+    run: OfficeRun,
+    made: MadeFile,
+    fname: str,
+    content_sha256: str,
+    title: str | None,
+    parent_artifact_id: str | None,
+) -> str:
+    claims = run.call.claims
+    uri = await run.services.artifacts.put(claims.space, claims.epoch, fname, made.data)
+    create_kw: dict[str, Any] = {
+        "space_id": claims.space,
+        "epoch": claims.epoch,
+        "task_id": claims.task_id,
+        "label_ids": run.labels,
+        "uri": uri,
+        "kind": made.fmt,
+        "name": fname,
+        "size_bytes": len(made.data),
+        "content_sha256": content_sha256,
+        "render_mode": made.fmt,
+        "revise_same_name": True,
+    }
+    if title is not None:
+        create_kw["title"] = title
+    if parent_artifact_id is not None:
+        create_kw["parent_artifact_id"] = parent_artifact_id
+    try:
+        return await run.core.create_artifact(**create_kw)
+    except httpx.HTTPStatusError as exc:
+        raise ToolStoppedError(await _save_refused(run.core, run.call, run.labels, exc)) from exc

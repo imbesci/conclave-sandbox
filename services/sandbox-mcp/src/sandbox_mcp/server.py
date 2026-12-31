@@ -36,6 +36,7 @@ from sandbox_mcp.tools.exporting import add_exporting_tools
 from sandbox_mcp.tools.files import add_files_tools
 from sandbox_mcp.tools.inspecting import add_inspecting_tools
 from sandbox_mcp.tools.loading import add_loading_tools
+from sandbox_mcp.tools.office_run import OfficeServices
 from sandbox_mcp.tools.running import add_running_tools
 from sandbox_mcp.tools.sessions import add_sessions_tools
 from sandbox_mcp.tools.slide_packs import add_slide_packs_tools
@@ -72,8 +73,7 @@ def create(
         ready=lambda: connect_sync(store.url).close(),
     )
     server._sessions = sessions
-    _task_created_cache: dict[str, str] = {}
-    _mem_source_snapshots: dict[tuple[str, str], list[str]] = {}
+    office = OfficeServices(core, backend, store, artifacts, sessions)
     add_sessions_tools(server, core, backend, store, artifacts, guard, sessions)
     add_loading_tools(server, core, backend, store, artifacts, guard, sessions)
     add_running_tools(server, core, backend, store, guard, sessions)
@@ -81,15 +81,9 @@ def create(
     add_exporting_tools(server, core, backend, store, artifacts, export_audit_sem, guard, sessions)
     add_slide_packs_tools(server, core, backend, artifacts, guard, sessions)
     add_inspecting_tools(server, core, backend, store, artifacts, guard, sessions)
-    add_creating_tools(
-        server, core, backend, store, artifacts, _mem_source_snapshots, _task_created_cache, guard, sessions
-    )
-    add_editing_tools(
-        server, core, backend, store, artifacts, _mem_source_snapshots, _task_created_cache, guard, sessions
-    )
-    add_deliverables_tools(
-        server, core, backend, store, artifacts, _mem_source_snapshots, _task_created_cache, guard, sessions
-    )
+    add_creating_tools(server, office, guard)
+    add_editing_tools(server, office, guard)
+    add_deliverables_tools(server, office, guard)
     add_closing_tools(server, store, guard, sessions)
     return server
 

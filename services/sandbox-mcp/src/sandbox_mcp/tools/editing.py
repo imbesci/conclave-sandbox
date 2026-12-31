@@ -4,48 +4,152 @@ import asyncio
 import hashlib
 import json
 import posixpath
+from dataclasses import dataclass
 from typing import Any
 
-from conclave_mcp_kit import ArtifactStore, CoreClient, refused, text_result
+from conclave_mcp_kit import refused, text_result
 from mcp.types import CallToolResult
 
-from sandbox_mcp.backends import Backend, SandboxPathError, safe_user_path
+from sandbox_mcp.backends import SandboxPathError, safe_user_path
 from sandbox_mcp.export_checks.cancelling import _run_in_fresh_thread
 from sandbox_mcp.export_checks.xml_text import _scan_export_normalized
 from sandbox_mcp.office.zip_files.checking import validate_office_input_bounds
-from sandbox_mcp.office_worker.in_sandbox import run_office_in_executor
 from sandbox_mcp.office_worker.limits import OfficeWorkerError
 from sandbox_mcp.sessions.errors import SessionBusy
-from sandbox_mcp.settings import MAX_PPTX_AUX_ASSETS_BYTES, MAX_PPTX_IMAGES
-from sandbox_mcp.store.store import SandboxStore
-from sandbox_mcp.tools.edit_assets import (
-    _check_operation_assets,
-    _fetch_pack_and_images,
-    _load_pack_for_edit,
-    _record_pack_labels,
-    _take_image_source,
-)
+from sandbox_mcp.tools.edit_assets import EditAssets
 from sandbox_mcp.tools.loading import _name
-from sandbox_mcp.tools.office_assets import _fetch_optional_asset_raw
 from sandbox_mcp.tools.office_files import _load_office_input
+from sandbox_mcp.tools.office_run import MadeFile, OfficeRun, OfficeServices, answer_or_stop
 from sandbox_mcp.tools.office_saving import _finalize_office_output
-from sandbox_mcp.tools.provenance import _provenance_for, _task_created_iso
-from sandbox_mcp.tools.results import labeled_error
-from sandbox_mcp.tools.slide_pack_files import _resolve_slide_pack_for_call
-from sandbox_mcp.tools.worker_results import _verify_and_scan_office_output, _whitelist_worker_meta
 
 
-def add_editing_tools(
-    server,
-    core: CoreClient | None,
-    backend: Backend | None,
-    store: SandboxStore | None,
-    artifacts: ArtifactStore | None,
-    _mem_source_snapshots,
-    _task_created_cache,
-    guard,
-    sessions,
-) -> None:
+@dataclass(frozen=True)
+class _EditRequest:
+    operations: list[dict[str, Any]]
+    path: str | None
+    artifact_id: str | None
+    output_path: str | None
+    title: str | None
+    slide_pack: str | None
+    export_artifact: bool
+    artifact_name: str | None
+
+
+async def _edit(run: OfficeRun, request: _EditRequest) -> CallToolResult:
+    services, call, held = run.services, run.call, run.held
+    src_bytes, src_name, pre_labels, src_art = await _load_office_input(
+        run.core,
+        services.backend,
+        services.artifacts,
+        services.sessions,
+        call,
+        held,
+        request.path,
+        request.artifact_id,
+        taint_now=False,
+    )
+    dest = safe_user_path(
+        request.output_path or (request.path if request.path else f"mutated/{posixpath.basename(src_name)}")
+    )
+    ctx_labels = await run.core.label_set(call.claims.task_id)
+    src_art_labels = list(src_art["label_ids"]) if src_art else []
+    run.labels = sorted(set(pre_labels) | set(ctx_labels) | set(src_art_labels))
+    if not request.operations:
+        raise await run.refusal("operations list must not be empty")
+
+    await run.load_export_rules()
+    raw_ops_blob = await _check_request(run, request, src_bytes)
+    assets = EditAssets(run, request.operations)
+    await assets.load(request.slide_pack)
+
+    await services.sessions.taint(call, held, sorted(set(src_art_labels) | set(assets.labels)) or None)
+    if src_art and request.artifact_id:
+        await services.sessions.record_input(
+            held, request.artifact_id, str(src_art["name"]), str(src_art["name"]), src_art_labels
+        )
+    await run.record_inputs(assets.art_inputs)
+    await run.record_pack_read(assets.pack)
+    await run.settle_reads()
+
+    src_sha = hashlib.sha256(src_bytes).hexdigest()[:24]
+    prov, cited = await run.provenance(
+        f"office_mutate:{src_name}:{src_sha}:{dest}:{hashlib.sha256(raw_ops_blob).hexdigest()}:"
+        f"{','.join(assets.digests)}"
+    )
+    params: dict[str, Any] = {
+        "filename": src_name,
+        "operations": assets.operations,
+        "title": request.title,
+        **assets.worker_params(),
+    }
+    try:
+        made = await run.run_worker("mutate", params, prov, data=src_bytes, original_bytes=src_bytes)
+    except (ValueError, OfficeWorkerError) as exc:
+        raise await run.refusal(f"{run.failed}: {exc}") from exc
+    if made.blocked:
+        raise await run.refusal(made.blocked)
+    made.cited = cited
+    return await _save_edited_file(run, request, assets, made, src_name, dest)
+
+
+async def _check_request(run: OfficeRun, request: _EditRequest, src_bytes: bytes) -> bytes:
+    raw_ops_blob = json.dumps({"title": request.title, "operations": request.operations}, default=str).encode(
+        "utf-8", errors="replace"
+    )
+    raw_blocked = await asyncio.to_thread(_scan_export_normalized, raw_ops_blob, extra_regex=run.extra_rx)
+    if raw_blocked:
+        raise await run.refusal(raw_blocked)
+    try:
+        await _run_in_fresh_thread(validate_office_input_bounds, src_bytes)
+    except ValueError as exc:
+        raise await run.refusal(f"{run.failed}: {exc}") from exc
+    return raw_ops_blob
+
+
+async def _save_edited_file(
+    run: OfficeRun, request: _EditRequest, assets: EditAssets, made: MadeFile, src_name: str, dest: str
+) -> CallToolResult:
+    fmt = made.fmt
+    if not dest.lower().endswith(f".{fmt}"):
+        dest = f"{posixpath.splitext(dest)[0]}.{fmt}"
+    fname = _name(dest, request.artifact_name)
+    if not fname.lower().endswith(f".{fmt}"):
+        fname = f"{fname}.{fmt}"
+    op_count = len(request.operations)
+    gate_args: dict[str, Any] = {
+        "source": src_name,
+        "output_path": dest,
+        "name": fname,
+        "format": fmt,
+        "export_artifact": bool(request.export_artifact),
+        "operation_count": op_count,
+    }
+    if request.artifact_id:
+        gate_args["artifact_id"] = request.artifact_id
+    processor = made.meta.get("processor")
+    return await _finalize_office_output(
+        run,
+        made,
+        tool_name="office_mutate",
+        action_label="office mutation",
+        dest=dest,
+        fname=fname,
+        gate_args=gate_args,
+        export_artifact=request.export_artifact,
+        artifact_title=None,
+        parent_artifact_id=request.artifact_id or None,
+        event_detail={"source": src_name, "output_path": dest, "operations": op_count},
+        ev_title=f"Mutated {fname} ({processor})",
+        ev_code=f"# Extend-HQ Office Mutate ({processor}) {src_name} -> {dest}\n# {op_count} operation(s)",
+        ev_stdout_prefix=f"Mutated {dest}",
+        ev_inputs_prefix=[src_name, *assets.input_names],
+        ev_extra=None,
+        payload_extra={**made.meta, "source": src_name, "output_path": dest},
+        object_ref=f"office:mutate:{fname}",
+    )
+
+
+def add_editing_tools(server, services: OfficeServices, guard) -> None:
     @server.tool(
         name="office_mutate",
         description=(
@@ -86,379 +190,21 @@ def add_editing_tools(
         export_artifact: bool = True,
         artifact_name: str | None = None,
     ) -> CallToolResult:
+        request = _EditRequest(
+            operations=operations,
+            path=path,
+            artifact_id=artifact_id,
+            output_path=output_path,
+            title=title,
+            slide_pack=slide_pack,
+            export_artifact=export_artifact,
+            artifact_name=artifact_name,
+        )
         try:
             call = await guard.check("office_mutate")
-            async with sessions.use(call, "office_mutate") as held:
-                import base64
-
-                src_bytes, src_name, pre_labels, src_art = await _load_office_input(
-                    core, backend, artifacts, sessions, call, held, path, artifact_id, taint_now=False
-                )
-                dest = safe_user_path(
-                    output_path or (path if path else f"mutated/{posixpath.basename(src_name)}")
-                )
-                ctx_labels = await core.label_set(call.claims.task_id)
-                src_art_labels = list(src_art["label_ids"]) if src_art else []
-                prospective_labels = sorted(set(pre_labels) | set(ctx_labels) | set(src_art_labels))
-                if not operations:
-                    return await labeled_error(
-                        core, call, prospective_labels, "operations list must not be empty"
-                    )
-
-                rt_cfg = await core.runtime_config(max_age=2.0)
-                extra_rx = str(rt_cfg.get("export_deny_regex") or "")
-                raw_ops_blob = json.dumps({"title": title, "operations": operations}, default=str).encode(
-                    "utf-8", errors="replace"
-                )
-                raw_blocked = await asyncio.to_thread(
-                    _scan_export_normalized, raw_ops_blob, extra_regex=extra_rx
-                )
-                if raw_blocked:
-                    return await labeled_error(core, call, prospective_labels, raw_blocked)
-
-                try:
-                    await _run_in_fresh_thread(validate_office_input_bounds, src_bytes)
-                except ValueError as exc:
-                    return await labeled_error(core, call, prospective_labels, f"office mutate failed: {exc}")
-
-                op_img_budget: dict[str, Any] = {
-                    "total_bytes": 0,
-                    "max_total_bytes": MAX_PPTX_AUX_ASSETS_BYTES,
-                    "cache": {},
-                }
-                op_asset_blobs_b64: dict[str, str] = {}
-                resolved_ops: list[dict[str, Any]] = []
-                op_extra_labels: list[int] = []
-                op_art_inputs: list[tuple[str, dict]] = []
-                seen_op_aids: set[str] = set()
-                op_input_names: list[str] = []
-                op_asset_digests: list[str] = []
-                op_img_count = 0
-                prospective_set = set(prospective_labels)
-                op_img_slots: list[tuple[int, dict[str, Any], tuple[str, str], str | None, str | None]] = []
-                unique_op_fetches: dict[tuple[str, str], dict[str, Any]] = {}
-                for op_i, raw_op in enumerate(operations):
-                    if not isinstance(raw_op, dict):
-                        resolved_ops.append(raw_op)
-                        continue
-                    op_copy = dict(raw_op)
-                    if any(op_copy.get(k) is not None for k in ("image_b64", "image_bytes")):
-                        return await labeled_error(
-                            core,
-                            call,
-                            sorted(prospective_set),
-                            "office mutate failed: pass image_path or image_artifact_id instead of inline image_b64/image_bytes",
-                        )
-                    img_p, img_aid = _take_image_source(op_copy)
-                    if img_p or img_aid:
-                        op_img_count += 1
-                        if op_img_count > MAX_PPTX_IMAGES:
-                            return await labeled_error(
-                                core,
-                                call,
-                                sorted(prospective_set),
-                                f"office mutate failed: at most {MAX_PPTX_IMAGES} images may be attached per call",
-                            )
-                        kind_lbl = f"operation {op_i} image"
-                        if bool(img_p) == bool(img_aid):
-                            return await labeled_error(
-                                core,
-                                call,
-                                sorted(prospective_set),
-                                f"office mutate failed: {kind_lbl} requires exactly one of path or artifact_id",
-                            )
-                        if img_p is not None and not isinstance(img_p, str):
-                            return await labeled_error(
-                                core,
-                                call,
-                                sorted(prospective_set),
-                                f"office mutate failed: {kind_lbl} path must be a string",
-                            )
-                        if img_aid is not None and not isinstance(img_aid, str):
-                            return await labeled_error(
-                                core,
-                                call,
-                                sorted(prospective_set),
-                                f"office mutate failed: {kind_lbl} artifact_id must be a string",
-                            )
-                        if img_aid:
-                            fkey = ("art", str(img_aid))
-                        else:
-                            fkey = ("path", safe_user_path(img_p or ""))
-                        op_img_slots.append((op_i, op_copy, fkey, img_p, img_aid))
-                        if fkey not in unique_op_fetches:
-                            unique_op_fetches[fkey] = {
-                                "path": fkey[1] if fkey[0] == "path" else None,
-                                "art_id": fkey[1] if fkey[0] == "art" else None,
-                                "kind_label": kind_lbl,
-                            }
-                    resolved_ops.append(op_copy)
-
-                mut_pack_rec: dict[str, Any] | None = None
-                mut_pack_key: str | None = None
-                mut_pack_is_auto = False
-                clean_mut_pack = (slide_pack or "").strip()
-                if clean_mut_pack and clean_mut_pack.lower() not in ("none", "off", "false"):
-                    try:
-                        mut_pack_rec = await _resolve_slide_pack_for_call(core, call, ref=clean_mut_pack)
-                    except ValueError as exc:
-                        return await labeled_error(
-                            core, call, sorted(prospective_set), f"office mutate failed: {exc}"
-                        )
-                    if mut_pack_rec is None:
-                        return await labeled_error(
-                            core,
-                            call,
-                            sorted(prospective_set),
-                            "office mutate failed: that corporate slide pack isn't available here",
-                        )
-                else:
-                    mut_pack_rec, mut_pack_is_auto = await _load_pack_for_edit(
-                        operations, core, call, mut_pack_rec, mut_pack_is_auto
-                    )
-
-                op_fetched: dict[tuple[str, str], Any] = {}
-                mp_result: Any = None
-                has_mp_fetch = mut_pack_rec is not None and bool(mut_pack_rec.get("template_uri"))
-                if unique_op_fetches or has_mp_fetch:
-                    op_art_meta, pre_op_bytes = await _check_operation_assets(
-                        core, backend, call, held, unique_op_fetches, op_fetched
-                    )
-
-                    if pre_op_bytes > op_img_budget["max_total_bytes"]:
-                        return await labeled_error(
-                            core,
-                            call,
-                            sorted(prospective_set),
-                            f"office mutate failed: total attached assets exceed maximum aggregate size ({op_img_budget['max_total_bytes']} bytes)",
-                        )
-
-                    mut_sem = asyncio.Semaphore(4)
-                    op_running_bytes = 0
-
-                    async def _fetch_op_img(
-                        fkey: tuple[str, str], spec: dict[str, Any]
-                    ) -> tuple[tuple[str, str], Any]:
-                        nonlocal op_running_bytes
-                        async with mut_sem:
-                            remaining = op_img_budget["max_total_bytes"] - op_running_bytes
-                            if remaining <= 0:
-                                return fkey, ValueError(
-                                    f"total attached assets exceed maximum aggregate size ({op_img_budget['max_total_bytes']} bytes)"
-                                )
-                            eff_max = min(5_000_000, remaining)
-                            try:
-                                res = await _fetch_optional_asset_raw(
-                                    core,
-                                    backend,
-                                    artifacts,
-                                    call,
-                                    held,
-                                    path=spec["path"],
-                                    artifact_id=spec["art_id"],
-                                    max_bytes=eff_max,
-                                    kind_label=spec["kind_label"],
-                                    preloaded_art=op_art_meta.get(fkey),
-                                )
-                                op_running_bytes += len(res[0])
-                                return fkey, res
-                            except Exception as exc:
-                                return fkey, exc
-
-                    mp_result = await _fetch_pack_and_images(
-                        artifacts,
-                        unique_op_fetches,
-                        mut_pack_rec,
-                        op_fetched,
-                        mp_result,
-                        has_mp_fetch,
-                        mut_sem,
-                        _fetch_op_img,
-                    )
-
-                for _, _, fkey, _, img_aid in op_img_slots:
-                    res = op_fetched.get(fkey)
-                    if not isinstance(res, Exception) and res is not None:
-                        _, _, ilabels, _ = res
-                        prospective_set.update(ilabels)
-
-                for op_i, op_copy, fkey, _, img_aid in op_img_slots:
-                    res = op_fetched[fkey]
-                    if isinstance(res, Exception):
-                        if isinstance(res, (FileNotFoundError, ValueError)):
-                            return await labeled_error(
-                                core, call, sorted(prospective_set), f"office mutate failed: {res}"
-                            )
-                        raise res
-                    ib, iname, ilabels, iart = res
-                    ccache = op_img_budget["cache"]
-                    if fkey in ccache:
-                        ikey = ccache[fkey]
-                    else:
-                        if op_img_budget["total_bytes"] + len(ib) > op_img_budget["max_total_bytes"]:
-                            return await labeled_error(
-                                core,
-                                call,
-                                sorted(prospective_set),
-                                f"office mutate failed: total attached assets exceed maximum aggregate size ({op_img_budget['max_total_bytes']} bytes)",
-                            )
-                        op_img_budget["total_bytes"] += len(ib)
-                        ikey = f"b{len(ccache)}"
-                        ccache[fkey] = ikey
-                    if ikey not in op_asset_blobs_b64:
-                        op_asset_blobs_b64[ikey] = base64.b64encode(ib).decode("ascii")
-                    op_copy["image_key"] = ikey
-                    op_extra_labels.extend(ilabels)
-                    prospective_set.update(ilabels)
-                    if iart and img_aid and str(img_aid) not in seen_op_aids:
-                        seen_op_aids.add(str(img_aid))
-                        op_art_inputs.append((str(img_aid), iart))
-                    if iname not in op_input_names:
-                        op_input_names.append(iname)
-                    op_asset_digests.append(f"op{op_i}:{hashlib.sha256(ib).hexdigest()[:16]}")
-
-                if has_mp_fetch and mut_pack_rec is not None:
-                    try:
-                        if isinstance(mp_result, Exception):
-                            raise mp_result
-                        mp_bytes: bytes = mp_result
-                        await _run_in_fresh_thread(validate_office_input_bounds, mp_bytes)
-                        mp_key = "pk0"
-                    except (FileNotFoundError, OSError, ValueError) as exc:
-                        if mut_pack_is_auto:
-                            mut_pack_rec = None
-                            mp_bytes = b""
-                            mp_key = ""
-                        else:
-                            return await labeled_error(
-                                core, call, sorted(prospective_set), f"office mutate failed: {exc}"
-                            )
-                    if mut_pack_rec is not None and mp_key:
-                        op_asset_blobs_b64[mp_key] = base64.b64encode(mp_bytes).decode("ascii")
-                        mut_pack_key = mp_key
-                        mp_labels = [int(x) for x in (mut_pack_rec.get("label_ids") or [])]
-                        op_extra_labels.extend(mp_labels)
-                        prospective_set.update(mp_labels)
-                        op_input_names.append(f"slide_pack:{mut_pack_rec.get('slug')}")
-                        op_asset_digests.append(
-                            f"pack:{mut_pack_rec.get('pack_id')}:v{mut_pack_rec.get('version', 1)}:{hashlib.sha256(mp_bytes).hexdigest()[:16]}"
-                        )
-
-                all_new_labels = sorted(set(src_art_labels) | set(op_extra_labels))
-                await sessions.taint(call, held, all_new_labels or None)
-                if src_art and artifact_id:
-                    await sessions.record_input(
-                        held, artifact_id, str(src_art["name"]), str(src_art["name"]), src_art_labels
-                    )
-                for art_id_in, art_rec in op_art_inputs:
-                    await sessions.record_input(
-                        held,
-                        art_id_in,
-                        str(art_rec["name"]),
-                        str(art_rec["name"]),
-                        list(art_rec["label_ids"]),
-                    )
-                await _record_pack_labels(core, call, mut_pack_rec)
-                labels = await sessions.sync_reads(call, held)
-
-                created_iso = await _task_created_iso(core, _task_created_cache, call)
-                src_sha = hashlib.sha256(src_bytes).hexdigest()[:24]
-                snap_key = (
-                    f"office_mutate:{src_name}:{src_sha}:{dest}:{hashlib.sha256(raw_ops_blob).hexdigest()}:"
-                    f"{','.join(op_asset_digests)}"
-                )
-                prov, cited = await _provenance_for(
-                    core,
-                    store,
-                    _mem_source_snapshots,
-                    call,
-                    created_iso=created_iso,
-                    include_sources=True,
-                    snapshot_key=snap_key,
-                )
-                mutate_params: dict[str, Any] = {
-                    "filename": src_name,
-                    "operations": resolved_ops,
-                    "title": title,
-                    **({"asset_blobs_b64": op_asset_blobs_b64} if op_asset_blobs_b64 else {}),
-                    **({"pack_template_key": mut_pack_key} if mut_pack_key else {}),
-                }
-                try:
-                    worker_res = await run_office_in_executor(
-                        backend,
-                        held.handle,
-                        "mutate",
-                        data=src_bytes,
-                        params=dict(mutate_params),
-                        provenance=prov,
-                    )
-                    out_bytes: bytes = worker_res["data"]
-                    meta_info: dict[str, Any] = _whitelist_worker_meta(worker_res.get("meta"))
-                    fmt: str = str(worker_res["format"]).lower()
-                    if fmt not in ("docx", "xlsx", "pptx"):
-                        raise ValueError("unsupported Office format")
-                    dlp_blocked = await _run_in_fresh_thread(
-                        _verify_and_scan_office_output,
-                        out_bytes,
-                        original_bytes=src_bytes,
-                        fmt=fmt,
-                        expected_provenance=prov,
-                        extra_regex=extra_rx,
-                    )
-                except (ValueError, OfficeWorkerError) as exc:
-                    return await labeled_error(core, call, labels, f"office mutate failed: {exc}")
-                if dlp_blocked:
-                    return await labeled_error(core, call, labels, dlp_blocked)
-
-                if not dest.lower().endswith(f".{fmt}"):
-                    dest = f"{posixpath.splitext(dest)[0]}.{fmt}"
-                fname = _name(dest, artifact_name)
-                if not fname.lower().endswith(f".{fmt}"):
-                    fname = f"{fname}.{fmt}"
-                gate_args: dict[str, Any] = {
-                    "source": src_name,
-                    "output_path": dest,
-                    "name": fname,
-                    "format": fmt,
-                    "export_artifact": bool(export_artifact),
-                    "operation_count": len(operations),
-                }
-                if artifact_id:
-                    gate_args["artifact_id"] = artifact_id
-                return await _finalize_office_output(
-                    core,
-                    backend,
-                    store,
-                    artifacts,
-                    _mem_source_snapshots,
-                    sessions,
-                    call,
-                    held,
-                    labels,
-                    tool_name="office_mutate",
-                    action_label="office mutation",
-                    data=out_bytes,
-                    fmt=fmt,
-                    dest=dest,
-                    fname=fname,
-                    extra_rx=extra_rx,
-                    created_iso=created_iso,
-                    prov=prov,
-                    gate_args=gate_args,
-                    export_artifact=export_artifact,
-                    artifact_title=None,
-                    parent_artifact_id=artifact_id or None,
-                    event_detail={"source": src_name, "output_path": dest, "operations": len(operations)},
-                    ev_title=f"Mutated {fname} ({meta_info.get('processor')})",
-                    ev_code=f"# Extend-HQ Office Mutate ({meta_info.get('processor')}) {src_name} -> {dest}\n# {len(operations)} operation(s)",
-                    ev_stdout_prefix=f"Mutated {dest}",
-                    ev_inputs_prefix=[src_name, *op_input_names],
-                    ev_extra=None,
-                    payload_extra={**meta_info, "source": src_name, "output_path": dest},
-                    object_ref=f"office:mutate:{fname}",
-                    cited=cited,
-                    pre_scanned=True,
-                )
+            async with services.sessions.use(call, "office_mutate") as held:
+                run = OfficeRun(services, call, held, failed="office mutate failed")
+                return await answer_or_stop(lambda: _edit(run, request))
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
         except SessionBusy as exc:

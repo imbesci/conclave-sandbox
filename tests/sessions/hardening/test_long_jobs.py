@@ -235,7 +235,7 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
             r_idle2 = _payload(await _call(core, b, sb, t_idle, "python", {"code": "idle_var + 1"}))
             assert r_idle2["result"] == "4243" and r_idle2["sandbox_id"] == idle_box
 
-            from sandbox_mcp.tools import creating, deliverables, editing, inspecting, slide_packs
+            from sandbox_mcp.tools import deliverables, editing, inspecting, office_run, slide_packs
 
             orig_office = slide_packs.run_office_in_executor
 
@@ -243,7 +243,7 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
                 await asyncio.sleep(1.8)
                 return await orig_office(*args, **kwargs)
 
-            monkeypatch.setattr(creating, "run_office_in_executor", _slow_office)
+            monkeypatch.setattr(office_run, "run_office_in_executor", _slow_office)
             monkeypatch.setattr(deliverables, "run_office_in_executor", _slow_office)
             monkeypatch.setattr(editing, "run_office_in_executor", _slow_office)
             monkeypatch.setattr(inspecting, "run_office_in_executor", _slow_office)
@@ -262,7 +262,7 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
                     "tables": [{"name": "Data", "columns": ["K", "V"], "rows": [["Rev", 123]]}],
                 },
             )
-            monkeypatch.setattr(creating, "run_office_in_executor", orig_office)
+            monkeypatch.setattr(office_run, "run_office_in_executor", orig_office)
             monkeypatch.setattr(deliverables, "run_office_in_executor", orig_office)
             monkeypatch.setattr(editing, "run_office_in_executor", orig_office)
             monkeypatch.setattr(inspecting, "run_office_in_executor", orig_office)
