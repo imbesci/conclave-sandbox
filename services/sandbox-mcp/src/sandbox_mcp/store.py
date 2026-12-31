@@ -24,18 +24,15 @@ from psycopg.rows import dict_row
 
 try:
     from psycopg_pool import AsyncConnectionPool
-except ImportError:  # pragma: no cover - psycopg-pool is installed in all Conclave runtimes
-    AsyncConnectionPool = None  # type: ignore[assignment,misc]
+except ImportError:
+    AsyncConnectionPool = None
 
 from .config import Limits
 
 OPEN = ("waiting", "starting", "ready", "busy", "idle", "saving", "stopped")
 RUNNING = ("ready", "busy", "idle")
 HOLDS_SANDBOX = ("starting", "ready", "busy", "idle", "saving")
-#: An event as core's audit trail wants it, and its number here.
-_FOR_CORE = (
-    "event_id, task_id, session_id, session_kind, tool as event_kind, sandbox_id, parent_session_id, detail, at as occurred_at"
-)
+_FOR_CORE = "event_id, task_id, session_id, session_kind, tool as event_kind, sandbox_id, parent_session_id, detail, at as occurred_at"
 _CAPACITY_LOCK = 0x5A4D_0001
 _UPKEEP_LOCK = 0x5A4D_0002
 
@@ -109,7 +106,9 @@ class CellRecord:
 
 
 def state_url() -> str:
-    return os.environ.get("SANDBOX_DB_URL", "postgresql://conclave_sandbox_mcp@localhost:5432/conclave_sandbox")
+    return os.environ.get(
+        "SANDBOX_DB_URL", "postgresql://conclave_sandbox_mcp@localhost:5432/conclave_sandbox"
+    )
 
 
 def new_id(prefix: str) -> str:
@@ -118,7 +117,7 @@ def new_id(prefix: str) -> str:
 
 _IAM_TOKEN_LOCK = threading.Lock()
 _IAM_TOKEN_CACHE: dict[tuple[str, int, str, str], tuple[str, float]] = {}
-_IAM_TOKEN_TTL_SECONDS = 600.0  # RDS IAM auth tokens stay valid for 15 minutes (900s)
+_IAM_TOKEN_TTL_SECONDS = 600.0
 
 _LOOP_POOLS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, bool], Any]] = (
     weakref.WeakKeyDictionary()
@@ -179,7 +178,7 @@ class _IamAsyncConnection(psycopg.AsyncConnection):
     """Supplies a cached RDS IAM auth token whenever the pool opens a fresh physical connection."""
 
     @classmethod
-    async def connect(cls, conninfo: str = "", **kwargs: Any):  # type: ignore[override]
+    async def connect(cls, conninfo: str = "", **kwargs: Any):
         iam = await _iam_kwargs_async(conninfo)
         try:
             return await super().connect(conninfo, **{**kwargs, **iam})
@@ -336,32 +335,33 @@ class SandboxStore:
         async with self.tx() as conn:
             return await (await conn.execute(sql, params)).fetchall()
 
-    # Sessions
-
     async def open_session(self, scope: dict, template: str = "python") -> dict:
         """The scope's session, made now if there is none. ``opened`` in the answer says whether it was."""
         kind = scope.get("session_kind") or ("run" if scope["background"] else "conversation")
         owner = scope.get("owner_task_id") or (scope["root_task_id"] if kind == "run" else None)
-        # Only a subagent isn't its own root, and it owns its session: either way this is the task that asks.
         opener = owner or scope["root_task_id"]
         async with self.tx() as conn:
             for _ in range(5):
                 row = await (
                     await conn.execute(
-                        "select * from sandbox_session where scope_key = %s and state = any(%s)", (scope["key"], list(OPEN))
+                        "select * from sandbox_session where scope_key = %s and state = any(%s)",
+                        (scope["key"], list(OPEN)),
                     )
                 ).fetchone()
                 if row:
                     return {**row, "opened": False}
-                # A sandbox from before sessions existed carries on as this conversation's first one.
-                old = None if kind == "sub" else await (
-                    await conn.execute(
-                        """select * from sandbox b where root_task_id = %s and epoch = %s and space_id = %s and status = 'active'
+                old = (
+                    None
+                    if kind == "sub"
+                    else await (
+                        await conn.execute(
+                            """select * from sandbox b where root_task_id = %s and epoch = %s and space_id = %s and status = 'active'
                              and handle <> '{}' and not exists (select 1 from sandbox_session s where s.sandbox_id = b.sandbox_id)
                            for update skip locked""",
-                        (scope["root_task_id"], scope["epoch"], scope["space_id"]),
-                    )
-                ).fetchone()
+                            (scope["root_task_id"], scope["epoch"], scope["space_id"]),
+                        )
+                    ).fetchone()
+                )
                 row = await (
                     await conn.execute(
                         """insert into sandbox_session (session_id, scope_key, space_id, epoch, thread_root_id, root_task_id,
@@ -403,7 +403,9 @@ class SandboxStore:
         )
 
     async def sandbox(self, sandbox_id: str | None) -> dict | None:
-        return await self.one("select * from sandbox where sandbox_id = %s", sandbox_id) if sandbox_id else None
+        return (
+            await self.one("select * from sandbox where sandbox_id = %s", sandbox_id) if sandbox_id else None
+        )
 
     async def mark_unreachable(self, sandbox_id: str, grace_seconds: float) -> bool:
         """Record the first moment a sandbox became unreachable; return True once it has stayed unknown past grace."""
@@ -424,9 +426,9 @@ class SandboxStore:
             sandbox_id,
         )
 
-    # Leases: who is using a session right now
-
-    async def take(self, session_id: str, kind: str, task_id: str, tool: str, seconds: float) -> tuple[str, dict | None]:
+    async def take(
+        self, session_id: str, kind: str, task_id: str, tool: str, seconds: float
+    ) -> tuple[str, dict | None]:
         """("ok", lease) | ("busy", the lease in the way) | ("moved", None) if the session isn't running (any more)."""
         status, lease, _, _, _ = await self.take_with_context(session_id, kind, task_id, tool, seconds)
         return status, lease
@@ -437,11 +439,16 @@ class SandboxStore:
         """Acquire a lease and fetch the fresh ``(session, sandbox, worker)`` rows in a single transaction."""
         async with self.tx() as conn:
             row = await (
-                await conn.execute("select state, sandbox_id from sandbox_session where session_id = %s for update", (session_id,))
+                await conn.execute(
+                    "select state, sandbox_id from sandbox_session where session_id = %s for update",
+                    (session_id,),
+                )
             ).fetchone()
             if not row or row["state"] not in RUNNING:
                 return "moved", None, None, None, None
-            await conn.execute("delete from sandbox_lease where session_id = %s and expires_at < now()", (session_id,))
+            await conn.execute(
+                "delete from sandbox_lease where session_id = %s and expires_at < now()", (session_id,)
+            )
             if kind == "run":
                 other = await (
                     await conn.execute(
@@ -470,7 +477,9 @@ class SandboxStore:
             worker = None
             if sbid:
                 sb = await (
-                    await conn.execute("update sandbox set last_used_at = now() where sandbox_id = %s returning *", (sbid,))
+                    await conn.execute(
+                        "update sandbox set last_used_at = now() where sandbox_id = %s returning *", (sbid,)
+                    )
                 ).fetchone()
                 worker = await (
                     await conn.execute("select * from sandbox_worker where sandbox_id = %s", (sbid,))
@@ -506,22 +515,23 @@ class SandboxStore:
         return bool(
             await self.one(
                 "update sandbox_lease set expires_at = now() + make_interval(secs => %s) where lease_id = %s returning 1 as ok",
-                seconds, lease_id,
+                seconds,
+                lease_id,
             )
-        )  # fmt: skip
+        )
 
     async def give_back(self, lease: dict) -> None:
         async with self.tx() as conn:
             gone = await (
-                await conn.execute("delete from sandbox_lease where lease_id = %s returning kind", (lease["lease_id"],))
+                await conn.execute(
+                    "delete from sandbox_lease where lease_id = %s returning kind", (lease["lease_id"],)
+                )
             ).fetchone()
             await conn.execute(
                 """update sandbox_session set last_used_at = now(), state = case when state = 'busy' and %s then 'idle' else state end
                    where session_id = %s and state = any(%s)""",
                 (bool(gone and gone["kind"] == "run"), lease["session_id"], list(RUNNING)),
             )
-
-    # Labels and what each question has on record
 
     async def add_labels(self, session_id: str, label_ids: list[int]) -> list[int]:
         """Before anything goes in. Returns everything that ever entered, or nothing if the session is no longer open."""
@@ -543,12 +553,18 @@ class SandboxStore:
             )
             return list(row["label_ids"])
 
-    async def add_input(self, session_id: str, artifact_id: str, name: str, path: str, label_ids: list[int]) -> None:
+    async def add_input(
+        self, session_id: str, artifact_id: str, name: str, path: str, label_ids: list[int]
+    ) -> None:
         await self.one(
             """insert into sandbox_input (session_id, artifact_id, name, path, label_ids) values (%s, %s, %s, %s, %s)
                on conflict (session_id, artifact_id) do update set path = excluded.path""",
-            session_id, artifact_id, name[:300], path[:500], sorted(set(label_ids)),
-        )  # fmt: skip
+            session_id,
+            artifact_id,
+            name[:300],
+            path[:500],
+            sorted(set(label_ids)),
+        )
 
     async def copy_inputs(self, from_session_id: str, to_session_id: str) -> None:
         """Whatever was loaded into one session now counts as loaded into the other. What it has already stays as it is."""
@@ -556,14 +572,17 @@ class SandboxStore:
             """insert into sandbox_input (session_id, artifact_id, name, path, label_ids)
                select %s, artifact_id, name, path, label_ids from sandbox_input where session_id = %s
                on conflict (session_id, artifact_id) do nothing""",
-            to_session_id, from_session_id,
-        )  # fmt: skip
+            to_session_id,
+            from_session_id,
+        )
 
     async def set_seed(self, session_id: str, parent_session_id: str, seed_seq: int) -> None:
         await self.one(
             "update sandbox_session set parent_session_id = %s, seed_seq = %s where session_id = %s",
-            parent_session_id, seed_seq, session_id,
-        )  # fmt: skip
+            parent_session_id,
+            seed_seq,
+            session_id,
+        )
 
     async def unrecorded(self, session_id: str, root_task_id: str) -> tuple[list[int], list[dict], int]:
         """What entered the session that core has no record of for this task tree: labels, inputs, and the last notice seen."""
@@ -587,7 +606,9 @@ class SandboxStore:
             if not seen:
                 raise LookupError(session_id)
             sess_row = await (
-                await conn.execute("select state, label_ids from sandbox_session where session_id = %s", (session_id,))
+                await conn.execute(
+                    "select state, label_ids from sandbox_session where session_id = %s", (session_id,)
+                )
             ).fetchone()
             if not sess_row:
                 raise LookupError(session_id)
@@ -602,33 +623,42 @@ class SandboxStore:
             ).fetchall()
             return missing_labels, inputs, int(seen["notice_seen"]), str(sess_row["state"]), all_labels
 
-    async def recorded(self, session_id: str, root_task_id: str, labels: list[int], inputs: list[str]) -> None:
+    async def recorded(
+        self, session_id: str, root_task_id: str, labels: list[int], inputs: list[str]
+    ) -> None:
         await self.one(
             """update sandbox_session_task set
                  label_ids = array(select distinct l from unnest(label_ids || %s::int[]) as l order by l),
                  inputs = array(select distinct i from unnest(inputs || %s::text[]) as i)
                where session_id = %s and root_task_id = %s""",
-            labels, inputs, session_id, root_task_id,
-        )  # fmt: skip
+            labels,
+            inputs,
+            session_id,
+            root_task_id,
+        )
 
     async def notice_seen(self, session_id: str, root_task_id: str, seq: int) -> None:
         await self.one(
             "update sandbox_session_task set notice_seen = greatest(notice_seen, %s) where session_id = %s and root_task_id = %s",
-            seq, session_id, root_task_id,
-        )  # fmt: skip
+            seq,
+            session_id,
+            root_task_id,
+        )
 
     async def set_notice(self, session_id: str, text: str) -> None:
         """Something was lost: every question that uses the session from now on is told, once."""
         await self.one(
-            "update sandbox_session set notice = %s, notice_seq = notice_seq + 1 where session_id = %s", text, session_id
+            "update sandbox_session set notice = %s, notice_seq = notice_seq + 1 where session_id = %s",
+            text,
+            session_id,
         )
-
-    # Python in a session
 
     async def worker(self, sandbox_id: str) -> dict | None:
         return await self.one("select * from sandbox_worker where sandbox_id = %s", sandbox_id)
 
-    async def set_worker(self, sandbox_id: str, generation: int, key: str, *, workspace_mark: str = "") -> None:
+    async def set_worker(
+        self, sandbox_id: str, generation: int, key: str, *, workspace_mark: str = ""
+    ) -> None:
         await self.one(
             """insert into sandbox_worker (sandbox_id, generation, control_key, workspace_mark) values (%s, %s, %s, %s)
                on conflict (sandbox_id) do update
@@ -636,13 +666,20 @@ class SandboxStore:
                    workspace_mark = case when excluded.workspace_mark <> '' then excluded.workspace_mark
                                          else sandbox_worker.workspace_mark end,
                    started_at = now()""",
-            sandbox_id, generation, key, workspace_mark,
-        )  # fmt: skip
+            sandbox_id,
+            generation,
+            key,
+            workspace_mark,
+        )
 
     async def set_workspace_mark(self, sandbox_id: str, workspace_mark: str) -> None:
-        await self.one("update sandbox_worker set workspace_mark = %s where sandbox_id = %s", workspace_mark, sandbox_id)
+        await self.one(
+            "update sandbox_worker set workspace_mark = %s where sandbox_id = %s", workspace_mark, sandbox_id
+        )
 
-    async def add_cell(self, session_id: str, cell_ref: str, task_id: str, code: str, variables: list[str]) -> None:
+    async def add_cell(
+        self, session_id: str, cell_ref: str, task_id: str, code: str, variables: list[str]
+    ) -> None:
         async with self.tx() as conn:
             await conn.execute(
                 """insert into sandbox_cell (session_id, cell_ref, task_id, code)
@@ -651,7 +688,8 @@ class SandboxStore:
                 (cell_ref, task_id, code[:8000], session_id, list(OPEN)),
             )
             await conn.execute(
-                "update sandbox_session set cells = cells + 1, variables = %s where session_id = %s", (variables, session_id)
+                "update sandbox_session set cells = cells + 1, variables = %s where session_id = %s",
+                (variables, session_id),
             )
 
     async def forget_python(self, session_id: str) -> None:
@@ -664,16 +702,18 @@ class SandboxStore:
 
     async def cells(self, session_id: str, limit: int = 40) -> list[CellRecord]:
         rows = await self.all(
-            "select cell_ref, code from sandbox_cell where session_id = %s order by at desc limit %s", session_id, limit
+            "select cell_ref, code from sandbox_cell where session_id = %s order by at desc limit %s",
+            session_id,
+            limit,
         )
         return [CellRecord(cell_ref=str(r["cell_ref"]), code=str(r["code"])) for r in reversed(rows)]
 
     async def set_jobs(self, session_id: str, has_jobs: bool) -> None:
         await self.one("update sandbox_session set has_jobs = %s where session_id = %s", has_jobs, session_id)
 
-    # Getting a sandbox
-
-    async def begin_start(self, session_id: str, holder: str, backend: str, limits: Limits, patience: float) -> tuple[str, dict]:
+    async def begin_start(
+        self, session_id: str, holder: str, backend: str, limits: Limits, patience: float
+    ) -> tuple[str, dict]:
         """Give the session a sandbox if there is room.
 
         ("start", sandbox) with the sandbox reserved and the session switching; ("wait", {"for", "place", "own_run"}); or
@@ -684,7 +724,9 @@ class SandboxStore:
         async with self.tx() as conn:
             await conn.execute("select pg_advisory_xact_lock(%s)", (_CAPACITY_LOCK,))
             row = await (
-                await conn.execute("select * from sandbox_session where session_id = %s for update", (session_id,))
+                await conn.execute(
+                    "select * from sandbox_session where session_id = %s for update", (session_id,)
+                )
             ).fetchone()
             if not row or row["state"] not in ("waiting", "stopped"):
                 return "moved", {}
@@ -704,8 +746,11 @@ class SandboxStore:
                             and waiting_until > now() and session_id <> %(me)s
                             and waiting_since < coalesce(%(since)s, now())) as ahead""",
                     {
-                        "holds": list(HOLDS_SANDBOX), "who": row["started_by"], "root": row["root_task_id"],
-                        "me": session_id, "since": row["waiting_since"],
+                        "holds": list(HOLDS_SANDBOX),
+                        "who": row["started_by"],
+                        "root": row["root_task_id"],
+                        "me": session_id,
+                        "since": row["waiting_since"],
                     },
                 )
             ).fetchone()
@@ -766,9 +811,11 @@ class SandboxStore:
         return bool(
             await self.one(
                 "update sandbox set handle = %s, status = %s where sandbox_id = %s and status = 'starting' returning 1 as ok",
-                json.dumps(handle), "ready" if ready else "active", sandbox_id,
+                json.dumps(handle),
+                "ready" if ready else "active",
+                sandbox_id,
             )
-        )  # fmt: skip
+        )
 
     async def started(self, session_id: str, holder: str) -> bool:
         return bool(
@@ -776,9 +823,10 @@ class SandboxStore:
                 """update sandbox_session set state = 'ready', switch_by = null, switch_until = null, last_used_at = now(),
                      stopped_at = null, cells = 0, variables = '{}', has_jobs = false, save_failures = 0
                    where session_id = %s and state = 'starting' and switch_by = %s returning 1 as ok""",
-                session_id, holder,
+                session_id,
+                holder,
             )
-        )  # fmt: skip
+        )
 
     async def extend_switch(self, session_id: str, holder: str, seconds: float) -> bool:
         """Advance ``switch_until`` while a starting/saving transfer is actively moving bytes."""
@@ -828,9 +876,17 @@ class SandboxStore:
                    and s.last_used_at < now() - make_interval(secs => case when s.started_by = %s then %s else %s end)
                  order by s.last_used_at limit 1 for update skip locked)
                returning *""",
-            holder, limits.switch_seconds, full, person, person, exclude_root_task_id, exclude_scope_key,
-            person, limits.yield_own_minutes * 60, limits.yield_other_minutes * 60,
-        )  # fmt: skip
+            holder,
+            limits.switch_seconds,
+            full,
+            person,
+            person,
+            exclude_root_task_id,
+            exclude_scope_key,
+            person,
+            limits.yield_own_minutes * 60,
+            limits.yield_other_minutes * 60,
+        )
 
     async def begin_stop(self, session_id: str, holder: str, seconds: float) -> dict | None:
         """Start putting a session away, unless someone is using it."""
@@ -839,17 +895,21 @@ class SandboxStore:
                where session_id = %s and state in ('ready', 'busy', 'idle')
                  and not exists (select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now())
                returning *""",
-            holder, seconds, session_id,
-        )  # fmt: skip
+            holder,
+            seconds,
+            session_id,
+        )
 
     async def pending_snapshot(self, session_id: str, holder: str, uri: str) -> bool:
         return bool(
             await self.one(
                 """update sandbox_session set snapshot_pending = %s
                    where session_id = %s and state = 'saving' and switch_by = %s returning 1 as ok""",
-                uri, session_id, holder,
+                uri,
+                session_id,
+                holder,
             )
-        )  # fmt: skip
+        )
 
     async def stopped(self, session_id: str, holder: str, snapshot: dict | None, notice: str) -> str | None:
         """The files are safe: let go of the sandbox.
@@ -886,10 +946,16 @@ class SandboxStore:
                      snapshot_at = case when %s::text is null then null else now() end
                    where session_id = %s""",
                 (
-                    notice, snapshot.get("uri"), snapshot.get("sha"), snapshot.get("bytes"), snapshot.get("files"),
-                    snapshot.get("left_out", []), snapshot.get("uri"), session_id,
+                    notice,
+                    snapshot.get("uri"),
+                    snapshot.get("sha"),
+                    snapshot.get("bytes"),
+                    snapshot.get("files"),
+                    snapshot.get("left_out", []),
+                    snapshot.get("uri"),
+                    session_id,
                 ),
-            )  # fmt: skip
+            )
             old = row["snapshot_uri"] or ""
             return old if old != snapshot.get("uri") else ""
 
@@ -909,12 +975,14 @@ class SandboxStore:
                  save_state = %s, save_error = %s,
                  unsaved_files = case when %s::text[] is null then unsaved_files else %s::text[] end
                where session_id = %s and state = 'saving' and switch_by = %s returning save_failures""",
-            state, error[:500], list(unsaved) if unsaved is not None else None,
-            list(unsaved[:100]) if unsaved is not None else None, session_id, holder,
-        )  # fmt: skip
+            state,
+            error[:500],
+            list(unsaved) if unsaved is not None else None,
+            list(unsaved[:100]) if unsaved is not None else None,
+            session_id,
+            holder,
+        )
         return row["save_failures"] if row else 0
-
-    # Incremental content-addressed saves
 
     async def save_info(
         self,
@@ -985,7 +1053,9 @@ class SandboxStore:
                  where session_id = %s and expires_at > now() and kind <> 'saved'
                    and (%s::text is null or lease_id <> %s)
                ) as busy""",
-            session_id, exclude_lease_id, exclude_lease_id,
+            session_id,
+            exclude_lease_id,
+            exclude_lease_id,
         )
         return bool(row and row["busy"])
 
@@ -994,8 +1064,11 @@ class SandboxStore:
             """insert into sandbox_object (session_id, uri, kind, sha256, bytes, uploaded, last_ref_seq, last_used_at)
                values (%s, %s, 'blob', %s, %s, false, 0, now())
                on conflict (session_id, uri) do update set last_used_at = now(), bytes = excluded.bytes""",
-            session_id, uri, sha256, int(size),
-        )  # fmt: skip
+            session_id,
+            uri,
+            sha256,
+            int(size),
+        )
 
     async def register_blobs(self, session_id: str, blobs: list[tuple[str, str, int]]) -> None:
         """Batch-register ``[(sha256, uri, size), ...]`` in one transaction before uploading."""
@@ -1013,7 +1086,8 @@ class SandboxStore:
         await self.one(
             """update sandbox_object set uploaded = true, last_used_at = now()
                where session_id = %s and uri = %s and kind = 'blob'""",
-            session_id, uri,
+            session_id,
+            uri,
         )
 
     async def mark_blobs_uploaded(self, session_id: str, uris: list[str]) -> None:
@@ -1022,14 +1096,16 @@ class SandboxStore:
         await self.one(
             """update sandbox_object set uploaded = true, last_used_at = now()
                where session_id = %s and uri = any(%s) and kind = 'blob'""",
-            session_id, list(set(uris)),
+            session_id,
+            list(set(uris)),
         )
 
     async def invalidate_blob(self, session_id: str, uri: str) -> None:
         """Mark a vanished storage object not uploaded so it will be re-uploaded and GC'd."""
         await self.one(
             "update sandbox_object set uploaded = false where session_id = %s and uri = %s and kind = 'blob'",
-            session_id, uri,
+            session_id,
+            uri,
         )
 
     async def invalidate_blobs(self, session_id: str, uris: list[str]) -> None:
@@ -1037,7 +1113,8 @@ class SandboxStore:
             return
         await self.one(
             "update sandbox_object set uploaded = false where session_id = %s and uri = any(%s) and kind = 'blob'",
-            session_id, list(set(uris)),
+            session_id,
+            list(set(uris)),
         )
 
     async def existing_blobs(self, session_id: str, shas: list[str]) -> dict[str, str]:
@@ -1048,7 +1125,8 @@ class SandboxStore:
             """update sandbox_object set last_used_at = now()
                where session_id = %s and kind = 'blob' and sha256 = any(%s) and uploaded
                returning sha256, uri, last_ref_seq, created_at""",
-            session_id, list(set(shas)),
+            session_id,
+            list(set(shas)),
         )
         rows.sort(key=lambda r: (int(r.get("last_ref_seq") or 0), r.get("created_at")))
         return {r["sha256"]: r["uri"] for r in rows}
@@ -1057,7 +1135,9 @@ class SandboxStore:
         await self.one(
             """insert into sandbox_object (session_id, uri, kind, save_seq) values (%s, %s, 'manifest', %s)
                on conflict (session_id, uri) do nothing""",
-            session_id, uri, int(save_seq),
+            session_id,
+            uri,
+            int(save_seq),
         )
 
     async def commit_save(
@@ -1100,9 +1180,17 @@ class SandboxStore:
                      save_failures = 0
                    where session_id = %s""",
                 (
-                    new_seq, save_state, save_error[:500], list(unsaved_files[:100]),
-                    manifest_uri, manifest_sha, int(total_bytes), len(manifest_files),
-                    list(unsaved_files[:100]), json.dumps(manifest_files), session_id,
+                    new_seq,
+                    save_state,
+                    save_error[:500],
+                    list(unsaved_files[:100]),
+                    manifest_uri,
+                    manifest_sha,
+                    int(total_bytes),
+                    len(manifest_files),
+                    list(unsaved_files[:100]),
+                    json.dumps(manifest_files),
+                    session_id,
                 ),
             )
             if referenced_uris:
@@ -1131,15 +1219,22 @@ class SandboxStore:
             """update sandbox_session set
                  save_state = 'failed', save_error = %s, unsaved_files = %s, save_failures = save_failures + 1
                where session_id = %s and sandbox_id = %s and state = any(%s)""",
-            error[:500], list(unsaved_files[:100]), session_id, sandbox_id, list(HOLDS_SANDBOX),
+            error[:500],
+            list(unsaved_files[:100]),
+            session_id,
+            sandbox_id,
+            list(HOLDS_SANDBOX),
         )
 
     async def session_objects(self, session_id: str) -> list[str]:
         """Every blob, manifest, and legacy snapshot URI still tracked for this session."""
         objects = await self.all(
-            "select uri from sandbox_object where session_id = %s order by kind = 'blob', created_at", session_id
-        )  # manifests first
-        sess = await self.one("select snapshot_uri, snapshot_pending from sandbox_session where session_id = %s", session_id)
+            "select uri from sandbox_object where session_id = %s order by kind = 'blob', created_at",
+            session_id,
+        )
+        sess = await self.one(
+            "select snapshot_uri, snapshot_pending from sandbox_session where session_id = %s", session_id
+        )
         seen: list[str] = []
         known: set[str] = set()
         for row in objects:
@@ -1166,7 +1261,7 @@ class SandboxStore:
         unique = list(dict.fromkeys(uris))
         async with self.tx() as conn:
             await conn.execute(
-                "delete from sandbox_object where session_id = %s and uri = any(%s)",  # of either kind
+                "delete from sandbox_object where session_id = %s and uri = any(%s)",
                 (session_id, unique),
             )
             await conn.execute(
@@ -1207,12 +1302,16 @@ class SandboxStore:
                     (grace_seconds, grace_seconds, limit),
                 )
             ).fetchall()
-            return [GcBlob(session_id=str(r["session_id"]), sha256=str(r["sha256"]), uri=str(r["uri"])) for r in rows]
+            return [
+                GcBlob(session_id=str(r["session_id"]), sha256=str(r["sha256"]), uri=str(r["uri"]))
+                for r in rows
+            ]
 
     async def delete_blob_record(self, session_id: str, uri: str) -> None:
         await self.one(
             "delete from sandbox_object where session_id = %s and uri = %s and kind = 'blob' and not uploaded",
-            session_id, uri,
+            session_id,
+            uri,
         )
 
     async def delete_blob_records(self, items: list[tuple[str, str]]) -> None:
@@ -1236,13 +1335,16 @@ class SandboxStore:
                    select 1 from sandbox_lease l where l.session_id = s.session_id and l.expires_at > now()
                  )
                order by m.created_at limit %s""",
-            grace_seconds, limit,
+            grace_seconds,
+            limit,
         )
         return [GcManifest(session_id=str(r["session_id"]), uri=str(r["uri"])) for r in rows]
 
     async def delete_manifest_record(self, session_id: str, uri: str) -> None:
         await self.one(
-            "delete from sandbox_object where session_id = %s and uri = %s and kind = 'manifest'", session_id, uri
+            "delete from sandbox_object where session_id = %s and uri = %s and kind = 'manifest'",
+            session_id,
+            uri,
         )
 
     async def delete_manifest_records(self, items: list[tuple[str, str]]) -> None:
@@ -1293,9 +1395,13 @@ class SandboxStore:
         """Take the sandbox away from its session for good. It is destroyed next, by us or by the clean-up.
 
         Whoever was using the sandbox no longer is. Whoever is copying the saved files still is."""
-        await conn.execute("delete from sandbox_lease where session_id = %s and kind <> 'saved'", (row["session_id"],))
+        await conn.execute(
+            "delete from sandbox_lease where session_id = %s and kind <> 'saved'", (row["session_id"],)
+        )
         await conn.execute("delete from sandbox_cell where session_id = %s", (row["session_id"],))
-        await conn.execute("update sandbox_session set sandbox_id = null where session_id = %s", (row["session_id"],))
+        await conn.execute(
+            "update sandbox_session set sandbox_id = null where session_id = %s", (row["session_id"],)
+        )
         await conn.execute(
             "update sandbox set status = 'stopping' where sandbox_id = %s and status in ('starting', 'active')",
             (row["sandbox_id"],),
@@ -1313,7 +1419,7 @@ class SandboxStore:
             if not row:
                 return None
             await self._let_go(conn, row)
-            await conn.execute("delete from sandbox_lease where session_id = %s", (session_id,))  # its files go too
+            await conn.execute("delete from sandbox_lease where session_id = %s", (session_id,))
             await conn.execute("delete from sandbox_input where session_id = %s", (session_id,))
             await conn.execute("delete from sandbox_session_task where session_id = %s", (session_id,))
             await conn.execute(
@@ -1340,8 +1446,6 @@ class SandboxStore:
                 )
             ).fetchone()
             return bool(row)
-
-    # Sandboxes
 
     async def reserve_clean(self, backend: str, template: str, limits: Limits) -> dict | None:
         """A place in the pool, if it isn't full and there is room for it."""
@@ -1412,12 +1516,22 @@ class SandboxStore:
                values (%s, %s, %s, %s, %s,
                        coalesce(%s, (select root_task_id from sandbox_session where session_id = %s)), %s, %s, %s)
                returning event_id, at""",
-            sandbox_id, session_id, task_id, tool, json.dumps(detail, default=str), root_task_id, session_id, session_kind,
-            parent_session_id, report_to_core,
-        )  # fmt: skip
+            sandbox_id,
+            session_id,
+            task_id,
+            tool,
+            json.dumps(detail, default=str),
+            root_task_id,
+            session_id,
+            session_kind,
+            parent_session_id,
+            report_to_core,
+        )
         return int(row["event_id"]), row["at"]
 
-    async def note_use(self, session_id: str, sandbox_id: str, task_id: str, root_task_id: str) -> dict | None:
+    async def note_use(
+        self, session_id: str, sandbox_id: str, task_id: str, root_task_id: str
+    ) -> dict | None:
         """From now on this task is the last one that worked in the session.
 
         The first time a task works in a session it didn't open, that is an event for core (``session.used``), which is
@@ -1445,15 +1559,17 @@ class SandboxStore:
         return await self.all(
             f"""select {_FOR_CORE} from sandbox_event where report_to_core and reported_at is null and event_id > %s
                 order by event_id limit %s""",
-            after, limit,
-        )  # fmt: skip
+            after,
+            limit,
+        )
 
     async def reported(self, event_id: int, error: str | None = None) -> None:
         """Core has the event, or will never take it because of ``error``. Either way it isn't sent again."""
         await self.one(
             "update sandbox_event set reported_at = now(), report_error = %s where event_id = %s and reported_at is null",
-            error, event_id,
-        )  # fmt: skip
+            error,
+            event_id,
+        )
 
     async def last_session_of(self, sandbox_id: str) -> dict | None:
         """The session a sandbox belonged to, also after it let go of it. None for one that was never used."""
@@ -1463,15 +1579,15 @@ class SandboxStore:
             sandbox_id,
         )
 
-    # Clean-up
-
     @asynccontextmanager
     async def only_one(self) -> AsyncIterator[bool]:
         """One server at a time does the clean-up. If it dies, its connection does too and the next one takes over."""
         conn = await connect(self.url)
         try:
             await conn.set_autocommit(True)
-            row = await (await conn.execute("select pg_try_advisory_lock(%s) as mine", (_UPKEEP_LOCK,))).fetchone()
+            row = await (
+                await conn.execute("select pg_try_advisory_lock(%s) as mine", (_UPKEEP_LOCK,))
+            ).fetchone()
             yield bool(row and row["mine"])
         finally:
             await conn.close()
@@ -1499,8 +1615,10 @@ class SandboxStore:
             """select session_id, space_id, epoch, thread_root_id, root_task_id, background, session_kind, owner_task_id
                from sandbox_session where session_kind = 'sub' and state = any(%s) and state <> 'stopped'
                  and (started_by = %s or root_task_id = %s) order by session_id limit 200""",
-            list(OPEN), person, root_task_id,
-        )  # fmt: skip
+            list(OPEN),
+            person,
+            root_task_id,
+        )
 
     async def unused(self, limits: Limits) -> list[dict]:
         """Running sessions that have been idle for too long, or whose sandbox is too old, and that nobody is using."""
@@ -1513,10 +1631,13 @@ class SandboxStore:
                  and (s.last_used_at < now() - make_interval(secs => case s.session_kind when 'run' then %s when 'sub' then %s else %s end)
                       or b.created_at < now() - make_interval(secs => %s))
                order by s.last_used_at limit 50""",
-            limits.max_age_hours * 3600, limits.job_minutes * 60,
-            limits.background_idle_minutes * 60, limits.sub_idle_minutes * 60, limits.idle_minutes * 60,
             limits.max_age_hours * 3600,
-        )  # fmt: skip
+            limits.job_minutes * 60,
+            limits.background_idle_minutes * 60,
+            limits.sub_idle_minutes * 60,
+            limits.idle_minutes * 60,
+            limits.max_age_hours * 3600,
+        )
 
     async def expired(self, limits: Limits) -> list[dict]:
         return await self.all(
@@ -1557,8 +1678,10 @@ class SandboxStore:
                  or (status = 'active' and last_used_at < now() - make_interval(secs => %s)
                      and not exists (select 1 from sandbox_session s where s.sandbox_id = b.sandbox_id))
                order by created_at limit 100""",
-            limits.switch_seconds * 2, limits.pool_minutes * 60, max(limits.idle_minutes, 5) * 60,
-        )  # fmt: skip
+            limits.switch_seconds * 2,
+            limits.pool_minutes * 60,
+            max(limits.idle_minutes, 5) * 60,
+        )
 
     async def without_session(self) -> list[dict]:
         """Sandboxes of the previous version, or whose session is gone."""
@@ -1575,8 +1698,9 @@ class SandboxStore:
                         (select count(*) from sandbox where status in ('starting', 'active', 'stopping') and space_id is not null) as live
                  from sandbox where status = 'ready') b
                where n > least(%s, greatest(0, %s - live))""",
-            limits.pool_size, limits.max_total,
-        )  # fmt: skip
+            limits.pool_size,
+            limits.max_total,
+        )
 
     async def live_sandbox_ids(self) -> set[str]:
         """Every sandbox_id Postgres still considers present on the backend."""
@@ -1630,8 +1754,6 @@ class SandboxStore:
             )
             for r in rows
         ]
-
-    # Deliverables
 
     async def snapshot_sources(self, root_task_id: str, call_digest: str, sources: list[str]) -> list[str]:
         """Atomically freeze cited sources on first call so retries produce identical bytes & SHA-256."""

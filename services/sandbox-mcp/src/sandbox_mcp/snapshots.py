@@ -105,8 +105,6 @@ class SnapshotStore(ArtifactStore):
         if env_base:
             self.base = env_base
             return
-        # On S3 with the standard s3://<bucket>/artifacts base, place snapshots at sibling
-        # s3://<bucket>/sandbox-snapshots so an optional artifacts/ expiration rule can never touch them.
         parsed = urlparse(self.base)
         if parsed.scheme == "s3" and parsed.path.rstrip("/") == "/artifacts":
             self.base = f"s3://{parsed.netloc}/{PREFIX}"
@@ -173,7 +171,9 @@ class SnapshotStore(ArtifactStore):
 
     def manifest_place(self, space: str, epoch: int, session_id: str, seq: int) -> str:
         """Immutable manifest address, known before write so failed/abandoned writes can always be cleaned up."""
-        return f"{self.base}/{space}/e{epoch}/{session_id}/manifests/{int(seq):08d}-{uuid.uuid4().hex[:12]}.json"
+        return (
+            f"{self.base}/{space}/e{epoch}/{session_id}/manifests/{int(seq):08d}-{uuid.uuid4().hex[:12]}.json"
+        )
 
     async def save(self, uri: str, space: str, data: bytes) -> None:
         """Atomically persist bytes under the isolated snapshot prefix."""
@@ -297,7 +297,7 @@ class SnapshotStore(ArtifactStore):
                 head = client.head_object(Bucket=dst_p.netloc, Key=dst_key, ChecksumMode="ENABLED")
             except TypeError:
                 head = client.head_object(Bucket=dst_p.netloc, Key=dst_key)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log.warning(
                 "S3 HEAD verification failed after copy_object for %s (%s); falling back to verified streaming copy",
                 dst_key,
@@ -324,7 +324,7 @@ class SnapshotStore(ArtifactStore):
         if hdr_sha_b64:
             try:
                 got_hex = base64.b64decode(str(hdr_sha_b64)).hex()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 got_hex = ""
             if got_hex != want_sha:
                 log.warning(
@@ -374,17 +374,16 @@ class SnapshotStore(ArtifactStore):
             seen.add(uri)
             try:
                 self._ours(uri)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 failed.append((uri, exc))
                 continue
             unique.append(uri)
 
-        # If a test monkeypatched ``self.delete`` on this instance, honor it sequentially to preserve hook semantics.
         if "delete" in self.__dict__:
             for uri in unique:
                 try:
                     await self.delete(uri)
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     failed.append((uri, exc))
                 else:
                     deleted.append(uri)
@@ -402,7 +401,9 @@ class SnapshotStore(ArtifactStore):
         if s3_by_bucket:
             sem = asyncio.Semaphore(16)
 
-            async def _delete_s3_chunk(bucket: str, chunk: list[tuple[str, str]]) -> tuple[list[str], list[tuple[str, Exception]]]:
+            async def _delete_s3_chunk(
+                bucket: str, chunk: list[tuple[str, str]]
+            ) -> tuple[list[str], list[tuple[str, Exception]]]:
                 async with sem:
                     key_to_uri = {k: u for k, u in chunk}
 
@@ -414,7 +415,7 @@ class SnapshotStore(ArtifactStore):
 
                     try:
                         resp = await asyncio.to_thread(_call)
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:
                         return [], [(u, exc) for _, u in chunk]
                     errors = (resp or {}).get("Errors") or []
                     err_by_key: dict[str, Exception] = {}
@@ -449,7 +450,7 @@ class SnapshotStore(ArtifactStore):
                     try:
                         await self.delete(uri)
                         return uri, None
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:
                         return uri, exc
 
             for uri, exc in await asyncio.gather(*(_delete_one(u) for u in other)):
@@ -474,7 +475,9 @@ class SnapshotStore(ArtifactStore):
             raise
 
     @staticmethod
-    def _stream_fd_to_file(path: Path, fd: int, expected_sha: str | None, max_bytes: int | None) -> tuple[str, int]:
+    def _stream_fd_to_file(
+        path: Path, fd: int, expected_sha: str | None, max_bytes: int | None
+    ) -> tuple[str, int]:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.parent / f".tmp-{uuid.uuid4().hex}"
         os.lseek(fd, 0, os.SEEK_SET)

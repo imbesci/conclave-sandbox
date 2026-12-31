@@ -30,7 +30,9 @@ from tests.conftest import (
 )
 
 
-async def _call(core: httpx.Client, broker_url: str, sandbox_url: str, task_id: str, name: str, args: dict | None = None):
+async def _call(
+    core: httpx.Client, broker_url: str, sandbox_url: str, task_id: str, name: str, args: dict | None = None
+):
     r = core.post(f"{broker_url}/v1/task-tokens", json={"task_id": task_id, "tool": f"sandbox.{name}"})
     assert r.status_code == 200, r.text
     async with (
@@ -70,7 +72,12 @@ def _new_task(core: httpx.Client, session_url: str, space: str, who: str = "ana"
 def isolated_sandbox(stack):
     started: list[tuple[Served, str, str, str]] = []
 
-    def make(*, limits: Limits | None = None, backend: LocalBackend | None = None, snapshots: SnapshotStore | None = None):
+    def make(
+        *,
+        limits: Limits | None = None,
+        backend: LocalBackend | None = None,
+        snapshots: SnapshotStore | None = None,
+    ):
         from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
         from conclave_mcp_kit.server import http_app as kit_http_app
 
@@ -114,7 +121,9 @@ def isolated_sandbox(stack):
                 conn.execute(f"drop database if exists {db_name} with (force)")
 
 
-async def test_a26_transient_health_errors_keep_sandbox_until_grace_expires(core, stack, world, isolated_sandbox):
+async def test_a26_transient_health_errors_keep_sandbox_until_grace_expires(
+    core, stack, world, isolated_sandbox
+):
     """A26: API/network errors on alive()/check_workspace_mark() mean 'unknown' (keep session & variables, retry),
     and only give up after health_unknown_seconds; definite False retires immediately."""
     served, mgr, backend, _snaps, _url = isolated_sandbox(
@@ -124,7 +133,9 @@ async def test_a26_transient_health_errors_keep_sandbox_until_grace_expires(core
     room = _new_room(core, s, name="A26 Room")
     task = _new_task(core, s, room)
 
-    r1 = await _call(core, b, sb_url, task, "python", {"code": "keep_me = 777\nopen('f.txt','w').write('ok')\nkeep_me"})
+    r1 = await _call(
+        core, b, sb_url, task, "python", {"code": "keep_me = 777\nopen('f.txt','w').write('ok')\nkeep_me"}
+    )
     assert not r1.is_error, _text(r1)
     p1 = _payload(r1)
     sid, sbx_id = p1["session_id"], p1["sandbox_id"]
@@ -147,21 +158,18 @@ async def test_a26_transient_health_errors_keep_sandbox_until_grace_expires(core
 
     backend.alive = flaky_alive
 
-    # 1. Upkeep round during an API hiccup must NOT destroy or lose the sandbox.
     up1 = await mgr.upkeep_once()
     assert sid not in up1["lost"], f"transient error wrongly lost sandbox: {up1}"
     sess = await mgr.store.session(sid)
     assert sess["sandbox_id"] == sbx_id and sess["state"] in ("ready", "idle")
     assert await orig_alive(backend.handle_for(sbx_id)) is True
 
-    # 2. Single blip during _acquire_lease retries and succeeds transparently, keeping Python variables.
     fail_mode["alive"] = "flaky_once"
     r2 = await _call(core, b, sb_url, task, "python", {"code": "keep_me + 1"})
     assert not r2.is_error, _text(r2)
     p2 = _payload(r2)
     assert p2["sandbox_id"] == sbx_id and p2["result"] == "778"
 
-    # 2b. Tool call during a brief full outage fails transiently WITHOUT destroying the sandbox; once back, variables live!
     fail_mode["alive"] = "raise"
     r2b = await _call(core, b, sb_url, task, "python", {"code": "keep_me + 2"})
     assert r2b.is_error and "unreachable" in _text(r2b).lower()
@@ -171,7 +179,6 @@ async def test_a26_transient_health_errors_keep_sandbox_until_grace_expires(core
     p2c = _payload(r2c)
     assert p2c["sandbox_id"] == sbx_id and p2c["result"] == "779"
 
-    # 3. Sustained outage past health_unknown_seconds (1.0s) DOES eventually give up.
     fail_mode["alive"] = "raise"
     up_a = await mgr.upkeep_once()
     assert sid not in up_a["lost"]
@@ -181,7 +188,6 @@ async def test_a26_transient_health_errors_keep_sandbox_until_grace_expires(core
     sess_after = await mgr.store.session(sid)
     assert sess_after["state"] == "stopped" and sess_after["sandbox_id"] is None
 
-    # Restore alive(), start a new sandbox (saved file restored), then verify definite False retires IMMEDIATELY.
     fail_mode["alive"] = "ok"
     r3 = await _call(core, b, sb_url, task, "python", {"code": "open('f.txt').read()"})
     assert not r3.is_error, _text(r3)
@@ -202,18 +208,15 @@ async def test_a29_switch_deadline_extends_while_transferring(core, stack, world
     room = _new_room(core, s, name="A29 Switch Room")
     task = _new_task(core, s, room)
 
-    # Create 6 distinct files so restore runs across multiple files.
     code = "\n".join(f"open('f{i}.txt', 'w').write('data-{i}-' + 'z'*200)" for i in range(6)) + "\n'done'"
     r1 = await _call(core, b, sb_url, task, "python", {"code": code})
     assert not r1.is_error, _text(r1)
     p1 = _payload(r1)
     sid, old_sbx = p1["session_id"], p1["sandbox_id"]
 
-    # Force sandbox loss so the next call restores all 6 files into a clean sandbox.
     await mgr.store.lose_sandbox(sid, "lost for test", sandbox_id=old_sbx)
     await backend.destroy(backend.handle_for(old_sbx))
 
-    # Slow down each restored file to 0.35s (~2.1s total > switch_seconds=1.2s).
     orig_load_to_fd = snaps.load_to_fd
     orig_load = snaps.load
 
@@ -229,7 +232,6 @@ async def test_a29_switch_deadline_extends_while_transferring(core, stack, world
     snaps.load_to_fd = slow_load_to_fd
     snaps.load = slow_load
 
-    # Start the restoring call concurrently with periodic upkeep_once checks that inspect stuck_switches().
     restore_task = asyncio.create_task(
         _call(core, b, sb_url, task, "python", {"code": "len([open(f'f{i}.txt').read() for i in range(6)])"})
     )
@@ -245,11 +247,14 @@ async def test_a29_switch_deadline_extends_while_transferring(core, stack, world
     r2 = await restore_task
     assert not r2.is_error, _text(r2)
     assert _payload(r2)["result"] == "6"
-    assert sid not in stuck_seen, f"restore was falsely considered stuck while bytes were arriving: {stuck_seen}"
+    assert sid not in stuck_seen, (
+        f"restore was falsely considered stuck while bytes were arriving: {stuck_seen}"
+    )
 
 
-
-async def test_a22_only_a_session_that_frees_the_needed_place_is_put_away(core, stack, world, isolated_sandbox):
+async def test_a22_only_a_session_that_frees_the_needed_place_is_put_away(
+    core, stack, world, isolated_sandbox
+):
     """A22: a background run waiting for a background place must not cost people their Python variables."""
     limits = Limits().with_(pool_size=0, yield_own_minutes=0, yield_other_minutes=0)
     _served, mgr, _backend, _snaps, url = isolated_sandbox(limits=limits)
@@ -279,9 +284,13 @@ async def test_a22_only_a_session_that_frees_the_needed_place_is_put_away(core, 
     assert await picked("ana", "all") == bens
 
 
-async def test_a23_one_failed_renewal_does_not_end_a_long_step(core, stack, world, isolated_sandbox, monkeypatch):
+async def test_a23_one_failed_renewal_does_not_end_a_long_step(
+    core, stack, world, isolated_sandbox, monkeypatch
+):
     """A23: the database answers one renewal with an error; the step keeps its hold on the session."""
-    served, mgr, _backend, _snaps, _url = isolated_sandbox(limits=Limits().with_(pool_size=0, lease_seconds=3))
+    served, mgr, _backend, _snaps, _url = isolated_sandbox(
+        limits=Limits().with_(pool_size=0, lease_seconds=3)
+    )
     orig, tries = mgr.store.renew, []
 
     async def renew(lease_id, seconds):
@@ -293,18 +302,24 @@ async def test_a23_one_failed_renewal_does_not_end_a_long_step(core, stack, worl
     monkeypatch.setattr(mgr.store, "renew", renew)
     room = _new_room(core, stack["session"].url, name="A23 Room")
     task = _new_task(core, stack["session"].url, room)
-    r = await _call(core, stack["broker"].url, served.url, task, "python", {"code": "import time; time.sleep(5); 'done'"})
+    r = await _call(
+        core, stack["broker"].url, served.url, task, "python", {"code": "import time; time.sleep(5); 'done'"}
+    )
     assert _payload(r)["result"] == "done"
     assert len(tries) >= 3
 
 
-async def test_a24_one_file_that_cannot_be_stored_leaves_the_others_saved(core, stack, world, isolated_sandbox, monkeypatch):
+async def test_a24_one_file_that_cannot_be_stored_leaves_the_others_saved(
+    core, stack, world, isolated_sandbox, monkeypatch
+):
     """A24: the good files are committed, the failing one keeps its last saved copy and is the only one named."""
     served, _mgr, backend, snaps, _url = isolated_sandbox(limits=Limits().with_(pool_size=0, save_retries=1))
     s, b = stack["session"].url, stack["broker"].url
     room = _new_room(core, s, name="A24 Room")
     task = _new_task(core, s, room)
-    p1 = _payload(await _call(core, b, served.url, task, "write_file", {"path": "bad.txt", "content": "first"}))
+    p1 = _payload(
+        await _call(core, b, served.url, task, "write_file", {"path": "bad.txt", "content": "first"})
+    )
 
     import hashlib
 
@@ -319,19 +334,34 @@ async def test_a24_one_file_that_cannot_be_stored_leaves_the_others_saved(core, 
     monkeypatch.setattr(snaps, "save_fd", save_fd)
     p2 = _payload(
         await _call(
-            core, b, served.url, task, "python",
+            core,
+            b,
+            served.url,
+            task,
+            "python",
             {"code": "open('bad.txt','w').write('second'); open('good.txt','w').write('kept')"},
         )
-    )  # fmt: skip
+    )
     assert p2["save_state"] == "partial" and p2["unsaved_files"] == ["bad.txt"]
     assert "storage refused" in p2["save_warning"]
 
     await backend.destroy(backend.handle_for(p1["sandbox_id"]))
-    p3 = _payload(await _call(core, b, served.url, task, "python", {"code": "open('bad.txt').read() + ' ' + open('good.txt').read()"}))
+    p3 = _payload(
+        await _call(
+            core,
+            b,
+            served.url,
+            task,
+            "python",
+            {"code": "open('bad.txt').read() + ' ' + open('good.txt').read()"},
+        )
+    )
     assert p3["result"] == "first kept"
 
 
-async def test_a28_a_cut_connection_never_runs_a_step_twice(core, stack, world, isolated_sandbox, monkeypatch):
+async def test_a28_a_cut_connection_never_runs_a_step_twice(
+    core, stack, world, isolated_sandbox, monkeypatch
+):
     """A28: the step was handed over and the answer got lost: its own answer is fetched, and its files are written once."""
     served, _mgr, backend, _snaps, _url = isolated_sandbox(limits=Limits().with_(pool_size=0))
     s, b = stack["session"].url, stack["broker"].url
@@ -343,14 +373,16 @@ async def test_a28_a_cut_connection_never_runs_a_step_twice(core, stack, world, 
 
     async def run(handle, script, timeout, stdin=None, **kw):
         res = await orig(handle, script, timeout, stdin=stdin, **kw)
-        if cut["on"] and stdin and timeout > 150:  # only a step waits this long
+        if cut["on"] and stdin and timeout > 150:
             cut["on"] = False
             if cut["kill"]:
                 import os
                 import signal
                 from pathlib import Path
 
-                os.kill(int((Path(backend.root) / p1["sandbox_id"] / "ctl" / "pid").read_text()), signal.SIGKILL)
+                os.kill(
+                    int((Path(backend.root) / p1["sandbox_id"] / "ctl" / "pid").read_text()), signal.SIGKILL
+                )
             res.stdout, res.exit_code = "", -9
         return res
 
@@ -361,12 +393,13 @@ async def test_a28_a_cut_connection_never_runs_a_step_twice(core, stack, world, 
     p2 = _payload(await _call(core, b, served.url, task, "python", {"code": "open('log.txt').read(), n"}))
     assert p2["result"] == "('x', 1)"
 
-    # The supervisor went down with the step: nobody knows how far it got, so it isn't repeated and the agent is told.
     cut.update(on=True, kill=True)
     p3 = _payload(await _call(core, b, served.url, task, "python", {"code": code}))
     assert p3["exit_code"] != 0 and "not run again" in p3["stderr"]
     assert "restarted" in p3["notice"].lower()
-    p4 = _payload(await _call(core, b, served.url, task, "python", {"code": "open('log.txt').read(), 'n' in globals()"}))
+    p4 = _payload(
+        await _call(core, b, served.url, task, "python", {"code": "open('log.txt').read(), 'n' in globals()"})
+    )
     assert p4["result"] == "('xx', False)"
 
 
@@ -390,25 +423,40 @@ async def test_a30_a_name_that_is_not_text_is_named_and_a_broken_save_keeps_the_
     s, b = stack["session"].url, stack["broker"].url
     room = _new_room(core, s, name="A30 Room")
     task = _new_task(core, s, room)
-    p1 = _payload(await _call(core, b, served.url, task, "write_file", {"path": "fine.txt", "content": "fine"}))
+    p1 = _payload(
+        await _call(core, b, served.url, task, "write_file", {"path": "fine.txt", "content": "fine"})
+    )
     handle = backend.handle_for(p1["sandbox_id"])
     try:
-        await asyncio.to_thread(_write_raw, os.path.join(os.fsencode(handle["work"]), b"odd_\xfc.txt"), b"odd")
+        await asyncio.to_thread(
+            _write_raw, os.path.join(os.fsencode(handle["work"]), b"odd_\xfc.txt"), b"odd"
+        )
         odd = True
-    except OSError:  # this file system takes only valid names
+    except OSError:
         odd = False
     if odd:
         for scan in (await backend.scan_work(handle, {}), await Backend.scan_work(backend, handle, {})):
             assert [c["path"] for c in scan["changed"]] == ["fine.txt"]
             assert [p for p, _ in scan["over_limit"]] == ["odd_\ufffd.txt"]
         assert "odd_\ufffd.txt" in [f["path"] for f in await backend.list_files(handle)]
-        p2 = _payload(await _call(core, b, served.url, task, "write_file", {"path": "more.txt", "content": "more"}))
+        p2 = _payload(
+            await _call(core, b, served.url, task, "write_file", {"path": "more.txt", "content": "more"})
+        )
         assert p2["save_state"] == "partial" and p2["unsaved_files"] == ["odd_\ufffd.txt"]
 
     async def broken(*_a, **_kw):
         raise ValueError("something nobody thought of")
 
     monkeypatch.setattr(mgr.store, "commit_save", broken)
-    p3 = _payload(await _call(core, b, served.url, task, "python", {"code": "open('late.txt','w').write('x'); print('the answer is 42')"}))
+    p3 = _payload(
+        await _call(
+            core,
+            b,
+            served.url,
+            task,
+            "python",
+            {"code": "open('late.txt','w').write('x'); print('the answer is 42')"},
+        )
+    )
     assert p3["exit_code"] == 0 and "the answer is 42" in p3["stdout"]
     assert p3["save_state"] == "failed" and "nobody thought of" in p3["save_warning"]

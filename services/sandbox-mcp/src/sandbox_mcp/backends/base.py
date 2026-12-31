@@ -38,18 +38,11 @@ SMALL_FILE_BYTES = 1_000_000
 BATCH_MAX_FILES = 500
 JOB_CPU_SECONDS = 8 * 3600
 MAX_EXPORT_BYTES = int(os.environ.get("CONCLAVE_SANDBOX_MAX_EXPORT_BYTES", str(10_000_000)))
-#: The most this server takes from one stream of one command. Far above what our own recipes print (files as base64), so
-#: only something that floods the channel meets it; without it one command could use up the server's memory.
 MAX_STREAM_BYTES = max(64_000_000, MAX_EXPORT_BYTES * 2)
 TOO_MUCH = f"The command printed more than {MAX_STREAM_BYTES // 1_000_000} MB, so its output was cut off."
-#: Of a person's or an agent's command, each stream keeps this many bytes from its start and from its end.
 KEEP_BYTES = MAX_OUTPUT * 2
-#: Killed for running out of time, as `timeout -s KILL` and as the local backend say it.
 KILLED = (137, -9)
 
-# Runs a command inside the sandbox and passes on only the start and the end of what it prints, so a command that prints
-# for minutes costs the server nothing. The start goes out as it comes, the end once the command is done or out of time.
-# It stays in the command's process group: whatever stops the group stops both.
 _LIMITED = """
 import os, selectors, signal, subprocess, sys, time
 command, seconds, keep = sys.argv[1], float(sys.argv[2]), int(sys.argv[3])
@@ -95,7 +88,6 @@ if late:
 os._exit(p.returncode if p.returncode >= 0 else 128 - p.returncode)
 """
 
-# Exact-byte-length bootstrap for remote fs_ops execution (never blocks on open-stdin K8s exec WebSockets).
 _FS_BOOTSTRAP = (
     "import json,sys\n"
     "def rd(n):\n"
@@ -125,9 +117,6 @@ _PREBAKED_MISMATCH_EXIT = 77
 _PREBAKED_LATCH_MAX = 512
 _S3_BATCH_CONCURRENCY = 16
 
-# Fast-path bootstrap executing pre-baked fs_ops.py ONLY when explicitly configured, owned by root (st_uid == 0),
-# non-writable by group/other, non-symlink (O_NOFOLLOW), and its actual bytes match the expected SHA-256.
-# Exits 77 on any verification mismatch so the server transparently falls back to stdin shipping.
 _FS_PREBAKED_BOOTSTRAP = (
     "import hashlib,json,os,stat,sys\n"
     "d,want,n,op=sys.argv[1],sys.argv[2],int(sys.argv[3]),sys.argv[4]\n"
@@ -182,7 +171,9 @@ def _sandbox_latch_key(handle: dict[str, Any]) -> str:
     return ""
 
 
-def _set_bounded_latch(store: dict[str, bool], key: str, value: bool, *, limit: int = _PREBAKED_LATCH_MAX) -> None:
+def _set_bounded_latch(
+    store: dict[str, bool], key: str, value: bool, *, limit: int = _PREBAKED_LATCH_MAX
+) -> None:
     if not key:
         return
     if key not in store and len(store) >= limit:
@@ -205,9 +196,18 @@ class ExecResult:
 
     def clipped(self) -> dict:
         def clip(s: str) -> str:
-            return s if len(s) <= MAX_OUTPUT else s[: MAX_OUTPUT // 2] + "\n...[clipped]...\n" + s[-MAX_OUTPUT // 2 :]
+            return (
+                s
+                if len(s) <= MAX_OUTPUT
+                else s[: MAX_OUTPUT // 2] + "\n...[clipped]...\n" + s[-MAX_OUTPUT // 2 :]
+            )
 
-        return {"exit_code": self.exit_code, "stdout": clip(self.stdout), "stderr": clip(self.stderr), "timed_out": self.timed_out}
+        return {
+            "exit_code": self.exit_code,
+            "stdout": clip(self.stdout),
+            "stderr": clip(self.stderr),
+            "timed_out": self.timed_out,
+        }
 
 
 class _TooMuch(Exception):
@@ -261,7 +261,7 @@ async def collect(
         await stopped(discard)
     except TimeoutError:
         why = "time"
-        await stopped(read)  # what it printed just before still counts
+        await stopped(read)
     except asyncio.CancelledError:
         kill()
         raise
@@ -320,7 +320,6 @@ __all__ = [
 
 class Backend(ABC):
     name: str
-    #: More than this and the session's Python is stopped, before the machine's own limit takes everything down.
     memory_mb = int(os.environ.get("CONCLAVE_SANDBOX_PYTHON_MEMORY_MB", "1500"))
 
     @abstractmethod
@@ -329,9 +328,15 @@ class Backend(ABC):
 
     @abstractmethod
     async def run(
-        self, handle: dict, script: str, timeout: int, stdin: str | None = None, *,
-        trusted: bool = False, cpu_seconds: int | None = None,
-    ) -> ExecResult:  # fmt: skip
+        self,
+        handle: dict,
+        script: str,
+        timeout: int,
+        stdin: str | None = None,
+        *,
+        trusted: bool = False,
+        cpu_seconds: int | None = None,
+    ) -> ExecResult:
         """Run ``sh -c script`` in the work folder as the sandbox user, killed after ``timeout`` seconds.
 
         ``cpu_seconds`` is for commands that leave something running; by default the time limit covers it.
@@ -383,7 +388,6 @@ class Backend(ABC):
                 if prebaked_ok is None and r.exit_code == 0:
                     _set_bounded_latch(latch_map, sbx_key, True)
                 return r
-            # Pre-baked runtime absent, untrusted owner, or hash mismatch: fall back cleanly to stdin.
             _set_bounded_latch(latch_map, sbx_key, False)
         script = (
             f"{shlex.quote(self.python())} -I -c {shlex.quote(_FS_BOOTSTRAP)} "
@@ -396,7 +400,6 @@ class Backend(ABC):
     async def run_command(self, handle: dict, command: str, timeout: int) -> ExecResult:
         """Run a person's or an agent's shell command, keeping only the start and the end of what it prints."""
         args = " ".join(shlex.quote(a) for a in (_LIMITED, command, str(timeout), str(KEEP_BYTES)))
-        # The command is stopped inside, in time to still say what it printed; the outer limit is a backstop.
         r = await self.run(handle, f"exec {shlex.quote(self.python())} -I -S -c {args}", timeout + 5)
         r.timed_out = r.timed_out or r.exit_code in KILLED
         return r
@@ -444,9 +447,9 @@ class Backend(ABC):
                 return True
             if verdict in ("bad", "ended"):
                 return False
-        raise RuntimeError(f"workspace mark check indeterminate (exit {r.exit_code}): {r.stderr.strip()[:200]}")
-
-    # Where the session's Python lives. See py_worker.
+        raise RuntimeError(
+            f"workspace mark check indeterminate (exit {r.exit_code}): {r.stderr.strip()[:200]}"
+        )
 
     def control_dir(self, handle: dict) -> str:
         return "/tmp/.conclave"
@@ -474,8 +477,6 @@ class Backend(ABC):
                     if json.loads(r.stdout).get("left") == 0:
                         return
         raise RuntimeError("could not stop everything in the sandbox")
-
-    # Shared recipes, built on _run_fs_op_raw(). All run isolated (-I) so files in /work can never shadow stdlib.
 
     async def _put_file_single(self, handle: dict, rel: str, data: bytes) -> None:
         r = await self._run_fs_op_raw(
@@ -545,7 +546,11 @@ class Backend(ABC):
         )
         try:
             told = json.loads(r.stdout)
-            size, kept, skipped = int(told["size"]), int(told["kept"]), [str(n)[:300] for n in told["skipped"]][:50]
+            size, kept, skipped = (
+                int(told["size"]),
+                int(told["kept"]),
+                [str(n)[:300] for n in told["skipped"]][:50],
+            )
         except (ValueError, KeyError, TypeError):
             raise RuntimeError(f"packing failed: {r.stderr.strip()[-300:]}") from None
         if size > max_bytes:
@@ -586,8 +591,6 @@ class Backend(ABC):
         if r.exit_code != 0:
             raise RuntimeError(f"read failed: {r.stderr.strip()[-300:]}")
         return base64.b64decode(json.loads(r.stdout)["b64"])
-
-    # Incremental workspace saving & restoring (remote recipes for Docker & Kubernetes; overridden in-process by LocalBackend).
 
     async def scan_work(
         self,
@@ -646,7 +649,12 @@ class Backend(ABC):
         r = await self._run_fs_op_raw(
             handle,
             "hash_file",
-            {"rel": rel, "exp_sz": int(expected_size), "exp_mt": int(expected_mtime_ns), "limit": int(max_bytes)},
+            {
+                "rel": rel,
+                "exp_sz": int(expected_size),
+                "exp_mt": int(expected_mtime_ns),
+                "limit": int(max_bytes),
+            },
             timeout=120,
         )
         if r.exit_code != 0:
@@ -692,7 +700,9 @@ class Backend(ABC):
         if expected_size > max_bytes:
             return False
         if expected_size <= PART_BYTES:
-            chunk = await self._read_part_checked(handle, rel, 0, max(1, expected_size), expected_size, expected_mtime_ns)
+            chunk = await self._read_part_checked(
+                handle, rel, 0, max(1, expected_size), expected_size, expected_mtime_ns
+            )
             if chunk is None or len(chunk) != expected_size:
                 return False
             if hashlib.sha256(chunk).hexdigest() != expected_sha:
@@ -707,7 +717,12 @@ class Backend(ABC):
             offset = 0
             while offset < expected_size:
                 part = await self._read_part_checked(
-                    handle, rel, offset, min(PART_BYTES, expected_size - offset), expected_size, expected_mtime_ns
+                    handle,
+                    rel,
+                    offset,
+                    min(PART_BYTES, expected_size - offset),
+                    expected_size,
+                    expected_mtime_ns,
                 )
                 if part is None or not part:
                     return False
@@ -747,7 +762,9 @@ class Backend(ABC):
                 results[sha] = ("unstable", "exceeds file size limit")
                 continue
             rel = safe_user_path(str(entry["path"]))
-            valid.append({**entry, "path": rel, "bytes": sz, "mtime_ns": int(entry["mtime_ns"]), "sha256": sha})
+            valid.append(
+                {**entry, "path": rel, "bytes": sz, "mtime_ns": int(entry["mtime_ns"]), "sha256": sha}
+            )
 
         batches: list[list[dict]] = []
         cur_batch: list[dict] = []
@@ -768,7 +785,11 @@ class Backend(ABC):
             r = await self._run_fs_op_raw(
                 handle,
                 "pack_batch",
-                {"items": [{"path": e["path"], "bytes": e["bytes"], "mtime_ns": e["mtime_ns"]} for e in batch]},
+                {
+                    "items": [
+                        {"path": e["path"], "bytes": e["bytes"], "mtime_ns": e["mtime_ns"]} for e in batch
+                    ]
+                },
                 timeout=180,
                 trusted=True,
             )
@@ -786,7 +807,13 @@ class Backend(ABC):
                 raw_tar = base64.b64decode(json.loads(r.stdout)["b64"])
                 with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:gz") as tf:
                     for member in tf:
-                        if member.issym() or member.islnk() or member.isdev() or member.isfifo() or not member.isfile():
+                        if (
+                            member.issym()
+                            or member.islnk()
+                            or member.isdev()
+                            or member.isfifo()
+                            or not member.isfile()
+                        ):
                             continue
                         try:
                             norm = safe_user_path(member.name)
@@ -829,7 +856,7 @@ class Backend(ABC):
                         else:
                             await snapshots.save(uri, space, data)
                         return sha, ("ok", "")
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception as exc:
                         return sha, ("error", str(exc)[:200] or type(exc).__name__)
 
             for sha, outcome in await asyncio.gather(*(_upload_one(item) for item in batch)):
@@ -971,8 +998,6 @@ class Backend(ABC):
             if on_progress is not None:
                 await on_progress()
         return restored, missing
-
-    # Background commands. Each holds a lock on its own file for as long as it lives.
 
     async def start_job(self, handle: dict, job_id: str, command: str) -> None:
         r = await self._run_fs_op_raw(

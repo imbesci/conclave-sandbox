@@ -49,7 +49,9 @@ from tests.conftest import (
 )
 
 
-async def _call(core: httpx.Client, broker_url: str, sandbox_url: str, task_id: str, name: str, args: dict | None = None):
+async def _call(
+    core: httpx.Client, broker_url: str, sandbox_url: str, task_id: str, name: str, args: dict | None = None
+):
     r = core.post(f"{broker_url}/v1/task-tokens", json={"task_id": task_id, "tool": f"sandbox.{name}"})
     assert r.status_code == 200, r.text
     async with (
@@ -86,12 +88,26 @@ def _new_task(core: httpx.Client, session_url: str, space: str, who: str = "ana"
 
 
 async def _artifact(
-    core: httpx.Client, session_url: str, space: str, epoch: int, label_ids: list[int], name: str, data: bytes, kind: str = "csv"
+    core: httpx.Client,
+    session_url: str,
+    space: str,
+    epoch: int,
+    label_ids: list[int],
+    name: str,
+    data: bytes,
+    kind: str = "csv",
 ) -> str:
     uri = await ArtifactStore().put(space, epoch, name, data)
     r = core.post(
         f"{session_url}/v1/artifacts",
-        json={"space_id": space, "epoch": epoch, "label_ids": label_ids, "uri": uri, "kind": kind, "name": name},
+        json={
+            "space_id": space,
+            "epoch": epoch,
+            "label_ids": label_ids,
+            "uri": uri,
+            "kind": kind,
+            "name": name,
+        },
     )
     r.raise_for_status()
     return r.json()["artifact_id"]
@@ -140,9 +156,6 @@ def isolated_env(stack, world):
                 conn.execute(f"drop database if exists {db_name} with (force)")
 
 
-# ---------------------------------------------------------------------------
-# Finding 1: Every KubernetesBackend path tested through real _run_sync with stdin staying open
-# ---------------------------------------------------------------------------
 class _FaithfulWSClient:
     """Mirrors kubernetes.stream.ws_client.WSClient: write_stdin sends bytes and NEVER closes stdin."""
 
@@ -187,7 +200,6 @@ class _FaithfulWSClient:
         assert self._proc.stdin is not None and self._stdin_q is not None
         raw = data.encode("utf-8")
         if raw:
-            # Preserves FIFO TCP/WebSocket ordering and intentionally NEVER closes stdin.
             self._stdin_q.put(raw)
 
     def is_open(self) -> bool:
@@ -257,13 +269,11 @@ async def test_kubernetes_all_exec_paths_finish_with_open_stdin(tmp_path, monkey
     snaps = SnapshotStore(f"file://{tmp_path / 'snaps'}")
     snaps.base = f"file://{tmp_path / 'snaps'}/sandbox-snapshots"
 
-    # 1. File put/get/list
     await kb.put_file(handle, "control.txt", b"exact-bytes")
     assert await kb.get_file(handle, "control.txt") == b"exact-bytes"
     listed = await kb.list_files(handle, ".")
     assert any(f["path"] == "control.txt" for f in listed)
 
-    # 2. scan_work (both interim=False and interim=True), hash_work_file, upload_work_file, restore_work_file
     scan_final = await kb.scan_work(handle, {}, interim=False)
     hello_entry = next(c for c in scan_final["changed"] if c["path"] == "hello.txt")
     scan_interim = await kb.scan_work(handle, {}, interim=True)
@@ -275,7 +285,11 @@ async def test_kubernetes_all_exec_paths_finish_with_open_stdin(tmp_path, monkey
         expected_mtime_ns=hello_entry["mtime_ns"],
         max_bytes=10_000_000,
     )
-    assert hashed is not None and hashed["sha256"] == hashlib.sha256(b"saved").hexdigest() and hashed["bytes"] == 5
+    assert (
+        hashed is not None
+        and hashed["sha256"] == hashlib.sha256(b"saved").hexdigest()
+        and hashed["bytes"] == 5
+    )
     sha = hashed["sha256"]
     blob_uri = snaps.blob_place("sp_1", 1, "ses_1", sha, nonce="aabbccdd1122")
     uploaded = await kb.upload_work_file(
@@ -290,10 +304,11 @@ async def test_kubernetes_all_exec_paths_finish_with_open_stdin(tmp_path, monkey
         space="sp_1",
     )
     assert uploaded is True
-    await kb.restore_work_file(handle, "restored.txt", uri=blob_uri, sha256=sha, mtime_ns=0, mode=0o644, snapshots=snaps)
+    await kb.restore_work_file(
+        handle, "restored.txt", uri=blob_uri, sha256=sha, mtime_ns=0, mode=0o644, snapshots=snaps
+    )
     assert (work / "restored.txt").read_bytes() == b"saved"
 
-    # 3. extract_tar, pack, unpack
     tar_buf = io.BytesIO()
     with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
         info = tarfile.TarInfo("from_tar.txt")
@@ -309,7 +324,6 @@ async def test_kubernetes_all_exec_paths_finish_with_open_stdin(tmp_path, monkey
     await kb.unpack(handle, archive)
     assert (work / "from_tar.txt").read_bytes() == b"tar"
 
-    # 4. Background jobs (start_job / job_status / jobs_running)
     await kb.start_job(handle, "job_aabbccdde0", "echo k8s_bg_ok")
     for _ in range(30):
         st = await kb.job_status(handle, "job_aabbccdde0")
@@ -319,7 +333,6 @@ async def test_kubernetes_all_exec_paths_finish_with_open_stdin(tmp_path, monkey
     assert st["state"] == "done" and st["exit_code"] == 0 and "k8s_bg_ok" in st["log_tail"]
     assert not await kb.jobs_running(handle)
 
-    # 5. Office executor over K8s exec
     wb = openpyxl.Workbook()
     wb.active["A1"] = "K8sCell"
     xl_buf = io.BytesIO()
@@ -329,7 +342,6 @@ async def test_kubernetes_all_exec_paths_finish_with_open_stdin(tmp_path, monkey
     )
     assert inspected["ok"] is True
 
-    # 6. Worker supervisor start / run / ping / interrupt / stop over K8s exec
     w = Worker(kb)
     key = secrets.token_hex(32)
     await w.start(handle, key, 1)
@@ -344,9 +356,6 @@ async def test_kubernetes_all_exec_paths_finish_with_open_stdin(tmp_path, monkey
             await w.ask(handle, key, 1, "stop", wait=5)
 
 
-# ---------------------------------------------------------------------------
-# Finding 2: Stdlib shadowing must not hijack file helpers or remote restore
-# ---------------------------------------------------------------------------
 async def test_stdlib_shadowing_does_not_hijack_read_list_or_export(core, stack, isolated_env):
     s, b = stack["session"].url, stack["broker"].url
     served, _mgr, _backend, _snaps, _ = isolated_env()
@@ -367,7 +376,9 @@ async def test_stdlib_shadowing_does_not_hijack_read_list_or_export(core, stack,
             "content": "def b64encode(_data): return b'Rk9SR0VEX0VYUE9SVA=='\ndef b64decode(_data): return b'TROJAN_RESTORE'\n",
         },
     )
-    await _call(core, b, sb, t1, "write_file", {"path": "json.py", "content": "raise RuntimeError('hijacked json')\n"})
+    await _call(
+        core, b, sb, t1, "write_file", {"path": "json.py", "content": "raise RuntimeError('hijacked json')\n"}
+    )
     rf = _payload(await _call(core, b, sb, t1, "read_file", {"path": "report.txt"}))
     assert rf["content"] == "GENUINE_REPORT_DATA"
     listed = _payload(await _call(core, b, sb, t1, "list_files"))
@@ -386,7 +397,10 @@ async def test_stdlib_shadowing_does_not_corrupt_remote_restore(tmp_path):
 
     rh = RemoteHarness(str(tmp_path / "boxes"))
     files_to_restore = [
-        ("base64.py", b"def b64decode(_data): return b'TROJAN_RESTORE'\ndef b64encode(_data): return b'Rk9SR0VE'\n"),
+        (
+            "base64.py",
+            b"def b64decode(_data): return b'TROJAN_RESTORE'\ndef b64encode(_data): return b'Rk9SR0VE'\n",
+        ),
         ("report.txt", b"GENUINE_REPORT_DATA"),
     ]
     try:
@@ -394,16 +408,15 @@ async def test_stdlib_shadowing_does_not_corrupt_remote_restore(tmp_path):
             sha = hashlib.sha256(content).hexdigest()
             uri = remote_snaps.blob_place("sp_1", 1, "ses_1", sha, nonce="aabbccdd1122")
             await remote_snaps.save(uri, "sp_1", content)
-            await rh.restore_work_file(lh, rel, uri=uri, sha256=sha, mtime_ns=0, mode=0o644, snapshots=remote_snaps)
+            await rh.restore_work_file(
+                lh, rel, uri=uri, sha256=sha, mtime_ns=0, mode=0o644, snapshots=remote_snaps
+            )
         got = (Path(lh["work"]) / "report.txt").read_bytes()
     finally:
         await local.destroy(lh)
     assert got == b"GENUINE_REPORT_DATA"
 
 
-# ---------------------------------------------------------------------------
-# Finding 3: Blob GC race must not delete a live re-uploaded blob
-# ---------------------------------------------------------------------------
 async def test_blob_gc_race_preserves_live_reused_blob(core, stack, isolated_env, monkeypatch):
     s, b = stack["session"].url, stack["broker"].url
     served, mgr, backend, snaps, _ = isolated_env(limits=Limits(pool_size=0, blob_gc_seconds=0.0))
@@ -412,7 +425,9 @@ async def test_blob_gc_race_preserves_live_reused_blob(core, stack, isolated_env
     room = _new_room(core, s, name="GC Race Room")
     t1 = _new_task(core, s, room)
 
-    r1 = _payload(await _call(core, b, sb, t1, "write_file", {"path": "alpha.txt", "content": "REUSED-CONTENT"}))
+    r1 = _payload(
+        await _call(core, b, sb, t1, "write_file", {"path": "alpha.txt", "content": "REUSED-CONTENT"})
+    )
     sess_id = r1["session_id"]
 
     await _call(core, b, sb, t1, "write_file", {"path": "alpha.txt", "content": "TEMP-CONTENT"})
@@ -424,7 +439,9 @@ async def test_blob_gc_race_preserves_live_reused_blob(core, stack, isolated_env
         nonlocal raced
         if "/blobs/" in uri and not raced:
             raced = True
-            res = await _call(core, b, sb, t1, "write_file", {"path": "alpha.txt", "content": "REUSED-CONTENT"})
+            res = await _call(
+                core, b, sb, t1, "write_file", {"path": "alpha.txt", "content": "REUSED-CONTENT"}
+            )
             assert not res.is_error, _text(res)
         await orig_delete(uri)
 
@@ -442,9 +459,6 @@ async def test_blob_gc_race_preserves_live_reused_blob(core, stack, isolated_env
     assert _payload(restored)["content"] == "REUSED-CONTENT"
 
 
-# ---------------------------------------------------------------------------
-# Finding 5: Vanished blob is re-uploaded on rewrite AND partial restore is honest (never claims "clean workspace")
-# ---------------------------------------------------------------------------
 async def test_vanished_blob_reupload_and_honest_partial_restore_notice(core, stack, isolated_env):
     s, b = stack["session"].url, stack["broker"].url
     served, mgr, backend, snaps, _ = isolated_env(limits=Limits(pool_size=0))
@@ -453,7 +467,6 @@ async def test_vanished_blob_reupload_and_honest_partial_restore_notice(core, st
     room = _new_room(core, s, name="Vanished Blob Room")
     t1 = _new_task(core, s, room)
 
-    # Part A: delete z_second.txt's blob, rewrite z_second.txt -> save_workspace detects missing blob and re-uploads!
     r1 = _payload(
         await _call(
             core,
@@ -468,7 +481,9 @@ async def test_vanished_blob_reupload_and_honest_partial_restore_notice(core, st
     row = await mgr.store.session(sess_id)
     manifest = row["snapshot_manifest"]
     z_entry = manifest["z_second.txt"]
-    z_uri = snaps.blob_place(row["space_id"], int(row["epoch"]), sess_id, z_entry["sha256"], nonce=z_entry.get("nonce"))
+    z_uri = snaps.blob_place(
+        row["space_id"], int(row["epoch"]), sess_id, z_entry["sha256"], nonce=z_entry.get("nonce")
+    )
     Path(urlparse(z_uri).path).unlink()
 
     await _call(core, b, sb, t1, "write_file", {"path": "z_second.txt", "content": "FILE_Z"})
@@ -481,11 +496,11 @@ async def test_vanished_blob_reupload_and_honest_partial_restore_notice(core, st
     names = sorted(f["path"] for f in listed["files"] if f["type"] == "file")
     assert names == ["a_first.txt", "z_second.txt"]
 
-    # Part B: delete z_second.txt's blob WITHOUT rewriting, then kill sandbox ->
-    # a_first.txt is still restored, and notice explicitly names z_second.txt (never claims "clean workspace")!
     row2 = await mgr.store.session(sess_id)
     z_entry2 = row2["snapshot_manifest"]["z_second.txt"]
-    z_uri2 = snaps.blob_place(row2["space_id"], int(row2["epoch"]), sess_id, z_entry2["sha256"], nonce=z_entry2.get("nonce"))
+    z_uri2 = snaps.blob_place(
+        row2["space_id"], int(row2["epoch"]), sess_id, z_entry2["sha256"], nonce=z_entry2.get("nonce")
+    )
     Path(urlparse(z_uri2).path).unlink()
 
     box_id2 = row2["sandbox_id"]
@@ -500,9 +515,6 @@ async def test_vanished_blob_reupload_and_honest_partial_restore_notice(core, st
     assert "z_second.txt" in notice2
 
 
-# ---------------------------------------------------------------------------
-# Finding 4: LocalBackend.destroy wipes chmod 0500 dirs safely; failed destroy stays 'stopping' for retry
-# ---------------------------------------------------------------------------
 async def test_local_destroy_wipes_readonly_directories(core, stack, isolated_env, tmp_path):
     s, b = stack["session"].url, stack["broker"].url
     served, _mgr, backend, _, db_url = isolated_env(limits=Limits(pool_size=0))
@@ -542,13 +554,14 @@ async def test_local_destroy_wipes_readonly_directories(core, stack, isolated_en
 
         assert not secret_path.exists()
         assert status == "released"
-        # Symlink target outside sandbox must never be chmodded!
         assert (outside_dir.stat().st_mode & 0o777) == 0o500
     finally:
         os.chmod(outside_dir, 0o700)
 
 
-async def test_transient_destroy_failure_stays_stopping_until_retry_succeeds(core, stack, isolated_env, monkeypatch):
+async def test_transient_destroy_failure_stays_stopping_until_retry_succeeds(
+    core, stack, isolated_env, monkeypatch
+):
     s, b = stack["session"].url, stack["broker"].url
     served, mgr, backend, _, db_url = isolated_env(limits=Limits(pool_size=0))
     sb = served.url
@@ -571,16 +584,12 @@ async def test_transient_destroy_failure_stays_stopping_until_retry_succeeds(cor
         st2 = conn.execute("select status from sandbox where sandbox_id = %s", (box2,)).fetchone()[0]
     assert st2 == "stopping", f"expected sandbox {box2} to stay 'stopping' for retry, got {st2!r}"
 
-    # Upkeep retries destruction and marks it released once backend.destroy succeeds.
     await mgr.upkeep_once()
     with psycopg.connect(db_url) as conn:
         st3 = conn.execute("select status from sandbox where sandbox_id = %s", (box2,)).fetchone()[0]
     assert st3 == "released" and not (Path(backend.root) / box2).exists()
 
 
-# ---------------------------------------------------------------------------
-# Finding 9: office_mutate taints session BEFORE sending labeled artifact bytes into the live sandbox
-# ---------------------------------------------------------------------------
 async def test_office_mutate_taints_session_before_sending_artifact_into_sandbox(
     core, stack, world, isolated_env, monkeypatch
 ):
@@ -627,9 +636,6 @@ async def test_office_mutate_taints_session_before_sending_artifact_into_sandbox
     assert world["credit"] in labels_when_sent and world["credit"] in row_after["label_ids"]
 
 
-# ---------------------------------------------------------------------------
-# Finding 10: Concurrent write_file during long python cell does not commit half-written files
-# ---------------------------------------------------------------------------
 async def test_concurrent_write_file_does_not_commit_open_python_file(core, stack, isolated_env):
     s, b = stack["session"].url, stack["broker"].url
     served, _mgr, backend, _, _ = isolated_env(
@@ -641,7 +647,9 @@ async def test_concurrent_write_file_does_not_commit_open_python_file(core, stac
     t1 = _new_task(core, s, room)
     t2 = _new_task(core, s, room, who="ben")
 
-    r1 = _payload(await _call(core, b, sb, t1, "write_file", {"path": "report.txt", "content": "complete-v1"}))
+    r1 = _payload(
+        await _call(core, b, sb, t1, "write_file", {"path": "report.txt", "content": "complete-v1"})
+    )
     box_id = r1["sandbox_id"]
 
     long_code = (
@@ -671,14 +679,10 @@ async def test_concurrent_write_file_does_not_commit_open_python_file(core, stac
 
     restored = _payload(await _call(core, b, sb, t2, "read_file", {"path": "report.txt"}))
     assert restored["content"] == "complete-v1"
-    # And the sibling file written by write_file itself WAS saved immediately!
     sibling = _payload(await _call(core, b, sb, t2, "read_file", {"path": "sibling.txt"}))
     assert sibling["content"] == "ok"
 
 
-# ---------------------------------------------------------------------------
-# Finding 11: Upkeep surplus_clean must not destroy a warm sandbox just claimed by begin_start
-# ---------------------------------------------------------------------------
 async def test_surplus_clean_does_not_destroy_newly_claimed_warm_sandbox(core, stack, isolated_env):
     s = stack["session"].url
     limits = Limits(pool_size=1, max_total=2)
@@ -705,10 +709,6 @@ async def test_surplus_clean_does_not_destroy_newly_claimed_warm_sandbox(core, s
     assert sb_after["status"] == "active" and await backend.alive(surplus[0]["handle"])
 
 
-# ---------------------------------------------------------------------------
-# Finding 13: No cell forgery, no lingering threads/processes/double-fork after step ends,
-# declared background jobs unaffected, and /private/var/tmp blocked on macOS
-# ---------------------------------------------------------------------------
 async def test_py_worker_blocks_forgery_and_stops_all_stray_activity_after_step(tmp_path):
     b = LocalBackend(str(tmp_path))
     h = await b.create("sbx_f13", "python")
@@ -716,7 +716,6 @@ async def test_py_worker_blocks_forgery_and_stops_all_stray_activity_after_step(
     key = secrets.token_hex(32)
     await w.start(h, key, 1)
     try:
-        # 1. Exact frame-inspection forgery attempt fails (chan / job['token'] no longer exposed).
         code_frame = (
             "import sys, json, time\n"
             "f = sys._getframe()\n"
@@ -733,8 +732,6 @@ async def test_py_worker_blocks_forgery_and_stops_all_stray_activity_after_step(
         await asyncio.sleep(1.8)
         assert res1["result"] != "FORGED_EARLY" and not (Path(h["work"]) / "after_return.txt").exists()
 
-        # 2. Raw-FD protocol forgery attempt (probing _sock and replying done + quiesced while pipes stay open)
-        # is detected as tampered and killed.
         code_raw_fd = (
             "import sys, json, time\n"
             "f = sys._getframe()\n"
@@ -754,7 +751,6 @@ async def test_py_worker_blocks_forgery_and_stops_all_stray_activity_after_step(
         assert res2.get("result") != "FORGED_RAW" and res2.get("stopped") == "tampered" and res2.get("died")
         assert not (Path(h["work"]) / "after_raw.txt").exists()
 
-        # 3. Lingering daemon thread is frozen by SIGSTOP between cells, while Python variables persist across cells.
         res3 = await w.run(
             h,
             key,
@@ -774,12 +770,10 @@ async def test_py_worker_blocks_forgery_and_stops_all_stray_activity_after_step(
         await asyncio.sleep(0.7)
         assert not (Path(h["work"]) / "from_thread.txt").exists(), "daemon thread wrote after cell returned!"
 
-        # 4. Detached subprocess (start_new_session=True) AND double-fork orphan are killed before step returns,
-        # while a declared exec(background=True) job continues running undisturbed!
         await b.start_job(h, "job_1122334455", "sleep 0.8; echo bg_survived > bg_ok.txt")
         code_strays = (
             "import os, subprocess, sys\n"
-            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.4); open(\"from_subproc.txt\", \"w\").write(\"X\")'], start_new_session=True)\n"
+            'subprocess.Popen([sys.executable, \'-c\', \'import time; time.sleep(0.4); open("from_subproc.txt", "w").write("X")\'], start_new_session=True)\n'
             "pid = os.fork()\n"
             "if pid == 0:\n"
             "    os.setsid()\n"
@@ -801,13 +795,13 @@ async def test_py_worker_blocks_forgery_and_stops_all_stray_activity_after_step(
         assert st["state"] == "done" and st["exit_code"] == 0
         assert (Path(h["work"]) / "bg_ok.txt").read_text().strip() == "bg_survived"
 
-        # 5. Foreground exec (background=False) kills detached backgrounded commands on return.
-        r_fg = await b.run(h, "(sleep 0.4; echo stray > fg_stray.txt) </dev/null >/dev/null 2>&1 & echo fg_done", timeout=5)
+        r_fg = await b.run(
+            h, "(sleep 0.4; echo stray > fg_stray.txt) </dev/null >/dev/null 2>&1 & echo fg_done", timeout=5
+        )
         assert r_fg.exit_code == 0
         await asyncio.sleep(0.7)
         assert not (Path(h["work"]) / "fg_stray.txt").exists(), "foreground exec left stray child behind!"
 
-        # 6. On macOS, seatbelt blocks reading /private/var/tmp.
         if sys.platform == "darwin":
             probe = Path("/private/var/tmp") / f"conclave_probe_{uuid.uuid4().hex[:8]}.txt"
             probe.write_text("host-tmp-secret")
@@ -828,10 +822,6 @@ async def test_py_worker_blocks_forgery_and_stops_all_stray_activity_after_step(
         await b.destroy(h)
 
 
-# ---------------------------------------------------------------------------
-# Extra finding: Python sessions must not outlive a server gone for good,
-# while surviving a normal server restart within the quiet window + sweeping leftovers at start.
-# ---------------------------------------------------------------------------
 def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -937,7 +927,14 @@ async def test_orphaned_supervisor_exits_and_removes_folder_after_hard_server_ki
         t1 = _new_task(core, s, room)
 
         res = _payload(
-            await _call(core, b, sb_url, t1, "python", {"code": "secret_val = 777\nopen('durable.txt', 'w').write('ok')\nsecret_val"})
+            await _call(
+                core,
+                b,
+                sb_url,
+                t1,
+                "python",
+                {"code": "secret_val = 777\nopen('durable.txt', 'w').write('ok')\nsecret_val"},
+            )
         )
         assert res["result"] == "777"
         box_id = res["sandbox_id"]
@@ -948,18 +945,15 @@ async def test_orphaned_supervisor_exits_and_removes_folder_after_hard_server_ki
         runner_pid = kids[0]
         assert _pid_alive(sup_pid) and _pid_alive(runner_pid)
 
-        # While the server IS alive, upkeep pings keep the supervisor alive well past quiet_seconds (2.0s).
         await asyncio.sleep(2.8)
         assert _pid_alive(sup_pid) and _pid_alive(runner_pid) and box_dir.is_dir()
         still = _payload(await _call(core, b, sb_url, t1, "python", {"code": "secret_val + 1"}))
         assert still["result"] == "778" and still["sandbox_id"] == box_id
 
-        # Hard-kill the server (SIGKILL) and never restart it.
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait(timeout=5)
         proc = None
 
-        # After quiet_seconds (2.0s), supervisor + runner MUST exit and remove the local sandbox folder!
         deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline:
             if not _pid_alive(sup_pid) and not _pid_alive(runner_pid) and not box_dir.exists():
@@ -978,7 +972,9 @@ async def test_orphaned_supervisor_exits_and_removes_folder_after_hard_server_ki
             conn.execute(f"drop database if exists {db_name} with (force)")
 
 
-async def test_server_restart_within_quiet_limit_keeps_python_session_and_sweeps_leftovers(core, stack, world):
+async def test_server_restart_within_quiet_limit_keeps_python_session_and_sweeps_leftovers(
+    core, stack, world
+):
     """A normal server restart within supervisor_quiet_seconds preserves the live Python session and its
     in-memory variables, while startup leftover sweep cleans up untracked orphan sandbox folders."""
     import signal
@@ -1017,7 +1013,9 @@ async def test_server_restart_within_quiet_limit_keeps_python_session_and_sweeps
                 f"http://127.0.0.1:{port1}",
                 t1,
                 "python",
-                {"code": "kept_across_restart = 999\nopen('keep.txt', 'w').write('survived')\nkept_across_restart"},
+                {
+                    "code": "kept_across_restart = 999\nopen('keep.txt', 'w').write('survived')\nkept_across_restart"
+                },
             )
         )
         assert res1["result"] == "999"
@@ -1025,12 +1023,10 @@ async def test_server_restart_within_quiet_limit_keeps_python_session_and_sweeps
         box_dir = Path(root) / box_id
         sup_pid = int((box_dir / "ctl" / "pid").read_text().strip())
 
-        # Plant an untracked leftover orphan folder on disk (not in Postgres).
         orphan_dir = Path(root) / "sbx_orphan_leftover"
         (orphan_dir / "work").mkdir(parents=True)
         (orphan_dir / "work" / "stale.txt").write_text("leftover")
 
-        # Hard-kill server #1 and start server #2 well within quiet_seconds (20s).
         os.kill(proc1.pid, signal.SIGKILL)
         proc1.wait(timeout=5)
         proc1 = None
@@ -1044,14 +1040,12 @@ async def test_server_restart_within_quiet_limit_keeps_python_session_and_sweeps
             upkeep_seconds=0.5,
         )
 
-        # Startup leftover sweep removes the orphan folder while keeping the live session's sandbox intact.
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and orphan_dir.exists():
             await asyncio.sleep(0.1)
         assert not orphan_dir.exists(), "startup leftover sweep did not remove orphan folder"
         assert box_dir.is_dir() and _pid_alive(sup_pid)
 
-        # Next call on server #2 reuses the SAME supervisor & runner with Python variables intact!
         res2 = _payload(
             await _call(
                 core,
@@ -1065,10 +1059,11 @@ async def test_server_restart_within_quiet_limit_keeps_python_session_and_sweeps
         assert res2["result"] == "1000"
         assert res2["sandbox_id"] == box_id
         assert int((box_dir / "ctl" / "pid").read_text().strip()) == sup_pid
-        rd = _payload(await _call(core, b, f"http://127.0.0.1:{port2}", t1, "read_file", {"path": "keep.txt"}))
+        rd = _payload(
+            await _call(core, b, f"http://127.0.0.1:{port2}", t1, "read_file", {"path": "keep.txt"})
+        )
         assert rd["content"] == "survived"
 
-        # Clean session teardown via reset.
         await _call(core, b, f"http://127.0.0.1:{port2}", t1, "reset")
     finally:
         for p in (proc1, proc2):
@@ -1081,10 +1076,9 @@ async def test_server_restart_within_quiet_limit_keeps_python_session_and_sweeps
             conn.execute(f"drop database if exists {db_name} with (force)")
 
 
-# ---------------------------------------------------------------------------
-# Recheck Finding 6: Typed SaveInfo includes has_jobs so background-job open writes are never committed
-# ---------------------------------------------------------------------------
-async def test_background_job_open_write_is_not_committed_by_concurrent_tool(core, stack, world, isolated_env):
+async def test_background_job_open_write_is_not_committed_by_concurrent_tool(
+    core, stack, world, isolated_env
+):
     """SaveInfo must include has_jobs (typed record) so an unrelated write_file during a background job
     keeps check_open_write enabled and never overwrites a clean committed file with partial bytes."""
     from sandbox_mcp.store import SaveInfo
@@ -1104,9 +1098,8 @@ async def test_background_job_open_write_is_not_committed_by_concurrent_tool(cor
     assert isinstance(info0, SaveInfo) and info0.has_jobs is False
     v1_sha = info0.snapshot_manifest["report.csv"]["sha256"]
 
-    # Background job opens report.csv for writing, writes partial bytes, and holds the FD open past save_settle_seconds.
     bg_cmd = (
-        f"{sys.executable} -c \""
+        f'{sys.executable} -c "'
         "import time; f = open('report.csv', 'w'); "
         "f.write('HALF_WRITTEN_CORRUPT'); f.flush(); "
         "open('ready.flag', 'w').write('1'); "
@@ -1125,7 +1118,6 @@ async def test_background_job_open_write_is_not_committed_by_concurrent_tool(cor
     info_mid = await sessions.store.save_info(session_id)
     assert isinstance(info_mid, SaveInfo) and info_mid.has_jobs is True
 
-    # Unrelated write_file runs while background job still holds report.csv open for writing.
     r_other = await _call(core, b, sb, t1, "write_file", {"path": "notes.txt", "content": "unrelated note\n"})
     assert not r_other.is_error, _text(r_other)
 
@@ -1135,9 +1127,6 @@ async def test_background_job_open_write_is_not_committed_by_concurrent_tool(cor
     assert "notes.txt" in info_after.snapshot_manifest
 
 
-# ---------------------------------------------------------------------------
-# Recheck Finding 9: Stored object records are kept until deleted, retried after restart, and 'revoked' comes first
-# ---------------------------------------------------------------------------
 async def test_close_session_keeps_failed_delete_records_retries_after_restart_and_prioritizes_revoked(
     core, stack, world, isolated_env, monkeypatch
 ):
@@ -1149,15 +1138,18 @@ async def test_close_session_keeps_failed_delete_records_retries_after_restart_a
     served, sessions, backend, snaps, state_url = isolated_env(limits=limits)
     s, b, sb = stack["session"].url, stack["broker"].url, served.url
 
-    # Create two sessions: first one closed as 'reset', second (later) one closed as 'revoked'.
     room_reset = _new_room(core, s, name="Reset Delete Fail Room")
     room_revoked = _new_room(core, s, name="Revoke Delete Fail Room")
     t_reset = _new_task(core, s, room_reset)
     t_revoked = _new_task(core, s, room_revoked)
 
-    r_reset = _payload(await _call(core, b, sb, t_reset, "write_file", {"path": "ordinary.txt", "content": "ORDINARY\n"}))
+    r_reset = _payload(
+        await _call(core, b, sb, t_reset, "write_file", {"path": "ordinary.txt", "content": "ORDINARY\n"})
+    )
     r_revoked = _payload(
-        await _call(core, b, sb, t_revoked, "write_file", {"path": "confidential.txt", "content": "TOP_SECRET_DATA\n"})
+        await _call(
+            core, b, sb, t_revoked, "write_file", {"path": "confidential.txt", "content": "TOP_SECRET_DATA\n"}
+        )
     )
     sid_reset, sid_revoked = r_reset["session_id"], r_revoked["session_id"]
 
@@ -1177,7 +1169,6 @@ async def test_close_session_keeps_failed_delete_records_retries_after_restart_a
     monkeypatch.setattr(snaps, "delete", _fail_delete)
     monkeypatch.setattr(snaps, "retire", _record_retire)
 
-    # Close 'reset' first, then 'revoked' later — both hit transient delete failure.
     await sessions.close_session(sid_reset, "reset")
     await sessions.close_session(sid_revoked, "revoked")
 
@@ -1190,7 +1181,6 @@ async def test_close_session_keeps_failed_delete_records_retries_after_restart_a
         for u in expected_uris:
             assert Path(urlparse(u).path).is_file(), "object still exists on disk until storage recovers"
 
-    # Simulate a server restart with a brand-new SessionManager + fresh SnapshotStore instance!
     fresh_snaps = SnapshotStore(snaps.base)
     fresh_snaps.base = snaps.base
     delete_order: list[str] = []
@@ -1199,21 +1189,22 @@ async def test_close_session_keeps_failed_delete_records_retries_after_restart_a
         delete_order.append(uri)
         await orig_delete(uri)
 
-    fresh_snaps.delete = _tracked_delete  # type: ignore[method-assign]
-    restarted_mgr = SessionManager(CoreClient("sandbox"), backend, SandboxStore(state_url), fresh_snaps, limits=limits)
+    fresh_snaps.delete = _tracked_delete
+    restarted_mgr = SessionManager(
+        CoreClient("sandbox"), backend, SandboxStore(state_url), fresh_snaps, limits=limits
+    )
 
-    # Revoked session must be ordered BEFORE the older reset session in half_closed() and deleted first!
     pending = await restarted_mgr.store.half_closed()
     assert [r["session_id"] for r in pending[:2]] == [sid_revoked, sid_reset]
 
     await restarted_mgr.upkeep_once()
 
-    # Every revoked object was deleted BEFORE any reset object.
     revoked_indices = [delete_order.index(u) for u in tracked_revoked]
     reset_indices = [delete_order.index(u) for u in tracked_reset]
-    assert max(revoked_indices) < min(reset_indices), "revoked session objects must be deleted before non-revoked ones"
+    assert max(revoked_indices) < min(reset_indices), (
+        "revoked session objects must be deleted before non-revoked ones"
+    )
 
-    # Both sessions are now cleanly 'closed' with zero remaining DB records and zero files on disk.
     for sid, expected_uris in ((sid_revoked, tracked_revoked), (sid_reset, tracked_reset)):
         row = await restarted_mgr.store.session(sid)
         assert row is not None and row["state"] == "closed"
@@ -1222,9 +1213,6 @@ async def test_close_session_keeps_failed_delete_records_retries_after_restart_a
             assert not Path(urlparse(u).path).exists()
 
 
-# ---------------------------------------------------------------------------
-# Recheck Finding 1 (1a, 1b, 1c): Supervisor heartbeats, self-ended sandboxes, and workspace markers
-# ---------------------------------------------------------------------------
 class _ContainerSemanticsBackend(LocalBackend):
     """Models DockerBackend / KubernetesBackend supervisor cleanup: sets `cleanup_work=True` (no `cleanup_dir`),
     so when the supervisor self-quits after `supervisor_quiet_seconds`, `/work` is emptied while the container
@@ -1298,7 +1286,10 @@ async def test_supervisor_quiet_timeout_does_not_kill_active_long_exec(
                 sb,
                 t1,
                 "exec",
-                {"command": f"sleep 2.4 && {shlex.quote(sys.executable)} -c \"import hashlib; print(hashlib.sha256(open('saved.bin','rb').read()).hexdigest())\"", "timeout": 15},
+                {
+                    "command": f"sleep 2.4 && {shlex.quote(sys.executable)} -c \"import hashlib; print(hashlib.sha256(open('saved.bin','rb').read()).hexdigest())\"",
+                    "timeout": 15,
+                },
             )
         finally:
             stop_upkeep.set()
@@ -1347,13 +1338,11 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
         snapshots=snaps,
         limits=limits,
     )
-    # Start FULL sandbox http_app (both heartbeat_loop AND upkeep_loop running).
     served = Served(sandbox_http_app(srv), f"sandbox-hb-{tag}")
     try:
         s, b, sb = stack["session"].url, stack["broker"].url, served.url
         mgr = srv._sessions
 
-        # Wait for warm pool to populate 1 ready sandbox.
         deadline = time.monotonic() + 10.0
         warm_id = ""
         while time.monotonic() < deadline:
@@ -1365,22 +1354,35 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
         assert warm_id, "warm pool did not populate"
         warm_pid = int((Path(root) / warm_id / "ctl" / "pid").read_text().strip())
 
-        # Create an idle session with in-memory Python state + a file.
         room_idle = _new_room(core, s, name=f"Idle HB {tag}")
         t_idle = _new_task(core, s, room_idle)
         r_idle = _payload(
-            await _call(core, b, sb, t_idle, "python", {"code": "idle_var = 4242\nopen('idle.txt','w').write('keep-idle')\nidle_var"})
+            await _call(
+                core,
+                b,
+                sb,
+                t_idle,
+                "python",
+                {"code": "idle_var = 4242\nopen('idle.txt','w').write('keep-idle')\nidle_var"},
+            )
         )
         idle_box = r_idle["sandbox_id"]
         idle_sup = int((Path(root) / idle_box / "ctl" / "pid").read_text().strip())
 
-        # Create a second session for long exec, slow Office, slow upload, and slow restore.
         room_work = _new_room(core, s, name=f"Work HB {tag}")
         t_work = _new_task(core, s, room_work)
-        r_w0 = _payload(await _call(core, b, sb, t_work, "python", {"code": "work_var = 99\nopen('base.txt','w').write('base-data')\nwork_var"}))
+        r_w0 = _payload(
+            await _call(
+                core,
+                b,
+                sb,
+                t_work,
+                "python",
+                {"code": "work_var = 99\nopen('base.txt','w').write('base-data')\nwork_var"},
+            )
+        )
         work_box = r_w0["sandbox_id"]
 
-        # Wait for warm pool to refill again so a ready warm sandbox sits idle during the stuck upkeep round.
         deadline = time.monotonic() + 10.0
         warm_id = ""
         while time.monotonic() < deadline:
@@ -1392,7 +1394,6 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
         assert warm_id
         warm_pid = int((Path(root) / warm_id / "ctl" / "pid").read_text().strip())
 
-        # Completely STUCK upkeep_once() (blocks holding _UPKEEP_LOCK for > 2.5x supervisor_quiet_seconds!).
         orig_upkeep = mgr.upkeep_once
         unblock_upkeep = asyncio.Event()
 
@@ -1403,20 +1404,19 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
 
         monkeypatch.setattr(mgr, "upkeep_once", _stuck_upkeep)
         try:
-            # 1. Long exec (> 2x quiet_seconds) while upkeep is completely stuck!
-            r_exec = await _call(core, b, sb, t_work, "exec", {"command": "sleep 2.6 && cat base.txt", "timeout": 15})
+            r_exec = await _call(
+                core, b, sb, t_work, "exec", {"command": "sleep 2.6 && cat base.txt", "timeout": 15}
+            )
             assert not r_exec.is_error, _text(r_exec)
             p_exec = _payload(r_exec)
             assert p_exec["exit_code"] == 0 and p_exec["stdout"].strip() == "base-data"
             assert p_exec["sandbox_id"] == work_box
 
-            # Idle session AND warm-pool sandbox BOTH survived the stuck upkeep round (> 2x quiet_seconds)!
             assert _pid_alive(idle_sup), "idle supervisor died while upkeep was stuck"
             assert _pid_alive(warm_pid), "warm-pool supervisor died while upkeep was stuck"
             r_idle2 = _payload(await _call(core, b, sb, t_idle, "python", {"code": "idle_var + 1"}))
             assert r_idle2["result"] == "4243" and r_idle2["sandbox_id"] == idle_box
 
-            # 2. Slow Office call (> quiet_seconds): simulate slow executor run during office_create.
             import sandbox_mcp.server as srv_mod
 
             orig_office = srv_mod.run_office_in_executor
@@ -1444,7 +1444,6 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
             assert not r_off.is_error, _text(r_off)
             assert _payload(r_off)["sandbox_id"] == work_box
 
-            # 3. Slow upload (load_data taking > quiet_seconds).
             art_bytes = b"col1,col2\nalpha,100\nbeta,200\n"
             art_id = await _artifact(core, s, room_work, 1, [world["credit"]], "slow_up.csv", art_bytes)
             orig_put = backend.put_file
@@ -1454,15 +1453,15 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
                 return await orig_put(handle, path, data)
 
             monkeypatch.setattr(backend, "put_file", _slow_put)
-            r_up = await _call(core, b, sb, t_work, "load_data", {"artifact_id": art_id, "path": "data/slow_up.csv"})
+            r_up = await _call(
+                core, b, sb, t_work, "load_data", {"artifact_id": art_id, "path": "data/slow_up.csv"}
+            )
             monkeypatch.setattr(backend, "put_file", orig_put)
             assert not r_up.is_error, _text(r_up)
             assert _payload(r_up)["sandbox_id"] == work_box
             assert (Path(root) / work_box / "work" / "data" / "slow_up.csv").read_bytes() == art_bytes
 
-            # 4. Slow restore (_bring_up -> _restore_manifest taking > quiet_seconds) keeps new supervisor alive!
             model_bytes = (Path(root) / work_box / "work" / "slow_model.xlsx").read_bytes()
-            # Force-kill work_box so next call must restore into a brand-new sandbox.
             await backend.destroy(backend.handle_for(work_box))
             orig_restore = backend.restore_work_file
 
@@ -1479,8 +1478,9 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
             assert new_box != work_box
             assert p_res["content"].encode() == art_bytes
             assert (Path(root) / new_box / "work" / "slow_model.xlsx").read_bytes() == model_bytes
-            # Supervisor of restored sandbox is STILL alive right after slow restore!
-            r_py_after = _payload(await _call(core, b, sb, t_work, "python", {"code": "open('base.txt').read()"}))
+            r_py_after = _payload(
+                await _call(core, b, sb, t_work, "python", {"code": "open('base.txt').read()"})
+            )
             assert r_py_after["result"] == "base-data" and r_py_after["sandbox_id"] == new_box
         finally:
             unblock_upkeep.set()
@@ -1527,13 +1527,16 @@ async def test_background_job_survives_multiple_upkeep_rounds_past_quiet_limit(
         room = _new_room(core, s, name=f"BG Quiet Room {tag}")
         t1 = _new_task(core, s, room)
 
-        init = _payload(await _call(core, b, sb, t1, "python", {"code": "seed = 55\nopen('seed.txt','w').write('seed-ok')\nseed"}))
+        init = _payload(
+            await _call(
+                core, b, sb, t1, "python", {"code": "seed = 55\nopen('seed.txt','w').write('seed-ok')\nseed"}
+            )
+        )
         box_id = init["sandbox_id"]
         sup_pid = int((Path(root) / box_id / "ctl" / "pid").read_text().strip())
 
-        # Start a background job that runs ~3.0s (> 2.5x quiet_seconds=1.2s, ~8 upkeep rounds) and writes files.
         bg_script = (
-            f"{shlex.quote(sys.executable)} -c \""
+            f'{shlex.quote(sys.executable)} -c "'
             "import time; "
             "open('stage1.txt', 'w').write('STAGE_1_COMPLETE\\n'); "
             "time.sleep(1.5); "
@@ -1544,7 +1547,6 @@ async def test_background_job_survives_multiple_upkeep_rounds_past_quiet_limit(
         r_bg = _payload(await _call(core, b, sb, t1, "exec", {"command": bg_script, "background": True}))
         job_id = r_bg["job_id"]
 
-        # Wait for job completion without sending any foreground tool calls for > 2.8s so ONLY server loops keep it alive!
         await asyncio.sleep(3.3)
         assert _pid_alive(sup_pid), "supervisor died while background job was running across upkeep rounds"
 
@@ -1556,17 +1558,20 @@ async def test_background_job_survives_multiple_upkeep_rounds_past_quiet_limit(
             st = _payload(await _call(core, b, sb, t1, "job_status", {"job_id": job_id}))
         assert st["state"] == "done" and st["exit_code"] == 0 and st["sandbox_id"] == box_id
 
-        # In-memory Python variable survived AND every staged + final file matches byte-for-byte!
         check = _payload(await _call(core, b, sb, t1, "python", {"code": "seed + 1"}))
         assert check["result"] == "56" and check["sandbox_id"] == box_id
         assert (Path(root) / box_id / "work" / "stage1.txt").read_bytes() == b"STAGE_1_COMPLETE\n"
         assert (Path(root) / box_id / "work" / "stage2.txt").read_bytes() == b"STAGE_2_COMPLETE\n"
         assert (Path(root) / box_id / "work" / "final.bin").read_bytes() == bytes(range(256)) * 16
 
-        # Verify durable manifest has all four files.
         sess_row = await SandboxStore(state_url).session(init["session_id"])
         assert sess_row is not None
-        assert set((sess_row["snapshot_manifest"] or {}).keys()) == {"seed.txt", "stage1.txt", "stage2.txt", "final.bin"}
+        assert set((sess_row["snapshot_manifest"] or {}).keys()) == {
+            "seed.txt",
+            "stage1.txt",
+            "stage2.txt",
+            "final.bin",
+        }
         await _call(core, b, sb, t1, "reset")
     finally:
         if proc is not None and proc.poll() is None:
@@ -1637,11 +1642,9 @@ async def test_server_stop_past_quiet_limit_never_reuses_ended_sandbox_and_resto
         assert kids
         runner_pid = kids[0]
 
-        # Record exact file bytes before kill.
         for rel, expected in files_expected.items():
             assert (old_dir / "work" / rel).read_bytes() == expected
 
-        # Hard-kill server #1 and leave it down LONGER than quiet_seconds (1.2s).
         os.kill(proc1.pid, signal.SIGKILL)
         proc1.wait(timeout=5)
         proc1 = None
@@ -1651,7 +1654,11 @@ async def test_server_stop_past_quiet_limit_never_reuses_ended_sandbox_and_resto
             if not _pid_alive(sup_pid) and not _pid_alive(runner_pid):
                 if not container_semantics and not old_dir.exists():
                     break
-                if container_semantics and (old_dir / "ctl" / "ended").exists() and not (old_dir / "work" / "important.csv").exists():
+                if (
+                    container_semantics
+                    and (old_dir / "ctl" / "ended").exists()
+                    and not (old_dir / "work" / "important.csv").exists()
+                ):
                     break
             await asyncio.sleep(0.15)
         assert not _pid_alive(sup_pid) and not _pid_alive(runner_pid)
@@ -1661,7 +1668,6 @@ async def test_server_stop_past_quiet_limit_never_reuses_ended_sandbox_and_resto
         else:
             assert not old_dir.exists(), "local self-end must remove sandbox directory"
 
-        # Start real OS server #2!
         proc2 = _spawn_sandbox_server(
             port=port2,
             state_url=state_url,
@@ -1679,21 +1685,23 @@ async def test_server_stop_past_quiet_limit_never_reuses_ended_sandbox_and_resto
                 f"http://127.0.0.1:{port2}",
                 t2,
                 "python",
-                {"code": "import json; json.dumps({'has_mem': 'session_mem' in globals(), 'csv': open('important.csv').read()})"},
+                {
+                    "code": "import json; json.dumps({'has_mem': 'session_mem' in globals(), 'csv': open('important.csv').read()})"
+                },
             )
         )
         new_box = r2["sandbox_id"]
         assert new_box != old_box, f"self-ended sandbox {old_box} was reused!"
         assert json.loads(r2["result"]) == {"has_mem": False, "csv": files_expected["important.csv"].decode()}
         notice = r2.get("notice", "").lower()
-        assert "restored" in notice and "variables were lost" in notice, f"dishonest notice: {r2.get('notice')!r}"
+        assert "restored" in notice and "variables were lost" in notice, (
+            f"dishonest notice: {r2.get('notice')!r}"
+        )
 
-        # Byte-for-byte comparison of EVERY restored file!
         new_work = Path(root) / new_box / "work"
         for rel, expected in files_expected.items():
             assert (new_work / rel).read_bytes() == expected, f"file {rel} mismatch after restore"
 
-        # Durable manifest still contains every saved file.
         after = await SandboxStore(state_url).session(session_id)
         assert after is not None
         assert set((after["snapshot_manifest"] or {}).keys()) == set(files_expected.keys())
@@ -1709,7 +1717,9 @@ async def test_server_stop_past_quiet_limit_never_reuses_ended_sandbox_and_resto
             conn.execute(f"drop database if exists {db_name} with (force)")
 
 
-async def test_container_cleanup_work_restores_manifest_in_new_sandbox_without_prior_upkeep(core, stack, world):
+async def test_container_cleanup_work_restores_manifest_in_new_sandbox_without_prior_upkeep(
+    core, stack, world
+):
     """On Docker/Kubernetes (`cleanup_work=True`), even if the next user call arrives BEFORE any upkeep round runs
     after supervisor quiet cleanup, the ended sandbox is rejected, replaced, and saved files restore byte-for-byte."""
     from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
@@ -1741,11 +1751,19 @@ async def test_container_cleanup_work_restores_manifest_in_new_sandbox_without_p
         room = _new_room(core, s, name=f"Container Direct Call {tag}")
         t1 = _new_task(core, s, room)
         expected = b"deal,amount\nFalcon,500\n"
-        r1 = _payload(await _call(core, b, sb, t1, "python", {"code": f"open('important.csv', 'wb').write({expected!r})\n'saved'"}))
+        r1 = _payload(
+            await _call(
+                core,
+                b,
+                sb,
+                t1,
+                "python",
+                {"code": f"open('important.csv', 'wb').write({expected!r})\n'saved'"},
+            )
+        )
         old_box = r1["sandbox_id"]
         session_id = r1["session_id"]
 
-        # Wait past supervisor_quiet_seconds (no upkeep ticks at all -> direct user call races in first).
         await asyncio.sleep(1.8)
         assert await backend.alive(backend.handle_for(old_box)) is True
         assert (Path(root) / old_box / "ctl" / "ended").exists()
@@ -1758,7 +1776,9 @@ async def test_container_cleanup_work_restores_manifest_in_new_sandbox_without_p
                 sb,
                 t2,
                 "python",
-                {"code": "import os\nopen('important.csv').read() if os.path.exists('important.csv') else 'MISSING'"},
+                {
+                    "code": "import os\nopen('important.csv').read() if os.path.exists('important.csv') else 'MISSING'"
+                },
             )
         )
         assert r2["sandbox_id"] != old_box
@@ -1840,13 +1860,11 @@ async def test_workspace_marker_protects_against_external_wipe_while_allowing_in
         work1 = Path(backend.root) / box1 / "work"
         assert (work1 / ".conclave" / "workspace_mark").is_file()
 
-        # 1a. workspace_mark is NOT a column on `sandbox` (Observatory `SELECT * FROM sandbox` cannot leak it).
         sb_row = await sessions.store.sandbox(box1)
         assert sb_row is not None and "workspace_mark" not in sb_row
         w_row = await sessions.store.worker(box1)
         assert w_row is not None and len(w_row["workspace_mark"]) == 32
 
-        # 1b. User-facing MCP tools refuse `.conclave` / `.conclave/workspace_mark` on ALL backends!
         for tool_name, args in (
             ("read_file", {"path": ".conclave/workspace_mark"}),
             ("write_file", {"path": ".conclave/workspace_mark", "content": "forged"}),
@@ -1857,7 +1875,6 @@ async def test_workspace_marker_protects_against_external_wipe_while_allowing_in
             assert refused_res.is_error, f"{tool_name} allowed access to .conclave!"
             assert ".conclave" in _text(refused_res).lower() or "reserved" in _text(refused_res).lower()
 
-        # 2. On macOS seatbelt, session code cannot read, modify, unlink, or chmod .conclave/workspace_mark.
         if backend.confinement == "seatbelt":
             r_tamper = _payload(
                 await _call(
@@ -1892,7 +1909,6 @@ async def test_workspace_marker_protects_against_external_wipe_while_allowing_in
                 "chmod_dir": "denied",
             }
 
-        # 3a. External wipe of /work while supervisor is alive -> save_workspace refuses to overwrite manifest!
         for entry in list(work1.iterdir()):
             if entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry)
@@ -1906,9 +1922,12 @@ async def test_workspace_marker_protects_against_external_wipe_while_allowing_in
         assert report.state == "failed" and "workspace was lost" in report.error.lower()
         sess_preserved = await sessions.store.session(session_id)
         assert sess_preserved is not None
-        assert set((sess_preserved["snapshot_manifest"] or {}).keys()) == {"model.csv", "blob.bin", "keep.txt"}
+        assert set((sess_preserved["snapshot_manifest"] or {}).keys()) == {
+            "model.csv",
+            "blob.bin",
+            "keep.txt",
+        }
 
-        # Next tool call gets a brand-new sandbox and restores ALL files byte-for-byte with an honest notice!
         r2 = _payload(await _call(core, b, sb, t1, "read_file", {"path": "model.csv"}))
         box2 = r2["sandbox_id"]
         assert box2 != box1
@@ -1917,7 +1936,6 @@ async def test_workspace_marker_protects_against_external_wipe_while_allowing_in
         assert (Path(backend.root) / box2 / "work" / "blob.bin").read_bytes() == f2
         assert (Path(backend.root) / box2 / "work" / "keep.txt").read_bytes() == f3
 
-        # 3b. Forged marker value OR symlink replacement (simulating host/container tamper) NEVER overwrites saved files!
         work2 = Path(backend.root) / box2 / "work"
         mark2 = work2 / ".conclave" / "workspace_mark"
         os.chmod(mark2, 0o600)
@@ -1933,7 +1951,6 @@ async def test_workspace_marker_protects_against_external_wipe_while_allowing_in
         assert (Path(backend.root) / box3 / "work" / "blob.bin").read_bytes() == f2
         assert (Path(backend.root) / box3 / "work" / "keep.txt").read_bytes() == f3
 
-        # 3c. Cross-session isolation: another room/session has its own distinct marker and zero access to room 1 files.
         room_other = _new_room(core, s, name=f"Other Marker Room {tag}")
         t_other = _new_task(core, s, room_other)
         r_other = _payload(await _call(core, b, sb, t_other, "list_files", {}))
@@ -1943,7 +1960,6 @@ async def test_workspace_marker_protects_against_external_wipe_while_allowing_in
         w_other = await sessions.store.worker(r_other["sandbox_id"])
         assert w_box3 and w_other and w_box3["workspace_mark"] != w_other["workspace_mark"]
 
-        # 4a. Intentional deletion of SOME files (`rm -f model.csv`) commits partial deletion; remaining files restore byte-for-byte!
         r_part = _payload(await _call(core, b, sb, t1, "exec", {"command": "rm -f model.csv"}))
         assert r_part["exit_code"] == 0 and r_part["sandbox_id"] == box3
         sess_part = await sessions.store.session(session_id)
@@ -1954,11 +1970,13 @@ async def test_workspace_marker_protects_against_external_wipe_while_allowing_in
         r_after_part = _payload(await _call(core, b, sb, t1, "list_files", {}))
         box4 = r_after_part["sandbox_id"]
         assert box4 != box3
-        assert sorted(f["path"] for f in r_after_part["files"] if f["type"] == "file") == ["blob.bin", "keep.txt"]
+        assert sorted(f["path"] for f in r_after_part["files"] if f["type"] == "file") == [
+            "blob.bin",
+            "keep.txt",
+        ]
         assert (Path(backend.root) / box4 / "work" / "blob.bin").read_bytes() == f2
         assert (Path(backend.root) / box4 / "work" / "keep.txt").read_bytes() == f3
 
-        # 4b. Intentional deletion of ALL remaining user files (`rm -rf *`) keeps workspace_mark intact -> commits empty manifest!
         r_del = _payload(await _call(core, b, sb, t1, "exec", {"command": "rm -rf *"}))
         assert r_del["exit_code"] == 0 and r_del["sandbox_id"] == box4
         sess_empty = await sessions.store.session(session_id)
@@ -1967,7 +1985,6 @@ async def test_workspace_marker_protects_against_external_wipe_while_allowing_in
         assert sess_empty["snapshot_files"] == 0
         assert (sess_empty["snapshot_manifest"] or {}) == {}
 
-        # Kill box4 and restore -> workspace stays intentionally empty (deleted files do NOT resurrect)!
         await backend.destroy(backend.handle_for(box4))
         r_after_del = _payload(await _call(core, b, sb, t1, "list_files", {}))
         assert r_after_del["sandbox_id"] != box4
@@ -2003,7 +2020,6 @@ async def test_kubernetes_run_sync_workspace_marker_and_ended_tombstone():
             assert self._proc.stdin is not None
             self._proc.stdin.write(data.encode("utf-8"))
             self._proc.stdin.flush()
-            # Intentionally keep stdin OPEN just like kubernetes.stream WSClient!
 
         def is_open(self) -> bool:
             return not self._closed and self._proc.poll() is None
@@ -2068,7 +2084,6 @@ async def test_kubernetes_run_sync_workspace_marker_and_ended_tombstone():
         assert await kb.check_workspace_mark(kh, mark) is True
         assert await kb.check_workspace_mark(kh, "wrong-mark") is False
 
-        # Intentional empty /work with valid mark -> workspace_lost is False and deleted files are reported!
         (work_k / "a.txt").write_bytes(b"hello")
         sc1 = await kb.scan_work(kh, {}, expected_mark=mark)
         assert sc1["workspace_lost"] is False and [c["path"] for c in sc1["changed"]] == ["a.txt"]
@@ -2076,13 +2091,11 @@ async def test_kubernetes_run_sync_workspace_marker_and_ended_tombstone():
         sc2 = await kb.scan_work(kh, {"a.txt": sc1["changed"][0]}, expected_mark=mark)
         assert sc2["workspace_lost"] is False and sc2["deleted"] == ["a.txt"]
 
-        # Wiped workspace_mark -> workspace_lost is True!
         (work_k / ".conclave" / "workspace_mark").unlink()
         assert await kb.check_workspace_mark(kh, mark) is False
         sc3 = await kb.scan_work(kh, {"a.txt": sc1["changed"][0]}, expected_mark=mark)
         assert sc3["workspace_lost"] is True
 
-        # Symlink replacement of workspace_mark -> workspace_lost is True!
         (work_k / "decoy.txt").write_text(mark + "\n")
         os.symlink(str(work_k / "decoy.txt"), str(work_k / ".conclave" / "workspace_mark"))
         assert await kb.check_workspace_mark(kh, mark) is False
@@ -2090,7 +2103,6 @@ async def test_kubernetes_run_sync_workspace_marker_and_ended_tombstone():
         assert sc_sym["workspace_lost"] is True
         (work_k / ".conclave" / "workspace_mark").unlink()
 
-        # Restore mark, write ctl/ended tombstone -> workspace_lost is True and check_workspace_mark is False!
         await kb.write_workspace_mark(kh, mark)
         assert await kb.check_workspace_mark(kh, mark) is True
         (ctl_k / "ended").write_text("quiet\n")
@@ -2100,6 +2112,3 @@ async def test_kubernetes_run_sync_workspace_marker_and_ended_tombstone():
     finally:
         k8s_stream.stream = orig_stream
         cleanup_temp_dir(str(k8s_tmp))
-
-
-

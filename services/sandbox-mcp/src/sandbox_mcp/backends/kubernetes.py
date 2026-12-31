@@ -26,7 +26,7 @@ log = logging.getLogger("conclave.sandbox.k8s")
 GROUP_EXT = "extensions.agents.x-k8s.io"
 GROUP_CORE = "agents.x-k8s.io"
 VERSION = "v1beta1"
-PING_SECONDS = 20.0  # load balancers drop a quiet connection after a minute or more
+PING_SECONDS = 20.0
 
 
 def claim_manifest(namespace: str, sandbox_id: str, pool: str, lifetime: timedelta) -> dict:
@@ -34,10 +34,13 @@ def claim_manifest(namespace: str, sandbox_id: str, pool: str, lifetime: timedel
     return {
         "apiVersion": f"{GROUP_EXT}/{VERSION}",
         "kind": "SandboxClaim",
-        "metadata": {"name": f"sbx-{sandbox_id}", "namespace": namespace, "labels": {"conclave/sandbox": sandbox_id}},
+        "metadata": {
+            "name": f"sbx-{sandbox_id}",
+            "namespace": namespace,
+            "labels": {"conclave/sandbox": sandbox_id},
+        },
         "spec": {
             "warmPoolRef": {"name": pool},
-            # The claim deletes itself at the hard limit even if the reaper never runs.
             "lifecycle": {"shutdownTime": shutdown, "shutdownPolicy": "Delete"},
             "additionalPodMetadata": {"labels": {"conclave/sandbox": sandbox_id}},
         },
@@ -56,11 +59,18 @@ def parse_pools(spec: str) -> dict[str, str]:
 class KubernetesBackend(Backend):
     name = "kubernetes"
 
-    def __init__(self, namespace: str | None = None, pools: dict[str, str] | None = None,
-                 lifetime_hours: float | None = None, api=None) -> None:
+    def __init__(
+        self,
+        namespace: str | None = None,
+        pools: dict[str, str] | None = None,
+        lifetime_hours: float | None = None,
+        api=None,
+    ) -> None:
         self.namespace = namespace or os.environ.get("CONCLAVE_SANDBOX_NAMESPACE", "sandboxes")
         self.pools = pools or parse_pools(os.environ.get("CONCLAVE_SANDBOX_POOLS", "python=conclave-python"))
-        self.lifetime = timedelta(hours=lifetime_hours or float(os.environ.get("CONCLAVE_SANDBOX_MAX_HOURS", "8")))
+        self.lifetime = timedelta(
+            hours=lifetime_hours or float(os.environ.get("CONCLAVE_SANDBOX_MAX_HOURS", "8"))
+        )
         self._api = api
         self._api_lock = threading.Lock()
         self._exec_local = threading.local()
@@ -76,7 +86,10 @@ class KubernetesBackend(Backend):
                     except config.ConfigException:
                         config.load_kube_config()
                     api_client = client.ApiClient()
-                    self._api = (client.CustomObjectsApi(api_client=api_client), client.CoreV1Api(api_client=api_client))
+                    self._api = (
+                        client.CustomObjectsApi(api_client=api_client),
+                        client.CoreV1Api(api_client=api_client),
+                    )
         return self._api
 
     def _exec_core(self):
@@ -117,17 +130,30 @@ class KubernetesBackend(Backend):
         deadline = time.monotonic() + float(os.environ.get("CONCLAVE_SANDBOX_CLAIM_TIMEOUT", "90"))
         delay = 0.05
         while time.monotonic() < deadline:
-            claim = custom.get_namespaced_custom_object(GROUP_EXT, VERSION, self.namespace, "sandboxclaims", name)
+            claim = custom.get_namespaced_custom_object(
+                GROUP_EXT, VERSION, self.namespace, "sandboxclaims", name
+            )
             sandbox_name = ((claim.get("status") or {}).get("sandbox") or {}).get("name")
             if sandbox_name:
-                sandbox = custom.get_namespaced_custom_object(GROUP_CORE, VERSION, self.namespace, "sandboxes", sandbox_name)
+                sandbox = custom.get_namespaced_custom_object(
+                    GROUP_CORE, VERSION, self.namespace, "sandboxes", sandbox_name
+                )
                 selector = (sandbox.get("status") or {}).get("selector")
                 if selector:
                     pods = core.list_namespaced_pod(self.namespace, label_selector=selector).items
-                    ready = [p for p in pods if p.status.phase == "Running"
-                             and all(c.ready for c in (p.status.container_statuses or []))]
+                    ready = [
+                        p
+                        for p in pods
+                        if p.status.phase == "Running"
+                        and all(c.ready for c in (p.status.container_statuses or []))
+                    ]
                     if ready:
-                        return {"claim": name, "sandbox": sandbox_name, "pod": ready[0].metadata.name, "namespace": self.namespace}
+                        return {
+                            "claim": name,
+                            "sandbox": sandbox_name,
+                            "pod": ready[0].metadata.name,
+                            "namespace": self.namespace,
+                        }
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -189,9 +215,15 @@ class KubernetesBackend(Backend):
         return bool(statuses) and all(bool(getattr(c, "ready", False)) for c in statuses)
 
     async def run(
-        self, handle: dict, script: str, timeout: int, stdin: str | None = None, *,
-        trusted: bool = False, cpu_seconds: int | None = None,
-    ) -> ExecResult:  # fmt: skip
+        self,
+        handle: dict,
+        script: str,
+        timeout: int,
+        stdin: str | None = None,
+        *,
+        trusted: bool = False,
+        cpu_seconds: int | None = None,
+    ) -> ExecResult:
         return await asyncio.to_thread(self._run_sync, handle, script, timeout, stdin)
 
     def _run_sync(self, handle: dict, script: str, timeout: int, stdin: str | None) -> ExecResult:
@@ -200,14 +232,18 @@ class KubernetesBackend(Backend):
         exec_core, close_client = self._exec_core()
         try:
             resp = stream(
-                exec_core.connect_get_namespaced_pod_exec, handle["pod"], handle["namespace"],
+                exec_core.connect_get_namespaced_pod_exec,
+                handle["pod"],
+                handle["namespace"],
                 container="executor",
                 command=["timeout", "-s", "KILL", str(timeout), "sh", "-c", f"cd {WORKDIR} && {script}"],
-                stdin=stdin is not None, stdout=True, stderr=True, tty=False, _preload_content=False,
+                stdin=stdin is not None,
+                stdout=True,
+                stderr=True,
+                tty=False,
+                _preload_content=False,
             )
         except Exception as exc:
-            # Raised strictly before the exec WebSocket opened and before the command started in the container.
-            # Log internal pod/apiserver details rather than putting them in the exception message.
             log.warning("kubernetes exec handshake failed for pod %s: %s", handle.get("pod"), exc)
             raise ExecHandshakeError("sandbox exec handshake failed") from exc
         finally:
@@ -243,7 +279,6 @@ class KubernetesBackend(Backend):
             while resp.is_open() and time.monotonic() < deadline:
                 resp.update(timeout=1)
                 if time.monotonic() >= next_ping:
-                    # A step that prints nothing for minutes looks idle to whatever sits in between, which then hangs up.
                     next_ping = time.monotonic() + PING_SECONDS
                     with contextlib.suppress(Exception):
                         resp.sock.ping()
@@ -264,7 +299,9 @@ class KubernetesBackend(Backend):
 
         custom, _ = self._clients()
         try:
-            custom.delete_namespaced_custom_object(GROUP_EXT, VERSION, handle["namespace"], "sandboxclaims", handle["claim"])
+            custom.delete_namespaced_custom_object(
+                GROUP_EXT, VERSION, handle["namespace"], "sandboxclaims", handle["claim"]
+            )
         except ApiException as exc:
             if exc.status != 404:
                 raise

@@ -25,9 +25,11 @@ class DockerBackend(Backend):
 
     async def _docker(self, *args: str, stdin: str | None = None, timeout: int = 60) -> ExecResult:
         proc = await asyncio.create_subprocess_exec(
-            self.docker, *args,
+            self.docker,
+            *args,
             stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
 
         def kill() -> None:
@@ -44,14 +46,37 @@ class DockerBackend(Backend):
     async def create(self, sandbox_id: str, template: str) -> dict:
         name = f"conclave-sbx-{sandbox_id}"
         r = await self._docker(
-            "run", "-d", "--init", "--name", name, "--label", f"conclave.sandbox={sandbox_id}",
-            "--network", "none", "--read-only",
-            "--tmpfs", "/tmp:rw,size=256m",
-            "--tmpfs", f"{WORKDIR}:rw,exec,size=2g,uid=10001,gid=10001",
-            "--user", "10001:10001", "--workdir", WORKDIR,
-            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--pids-limit", "256", "--memory", "2g", "--cpus", "1",
-            self.image, "sleep", "infinity",
+            "run",
+            "-d",
+            "--init",
+            "--name",
+            name,
+            "--label",
+            f"conclave.sandbox={sandbox_id}",
+            "--network",
+            "none",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,size=256m",
+            "--tmpfs",
+            f"{WORKDIR}:rw,exec,size=2g,uid=10001,gid=10001",
+            "--user",
+            "10001:10001",
+            "--workdir",
+            WORKDIR,
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            "256",
+            "--memory",
+            "2g",
+            "--cpus",
+            "1",
+            self.image,
+            "sleep",
+            "infinity",
         )
         if r.exit_code != 0:
             raise RuntimeError(f"docker run failed: {r.stderr.strip()[:300]}")
@@ -65,8 +90,12 @@ class DockerBackend(Backend):
 
     async def list_sandboxes(self) -> list[tuple[str, dict]]:
         r = await self._docker(
-            "ps", "-a", "--filter", "label=conclave.sandbox",
-            "--format", '{{.Label "conclave.sandbox"}}\t{{.Names}}',
+            "ps",
+            "-a",
+            "--filter",
+            "label=conclave.sandbox",
+            "--format",
+            '{{.Label "conclave.sandbox"}}\t{{.Names}}',
             timeout=15,
         )
         if r.exit_code != 0:
@@ -98,9 +127,15 @@ class DockerBackend(Backend):
         raise RuntimeError(f"docker inspect failed for {cid}: {r.stderr.strip()[:200]}")
 
     async def run(
-        self, handle: dict, script: str, timeout: int, stdin: str | None = None, *,
-        trusted: bool = False, cpu_seconds: int | None = None,
-    ) -> ExecResult:  # fmt: skip
+        self,
+        handle: dict,
+        script: str,
+        timeout: int,
+        stdin: str | None = None,
+        *,
+        trusted: bool = False,
+        cpu_seconds: int | None = None,
+    ) -> ExecResult:
         args = ["exec", "-w", WORKDIR]
         if stdin is not None:
             args.append("-i")
@@ -109,7 +144,6 @@ class DockerBackend(Backend):
         if r.exit_code != 0 and not r.stdout:
             err_l = r.stderr.lower()
             if "no such container" in err_l or "is not running" in err_l:
-                # Verify container liveness so a user command printing those strings to stderr cannot spoof a handshake error.
                 still_running: bool | None = None
                 with contextlib.suppress(Exception):
                     still_running = await self.alive(handle)

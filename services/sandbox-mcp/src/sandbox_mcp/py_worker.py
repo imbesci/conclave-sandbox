@@ -36,14 +36,21 @@ MAX_NONCES = 200_000
 EXIT_NO_WORKER = 7
 EXIT_ENDED = 9
 EXIT_CUT = 10
-# All the runner inherits. Nothing else from the pod or the machine reaches session code.
 KEEP_ENV = (
-    "PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "MPLBACKEND", "MPLCONFIGDIR", "PYTHONDONTWRITEBYTECODE",
-    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
-)  # fmt: skip
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TMPDIR",
+    "MPLBACKEND",
+    "MPLCONFIGDIR",
+    "PYTHONDONTWRITEBYTECODE",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+)
 
-# Connects, hands over one line and prints one line back. Exit code 7 means nothing is listening, so nothing was handed
-# over; 9 means ended; 10 means the line was handed over and no answer came, so the work may have been started.
 CLIENT = f"""
 import os, sys
 n = int(sys.argv[2]); data = b''
@@ -103,10 +110,10 @@ def _hide_memory() -> None:
 
         libc = ctypes.CDLL(None)
         if sys.platform.startswith("linux"):
-            libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
-            libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER: processes that detach still end up as ours
+            libc.prctl(4, 0, 0, 0, 0)
+            libc.prctl(36, 1, 0, 0, 0)
         elif sys.platform == "darwin":
-            libc.ptrace(31, 0, None, 0)  # PT_DENY_ATTACH
+            libc.ptrace(31, 0, None, 0)
     except (OSError, AttributeError):
         pass
 
@@ -324,7 +331,7 @@ def _memory_mb(pid: int, extra_pids: list[int] = ()) -> float:
             try:
                 with open(f"/proc/{p}/statm") as f:
                     fields = f.read().split()
-                pages += int(fields[1]) - int(fields[2])  # without what is shared between processes
+                pages += int(fields[1]) - int(fields[2])
             except (OSError, ValueError, IndexError):
                 continue
         return pages * os.sysconf("SC_PAGE_SIZE") / 1e6
@@ -337,7 +344,7 @@ def _memory_mb(pid: int, extra_pids: list[int] = ()) -> float:
         for p in all_pids:
             try:
                 if libc.proc_pid_rusage(p, 0, ctypes.byref(buf)) == 0:
-                    total += buf[9]  # ri_phys_footprint
+                    total += buf[9]
             except (OSError, AttributeError):
                 continue
         return total / 1e6
@@ -393,15 +400,13 @@ class Supervisor:
         self.runner_stopped = False
         self.chan: socket.socket | None = None
         self.cells = 0
-        self.last_cell = ""  # the cell running or run last, and its reply, for a server whose connection was cut
+        self.last_cell = ""
         self.last_reply: dict | None = None
-        self.lost = ""  # why the last runner went, until the next reply says so
+        self.lost = ""
         self.last_used = time.monotonic()
         self.old: list[_Stream] = []
         self.lsock: socket.socket | None = None
         self.inode = 0
-
-    # The runner
 
     def start_runner(self) -> None:
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -415,8 +420,15 @@ class Supervisor:
         python = self.cfg.get("python") or sys.executable
         argv = [
             *self.cfg.get("runner_prefix", []),
-            python, "-I", "-X", "utf8", "-c", boot, str(theirs.fileno()), str(len(code)),
-        ]  # fmt: skip
+            python,
+            "-I",
+            "-X",
+            "utf8",
+            "-c",
+            boot,
+            str(theirs.fileno()),
+            str(len(code)),
+        ]
         env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ} | self.cfg.get("env", {})
         pid = os.fork()
         if pid == 0:
@@ -454,7 +466,7 @@ class Supervisor:
                 cap = value if hard == resource.RLIM_INFINITY else min(value, hard)
                 resource.setrlimit(which, (cap, cap))
         with contextlib.suppress(OSError), open("/proc/self/oom_score_adj", "w") as f:
-            f.write("1000")  # if memory runs out, the kernel should pick the runner, not the supervisor
+            f.write("1000")
 
     def runner_gone(self) -> str:
         """Empty while the runner lives; otherwise why it ended. Also clears away finished children."""
@@ -545,8 +557,6 @@ class Supervisor:
         if sig == signal.SIGKILL:
             self._kill_stray_children()
 
-    # One cell
-
     def run_cell(self, conn: socket.socket, req: dict) -> dict:
         started = time.monotonic()
         self.last_cell, self.last_reply = req["cell"], None
@@ -570,10 +580,9 @@ class Supervisor:
         pending_done: dict | None = None
         quiesce_nonce: str | None = None
         outcome: dict | None = None
-        stop = ""  # why we are stopping it: time | asked | memory | tampered
+        stop = ""
         killed_at = asked_at = 0.0
         limit = float(req["timeout"])
-        # Cold runner gets 120s to prewarm libraries; a warm runner must acknowledge begin promptly.
         deadline = started + (min(max(limit, 5.0), 15.0) if self.cells else 120.0)
         begun = 0.0
         buf = b""
@@ -582,7 +591,7 @@ class Supervisor:
                 socket.send_fds(self.chan, [struct.pack("!I", len(head))], [w for _r, w in pipes])
                 self.chan.sendall(head)
             except OSError:
-                pass  # it died just now; the loop below notices
+                pass
             for _r, w in pipes:
                 os.close(w)
             for s in streams:
@@ -624,9 +633,12 @@ class Supervisor:
                                     quiesce_nonce = os.urandom(8).hex()
                                     with contextlib.suppress(OSError):
                                         self.chan.sendall(f"Q:{quiesce_nonce}\n".encode())
-                            elif ev == "quiesced" and quiesce_nonce and msg.get("nonce") == quiesce_nonce and pending_done is not None:
-                                # Freeze the runner BEFORE killing undeclared children so no rogue thread can
-                                # fork after the single cleanup pass; open pipes now prove protocol forgery.
+                            elif (
+                                ev == "quiesced"
+                                and quiesce_nonce
+                                and msg.get("nonce") == quiesce_nonce
+                                and pending_done is not None
+                            ):
                                 if self.runner:
                                     with contextlib.suppress(OSError):
                                         os.kill(self.runner, signal.SIGSTOP)
@@ -675,13 +687,14 @@ class Supervisor:
                     self.signal_runner(signal.SIGKILL)
                 if now > next_memory:
                     next_memory = now + 0.5
-                    if not killed_at and _memory_mb(self.runner, self._descendants()) > float(self.cfg.get("memory_mb", 1e9)):
+                    if not killed_at and _memory_mb(self.runner, self._descendants()) > float(
+                        self.cfg.get("memory_mb", 1e9)
+                    ):
                         stop, killed_at = "memory", now
                         pending_done = None
                         quiesce_nonce = None
                         self.signal_runner(signal.SIGKILL)
 
-        # Fallback freeze + child cleanup if outcome arrived without passing through the quiesced path.
         if "died" not in outcome and self.runner and not self.runner_stopped:
             with contextlib.suppress(OSError):
                 os.kill(self.runner, signal.SIGSTOP)
@@ -750,7 +763,9 @@ class Supervisor:
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
             work_fd = os.open(work, flags)
             conclave_fd = os.open(".conclave", flags, dir_fd=work_fd)
-            mark_fd = os.open("workspace_mark", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=conclave_fd)
+            mark_fd = os.open(
+                "workspace_mark", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=conclave_fd
+            )
             st = os.fstat(mark_fd)
             if not stat.S_ISREG(st.st_mode) or st.st_size > 256:
                 return False
@@ -763,8 +778,6 @@ class Supervisor:
                 if fd >= 0:
                     with contextlib.suppress(OSError):
                         os.close(fd)
-
-    # The control socket
 
     def accept(self, running: str = "") -> str:
         """Serve one connection. While a cell runs, only "how are you" and "stop that" are answered."""
@@ -794,7 +807,11 @@ class Supervisor:
                 self._reply(conn, req, {"ok": True, "busy": running, "hit": hit})
                 return "interrupt" if hit else ""
             elif op == "last":
-                self._reply(conn, req, {"ok": True, "busy": running, "last_cell": self.last_cell, "reply": self.last_reply})
+                self._reply(
+                    conn,
+                    req,
+                    {"ok": True, "busy": running, "last_cell": self.last_cell, "reply": self.last_reply},
+                )
             elif op == "stop":
                 self.kill_runner()
                 self._reply(conn, req, {"ok": True})
@@ -814,7 +831,7 @@ class Supervisor:
         return ""
 
     def _request(self, conn: socket.socket) -> dict | None:
-        until = time.monotonic() + 2  # anything in the sandbox may connect; it can't hold us up for longer
+        until = time.monotonic() + 2
         data = b""
         try:
             while not data.endswith(b"\n"):
@@ -879,7 +896,6 @@ class Supervisor:
                 _unlock_tree_safe(cleanup_dir)
                 shutil.rmtree(cleanup_dir, ignore_errors=True)
             elif self.cfg.get("cleanup_work") and work:
-                # Write the ended tombstone BEFORE wiping /work so no server ever reuses this sandbox.
                 if control:
                     with contextlib.suppress(OSError):
                         os.makedirs(control, mode=0o700, exist_ok=True)
@@ -895,8 +911,6 @@ class Supervisor:
                     for name in (SOCKET, "pid"):
                         with contextlib.suppress(OSError):
                             os.unlink(os.path.join(control, name))
-                # Ending every process in sight is only right where the backend says all of them are the sandbox's.
-                # Anywhere else on Linux it would end everything this user runs.
                 alone = bool(self.cfg.get("own_pids")) and sys.platform.startswith("linux")
                 for _ in range(3):
                     strays = _container_other_pids() if alone else _sandbox_pids(work, root)
@@ -925,7 +939,6 @@ class Supervisor:
                 if why and self.cells:
                     self.start_runner()
                     self.lost = why
-            # The sandbox was thrown away, another worker took over, or the server is gone for good.
             try:
                 same = os.stat(SOCKET).st_ino == self.inode
             except OSError:
@@ -953,7 +966,6 @@ def supervisor_main(cfg: dict) -> None:
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(null, fd)
-    # Behind the shell that started us there may be a pipe someone waits on: hold nothing but our own.
     os.closerange(3, w)
     os.closerange(w + 1, 4096)
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
@@ -965,9 +977,6 @@ def supervisor_main(cfg: dict) -> None:
     os.write(w, b"ok")
     os.close(w)
     s.forever()
-
-
-# The runner: everything below runs in the same process as the session's own code.
 
 
 def runner_main(fd: int) -> None:
@@ -1064,12 +1073,16 @@ def runner_main(fd: int) -> None:
             kind = type(value).__name__
             size = ""
             try:
-                shape = getattr(value, "shape", None) if type(value).__module__.split(".")[0] in ("pandas", "numpy") else None
+                shape = (
+                    getattr(value, "shape", None)
+                    if type(value).__module__.split(".")[0] in ("pandas", "numpy")
+                    else None
+                )
                 if isinstance(shape, tuple):
                     size = " " + "x".join(str(int(n)) for n in shape)
                 elif type(value) in (list, dict, set, tuple, str):
                     size = f" of {len(value)}"
-            except Exception:  # noqa: BLE001, S110 - a description is never worth failing a cell
+            except Exception:
                 pass
             out.append(f"{name} ({kind}{size})")
         return out[-40:]
@@ -1093,7 +1106,7 @@ def runner_main(fd: int) -> None:
             in_cell = True
             if asked:
                 raise KeyboardInterrupt
-            exec(body, space)  # noqa: S102 - running this code is the whole point
+            exec(body, space)
             if tail is not None:
                 value = eval(tail, space)
             if value is None:
@@ -1107,7 +1120,7 @@ def runner_main(fd: int) -> None:
                 return (exc.code or 0) & 0xFF, ""
             err.write(f"{exc.code}\n")
             return 1, ""
-        except BaseException as exc:  # noqa: BLE001 - whatever the cell raised is its result
+        except BaseException as exc:
             in_cell = False
             err.write(explain(exc))
             return 130 if isinstance(exc, KeyboardInterrupt) else 1, ""
@@ -1122,9 +1135,9 @@ def runner_main(fd: int) -> None:
         try:
             hmod = types.ModuleType("conclave_helpers")
             hmod.__file__ = "<conclave_helpers>"
-            exec(compile(helpers_src, "<conclave_helpers>", "exec"), hmod.__dict__)  # noqa: S102
+            exec(compile(helpers_src, "<conclave_helpers>", "exec"), hmod.__dict__)
             sys.modules["conclave_helpers"] = hmod
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             helpers_init_error = f"conclave_helpers failed to initialize: {exc}\n"
     for name in prewarm_list:
         with contextlib.suppress(Exception):
@@ -1134,7 +1147,7 @@ def runner_main(fd: int) -> None:
     def stream(target: int):
         return open(target, "w", encoding="utf-8", errors="replace", closefd=False, buffering=1)
 
-    out, err, nothing = stream(1), stream(2), open(os.devnull)  # noqa: SIM115
+    out, err, nothing = stream(1), stream(2), open(os.devnull)
     while True:
         try:
             head, fds, _flags, _addr = socket.recv_fds(_sock, 4, 2)
@@ -1144,23 +1157,25 @@ def runner_main(fd: int) -> None:
             os._exit(0)
         size = struct.unpack("!I", head + exactly(4 - len(head)) if len(head) < 4 else head)[0]
         job_spec = json.loads(exactly(size))
-        cell_path, cell_code, begin_nonce = str(job_spec["cell"]), str(job_spec["code"]), str(job_spec.get("begin") or "")
+        cell_path, cell_code, begin_nonce = (
+            str(job_spec["cell"]),
+            str(job_spec["code"]),
+            str(job_spec.get("begin") or ""),
+        )
         del job_spec
         asked = False
         for target, got in zip((1, 2), fds, strict=False):
             os.dup2(got, target)
             os.close(got)
-        # The same objects each time, because log handlers hold on to them, unless a cell closed or replaced them.
         out = stream(1) if out.closed else out
         err = stream(2) if err.closed else err
-        nothing = open(os.devnull) if nothing.closed else nothing  # noqa: SIM115
-        sys.stdin, sys.stdout, sys.stderr = nothing, out, err  # input() finds the end at once instead of waiting
+        nothing = open(os.devnull) if nothing.closed else nothing
+        sys.stdin, sys.stdout, sys.stderr = nothing, out, err
         if helpers_init_error:
             err.write(helpers_init_error)
             helpers_init_error = None
         with contextlib.suppress(OSError):
             os.chdir(work)
-        # The runner writes the cell's file, never the supervisor: a link planted here can only fool this sandbox.
         with contextlib.suppress(OSError):
             os.makedirs(os.path.dirname(os.path.join(work, cell_path)), exist_ok=True)
             with open(os.path.join(work, cell_path), "w", encoding="utf-8") as f:
@@ -1170,12 +1185,11 @@ def runner_main(fd: int) -> None:
         try:
             _sock.sendall(f"begin:{begin_nonce}\n".encode())
             code, result = run(cell_code, cell_path)
-        except KeyboardInterrupt:  # it arrived while the cell was already finishing
+        except KeyboardInterrupt:
             code, result = 130, ""
         for s in (out, err):
             with contextlib.suppress(Exception):
                 s.flush()
-        # Close our write ends of the cell's stdout/stderr pipes BEFORE signaling completion.
         for target in (1, 2):
             with contextlib.suppress(OSError):
                 os.dup2(null_fd, target)

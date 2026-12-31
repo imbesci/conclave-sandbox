@@ -100,7 +100,6 @@ from .pptx_templates import update_pptx_theme_part as _update_pptx_theme_part
 from .pptx_templates import validate_and_measure_image as _validate_pptx_image
 from .sandbox_helpers import CSV_SAMPLE_CHARS, adds_up, csv_separator
 
-# Aligned archive & input bounds shared between office.py and server.py (H1, M8).
 MAX_OFFICE_INPUT_BYTES = int(os.environ.get("CONCLAVE_OFFICE_MAX_INPUT_BYTES", str(10_000_000)))
 MAX_ARCHIVE_ENTRIES = 5_000
 MAX_ARCHIVE_ENTRY_BYTES = 10_000_000
@@ -119,7 +118,6 @@ _FORMULA_INJECT_PREFIXES = ("=", "+", "-", "@")
 _PLAIN_NUMBER_RE = re.compile(r"^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
 _INVALID_SHEET_CHARS_RE = re.compile(r"[:\\/?*\[\]]")
 
-# Safe XXE-disabled lxml parser (zero network, no entity expansion, no huge_tree).
 _XML_PARSER = LET.XMLParser(resolve_entities=False, no_network=True, huge_tree=False, recover=False)
 _AUDIT_XML_PARSER = LET.XMLParser(
     resolve_entities=False,
@@ -132,7 +130,6 @@ _AUDIT_XML_PARSER = LET.XMLParser(
     remove_pis=True,
 )
 
-# OOXML namespaces
 _NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 _NS_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 _NS_OREL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -170,7 +167,6 @@ _CT_SLIDE = "application/vnd.openxmlformats-officedocument.presentationml.slide+
 _CT_NOTES_SLIDE = "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"
 _CT_NOTES_MASTER = "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml"
 
-# Dangerous relationship type suffixes stripped on mutation regardless of Transitional or ISO-Strict URI (M6, B1, 2a).
 _DANGEROUS_REL_SUFFIXES = frozenset(
     {
         "attachedtemplate",
@@ -230,14 +226,12 @@ def escape_spreadsheet_text(text: str) -> str:
         return ""
     if _PLAIN_NUMBER_RE.fullmatch(cleaned):
         return cleaned
-    if cleaned.startswith(("\t", "\r", "\n")) or cleaned.lstrip(" \t\r\n").startswith(_FORMULA_INJECT_PREFIXES):
+    if cleaned.startswith(("\t", "\r", "\n")) or cleaned.lstrip(" \t\r\n").startswith(
+        _FORMULA_INJECT_PREFIXES
+    ):
         return "'" + cleaned
     return cleaned
 
-
-# ==============================================================================
-# LEXICAL EXCEL FORMULA VALIDATOR (C1, H3, H5)
-# ==============================================================================
 
 _XLWS_SAFE_FUNCTIONS = frozenset({"FILTER", "SORT"})
 
@@ -736,7 +730,6 @@ def _scan_struct_ref(body: str, start: int, *, allow_empty: bool = False) -> int
     inner = "".join(buf)
     if (not inner and not allow_empty) or _STRUCT_REF_EXT_RE.search(inner):
         return None
-    # External workbook ref: `[book.xlsx]Sheet1!` or `[1]Sheet1!` has a sheet name + `!` immediately after `]`.
     if _AFTER_STRUCT_BANG_RE.match(body[i:]):
         return None
     return i
@@ -774,11 +767,8 @@ def _tokenize_excel_formula(
         if ch.isspace():
             i += 1
             continue
-        # Pipe is NEVER allowed (blocks DDE `=CMD|...`).
         if ch == "|":
             return None
-        # Bare structured table reference (`[@Price]`, `[[#This Row],[Amount]]`, `[#Headers]`).
-        # External workbook refs like `[book.xlsx]Sheet1!A1` do not start with `[@`/`[#`/`[[` and are blocked.
         if ch == "[":
             if body[i : i + 2] not in ("[@", "[#", "[["):
                 return None
@@ -790,7 +780,6 @@ def _tokenize_excel_formula(
             continue
         if ch == "]":
             return None
-        # Double-quoted string literal: `"..."` with `""` escaping.
         if ch == '"':
             j = i + 1
             while j < n:
@@ -805,9 +794,6 @@ def _tokenize_excel_formula(
             tokens.append(("STRING", body[i : j + 1]))
             i = j + 1
             continue
-        # Quoted sheet reference: `'Sheet Name'!A1` or 3-D range `'Q1 X:Q4 X'!B2` (reject external links/paths!),
-        # OR inside PivotTable calculated fields/items (`allow_pivot_quoted_names=True`), a single-quoted field/item
-        # identifier like `'Unit Price'*Qty` without `!` (M-3).
         if ch == "'":
             j = i + 1
             while j < n:
@@ -830,26 +816,21 @@ def _tokenize_excel_formula(
                 i = j + 2
                 continue
             if allow_pivot_quoted_names:
-                # M-1: Field captions may legitimately hold `[`, `]`, and `|` (`'Rev [USD]'`): the whole quoted name is
-                # ONE identifier that must still match a declared field/item name, and is never callable.
                 if not inner or "://" in inner or "\\" in inner:
                     return None
                 tokens.append(("IDENT", inner))
                 i = j + 1
                 continue
             return None
-        # Postfix percent operator (`50%`, `A1%`, `(A1+B1)%`)
         if ch == "%":
             tokens.append(("PERCENT", "%"))
             i += 1
             continue
-        # Array constant delimiters (`{1,2;3,4}`)
         if ch in "{};":
             kind = {"{": "LBRACE", "}": "RBRACE", ";": "SEMI"}[ch]
             tokens.append((kind, ch))
             i += 1
             continue
-        # Two-char comparison operators.
         if body[i : i + 2] in ("<>", "<=", ">="):
             tokens.append(("OP", body[i : i + 2]))
             i += 2
@@ -859,9 +840,13 @@ def _tokenize_excel_formula(
             tokens.append((kind, ch))
             i += 1
             continue
-        # Spill range operator (`B2#`, never `B2##`) or Excel error literals (`#N/A`, `#REF!`, ...).
         if ch == "#":
-            if tokens and tokens[-1][0] == "REF" and not tokens[-1][1].endswith("#") and not _ERROR_LIT_RE.match(body[i:]):
+            if (
+                tokens
+                and tokens[-1][0] == "REF"
+                and not tokens[-1][1].endswith("#")
+                and not _ERROR_LIT_RE.match(body[i:])
+            ):
                 tokens[-1] = ("REF", tokens[-1][1] + "#")
                 i += 1
                 continue
@@ -871,7 +856,6 @@ def _tokenize_excel_formula(
             tokens.append(("ERROR", em.group(0).upper()))
             i += len(em.group(0))
             continue
-        # Numbers (including `.5`, `1e-5`).
         if ch.isdigit() or (ch == "." and i + 1 < n and body[i + 1].isdigit()):
             m = _NUM_RE.match(body[i:])
             if not m:
@@ -879,7 +863,6 @@ def _tokenize_excel_formula(
             tokens.append(("NUMBER", m.group(0)))
             i += len(m.group(0))
             continue
-        # Identifiers, structured table refs (`Table1[Amount]`, `Table1[]`), cell/row/col refs, functions, or unquoted sheets (`Übersicht!`).
         m = _UNQUOTED_IDENT_RE.match(body[i:])
         if m:
             ident = m.group(0)
@@ -964,7 +947,12 @@ def _normalize_xlfn_formula(expr: str) -> str:
                 k += 1
             if k < n and body[k] == "(" and ident.upper() in _XLWS_SAFE_FUNCTIONS:
                 out.append(f"_xlfn._xlws.{ident.upper()}")
-            elif k < n and body[k] == "(" and ident.upper() in _XLFN_SAFE_FUNCTIONS and ident.upper() not in _XLFN_NO_AUTOPREFIX:
+            elif (
+                k < n
+                and body[k] == "("
+                and ident.upper() in _XLFN_SAFE_FUNCTIONS
+                and ident.upper() not in _XLFN_NO_AUTOPREFIX
+            ):
                 out.append(f"_xlfn.{ident.upper()}")
             else:
                 out.append(ident)
@@ -1005,7 +993,6 @@ def explain_unsafe_excel_formula(
         if allowed_names_lower is not None
         else ({nm.lower() for nm in allowed_names} if allowed_names else frozenset())
     )
-    # Stack frames: {"kind": "FUNC"|"PAREN"|"ARRAY", "fn": str, "arg_idx": int, "locals": set[str]}
     frames: list[dict[str, Any]] = []
     expect_operand = True
     idx = 0
@@ -1088,7 +1075,6 @@ def explain_unsafe_excel_formula(
                 return "unmatched ')'"
             top = frames[-1]
             if expect_operand:
-                # Allow empty arg list `TODAY()`, `ROW()` OR trailing omitted arg `IF(a,b,)` inside FUNC calls.
                 if top["kind"] != "FUNC":
                     return "empty parentheses"
                 prev_k = tokens[idx - 1][0] if idx > 0 else ""
@@ -1117,7 +1103,6 @@ def explain_unsafe_excel_formula(
                 expect_operand = False
                 idx += 1
                 continue
-            # A 1-3 letter bare word (e.g. `x`, `y`, `Tax`, `Rev`) tokenizes as COL; allow it as a LET local or declared name.
             if kind == "COL" and expect_operand and not val.startswith("$"):
                 if (
                     frames
@@ -1141,7 +1126,6 @@ def explain_unsafe_excel_formula(
         if kind == "IDENT":
             if not expect_operand:
                 return f"unexpected identifier {val!r}"
-            # Inside LET(name1, val1, ..., body), even-indexed bare or `_xlpm.` identifiers followed by ',' bind local names.
             if (
                 frames
                 and frames[-1]["kind"] == "FUNC"
@@ -1175,7 +1159,11 @@ def explain_unsafe_excel_formula(
             idx += 1
             continue
         if kind == "COLON":
-            if expect_operand or idx == 0 or tokens[idx - 1][0] not in ("REF", "COL", "ROW", "NUMBER", "RPAREN"):
+            if (
+                expect_operand
+                or idx == 0
+                or tokens[idx - 1][0] not in ("REF", "COL", "ROW", "NUMBER", "RPAREN")
+            ):
                 return "invalid range operator ':'"
             expect_operand = True
             idx += 1
@@ -1184,7 +1172,6 @@ def explain_unsafe_excel_formula(
             if not frames and not allow_multi_area:
                 return "unexpected ',' outside function call"
             if frames and frames[-1]["kind"] == "FUNC":
-                # Omitted arguments like INDEX(A1:C3,,2) are valid inside function calls.
                 frames[-1]["arg_idx"] += 1
                 expect_operand = True
                 idx += 1
@@ -1239,11 +1226,6 @@ def is_safe_excel_formula(
     )
 
 
-# ==============================================================================
-# PROVENANCE, ARCHIVE BOUNDS & DETERMINISTIC OOXML CANONICALIZATION
-# ==============================================================================
-
-
 @dataclass(frozen=True)
 class DeliverableProvenance:
     space_id: str
@@ -1251,7 +1233,6 @@ class DeliverableProvenance:
     task_id: str
     root_task_id: str
     sources: list[str] = field(default_factory=list)
-    # Deterministic epoch/task timestamp default so retries produce identical SHA-256 (H4).
     generated_at: str = "2026-01-01T00:00:00Z"
 
     @property
@@ -1266,10 +1247,8 @@ class DeliverableProvenance:
 
 
 _ZIP_EOCD_SIG = b"PK\x05\x06"
-_ZIP_MAX_EOCD_SPAN = 65_557  # 22-byte EOCD record + maximum 65,535-byte archive comment
-_ZIP_MAX_NUL_PADDING = 10_240  # `bsdtar --format zip -cf -` pads stdout to a 10,240-byte block boundary
-# L-3: Every rolling tail buffer MUST cover the whole window `find_zip_eocd` accepts (75,797 bytes), otherwise NUL
-# padding pushes the EOCD signature out of the buffer and hides a prefixed ZIP.
+_ZIP_MAX_EOCD_SPAN = 65_557
+_ZIP_MAX_NUL_PADDING = 10_240
 _ZIP_TAIL_SCAN_BYTES = 76_800
 
 
@@ -1331,12 +1310,12 @@ def find_zip_eocd(data: bytes) -> tuple[int, int, int, int, int] | None:
     if eocd_end > n:
         return None
     if eocd_end < n:
-        # L-5: `bsdtar --format zip -cf -` pads stdout to a 10,240-byte block boundary with all-NUL bytes.
-        # Allow strictly all-NUL padding <= 10,240 bytes; reject ANY non-NUL trailing bytes!
         trailing = data[eocd_end:]
         if len(trailing) > _ZIP_MAX_NUL_PADDING or trailing.strip(b"\x00"):
             return None
-    disk, cd_disk, entries_disk, entries_total, cd_size, cd_offset = struct.unpack_from("<HHHHII", data, idx + 4)
+    disk, cd_disk, entries_disk, entries_total, cd_size, cd_offset = struct.unpack_from(
+        "<HHHHII", data, idx + 4
+    )
     has_sentinel = (
         disk == 0xFFFF
         or cd_disk == 0xFFFF
@@ -1348,16 +1327,19 @@ def find_zip_eocd(data: bytes) -> tuple[int, int, int, int, int] | None:
     loc_pos = idx - 20
     has_z64_loc = loc_pos >= 0 and data[loc_pos : loc_pos + 4] == b"PK\x06\x07"
     if has_z64_loc:
-        # M-1: Accept valid ZIP64 archives written by `zip -` / `bsdtar --options zip:zip64` (even without 0xFFFF
-        # sentinels) ONLY when EVERY non-sentinel EOCD field strictly agrees with the ZIP64 EOCD record!
         z64_disk, z64_off, total_disks = struct.unpack_from("<IQI", data, loc_pos + 4)
-        if z64_disk != 0 or total_disks > 1 or z64_off + 56 > loc_pos or data[z64_off : z64_off + 4] != b"PK\x06\x06":
+        if (
+            z64_disk != 0
+            or total_disks > 1
+            or z64_off + 56 > loc_pos
+            or data[z64_off : z64_off + 4] != b"PK\x06\x06"
+        ):
             return None
         z64_rec_size = struct.unpack_from("<Q", data, z64_off + 4)[0]
         if z64_off + 12 + z64_rec_size != loc_pos:
             return None
-        z64_disk_num, z64_cd_disk, z64_entries_disk, z64_entries_total, z64_cd_size, z64_cd_offset = struct.unpack_from(
-            "<IIQQQQ", data, z64_off + 16
+        z64_disk_num, z64_cd_disk, z64_entries_disk, z64_entries_total, z64_cd_size, z64_cd_offset = (
+            struct.unpack_from("<IIQQQQ", data, z64_off + 16)
         )
         if z64_disk_num != 0 or z64_cd_disk != 0 or z64_entries_disk != z64_entries_total:
             return None
@@ -1395,7 +1377,6 @@ def validate_zip_pre_open(data: bytes, *, max_entries: int) -> tuple[int, int, i
         raise ValueError("Office archive exceeds maximum entry count")
     if cd_size > max(20_000_000, max_entries * 2_048):
         raise ValueError("Office archive central directory exceeds size limit")
-    # Locate actual central directory end (accounting for optional ZIP64 EOCD + locator or prepended prefix bytes).
     cd_end = eocd_pos
     loc_pos = eocd_pos - 20
     if loc_pos >= 0 and data[loc_pos : loc_pos + 4] == b"PK\x06\x07":
@@ -1405,7 +1386,6 @@ def validate_zip_pre_open(data: bytes, *, max_entries: int) -> tuple[int, int, i
     actual_cd_start = cd_end - cd_size
     if actual_cd_start < 0 or cd_offset < 0 or actual_cd_start < cd_offset:
         raise ValueError("corrupt ZIP central directory bounds")
-    # Walk raw PK\x01\x02 records directly in O(1) RAM before `zipfile.ZipFile` ever runs!
     pos = actual_cd_start
     actual = 0
     while pos < cd_end:
@@ -1429,7 +1409,6 @@ def zip_entry_data_slice(data: bytes, info: zipfile.ZipInfo) -> memoryview:
     lfh_flags = struct.unpack_from("<H", data, off + 6)[0]
     lfh_comp_type = struct.unpack_from("<H", data, off + 8)[0]
     lfh_crc, lfh_csize, lfh_usize, lfh_fn_len, lfh_ex_len = struct.unpack_from("<IIIHH", data, off + 14)
-    # Match zipfile.ZipFile.open(): refuse encrypted (bit 0), compressed patched (bit 5), and strong-encrypted (bit 6).
     if (info.flag_bits | lfh_flags) & 0x61:
         raise ValueError("unsupported or encrypted ZIP entry")
     if lfh_comp_type != info.compress_type:
@@ -1492,7 +1471,6 @@ def iter_verified_zip_chunks(
     if info.compress_type != zipfile.ZIP_DEFLATED:
         raise ValueError(f"unsupported ZIP compression method ({info.compress_type})")
     n = len(raw_mv)
-    # M-4: Legitimate zero-byte deflated entries in Excel workbooks can have 0 raw bytes (or 2-byte empty stream).
     if n == 0:
         if info.file_size == 0 and info.CRC == 0:
             return
@@ -1515,7 +1493,6 @@ def iter_verified_zip_chunks(
                 pos += len(inp)
                 out = dec.decompress(inp, step)
             else:
-                # M-4: Drain pending zlib output remaining after all input bytes were consumed (e.g. 262,165 zero bytes!).
                 out = dec.decompress(b"", step)
                 if not out and not dec.eof:
                     out = dec.flush(step)
@@ -1527,7 +1504,6 @@ def iter_verified_zip_chunks(
                     raise ValueError("deliverable exceeds decompressed size limit")
                 crc = zlib.crc32(out, crc)
                 yield out
-        # Drain any final buffered bytes after `dec.eof` became True.
         tail_out = dec.flush()
     except zlib.error as exc:
         raise ValueError("corrupt ZIP deflate stream") from exc
@@ -1598,7 +1574,6 @@ def validate_zip_strict_layout(
     if cd_end > eocd_pos:
         raise ValueError("corrupt ZIP central directory bounds")
     if cd_end < eocd_pos:
-        # Only a ZIP64 EOCD + locator whose `z64_off == cd_end` may sit between central directory end and EOCD!
         loc_pos = eocd_pos - 20
         if not (
             loc_pos >= cd_end
@@ -1637,7 +1612,6 @@ def validate_office_input_bounds(
             validate_zip_strict_layout(data, infos, eocd=eocd)
             total = 0
             for info in infos:
-                # H-5: Reject bz2/LZMA ZIP entries whose decompressed output Python's zipfile doesn't bound per read!
                 if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                     raise ValueError(f"unsupported ZIP compression method: {info.compress_type}")
                 norm = posixpath.normpath(info.filename)
@@ -1832,7 +1806,7 @@ def _merge_core_props_xml(
     if existing_bytes:
         try:
             root = _parse_xml(existing_bytes)
-        except Exception:  # noqa: BLE001
+        except Exception:
             root = LET.Element(
                 f"{{{_NS_CP}}}coreProperties",
                 nsmap={"cp": _NS_CP, "dc": _NS_DC, "dcterms": _NS_DCTERMS, "xsi": _NS_XSI},
@@ -1843,7 +1817,9 @@ def _merge_core_props_xml(
             nsmap={"cp": _NS_CP, "dc": _NS_DC, "dcterms": _NS_DCTERMS, "xsi": _NS_XSI},
         )
 
-    def _set_text(tag: str, val: str, attrib: dict[str, str] | None = None, *, keep_existing: bool = False) -> None:
+    def _set_text(
+        tag: str, val: str, attrib: dict[str, str] | None = None, *, keep_existing: bool = False
+    ) -> None:
         el = root.find(tag)
         if el is not None and keep_existing and (el.text or "").strip():
             return
@@ -1900,12 +1876,11 @@ def _merge_custom_props_xml(
     if existing_bytes:
         try:
             root = _parse_xml(existing_bytes)
-        except Exception:  # noqa: BLE001
+        except Exception:
             root = LET.Element(f"{{{_NS_CUSTOM}}}Properties", nsmap={None: _NS_CUSTOM, "vt": _NS_VT})
     else:
         root = LET.Element(f"{{{_NS_CUSTOM}}}Properties", nsmap={None: _NS_CUSTOM, "vt": _NS_VT})
 
-    # Remove stale Conclave* entries (and non-MIP props when creating a fresh deliverable from a template)
     max_pid = 1
     for prop in list(root):
         pname = prop.get("name") or ""
@@ -1947,7 +1922,7 @@ def _extract_file_custom_properties(
                 if "docProps/custom.xml" not in zf.namelist():
                     return {}
                 root = _parse_xml(zf.read("docProps/custom.xml"))
-    except Exception:  # noqa: BLE001
+    except Exception:
         return {}
     out: dict[str, str] = {}
     for prop in root:
@@ -1986,7 +1961,6 @@ _SAFE_WORD_FIELD_NAMES = frozenset(
     }
 )
 _SAFE_EXTERNAL_HYPERLINK_PREFIXES = ("https://", "http://", "mailto:", "#")
-# Word field codes only group quoted arguments with double quotes (single quotes are literal, not delimiters).
 _FIELD_TOKEN_RE = re.compile(r'"((?:\\.|[^"\\])*)"|(\S+)')
 _HYPERLINK_NOARG_SWITCHES = frozenset({"\\h", "\\m", "\\n"})
 _HYPERLINK_ONEARG_SWITCHES = frozenset({"\\l", "\\o", "\\t", "\\*"})
@@ -2008,7 +1982,6 @@ def _is_safe_word_field_instr(instr: str) -> bool:
     raw = instr.strip()
     if not raw:
         return True
-    # Reject quoted leading field name obfuscation like `"DDEAUTO" ...`!
     if raw[0] in ('"', "'"):
         return False
     tokens: list[tuple[str, bool]] = []
@@ -2017,7 +1990,6 @@ def _is_safe_word_field_instr(instr: str) -> bool:
             tokens.append((m.group(1), True))
         else:
             unquoted = m.group(2)
-            # Reject unbalanced quotes or unquoted single-quote delimiter tricks (e.g. `\l 'x file://evil'`).
             if '"' in unquoted or "'" in unquoted:
                 return False
             tokens.append((unquoted, False))
@@ -2027,9 +1999,6 @@ def _is_safe_word_field_instr(instr: str) -> bool:
     if fname not in _SAFE_WORD_FIELD_NAMES:
         return False
     if fname == "HYPERLINK":
-        # Parse ONLY exact known UNQUOTED HYPERLINK switches (`\h`, `\m`, `\n`, `\l`, `\o`, `\t`, `\*`).
-        # Quoted OR unquoted UNC paths (`"\\evil\share"`, `\\evil\share`) and unknown `\...` tokens
-        # are NEVER treated as switches — they fall through to `url_args` and are rejected!
         has_local_switch = False
         url_args: list[str] = []
         i = 1
@@ -2040,12 +2009,11 @@ def _is_safe_word_field_instr(instr: str) -> bool:
                 if i + 1 >= len(tokens):
                     return False
                 arg_tok, arg_quoted = tokens[i + 1]
-                # Reject unquoted backslash-prefixed argument after a 1-arg switch (e.g. `\l \\evil\share`).
                 if not arg_quoted and arg_tok.startswith("\\"):
                     return False
                 if low_t == "\\l":
                     has_local_switch = True
-                i += 2  # skip switch and its argument
+                i += 2
                 continue
             if not quoted and low_t in _HYPERLINK_NOARG_SWITCHES:
                 i += 1
@@ -2077,7 +2045,7 @@ def _strip_dangling_rid_elements(xml_bytes: bytes, removed_rids: set[str]) -> by
     namespaces so Office never sees dangling `r:id` (N5, 2a)."""
     try:
         root = _parse_xml(xml_bytes)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
     changed = False
     removable_wrapper_locals = {
@@ -2143,13 +2111,12 @@ def _neutralize_dangerous_word_fields(xml_bytes: bytes) -> tuple[bytes | None, i
     such as `w:ins`, `w:smartTag`, `w:sdt`, or `w:hyperlink` (M6, N5, B1, B2)."""
     try:
         root = _parse_xml(xml_bytes)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None, 0
     if not any(_is_wordml_node(el) for el in (root, *list(root)[:4])):
         return None, 0
 
     removed_count = 0
-    # 1. Simple fields anywhere in the XML (Transitional or Strict): `<w:fldSimple w:instr="DDEAUTO ..."/>`
     for el in list(root.iter()):
         if _local_name(el.tag) == "fldSimple" and _is_wordml_node(el):
             instr = ""
@@ -2163,8 +2130,6 @@ def _neutralize_dangerous_word_fields(xml_bytes: bytes) -> tuple[bytes | None, i
                     parent.remove(el)
                     removed_count += 1
 
-    # 2. Complex fields anywhere inside paragraphs — walk ALL descendants in document order so wrappers
-    # (`w:ins`, `w:smartTag`, inline `w:sdt`, `w:hyperlink`) NEVER hide `fldChar`/`instrText` (B2)!
     def _enclosing_run(node: LET._Element, stop_at: LET._Element) -> LET._Element:
         cur = node
         while cur is not None and cur is not stop_at:
@@ -2192,9 +2157,6 @@ def _neutralize_dangerous_word_fields(xml_bytes: bytes) -> tuple[bytes | None, i
     for p in list(root.iter()):
         if _local_name(p.tag) != "p" or not _is_wordml_node(p):
             continue
-        # Each stack frame: [accept_parts, reject_parts, all_parts, field_runs, seen_separate, nested_in_instr]
-        # Checking accept (live+ins, excl. del/moveFrom/delInstrText), reject (live+del, excl. ins/moveTo),
-        # AND raw concatenation closes tracked-change differential parsing in every markup variant.
         stack: list[list[Any]] = []
         to_remove: list[LET._Element] = []
         for node in p.iter():
@@ -2209,13 +2171,10 @@ def _neutralize_dangerous_word_fields(xml_bytes: bytes) -> tuple[bytes | None, i
                         break
                 run_el = _enclosing_run(node, p)
                 if ftype == "begin":
-                    # 2b: A nested `begin` BEFORE the enclosing field's `separate` (e.g., `{ {QUOTE "DDE"} AUTO ... }`)
-                    # constructs dynamic field instructions -> ALWAYS dangerous!
                     if stack and not stack[-1][4]:
                         stack[-1][5] = True
                     stack.append([[], [], [], [run_el], False, False])
                 elif ftype == "separate" and stack:
-                    # Only mark `seen_separate` when the separator is unconditionally live (not inside del/ins).
                     if not _is_inside_word_del(node, p) and not _is_inside_word_ins(node, p):
                         stack[-1][4] = True
                     stack[-1][3].append(run_el)
@@ -2231,7 +2190,6 @@ def _neutralize_dangerous_word_fields(xml_bytes: bytes) -> tuple[bytes | None, i
                         to_remove.extend(field_runs)
                         removed_count += 1
                     elif stack:
-                        # Safe nested field inside outer result section (e.g. HYPERLINK \l inside TOC): propagate runs only if outer is later removed
                         stack[-1][3].extend(field_runs)
                 elif stack:
                     stack[-1][3].append(run_el)
@@ -2308,7 +2266,7 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embedding
             owner = _owner_part_from_rels_path(rpath)
             try:
                 r_root = _parse_xml(rraw)
-            except Exception:  # noqa: BLE001, S112
+            except Exception:
                 continue
             for rel in r_root.findall(f"{{{_NS_REL}}}Relationship"):
                 if (rel.get("TargetMode") or "").lower() == "external":
@@ -2367,14 +2325,27 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embedding
             pname in dangerous_exact
             or (low.endswith(".bin") and "vba" in low)
             or any(pname.startswith(p) for p in dangerous_part_prefixes)
-            or any(seg in low for seg in ("/activex/", "/embeddings/", "/externallinks/", "/macrosheets/", "/dialogsheets/", "/querytables/", "/customui/", "afchunk"))
+            or any(
+                seg in low
+                for seg in (
+                    "/activex/",
+                    "/embeddings/",
+                    "/externallinks/",
+                    "/macrosheets/",
+                    "/dialogsheets/",
+                    "/querytables/",
+                    "/customui/",
+                    "afchunk",
+                )
+            )
         ):
             parts.pop(pname, None)
             removed.append(pname)
             if "[Content_Types].xml" in parts:
-                parts["[Content_Types].xml"] = _remove_content_type_override(parts["[Content_Types].xml"], f"/{pname}")
+                parts["[Content_Types].xml"] = _remove_content_type_override(
+                    parts["[Content_Types].xml"], f"/{pname}"
+                )
 
-    # Strip dangerous relationships, track removed rIds per owning XML part, and drop orphaned target parts (N5, Issue 2, B1).
     removed_rids_by_owner: dict[str, set[str]] = {}
     stripped_rel_targets: set[str] = set()
     remaining_rel_targets: set[str] = set()
@@ -2383,7 +2354,7 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embedding
             continue
         try:
             r_root = _parse_xml(parts[rpath])
-        except Exception:  # noqa: BLE001, S112
+        except Exception:
             continue
         changed = False
         owner = _owner_part_from_rels_path(rpath)
@@ -2400,16 +2371,20 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embedding
                 and resolved_target.lower() in allowed_chart_xlsx
                 and rsuffix == "package"
                 and (
-                    (rpath.lower().startswith("ppt/charts/_rels/") and resolved_target.lower().startswith("ppt/embeddings/"))
-                    or (rpath.lower().startswith("word/charts/_rels/") and resolved_target.lower().startswith("word/embeddings/"))
+                    (
+                        rpath.lower().startswith("ppt/charts/_rels/")
+                        and resolved_target.lower().startswith("ppt/embeddings/")
+                    )
+                    or (
+                        rpath.lower().startswith("word/charts/_rels/")
+                        and resolved_target.lower().startswith("word/embeddings/")
+                    )
                 )
             ):
                 remaining_rel_targets.add(resolved_target)
                 continue
             bad_external_hyperlink = (
-                tmode == "external"
-                and rsuffix == "hyperlink"
-                and not _is_safe_external_hyperlink(target)
+                tmode == "external" and rsuffix == "hyperlink" and not _is_safe_external_hyperlink(target)
             )
             if (
                 rsuffix in _DANGEROUS_REL_SUFFIXES
@@ -2450,7 +2425,6 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embedding
         if changed:
             parts[rpath] = _to_xml_bytes(r_root)
 
-    # Drop orphaned parts that were ONLY referenced by stripped dangerous relationships (e.g. `obj/p1.xlsm`).
     for orphan in sorted(stripped_rel_targets - remaining_rel_targets):
         if (
             orphan in parts
@@ -2461,16 +2435,16 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embedding
             parts.pop(orphan, None)
             removed.append(orphan)
             if "[Content_Types].xml" in parts:
-                parts["[Content_Types].xml"] = _remove_content_type_override(parts["[Content_Types].xml"], f"/{orphan}")
+                parts["[Content_Types].xml"] = _remove_content_type_override(
+                    parts["[Content_Types].xml"], f"/{orphan}"
+                )
 
-    # Remove XML elements referencing stripped r:ids so Office sees ZERO dangling references (N5).
     for owner_part, bad_rids in removed_rids_by_owner.items():
         if owner_part in parts and owner_part.lower().endswith(".xml"):
             cleaned_xml = _strip_dangling_rid_elements(parts[owner_part], bad_rids)
             if cleaned_xml is not None:
                 parts[owner_part] = cleaned_xml
 
-    # Neutralize dangerous Word fields across EVERY XML part (regardless of folder name including docProps/, M-2).
     for pname in list(parts.keys()):
         if not pname.lower().endswith(".xml") or pname.lower() == "[content_types].xml":
             continue
@@ -2479,7 +2453,6 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embedding
             parts[pname] = cleaned_w
             removed.append(f"{pname}:fields({cnt})")
 
-    # Downgrade macro-enabled ContentTypes (.docm / .pptm / .xlsm) and reject dangerous Override types.
     if "[Content_Types].xml" in parts:
         ct_root = _parse_xml(parts["[Content_Types].xml"])
         ct_changed = False
@@ -2499,10 +2472,23 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embedding
                 ct_changed = True
                 removed.append(f"ct:{ov.get('PartName', '')}")
             elif "excel.sheet.macroenabled" in ct_low or "excel.template.macroenabled" in ct_low:
-                ov.set("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
+                ov.set(
+                    "ContentType",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+                )
                 ct_changed = True
                 removed.append(f"ct:{ov.get('PartName', '')}")
-            elif any(bad_ct in ct_low for bad_ct in ("macrosheet", "dialogsheet", "vbaproject", "activex", "connections+xml", "querytable+xml")):
+            elif any(
+                bad_ct in ct_low
+                for bad_ct in (
+                    "macrosheet",
+                    "dialogsheet",
+                    "vbaproject",
+                    "activex",
+                    "connections+xml",
+                    "querytable+xml",
+                )
+            ):
                 ct_root.remove(ov)
                 ct_changed = True
                 removed.append(f"ct:{ov.get('PartName', '')}")
@@ -2528,7 +2514,6 @@ def canonicalize_ooxml_zip(
     provenance, proper lxml `calcPr` handling, and dangerous macro/OLE stripping)."""
     parts = _read_zip_parts(data)
 
-    # Carry forward Purview/MIP `docMetadata/*` and `docProps/custom.xml` (plus `core`/`app` when mutating in-place).
     orig_custom: bytes | None = parts.get("docProps/custom.xml")
     orig_core: bytes | None = None if strip_source_metadata else parts.get("docProps/core.xml")
     if preserve_from_original and preserve_from_original[:4] == b"PK\x03\x04":
@@ -2545,7 +2530,6 @@ def canonicalize_ooxml_zip(
                     "/docProps/app.xml",
                     "application/vnd.openxmlformats-officedocument.extended-properties+xml",
                 )
-        # Preserve Microsoft Purview / MIP `docMetadata/*` (e.g., `docMetadata/LabelInfo.xml`) & root rels!
         orig_ct_map: dict[str, str] = {}
         if "[Content_Types].xml" in orig_parts:
             for ov in _parse_xml(orig_parts["[Content_Types].xml"]).findall(f"{{{_NS_CT}}}Override"):
@@ -2587,7 +2571,9 @@ def canonicalize_ooxml_zip(
             remove_props=remove_custom_props,
         )
         if "[Content_Types].xml" in parts:
-            ct = _ensure_content_type_override(parts["[Content_Types].xml"], "/docProps/core.xml", _CT_CORE_PROPS)
+            ct = _ensure_content_type_override(
+                parts["[Content_Types].xml"], "/docProps/core.xml", _CT_CORE_PROPS
+            )
             ct = _ensure_content_type_override(ct, "/docProps/custom.xml", _CT_CUSTOM_PROPS)
             parts["[Content_Types].xml"] = ct
         if "_rels/.rels" in parts:
@@ -2595,7 +2581,6 @@ def canonicalize_ooxml_zip(
             rels, _ = _ensure_relationship(rels, _REL_CUSTOM_PROPS, "docProps/custom.xml")
             parts["_rels/.rels"] = rels
 
-    # Set `<calcPr fullCalcOnLoad="1"/>` via lxml (no duplicate attributes; placed before `extLst`).
     if ensure_calc_on_load and "xl/workbook.xml" in parts:
         wb_root = _parse_xml(parts["xl/workbook.xml"])
         calc_pr = wb_root.find(f"{{{_NS_S}}}calcPr")
@@ -2640,14 +2625,9 @@ def detect_office_family(data: bytes, filename: str | None = None) -> Literal["w
         fmt = extend_slides.detect_format(data)
         if fmt in ("pptx", "ppt", "odp", "odg"):
             return "powerpoint"
-    except Exception:  # noqa: BLE001, S110
+    except Exception:
         pass
     raise ValueError("unrecognized Office file format")
-
-
-# ==============================================================================
-# EXCEL PROCESSOR (Extend-HQ DukeSheets — Rust native engine + formula calc)
-# ==============================================================================
 
 
 def _validate_sheet_name(name: str, existing: list[str], *, ignore_existing: str | None = None) -> str:
@@ -2658,7 +2638,9 @@ def _validate_sheet_name(name: str, existing: list[str], *, ignore_existing: str
         raise ValueError("worksheet name contains illegal characters")
     if cleaned.startswith("'") or cleaned.endswith("'"):
         raise ValueError("worksheet name cannot start or end with an apostrophe")
-    lower_existing = {s.lower() for s in existing if ignore_existing is None or s.lower() != ignore_existing.lower()}
+    lower_existing = {
+        s.lower() for s in existing if ignore_existing is None or s.lower() != ignore_existing.lower()
+    }
     if cleaned.lower() in lower_existing:
         raise ValueError("worksheet name already exists")
     return cleaned
@@ -2718,7 +2700,9 @@ def _set_guarded_cell(
             ws.set_formula(cell_ref, _normalize_xlfn_formula(val))
             return True
         if val.lstrip(" \t\r\n").startswith("=") and neutralized is not None:
-            neutralized.append({"sheet": ws.name, "cell": cell_ref, "reason": "disallowed_or_disabled_formula"})
+            neutralized.append(
+                {"sheet": ws.name, "cell": cell_ref, "reason": "disallowed_or_disabled_formula"}
+            )
         ws.set_cell(cell_ref, escape_spreadsheet_text(val))
         return False
     if isinstance(val, bool) or is_number(val):
@@ -2756,10 +2740,11 @@ def _audit_workbook_formulas(wb: duke_sheets.Workbook) -> list[dict[str, Any]]:
         name for name, _ in defs if name and not name.lower().startswith(_DISALLOWED_EXCEL_AUTO_PREFIXES)
     }
     safe_names: set[str] = set()
-    # 1. Audit every defined name (permitting references to other declared workbook names).
     for name, refers_to in defs:
         if name.lower().startswith(_DISALLOWED_EXCEL_AUTO_PREFIXES):
-            violations.append({"kind": "auto_macro_defined_name", "name": name, "reason": "disallowed auto-macro name"})
+            violations.append(
+                {"kind": "auto_macro_defined_name", "name": name, "reason": "disallowed auto-macro name"}
+            )
             continue
         reason = explain_unsafe_excel_formula(
             refers_to, allowed_names=all_names, require_leading_equals=False, allow_multi_area=True
@@ -2768,12 +2753,13 @@ def _audit_workbook_formulas(wb: duke_sheets.Workbook) -> list[dict[str, Any]]:
             violations.append({"kind": "defined_name", "name": name, "reason": reason})
         else:
             safe_names.add(name)
-    # 2. Audit every formula cell across all sheets.
     for sname in wb.sheet_names:
         ws = wb.get_sheet(sname)
         for fc in ws.formula_cells:
             f_text = fc.formula if str(fc.formula).startswith("=") else f"={fc.formula}"
-            reason = explain_unsafe_excel_formula(f_text, allowed_names=safe_names, require_leading_equals=True)
+            reason = explain_unsafe_excel_formula(
+                f_text, allowed_names=safe_names, require_leading_equals=True
+            )
             if reason is not None:
                 ref = f"{col_letter(fc.col + 1)}{fc.row + 1}"
                 violations.append({"kind": "cell_formula", "sheet": sname, "cell": ref, "reason": reason})
@@ -2892,7 +2878,20 @@ _MAX_XML_TAG_BYTES = 131_072
 _MAX_XML_DECL_BYTES = 8_192
 _XML_DTD_RE = re.compile(rb"<!\s*(?:doctype|entity)\b", re.IGNORECASE)
 _XML_DECL_ENC_RE = re.compile(rb"""\bencoding\s*=\s*["']([^"']{1,40})["']""", re.IGNORECASE)
-_ALLOWED_XML_ENCODINGS = frozenset({"utf-8", "utf8", "ascii", "us-ascii", "utf-16", "utf16", "utf-16le", "utf-16be", "utf-16-le", "utf-16-be"})
+_ALLOWED_XML_ENCODINGS = frozenset(
+    {
+        "utf-8",
+        "utf8",
+        "ascii",
+        "us-ascii",
+        "utf-16",
+        "utf16",
+        "utf-16le",
+        "utf-16be",
+        "utf-16-le",
+        "utf-16-be",
+    }
+)
 _XML_QUOTE_DELIM_RE = re.compile(rb"""["'>]""")
 _MAX_DISTINCT_XML_TAGS = 2_048
 _MAX_DISTINCT_XML_ATTRS = 4_096
@@ -2902,8 +2901,6 @@ _MAX_XML_NS_URI_LEN = 4_096
 _MAX_XML_NAME_LEN = 1_024
 _MAX_XML_PIS = 10_000
 _MAX_ODF_MANIFEST_DOCTYPE_BYTES = 512
-# L-2: The one DOCTYPE the OASIS/OpenOffice manifest format defines (written by macOS `textutil` and older OpenOffice).
-# No internal subset, no entities, no URL: libxml2 never loads the relative `Manifest.dtd` (`load_dtd=False`).
 _ODF_MANIFEST_DOCTYPE_RE = re.compile(
     rb"""<!DOCTYPE\s+manifest:manifest\s+PUBLIC\s+"""
     rb"""(?:"-//OpenOffice\.org//DTD Manifest 1\.0//EN"|'-//OpenOffice\.org//DTD Manifest 1\.0//EN')\s+"""
@@ -3050,10 +3047,10 @@ class _SafeXmlGuardStream:
                 win = win[decl.end() :]
                 m = _XML_DTD_RE.search(win)
             else:
-                # The declaration may straddle a read boundary: hold it back until its `>` arrives. Refuse as soon as
-                # it is complete, too long, or opens an internal subset, so no entity can ever be declared.
                 partial = win[m.start() :]
-                if len(partial) <= _MAX_ODF_MANIFEST_DOCTYPE_BYTES and not any(c in partial for c in (b">", b"[")):
+                if len(partial) <= _MAX_ODF_MANIFEST_DOCTYPE_BYTES and not any(
+                    c in partial for c in (b">", b"[")
+                ):
                     self._dtd_carry = partial
                     return
         if m is not None:
@@ -3170,8 +3167,6 @@ class _SafeXmlGuardStream:
                     next_cd = buf.find(b"<![CDATA[", pos)
                 if next_pi != -1 and next_pi < pos:
                     next_pi = buf.find(b"<?", pos)
-                # Fast path: when NO comment/CDATA/PI opener exists in `buf[pos:]`, XML 1.0 forbids `<` inside
-                # attributes, so ONLY the last `<` in `buf[pos:]` can remain open at EOF!
                 if next_cm == -1 and next_cd == -1 and next_pi == -1:
                     last_lt = buf.rfind(b"<", pos)
                     if last_lt == -1:
@@ -3335,7 +3330,6 @@ def _parse_content_types_stream(
             if len(ct_by_part) + len(ct_by_ext) >= _MAX_AUDIT_RELS:
                 raise ValueError("excessive [Content_Types].xml entries")
             ct_val = (el.get("ContentType") or "").strip().lower()
-            # M-4: `image/svg+xml` is a vector image asset (not SpreadsheetML/WordML/ODF formula XML).
             is_xml_ct = ct_val.endswith(("+xml", "/xml")) and ct_val != "image/svg+xml"
             if (
                 "excel.sheet.binary" in ct_val
@@ -3368,7 +3362,6 @@ def _parse_content_types_stream(
                 if ext:
                     ct_by_ext[ext] = ct_val
                     (xml_exts if is_xml_ct else non_xml_exts).add(ext)
-        # H-2: Clear EVERY element (including unknown junk elements!) so `[Content_Types].xml` uses O(1) RAM.
         _clear_stream_element(el)
     return {
         "xml_parts": xml_parts,
@@ -3432,7 +3425,6 @@ def _iter_rels_stream(
                 (el.get("Target") or "").strip(),
                 (el.get("TargetMode") or "").lower(),
             )
-        # H-2: Clear EVERY element (including unknown junk elements!) so `.rels` parsing uses O(1) RAM.
         _clear_stream_element(el)
 
 
@@ -3509,7 +3501,7 @@ def _xml_declared_parts(
     if ct_raw:
         try:
             ct_info = _parse_content_types_stream(io.BytesIO(ct_raw))
-        except Exception:  # noqa: BLE001, S110
+        except Exception:
             pass
     xml_parts: set[str] = set(ct_info["xml_parts"])
     for pname in parts:
@@ -3539,7 +3531,7 @@ def _xml_declared_parts(
                 ) and not _looks_like_xml_bytes(parts_by_low.get(resolved_low, b"")):
                     continue
                 xml_parts.add(resolved_low)
-        except Exception:  # noqa: BLE001, S110
+        except Exception:
             pass
     return xml_parts
 
@@ -3562,7 +3554,7 @@ _MAX_METADATA_PART_BYTES = 2_000_000
 _MAX_AUDIT_RELS = 10_000
 _MAX_DEFINED_NAMES = 5_000
 _MAX_PIVOT_ITEM_NAMES = 50_000
-_MAX_PIVOT_NAME_LEN = 255  # Excel's own limit for PivotTable field and item captions
+_MAX_PIVOT_NAME_LEN = 255
 _MAX_DEFERRED_FORMULAS = 2_000
 _MAX_TEXT_EL_CHILDREN = 32
 _MAX_FORMULA_TEXT_LEN = 16_384
@@ -3573,7 +3565,9 @@ _ODS_ENDPOINT_RE = re.compile(
     r"^(?:\$?('(?:''|[^'])+'|[^\s.\[\]:;,'\"#/\\]+))?\.(\$?[A-Za-z]{1,3}\$?\d+|\$?[A-Za-z]{1,3}|\$?\d+)$"
 )
 _ODS_BRACKET_RE = re.compile(r"\[([^\[\]]{1,200})\]")
-_ODS_ERR_BRACKET_RE = re.compile(r"\[(#(?:REF!|N/A|DIV/0!|VALUE!|NAME\?|NUM!|NULL!|CALC!|SPILL!))\]", re.IGNORECASE)
+_ODS_ERR_BRACKET_RE = re.compile(
+    r"\[(#(?:REF!|N/A|DIV/0!|VALUE!|NAME\?|NUM!|NULL!|CALC!|SPILL!))\]", re.IGNORECASE
+)
 _ODS_FUNC_PFX_RE = re.compile(
     r"(?<![A-Za-z0-9_.])(?:COM\.MICROSOFT|LEGACY|ORG\.OPENOFFICE|ORG\.LIBREOFFICE)\.(?=[A-Za-z_][A-Za-z0-9_.]*\s*\()",
     re.IGNORECASE,
@@ -3724,7 +3718,6 @@ def _normalize_ods_formula(raw_formula: str) -> str:
         fsh = _fmt_sheet(sh1 or sh2)
         return f"{fsh}!{ref1}:{ref2}" if fsh else f"{ref1}:{ref2}"
 
-    # Apply error-bracket, ref-bracket, and COM.MICROSOFT./LEGACY. normalization ONLY outside double-quoted strings!
     out_parts: list[str] = []
     pos = 0
     for qm in re.finditer(r'"(?:""|[^"])*"', expr):
@@ -3741,8 +3734,6 @@ def _normalize_ods_formula(raw_formula: str) -> str:
     return _ods_semicolons_and_arrays_to_excel("".join(out_parts))
 
 
-# H-2: Balanced ODF literals (`"..."` / `'...'` with doubled-quote escapes, `[...]` references that may hold a
-# single-quoted sheet name). Possessive, so an unclosed literal fails after ONE forward scan.
 _ODF_LITERAL_RE = re.compile(
     r"""
     "(?:[^"]|"")*+"
@@ -3752,8 +3743,6 @@ _ODF_LITERAL_RE = re.compile(
     re.VERBOSE,
 )
 _ODF_LITERAL_OPEN_RE = re.compile(r"""["'\[]""")
-# H-2: One maximal run of name characters followed by `(`. The lookbehind means only the START of a run can match and
-# the run is possessive, so `a-a-a-...` is walked once instead of once per hyphen (27 s -> microseconds).
 _CALL_RUN = r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]++)\s*+\("
 _CALL_RUN_RE = re.compile(_CALL_RUN)
 _CALL_NAME_START_RE = re.compile(r"\b[A-Za-z_]")
@@ -3840,15 +3829,75 @@ _SAFE_ODF_PRESENTATION_ACTIONS = frozenset(
 )
 _SAFE_OOOW_FUNCS_AND_VARS = frozenset(
     {
-        "sum", "round", "phd", "sqrt", "pow", "or", "xor", "and", "not", "eq", "neq", "leq", "geq", "l", "g",
-        "mean", "min", "max", "sin", "cos", "tan", "asin", "acos", "atan", "abs", "sign", "count", "product", "if",
-        "pi", "e", "true", "false", "page", "char", "word", "para", "graf", "tables", "ole",
-        "figure", "illustration", "table", "text", "drawing",
+        "sum",
+        "round",
+        "phd",
+        "sqrt",
+        "pow",
+        "or",
+        "xor",
+        "and",
+        "not",
+        "eq",
+        "neq",
+        "leq",
+        "geq",
+        "l",
+        "g",
+        "mean",
+        "min",
+        "max",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "abs",
+        "sign",
+        "count",
+        "product",
+        "if",
+        "pi",
+        "e",
+        "true",
+        "false",
+        "page",
+        "char",
+        "word",
+        "para",
+        "graf",
+        "tables",
+        "ole",
+        "figure",
+        "illustration",
+        "table",
+        "text",
+        "drawing",
     }
 )
-_OOOW_CELL_REF_RE = re.compile(r"<(?:[A-Za-z0-9_.-]+\.)?[A-Za-z]{1,3}\d+(?::(?:[A-Za-z0-9_.-]+\.)?[A-Za-z]{1,3}\d+)?>")
+_OOOW_CELL_REF_RE = re.compile(
+    r"<(?:[A-Za-z0-9_.-]+\.)?[A-Za-z]{1,3}\d+(?::(?:[A-Za-z0-9_.-]+\.)?[A-Za-z]{1,3}\d+)?>"
+)
 _SMIL_ANIM_FUNCS = frozenset(
-    {"abs", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "exp", "log", "min", "max", "if", "rand", "pi", "e"}
+    {
+        "abs",
+        "sqrt",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "exp",
+        "log",
+        "min",
+        "max",
+        "if",
+        "rand",
+        "pi",
+        "e",
+    }
 )
 
 
@@ -3865,7 +3914,6 @@ def _audit_ooow_formula(raw_formula: str, *, seq_name: str = "") -> str | None:
         return None
     if len(expr) > _MAX_FORMULA_TEXT_LEN:
         return "disallowed Writer formula content"
-    # L-4: Strip balanced double-quoted string literals (`ooow:"Acme"`); reject unclosed quotes!
     in_dq = False
     unquoted_chars: list[str] = []
     i = 0
@@ -3884,7 +3932,6 @@ def _audit_ooow_formula(raw_formula: str, *, seq_name: str = "") -> str | None:
     if in_dq:
         return "unclosed string literal in Writer formula"
     unquoted = "".join(unquoted_chars)
-    # L-4: A URL or pipe inside a string literal is plain text; outside one it can be a link or DDE reference.
     if "#" in unquoted or "://" in unquoted or "|" in unquoted:
         return "disallowed Writer formula content"
     stripped = _OOOW_CELL_REF_RE.sub(" 1 ", unquoted)
@@ -3907,13 +3954,9 @@ def _audit_smil_anim_formula(raw_formula: str) -> str | None:
     return None
 
 
-# Any run of whitespace, complete comments, and complete PIs, consumed in one C-level pass.
-_XML_MISC_RE = re.compile(
-    r"(?:[\ufeff \t\r\n]++|<!--(?:[^-]++|-(?!->))*+-->|<\?(?:[^?]++|\?(?!>))*+\?>)*+"
-)
+_XML_MISC_RE = re.compile(r"(?:[\ufeff \t\r\n]++|<!--(?:[^-]++|-(?!->))*+-->|<\?(?:[^?]++|\?(?!>))*+\?>)*+")
 _FLAT_ODF_MARKERS = ("urn:oasis:names:tc:opendocument", "application/vnd.oasis.opendocument")
 _XML_QUOTED = r""""[^"]*+"|'[^']*+'"""
-# Quote- and subset-aware DOCTYPE; every alternative is possessive and disjoint, so a miss costs one forward scan.
 _XML_DOCTYPE_RE = re.compile(
     rf"""<!DOCTYPE(?:[^"'\[>]++|{_XML_QUOTED})*+"""
     rf"""(?:\[(?:[^"'\]<]++|{_XML_QUOTED}|<!--(?:[^-]++|-(?!->))*+-->|<\?(?:[^?]++|\?(?!>))*+\?>|<(?!!--|\?))*+\]\s*+)?+>""",
@@ -3942,7 +3985,7 @@ class FlatOdfDetector:
         self._has_subset_decl = False
 
     def _start_decoder(self, head: bytes) -> bytes:
-        enc = "latin-1"  # ASCII-compatible encodings: every byte the detector looks at is ASCII.
+        enc = "latin-1"
         if head.startswith(b"\xef\xbb\xbf"):
             head = head[3:]
         elif head[:2] == b"\xff\xfe" or (len(head) >= 2 and head[0] in b"<\t\r\n " and head[1] == 0):
@@ -4002,7 +4045,6 @@ class FlatOdfDetector:
             elif buf[:9].lower() == "<!doctype":
                 decl = _XML_DOCTYPE_RE.match(buf)
                 if decl is None:
-                    # A DOCTYPE the XML guard would refuse as oversized goes to that audit (fail closed).
                     return True if len(buf) > _MAX_XML_TAG_BYTES else None
                 text = decl.group(0)
                 if any(mark in text.lower() for mark in _FLAT_ODF_MARKERS):
@@ -4019,12 +4061,9 @@ class FlatOdfDetector:
         if m is None and not final and len(buf) <= _MAX_XML_TAG_BYTES:
             return None
         tag = m.group(0) if m is not None else buf
-        # Character references are legal in attribute values, so `urn:oasi&#115;:...` must not hide the namespace.
         plain = html_mod.unescape(_LEADING_ZERO_CHARREF_RE.sub(r"&#\1", tag)) if "&#" in tag else tag
         if any(mark in plain.lower() for mark in _FLAT_ODF_MARKERS):
             return True
-        # ODF roots are named `document`. Fail closed when the namespace may sit past the tag-size cap or come from
-        # a DTD entity/attribute default (the audit refuses both).
         name = _XML_ROOT_NAME_RE.match(tag)
         if name is None or name.group(1).lower() != "document":
             return False
@@ -4103,7 +4142,9 @@ def _audit_ods_condition(
             require_leading_equals=True,
         )
         if res is not None:
-            if deferred_out is not None and res.startswith(("unknown identifier", "unexpected col reference")):
+            if deferred_out is not None and res.startswith(
+                ("unknown identifier", "unexpected col reference")
+            ):
                 deferred_out.append(norm_body)
             else:
                 return res
@@ -4209,11 +4250,15 @@ def _stream_audit_xml_part(
         if stop_on_violation:
             raise _FirstViolationError
 
-    guarded = stream if isinstance(stream, _SafeXmlGuardStream) else _SafeXmlGuardStream(
-        stream,
-        deadline=deadline,
-        cancel_event=cancel_event,
-        allow_odf_manifest_doctype=allow_odf_manifest_doctype,
+    guarded = (
+        stream
+        if isinstance(stream, _SafeXmlGuardStream)
+        else _SafeXmlGuardStream(
+            stream,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            allow_odf_manifest_doctype=allow_odf_manifest_doctype,
+        )
     )
     ctx = LET.iterparse(
         guarded,
@@ -4239,7 +4284,6 @@ def _stream_audit_xml_part(
         raw_tag = el.tag
         cached = tag_cache.get(raw_tag)
         if cached is None:
-            # M-3: Cap distinct interned XML tag names across the archive so lxml's per-thread xmlDict stays bounded!
             if raw_tag not in seen_tags:
                 _check_xml_name_len(raw_tag)
                 seen_tags.add(raw_tag)
@@ -4260,7 +4304,6 @@ def _stream_audit_xml_part(
                 tag_cache[raw_tag] = cached
         loc, uri, is_ss, is_wml, is_odf = cached
         if ev == "start":
-            # M-3: Cap distinct interned XML attribute names across the archive too (and record `formula` attr keys ONCE!).
             for ak in el.attrib:
                 if ak not in seen_attrs:
                     _check_xml_name_len(ak)
@@ -4270,12 +4313,8 @@ def _stream_audit_xml_part(
                     if _local_name(ak) == "formula":
                         formula_attr_keys.add(ak)
             if check_ods_formulas and odf_script_depth > 0 and not is_odf:
-                # M-4: Catch non-ODF-namespaced children inside `<office:script>` (e.g. embedded Basic/Python modules).
                 odf_script_has_content = True
             if check_ods_formulas and is_odf:
-                # M-5: Track `<office:script>` depth so empty LibreOffice stubs (`<ooo:libraries/>` /
-                # `<ooo:library-embedded ooo:name="Standard"/>` with zero modules/code/hrefs) pass in O(1) RAM,
-                # while any real script module, source code, text, or linked library is blocked!
                 if loc == "script":
                     odf_script_depth += 1
                     if odf_script_depth == 1:
@@ -4289,8 +4328,6 @@ def _stream_audit_xml_part(
                     or any(_local_name(ak) in ("href", "src") and av.strip() for ak, av in el.attrib.items())
                 ):
                     odf_script_has_content = True
-                # L-2 / L-3 / L-4 / M-5: Reject ODF macros/event-listeners/DDE/external table-source/OLE elements, while
-                # permitting benign Impress slide navigation (`next-page`, `last-visited-page`, and internal `#Slide` show links)!
                 if loc in _ODF_DANGEROUS_ELEMENTS:
                     allow_pres_nav = False
                     if loc == "event-listener" and "presentation" in uri.lower():
@@ -4306,7 +4343,9 @@ def _stream_audit_xml_part(
                                 href_vals.append(av_s)
                             elif al in ("macro-name", "language", "src") and av_s:
                                 has_dangerous_attr = True
-                        acts_safe = bool(act_vals) and all(a in _SAFE_ODF_PRESENTATION_ACTIONS for a in act_vals)
+                        acts_safe = bool(act_vals) and all(
+                            a in _SAFE_ODF_PRESENTATION_ACTIONS for a in act_vals
+                        )
                         hrefs_safe = not href_vals or (
                             all(a in ("show", "none") for a in act_vals)
                             and all(
@@ -4323,11 +4362,21 @@ def _stream_audit_xml_part(
                         if not has_dangerous_attr and acts_safe and hrefs_safe:
                             allow_pres_nav = True
                     if not allow_pres_nav:
-                        _record_violation({"kind": f"odf_{loc}", "part": pname, "reason": f"disallowed ODF active element: {loc}"})
-                # M-3 / M-5: Capture LibreOffice post-table `table:named-range` & enforce `_MAX_DEFINED_NAMES`!
+                        _record_violation(
+                            {
+                                "kind": f"odf_{loc}",
+                                "part": pname,
+                                "reason": f"disallowed ODF active element: {loc}",
+                            }
+                        )
                 if loc == "named-range":
-                    if len(defined_entries) >= _MAX_DEFINED_NAMES or len(declared_names) >= _MAX_DEFINED_NAMES:
-                        _record_violation({"kind": "ods_named_range", "part": pname, "reason": "excessive ODF named ranges"})
+                    if (
+                        len(defined_entries) >= _MAX_DEFINED_NAMES
+                        or len(declared_names) >= _MAX_DEFINED_NAMES
+                    ):
+                        _record_violation(
+                            {"kind": "ods_named_range", "part": pname, "reason": "excessive ODF named ranges"}
+                        )
                     nname = ""
                     nranges: list[str] = []
                     for nk, nv in el.attrib.items():
@@ -4339,14 +4388,21 @@ def _stream_audit_xml_part(
                             nranges.append(nv.strip())
                     for nrange in nranges:
                         if "://" in nrange or "#" in nrange or "|" in nrange:
-                            _record_violation({"kind": "ods_named_range", "name": nname, "part": pname, "reason": "disallowed external ODF named range"})
+                            _record_violation(
+                                {
+                                    "kind": "ods_named_range",
+                                    "name": nname,
+                                    "part": pname,
+                                    "reason": "disallowed external ODF named range",
+                                }
+                            )
                         elif nname:
-                            norm_r = _normalize_ods_formula(f"=[{nrange}]" if not nrange.startswith("[") else f"={nrange}")
+                            norm_r = _normalize_ods_formula(
+                                f"=[{nrange}]" if not nrange.startswith("[") else f"={nrange}"
+                            )
                             declared_names.add(nname)
                             declared_names_lower.add(nname.lower())
                             defined_entries.append((pname, nname, norm_r.removeprefix("=")))
-                # M-6 + M-1: Audit ODF `calcext:color-scale-entry`, `calcext:formatting-entry`, etc. across ALL
-                # `type` & `value` attributes so a trailing decoy `x:type="number"` or `x:value="1"` can never bypass!
                 odf_types: list[str] = []
                 odf_vals: list[str] = []
                 el_odf_name = ""
@@ -4359,15 +4415,23 @@ def _stream_audit_xml_part(
                         odf_types.append(av.strip().lower())
                     elif aloc == "value":
                         odf_vals.append(av.strip())
-                    elif aloc == "name" and (not el_odf_name or "opendocument" in a_uri or "calcext" in a_uri):
+                    elif aloc == "name" and (
+                        not el_odf_name or "opendocument" in a_uri or "calcext" in a_uri
+                    ):
                         el_odf_name = av.strip()
-                is_cf_entry_loc = loc in ("color-scale-entry", "formatting-entry", "data-bar", "icon-set-entry")
+                is_cf_entry_loc = loc in (
+                    "color-scale-entry",
+                    "formatting-entry",
+                    "data-bar",
+                    "icon-set-entry",
+                )
                 has_formula_type = any(t == "formula" for t in odf_types)
                 if odf_vals and (has_formula_type or is_cf_entry_loc):
                     for el_odf_val in odf_vals:
                         if not has_formula_type and (
                             _PLAIN_NUMBER_RE.fullmatch(el_odf_val)
-                            or el_odf_val.lower() in ("min", "max", "auto-min", "auto-max", "none", "axis", "middle")
+                            or el_odf_val.lower()
+                            in ("min", "max", "auto-min", "auto-max", "none", "axis", "middle")
                         ):
                             continue
                         ods_expr = _normalize_ods_formula(el_odf_val)
@@ -4379,9 +4443,17 @@ def _stream_audit_xml_part(
                                 dkey = ("ods_formula", ods_expr)
                                 if dkey not in seen_deferred:
                                     if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
-                                        _record_violation({"kind": "ods_formula", "part": pname, "reason": "too many unresolved formula references"})
+                                        _record_violation(
+                                            {
+                                                "kind": "ods_formula",
+                                                "part": pname,
+                                                "reason": "too many unresolved formula references",
+                                            }
+                                        )
                                     seen_deferred.add(dkey)
-                                    deferred_formulas.append(("ods_formula", None, pname, ods_expr.removeprefix("=")))
+                                    deferred_formulas.append(
+                                        ("ods_formula", None, pname, ods_expr.removeprefix("="))
+                                    )
                             else:
                                 _record_violation({"kind": "ods_formula", "part": pname, "reason": reason})
                 in_odf_spreadsheet = any(a_loc == "spreadsheet" for a_loc, _, _ in ancestors)
@@ -4391,20 +4463,23 @@ def _stream_audit_xml_part(
                     aloc = _local_name(ak)
                     a_uri = _ns_uri(ak).lower()
                     if aloc == "formula":
-                        # M-5 + L-4: Allow `draw:formula` vector shape geometry, validated SMIL `anim:formula`, and
-                        # validated Writer `ooow:` / `<text:sequence>` formulas (outside `<office:spreadsheet>`),
-                        # while strictly auditing all Calc formulas!
                         if "drawing" in a_uri or (not a_uri and "drawing" in uri.lower()):
                             continue
                         if "animation" in a_uri or (not a_uri and "animation" in uri.lower()):
                             areason = _audit_smil_anim_formula(av)
                             if areason is not None:
-                                _record_violation({"kind": "odf_anim_formula", "part": pname, "reason": areason})
+                                _record_violation(
+                                    {"kind": "odf_anim_formula", "part": pname, "reason": areason}
+                                )
                             continue
-                        if (not in_odf_spreadsheet) and (av.strip().lower().startswith("ooow:") or loc == "sequence"):
+                        if (not in_odf_spreadsheet) and (
+                            av.strip().lower().startswith("ooow:") or loc == "sequence"
+                        ):
                             wreason = _audit_ooow_formula(av, seq_name=el_odf_name)
                             if wreason is not None:
-                                _record_violation({"kind": "odf_writer_formula", "part": pname, "reason": wreason})
+                                _record_violation(
+                                    {"kind": "odf_writer_formula", "part": pname, "reason": wreason}
+                                )
                             continue
                         ods_expr = _normalize_ods_formula(av)
                         reason = explain_unsafe_excel_formula(
@@ -4415,14 +4490,31 @@ def _stream_audit_xml_part(
                                 dkey = ("ods_formula", ods_expr)
                                 if dkey not in seen_deferred:
                                     if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
-                                        _record_violation({"kind": "ods_formula", "part": pname, "reason": "too many unresolved formula references"})
+                                        _record_violation(
+                                            {
+                                                "kind": "ods_formula",
+                                                "part": pname,
+                                                "reason": "too many unresolved formula references",
+                                            }
+                                        )
                                     seen_deferred.add(dkey)
-                                    deferred_formulas.append(("ods_formula", None, pname, ods_expr.removeprefix("=")))
+                                    deferred_formulas.append(
+                                        ("ods_formula", None, pname, ods_expr.removeprefix("="))
+                                    )
                             else:
                                 _record_violation({"kind": "ods_formula", "part": pname, "reason": reason})
                     elif aloc == "expression" and loc == "named-expression":
-                        if len(defined_entries) >= _MAX_DEFINED_NAMES or len(declared_names) >= _MAX_DEFINED_NAMES:
-                            _record_violation({"kind": "ods_named_expression", "part": pname, "reason": "excessive ODF named expressions"})
+                        if (
+                            len(defined_entries) >= _MAX_DEFINED_NAMES
+                            or len(declared_names) >= _MAX_DEFINED_NAMES
+                        ):
+                            _record_violation(
+                                {
+                                    "kind": "ods_named_expression",
+                                    "part": pname,
+                                    "reason": "excessive ODF named expressions",
+                                }
+                            )
                         ods_expr = _normalize_ods_formula(av)
                         nname = el_odf_name
                         if nname:
@@ -4430,18 +4522,28 @@ def _stream_audit_xml_part(
                             declared_names_lower.add(nname.lower())
                         defined_entries.append((pname, nname, ods_expr.removeprefix("=")))
                         reason = explain_unsafe_excel_formula(
-                            ods_expr, allowed_names_lower=declared_names_lower, require_leading_equals=True, allow_multi_area=True
+                            ods_expr,
+                            allowed_names_lower=declared_names_lower,
+                            require_leading_equals=True,
+                            allow_multi_area=True,
                         )
-                        if reason is not None and not reason.startswith(("unknown identifier", "unexpected col reference")):
-                            _record_violation({"kind": "ods_named_expression", "name": nname, "part": pname, "reason": reason})
+                        if reason is not None and not reason.startswith(
+                            ("unknown identifier", "unexpected col reference")
+                        ):
+                            _record_violation(
+                                {
+                                    "kind": "ods_named_expression",
+                                    "name": nname,
+                                    "part": pname,
+                                    "reason": reason,
+                                }
+                            )
                         elif reason is None and nname:
                             safe_names.add(nname)
                             safe_names_lower.add(nname.lower())
                     elif (aloc == "condition" and loc in ("content-validation", "map")) or (
                         aloc == "value" and loc == "condition"
                     ):
-                        # M-1: Audit `table:condition`, `style:condition`, AND `calcext:condition/@calcext:value`,
-                        # deferring unknown-identifier references until post-table `<table:named-range>` entries load!
                         cond_deferred: list[str] = []
                         creason = _audit_ods_condition(
                             av, safe_names_lower=safe_names_lower, deferred_out=cond_deferred
@@ -4453,35 +4555,65 @@ def _stream_audit_xml_part(
                                 dkey = ("ods_condition", norm_body)
                                 if dkey not in seen_deferred:
                                     if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
-                                        _record_violation({
-                                            "kind": "ods_condition",
-                                            "part": pname,
-                                            "reason": "too many unresolved formula references",
-                                        })
+                                        _record_violation(
+                                            {
+                                                "kind": "ods_condition",
+                                                "part": pname,
+                                                "reason": "too many unresolved formula references",
+                                            }
+                                        )
                                         break
                                     seen_deferred.add(dkey)
-                                    deferred_formulas.append(("ods_condition", None, pname, norm_body.removeprefix("=")))
+                                    deferred_formulas.append(
+                                        ("ods_condition", None, pname, norm_body.removeprefix("="))
+                                    )
                     elif aloc in ("href", "image-data"):
                         av_low = av.strip().lower()
                         if loc == "a" and aloc == "href":
                             if not _is_safe_external_hyperlink(av):
-                                _record_violation({"kind": "ods_hyperlink", "part": pname, "reason": "disallowed ODF hyperlink"})
-                        elif "://" in av_low or av_low.startswith(
-                            ("file:", "vnd.sun.star", "javascript:", "data:", "//", "\\\\", "smb:", "ftp:", "http:", "https:", "../")
-                        ) or "/../" in av_low:
-                            _record_violation({"kind": "ods_external_href", "part": pname, "reason": "disallowed external ODF href"})
-            # M-2 + M-3 + M-6: Audit SpreadsheetML attribute-held formulas: EVERY non-numeric `<cfvo val="..."/>`
-            # (regardless of `type="num"`/`"percent"`/`"formula"`!), plus pivot `<cacheField>`, `<calculatedItem>`,
-            # `<calculatedMember>` (collecting field names AND `<sharedItems><s v="..."/>` item names!).
+                                _record_violation(
+                                    {
+                                        "kind": "ods_hyperlink",
+                                        "part": pname,
+                                        "reason": "disallowed ODF hyperlink",
+                                    }
+                                )
+                        elif (
+                            "://" in av_low
+                            or av_low.startswith(
+                                (
+                                    "file:",
+                                    "vnd.sun.star",
+                                    "javascript:",
+                                    "data:",
+                                    "//",
+                                    "\\\\",
+                                    "smb:",
+                                    "ftp:",
+                                    "http:",
+                                    "https:",
+                                    "../",
+                                )
+                            )
+                            or "/../" in av_low
+                        ):
+                            _record_violation(
+                                {
+                                    "kind": "ods_external_href",
+                                    "part": pname,
+                                    "reason": "disallowed external ODF href",
+                                }
+                            )
             if is_ss:
                 parent_loc_s = ancestors[-1][0] if ancestors else ""
-                # M-1: Field and item names are capped independently so thousands of items in one field can never
-                # crowd out the names of later fields.
                 if loc in ("cacheField", "pivotField", "calculatedMember"):
                     _add_pivot_name(pivot_field_names_lower, el.get("name") or "", cap=_MAX_DEFINED_NAMES)
                 elif loc in ("s", "n", "d") and parent_loc_s in ("sharedItems", "groupItems"):
                     _add_pivot_name(
-                        pivot_item_names_lower, el.get("v") or "", cap=_MAX_PIVOT_ITEM_NAMES, numeric=loc == "n"
+                        pivot_item_names_lower,
+                        el.get("v") or "",
+                        cap=_MAX_PIVOT_ITEM_NAMES,
+                        numeric=loc == "n",
                     )
                 elif loc == "item" and parent_loc_s == "items":
                     _add_pivot_name(pivot_item_names_lower, el.get("n") or "", cap=_MAX_PIVOT_ITEM_NAMES)
@@ -4493,7 +4625,13 @@ def _stream_audit_xml_part(
                         if not cfvo_expr or _PLAIN_NUMBER_RE.fullmatch(cfvo_expr):
                             continue
                         if len(cfvo_expr) > _MAX_FORMULA_TEXT_LEN:
-                            _record_violation({"kind": "conditional_formatting_formula", "part": pname, "reason": "oversized formula"})
+                            _record_violation(
+                                {
+                                    "kind": "conditional_formatting_formula",
+                                    "part": pname,
+                                    "reason": "oversized formula",
+                                }
+                            )
                         else:
                             reason = explain_unsafe_excel_formula(
                                 cfvo_expr, allowed_names_lower=safe_names_lower, require_leading_equals=False
@@ -4503,18 +4641,38 @@ def _stream_audit_xml_part(
                                     dkey = ("conditional_formatting_formula", cfvo_expr)
                                     if dkey not in seen_deferred:
                                         if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
-                                            _record_violation({"kind": "conditional_formatting_formula", "part": pname, "reason": "too many unresolved formula references"})
+                                            _record_violation(
+                                                {
+                                                    "kind": "conditional_formatting_formula",
+                                                    "part": pname,
+                                                    "reason": "too many unresolved formula references",
+                                                }
+                                            )
                                         seen_deferred.add(dkey)
-                                        deferred_formulas.append(("conditional_formatting_formula", None, pname, cfvo_expr))
+                                        deferred_formulas.append(
+                                            ("conditional_formatting_formula", None, pname, cfvo_expr)
+                                        )
                                 else:
-                                    _record_violation({"kind": "conditional_formatting_formula", "part": pname, "reason": reason})
+                                    _record_violation(
+                                        {
+                                            "kind": "conditional_formatting_formula",
+                                            "part": pname,
+                                            "reason": reason,
+                                        }
+                                    )
                 if formula_attr_keys:
                     for fk in formula_attr_keys:
                         av = el.attrib.get(fk)
                         if av and av.strip():
                             attr_expr = av.strip()
                             if len(attr_expr) > _MAX_FORMULA_TEXT_LEN:
-                                _record_violation({"kind": f"xml_{loc}_formula", "part": pname, "reason": "oversized formula"})
+                                _record_violation(
+                                    {
+                                        "kind": f"xml_{loc}_formula",
+                                        "part": pname,
+                                        "reason": "oversized formula",
+                                    }
+                                )
                             else:
                                 is_piv_loc = loc in ("cacheField", "calculatedItem", "calculatedMember")
                                 reason = explain_unsafe_excel_formula(
@@ -4525,26 +4683,37 @@ def _stream_audit_xml_part(
                                 )
                                 if reason is not None:
                                     if reason.startswith(("unknown identifier", "unexpected col reference")):
-                                        vkind_p = f"pivot_{loc}_formula" if is_piv_loc else f"xml_{loc}_formula"
+                                        vkind_p = (
+                                            f"pivot_{loc}_formula" if is_piv_loc else f"xml_{loc}_formula"
+                                        )
                                         dkey = (vkind_p, attr_expr)
                                         if dkey not in seen_deferred:
                                             if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
-                                                _record_violation({"kind": vkind_p, "part": pname, "reason": "too many unresolved formula references"})
+                                                _record_violation(
+                                                    {
+                                                        "kind": vkind_p,
+                                                        "part": pname,
+                                                        "reason": "too many unresolved formula references",
+                                                    }
+                                                )
                                             seen_deferred.add(dkey)
                                             deferred_formulas.append((vkind_p, None, pname, attr_expr))
                                     else:
-                                        _record_violation({"kind": f"xml_{loc}_formula", "part": pname, "reason": reason})
+                                        _record_violation(
+                                            {"kind": f"xml_{loc}_formula", "part": pname, "reason": reason}
+                                        )
             cell_r = el.get("r") if loc == "c" else None
             ancestors.append((loc, uri, cell_r))
             if in_text_el_depth > 0:
                 text_el_children += 1
                 if text_el_children > _MAX_TEXT_EL_CHILDREN:
-                    _record_violation({
-                        "kind": "oversized_formula_xml",
-                        "part": pname,
-                        "reason": "excessive nested elements inside formula/instruction tag",
-                    })
-            # M-6: Restrict text-element child tracking by namespace so Office Math `<m:f>` fractions pass!
+                    _record_violation(
+                        {
+                            "kind": "oversized_formula_xml",
+                            "part": pname,
+                            "reason": "excessive nested elements inside formula/instruction tag",
+                        }
+                    )
             is_stream_text_el = (is_ss and loc in _SS_STREAM_TEXT_LOCALS) or (
                 check_word_fields and is_wml and loc in _WML_STREAM_TEXT_LOCALS
             )
@@ -4562,7 +4731,9 @@ def _stream_audit_xml_part(
                 elif loc == "fldSimple":
                     for ak, av in el.attrib.items():
                         if _local_name(ak) == "instr" and _is_dangerous_word_field(av or ""):
-                            _record_violation({"kind": "word_field", "part": pname, "reason": "disallowed Word field"})
+                            _record_violation(
+                                {"kind": "word_field", "part": pname, "reason": "disallowed Word field"}
+                            )
                 elif loc == "fldChar" and word_p_stacks:
                     stack = word_p_stacks[-1]
                     ftype = ""
@@ -4575,7 +4746,13 @@ def _stream_audit_xml_part(
                         if stack and not stack[-1][3]:
                             stack[-1][4] = True
                         if len(stack) >= _MAX_WORD_FIELD_NESTING:
-                            _record_violation({"kind": "word_field", "part": pname, "reason": "excessive nested Word fields"})
+                            _record_violation(
+                                {
+                                    "kind": "word_field",
+                                    "part": pname,
+                                    "reason": "excessive nested Word fields",
+                                }
+                            )
                         stack.append([[], [], [], False, False, 0, 0])
                     elif ftype == "separate" and stack:
                         if word_del_depth == 0 and word_ins_depth == 0:
@@ -4588,10 +4765,11 @@ def _stream_audit_xml_part(
                             or _is_dangerous_word_field("".join(rej_p))
                             or _is_dangerous_word_field("".join(all_p))
                         ):
-                            _record_violation({"kind": "word_field", "part": pname, "reason": "disallowed Word field"})
+                            _record_violation(
+                                {"kind": "word_field", "part": pname, "reason": "disallowed Word field"}
+                            )
             continue
 
-        # ev == "end"
         if ancestors:
             ancestors.pop()
         parent_loc, _parent_uri, parent_r = ancestors[-1] if ancestors else ("", "", None)
@@ -4600,33 +4778,58 @@ def _stream_audit_xml_part(
             if loc == "definedName":
                 name = str(el.get("name") or "")
                 if name.lower().startswith(_DISALLOWED_EXCEL_AUTO_PREFIXES):
-                    _record_violation({
-                        "kind": "auto_macro_defined_name",
-                        "name": name,
-                        "part": pname,
-                        "reason": "disallowed auto-macro name",
-                    })
+                    _record_violation(
+                        {
+                            "kind": "auto_macro_defined_name",
+                            "name": name,
+                            "part": pname,
+                            "reason": "disallowed auto-macro name",
+                        }
+                    )
                 else:
                     if len(defined_entries) >= _MAX_DEFINED_NAMES:
-                        _record_violation({"kind": "xml_defined_name", "name": name, "part": pname, "reason": "excessive defined names"})
+                        _record_violation(
+                            {
+                                "kind": "xml_defined_name",
+                                "name": name,
+                                "part": pname,
+                                "reason": "excessive defined names",
+                            }
+                        )
                     if name:
                         declared_names.add(name)
                         declared_names_lower.add(name.lower())
                     expr = "".join(el.itertext()).strip()
                     if len(expr) > _MAX_FORMULA_TEXT_LEN:
-                        _record_violation({"kind": "xml_defined_name", "name": name, "part": pname, "reason": "oversized formula"})
+                        _record_violation(
+                            {
+                                "kind": "xml_defined_name",
+                                "name": name,
+                                "part": pname,
+                                "reason": "oversized formula",
+                            }
+                        )
                     elif expr:
                         defined_entries.append((pname, name, expr))
-                        if explain_unsafe_excel_formula(
-                            expr, allowed_names_lower=declared_names_lower, require_leading_equals=False, allow_multi_area=True
-                        ) is None and name:
+                        if (
+                            explain_unsafe_excel_formula(
+                                expr,
+                                allowed_names_lower=declared_names_lower,
+                                require_leading_equals=False,
+                                allow_multi_area=True,
+                            )
+                            is None
+                            and name
+                        ):
                             safe_names.add(name)
                             safe_names_lower.add(name.lower())
             elif loc in ("ddeLink", "oleLink"):
                 _record_violation({"kind": f"xml_{loc}", "part": pname, "reason": f"disallowed {loc}"})
-            elif loc in ("f", "calculatedColumnFormula", "totalsRowFormula") or (
-                loc == "formula" and parent_loc == "cfRule"
-            ) or (loc in ("formula1", "formula2") and parent_loc == "dataValidation"):
+            elif (
+                loc in ("f", "calculatedColumnFormula", "totalsRowFormula")
+                or (loc == "formula" and parent_loc == "cfRule")
+                or (loc in ("formula1", "formula2") and parent_loc == "dataValidation")
+            ):
                 expr = "".join(el.itertext()).strip()
                 if len(expr) > _MAX_FORMULA_TEXT_LEN:
                     _record_violation({"kind": f"xml_{loc}", "part": pname, "reason": "oversized formula"})
@@ -4637,18 +4840,26 @@ def _stream_audit_xml_part(
                         vkind = "data_validation_formula"
                     else:
                         vkind = f"xml_{loc}"
-                    cell_ref = parent_r if (loc in ("f", "calculatedColumnFormula", "totalsRowFormula") and parent_loc == "c") else None
-                    reason = explain_unsafe_excel_formula(expr, allowed_names_lower=safe_names_lower, require_leading_equals=False)
+                    cell_ref = (
+                        parent_r
+                        if (loc in ("f", "calculatedColumnFormula", "totalsRowFormula") and parent_loc == "c")
+                        else None
+                    )
+                    reason = explain_unsafe_excel_formula(
+                        expr, allowed_names_lower=safe_names_lower, require_leading_equals=False
+                    )
                     if reason is not None:
                         if reason.startswith(("unknown identifier", "unexpected col reference")):
                             dkey = (vkind, expr)
                             if dkey not in seen_deferred:
                                 if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
-                                    _record_violation({
-                                        "kind": vkind,
-                                        "part": pname,
-                                        "reason": "too many unresolved formula references",
-                                    })
+                                    _record_violation(
+                                        {
+                                            "kind": vkind,
+                                            "part": pname,
+                                            "reason": "too many unresolved formula references",
+                                        }
+                                    )
                                 seen_deferred.add(dkey)
                                 deferred_formulas.append((vkind, cell_ref, pname, expr))
                         else:
@@ -4667,7 +4878,9 @@ def _stream_audit_xml_part(
                     top[5] += len(txt)
                     top[6] += 1
                     if top[5] > _MAX_FORMULA_TEXT_LEN or top[6] > _MAX_WORD_FIELD_CHUNKS:
-                        _record_violation({"kind": "word_field", "part": pname, "reason": "oversized Word field"})
+                        _record_violation(
+                            {"kind": "word_field", "part": pname, "reason": "oversized Word field"}
+                        )
                     if txt:
                         top[2].append(txt)
                         if loc != "delInstrText" and word_del_depth == 0:
@@ -4675,7 +4888,9 @@ def _stream_audit_xml_part(
                         if word_ins_depth == 0:
                             top[1].append(txt)
                 elif _is_dangerous_word_field(txt):
-                    _record_violation({"kind": "word_field", "part": pname, "reason": "disallowed Word field"})
+                    _record_violation(
+                        {"kind": "word_field", "part": pname, "reason": "disallowed Word field"}
+                    )
             elif loc in ("ins", "moveTo") and word_ins_depth > 0:
                 word_ins_depth -= 1
             elif loc in ("del", "moveFrom") and word_del_depth > 0:
@@ -4689,7 +4904,9 @@ def _stream_audit_xml_part(
                         or _is_dangerous_word_field("".join(rej_p))
                         or _is_dangerous_word_field("".join(all_p))
                     ):
-                        _record_violation({"kind": "word_field", "part": pname, "reason": "disallowed Word field"})
+                        _record_violation(
+                            {"kind": "word_field", "part": pname, "reason": "disallowed Word field"}
+                        )
 
         if check_ods_formulas and is_odf and odf_script_depth > 0:
             if (el.text and el.text.strip()) or (loc != "script" and el.tail and el.tail.strip()):
@@ -4697,7 +4914,13 @@ def _stream_audit_xml_part(
             if loc == "script":
                 odf_script_depth -= 1
                 if odf_script_depth == 0 and odf_script_has_content:
-                    _record_violation({"kind": "odf_script", "part": pname, "reason": "disallowed ODF active element: script"})
+                    _record_violation(
+                        {
+                            "kind": "odf_script",
+                            "part": pname,
+                            "reason": "disallowed ODF active element: script",
+                        }
+                    )
 
         is_stream_text_el = (is_ss and loc in _SS_STREAM_TEXT_LOCALS) or (
             check_word_fields and is_wml and loc in _WML_STREAM_TEXT_LOCALS
@@ -4740,7 +4963,9 @@ def _finalize_xml_formula_audit(
             final_safe_lower.add(name.lower())
     safe_names.clear()
     safe_names.update(final_safe)
-    piv_allowed = _NameUnion(final_safe_lower, pivot_field_names_lower or set(), pivot_item_names_lower or set())
+    piv_allowed = _NameUnion(
+        final_safe_lower, pivot_field_names_lower or set(), pivot_item_names_lower or set()
+    )
     for idx, (vkind, cell_ref, pname, expr) in enumerate(deferred_formulas):
         if (idx & 255) == 0:
             _check_audit_abort(deadline, cancel_event)
@@ -4775,10 +5000,12 @@ def _audit_xlsx_xml_formulas(
     pivot_field_names_lower: set[str] = set()
     pivot_item_names_lower: set[str] = set()
 
-    # Process workbook parts first so `<definedName>` entries populate `safe_names` before worksheet formulas.
     ordered_items = sorted(
         parts.items(),
-        key=lambda kv: (0 if "workbook" in kv[0].lower() else (1 if "worksheet" not in kv[0].lower() else 2), kv[0]),
+        key=lambda kv: (
+            0 if "workbook" in kv[0].lower() else (1 if "worksheet" not in kv[0].lower() else 2),
+            kv[0],
+        ),
     )
     for pname, raw in ordered_items:
         plow = pname.lower()
@@ -4800,7 +5027,7 @@ def _audit_xlsx_xml_formulas(
                 pivot_field_names_lower=pivot_field_names_lower,
                 pivot_item_names_lower=pivot_item_names_lower,
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             if must_be_xml:
                 violations.append({"kind": "malformed_xml", "part": pname, "reason": "malformed XML"})
     _finalize_xml_formula_audit(
@@ -4815,11 +5042,28 @@ def _audit_xlsx_xml_formulas(
     return violations
 
 
-_NESTED_OOXML_EXTS = frozenset({
-    ".xlsx", ".xlsm", ".xltx", ".xltm", ".xlsb", ".xls",
-    ".ods", ".odt", ".odp", ".odg", ".fods", ".fodt", ".fodp", ".fodg",
-    ".docx", ".docm", ".pptx", ".pptm",
-})
+_NESTED_OOXML_EXTS = frozenset(
+    {
+        ".xlsx",
+        ".xlsm",
+        ".xltx",
+        ".xltm",
+        ".xlsb",
+        ".xls",
+        ".ods",
+        ".odt",
+        ".odp",
+        ".odg",
+        ".fods",
+        ".fodt",
+        ".fodp",
+        ".fodg",
+        ".docx",
+        ".docm",
+        ".pptx",
+        ".pptm",
+    }
+)
 _NESTED_ARCHIVE_EXTS = frozenset({".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz"})
 
 
@@ -4886,7 +5130,7 @@ def audit_ooxml_zip_stream(
             max_total_bytes=max_total_bytes,
             max_ratio=max_ratio,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return f"workbook export blocked: unreadable or unsafe archive ({exc})"
 
     try:
@@ -4918,7 +5162,6 @@ def audit_ooxml_zip_stream(
             if not looks_ooxml and not looks_odf:
                 if expect_ooxml:
                     return "workbook export blocked: missing OOXML package structure"
-                # Ordinary ZIP bundle (e.g. `README.md` + `readme.md` allowed): recursively audit any nested archive/Office entry.
                 budget = [max_total_bytes]
                 for info in infos:
                     _check_audit_abort(deadline, cancel_event)
@@ -4929,17 +5172,22 @@ def audit_ooxml_zip_stream(
                     is_known_nested = nested_expect or ext in _NESTED_ARCHIVE_EXTS
                     with zf.open(info, "r") as mf:
                         bs = _BoundedZipStream(
-                            mf, max_entry_bytes=max_entry_bytes, budget=budget, deadline=deadline, cancel_event=cancel_event
+                            mf,
+                            max_entry_bytes=max_entry_bytes,
+                            budget=budget,
+                            deadline=deadline,
+                            cancel_event=cancel_event,
                         )
                         head = bs.read(512)
                         zip_tail = ZipTailBuffer(head)
-                        # L-5: Skip a prolog of any length; the entry is re-opened below, so nothing is retained.
                         is_nested_fodf = not is_known_nested and stream_looks_like_flat_odf(
                             head, bs, on_chunk=zip_tail.push, deadline=deadline, cancel_event=cancel_event
                         )
                         if is_nested_fodf:
                             nested_expect = True
-                        may_be_nested = is_known_nested or is_nested_fodf or _looks_like_nested_archive(head, head)
+                        may_be_nested = (
+                            is_known_nested or is_nested_fodf or _looks_like_nested_archive(head, head)
+                        )
                         if not may_be_nested:
                             while True:
                                 chunk = bs.read(262_144)
@@ -4950,7 +5198,10 @@ def audit_ooxml_zip_stream(
                         if may_be_nested and on_nested is not None:
                             with zf.open(info, "r") as mf2:
                                 nested_raw = _BoundedZipStream(
-                                    mf2, max_entry_bytes=max_entry_bytes, deadline=deadline, cancel_event=cancel_event
+                                    mf2,
+                                    max_entry_bytes=max_entry_bytes,
+                                    deadline=deadline,
+                                    cancel_event=cancel_event,
                                 ).read(-1)
                             extra = max(0, len(nested_raw) - bs.bytes_read)
                             budget[0] -= extra
@@ -4961,16 +5212,15 @@ def audit_ooxml_zip_stream(
                                 return err
                 return None
 
-            # OOXML / ODF package: enforce case-insensitive OPC uniqueness.
             if has_ci_dupe is not None:
-                return f"workbook export blocked: unreadable or unsafe archive (duplicate entry: {has_ci_dupe})"
-            # L-4: Block ODF macros/scripts (`Basic/`, `Scripts/`, `Dialogs/`).
+                return (
+                    f"workbook export blocked: unreadable or unsafe archive (duplicate entry: {has_ci_dupe})"
+                )
             if looks_odf:
                 for low, info in info_by_low.items():
                     if low.startswith(("basic/", "scripts/", "dialogs/")):
                         return f"Office export blocked: disallowed active content ({info.filename})"
 
-            # 1. Stream-parse `[Content_Types].xml` (strict 2 MB metadata cap, H-2, H-1 shared XML namespace caps)
             seen_ns_prefixes: set[str] = set()
             seen_ns_uris: set[str] = set()
             ct_info: dict[str, Any] = {
@@ -5000,7 +5250,7 @@ def audit_ooxml_zip_stream(
                         )
                 except TimeoutError:
                     raise
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     return f"Office export blocked: malformed OOXML package ({exc})"
                 if ct_info["bad_cts"]:
                     return (
@@ -5008,7 +5258,6 @@ def audit_ooxml_zip_stream(
                         f"({', '.join(ct_info['bad_cts'][:4])})"
                     )
 
-            # 2. Stream-parse all `.rels` parts (2 MB cap per .rels, 10k total rels cap, H-2).
             has_ppt_main = "ppt/presentation.xml" in info_by_low
             has_word_main = "word/document.xml" in info_by_low
             chart_pkg_targets: set[str] = set()
@@ -5037,7 +5286,9 @@ def audit_ooxml_zip_stream(
                             seen_ns_uris=seen_ns_uris,
                         ):
                             if len(rels_records) >= _MAX_AUDIT_RELS:
-                                return "Office export blocked: malformed OOXML package (excessive relationships)"
+                                return (
+                                    "Office export blocked: malformed OOXML package (excessive relationships)"
+                                )
                             rels_records.append((info.filename, owner, rid, rtype, target, tmode))
                             if tmode == "external":
                                 continue
@@ -5062,7 +5313,9 @@ def audit_ooxml_zip_stream(
                             )
                             if is_ppt_chart or is_word_chart:
                                 chart_pkg_targets.add(res_low)
-                            elif "/embeddings/" in res_low or res_low.startswith(("ppt/embeddings/", "word/embeddings/")):
+                            elif "/embeddings/" in res_low or res_low.startswith(
+                                ("ppt/embeddings/", "word/embeddings/")
+                            ):
                                 non_chart_emb_targets.add(res_low)
                             if rsuffix in _SPREADSHEET_REL_SUFFIXES:
                                 spreadsheet_rel_targets.add(res_low)
@@ -5073,18 +5326,20 @@ def audit_ooxml_zip_stream(
                                 is_non_xml_wb = (
                                     tgt_ext == "bin"
                                     or res_low in ct_info["non_xml_parts"]
-                                    or (tgt_ext in ct_info["non_xml_exts"] and res_low not in ct_info["xml_parts"])
+                                    or (
+                                        tgt_ext in ct_info["non_xml_exts"]
+                                        and res_low not in ct_info["xml_parts"]
+                                    )
                                 )
                                 if is_non_xml_wb:
                                     has_binary_workbook = True
                 except TimeoutError:
                     raise
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     return f"Office export blocked: malformed OOXML package ({exc})"
 
             allowed_chart_xlsx = chart_pkg_targets - non_chart_emb_targets
 
-            # 3. Reject dangerous parts & relationships (exact parity with `_sanitize_ooxml_parts`, zero sheet reads!).
             dangerous_part_prefixes = (
                 "word/activex/",
                 "ppt/activex/",
@@ -5141,8 +5396,14 @@ def audit_ooxml_zip_stream(
                     and resolved_target.lower() in allowed_chart_xlsx
                     and rsuffix == "package"
                     and (
-                        (rpath.lower().startswith("ppt/charts/_rels/") and resolved_target.lower().startswith("ppt/embeddings/"))
-                        or (rpath.lower().startswith("word/charts/_rels/") and resolved_target.lower().startswith("word/embeddings/"))
+                        (
+                            rpath.lower().startswith("ppt/charts/_rels/")
+                            and resolved_target.lower().startswith("ppt/embeddings/")
+                        )
+                        or (
+                            rpath.lower().startswith("word/charts/_rels/")
+                            and resolved_target.lower().startswith("word/embeddings/")
+                        )
                     )
                 ):
                     continue
@@ -5180,16 +5441,12 @@ def audit_ooxml_zip_stream(
                         f"({rpath}:{rid})"
                     )
 
-            # 4. H-3: Refuse binary Excel (`.xlsb` / BIFF12) exports outright — BIFF12 shared/array formulas
-            #    (`BrtShrFmla`/`BrtArrFmla`) and non-canonical sheet targets cannot be audited soundly via duke_sheets.
             if has_binary_workbook:
                 return (
                     "workbook export blocked: binary Excel (.xlsb) exports are not supported; "
                     "save and export as .xlsx instead"
                 )
 
-            # 5. Compute `declared_xml` (L-3: match both literal and percent-decoded ZIP entry names, and require
-            #    every spreadsheet relationship target to exist in the archive!).
             from urllib.parse import unquote
 
             unquoted_to_lows: dict[str, list[str]] = {}
@@ -5211,14 +5468,11 @@ def audit_ooxml_zip_stream(
                     return f"Office export blocked: worksheet relationship target missing from archive ({res_low})"
                 declared_xml.update(matched_lows)
                 spreadsheet_rel_matched.update(matched_lows)
-            # L-2: Track ALL non-image OOXML relationship targets (headers, footers, slides, worksheets, etc.) so
-            # `word/header1.svg` with a `DDEAUTO` field is ALWAYS XML-audited and never treated as vector media!
             non_image_rel_matched: set[str] = set(spreadsheet_rel_matched)
             for res_low in non_image_rel_targets:
                 matched_lows = [res_low] if res_low in info_by_low else unquoted_to_lows.get(res_low, [])
                 non_image_rel_matched.update(matched_lows)
 
-            # 6. Single-pass O(1)-memory streaming audit across EVERY entry (Excel/ODS formulas + Word fields + nested archives!).
             violations: list[dict[str, Any]] = []
             defined_entries: list[tuple[str, str, str]] = []
             declared_names: set[str] = set()
@@ -5236,7 +5490,9 @@ def audit_ooxml_zip_stream(
             ordered_infos = sorted(
                 infos,
                 key=lambda i: (
-                    0 if "workbook" in i.filename.lower() else (1 if "worksheet" not in i.filename.lower() else 2),
+                    0
+                    if "workbook" in i.filename.lower()
+                    else (1 if "worksheet" not in i.filename.lower() else 2),
                     i.filename,
                 ),
             )
@@ -5251,9 +5507,6 @@ def audit_ooxml_zip_stream(
                 ext = posixpath.splitext(pname.rstrip(". "))[1].lower()
                 nested_expect = ext in _NESTED_OOXML_EXTS or plow in allowed_chart_xlsx
                 is_known_nested = nested_expect or ext in _NESTED_ARCHIVE_EXTS
-                # H-1 + M-4: Vector SVG media assets (`image/svg+xml` NOT referenced as a spreadsheet/worksheet
-                # relationship target — checking BOTH literal `spreadsheet_rel_matched` AND percent-decoded
-                # `spreadsheet_rel_targets`!) skip lxml formula parsing while keeping DLP + nested-archive checks.
                 part_ct = (
                     ct_info["ct_by_part"].get(plow)
                     or ct_info["ct_by_part"].get(unquote(plow))
@@ -5265,18 +5518,23 @@ def audit_ooxml_zip_stream(
                     and unquote(plow) not in non_image_rel_targets
                     and (part_ct == "image/svg+xml" or (looks_odf and plow.startswith("pictures/")))
                 )
-                # M-5: LibreOffice writes a zero-byte `Configurations2/accelerator/current.xml` in `.ods` packages.
                 is_empty_odf_cfg = looks_odf and plow.startswith("configurations2/") and info.file_size == 0
-                must_be_xml = (not is_svg_media) and (not is_empty_odf_cfg) and (plow.endswith((".xml", ".rels")) or plow in declared_xml)
-                # M-2: Check WordML fields in EVERY XML part (including `docProps/*` — skip by namespace, not folder!).
+                must_be_xml = (
+                    (not is_svg_media)
+                    and (not is_empty_odf_cfg)
+                    and (plow.endswith((".xml", ".rels")) or plow in declared_xml)
+                )
                 check_word = True
 
                 with zf.open(info, "r") as mf:
                     bs = _BoundedZipStream(
-                        mf, max_entry_bytes=max_entry_bytes, budget=budget, deadline=deadline, cancel_event=cancel_event
+                        mf,
+                        max_entry_bytes=max_entry_bytes,
+                        budget=budget,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
                     )
                     head = bs.read(512)
-                    # L-3: Skip up to 64 KB of leading ASCII/UTF-16/BOM whitespace so leading spaces can't hide `<worksheet>`!
                     while head and not head.strip(b"\x00 \t\r\n\xef\xbb\xbf\xff\xfe") and len(head) < 65_536:
                         more = bs.read(4_096)
                         if not more:
@@ -5313,8 +5571,6 @@ def audit_ooxml_zip_stream(
                                 safe_names_lower=safe_names_lower,
                                 deadline=deadline,
                                 cancel_event=cancel_event,
-                                # L-3: Always audit ODF-namespaced elements encountered in any XML part (even after
-                                # arbitrarily long XML comments before `<office:document>`!).
                                 check_ods_formulas=True,
                                 seen_tags=seen_tags,
                                 seen_attrs=seen_attrs,
@@ -5322,7 +5578,6 @@ def audit_ooxml_zip_stream(
                                 seen_ns_uris=seen_ns_uris,
                                 pivot_field_names_lower=pivot_field_names_lower,
                                 pivot_item_names_lower=pivot_item_names_lower,
-                                # L-2: Only an ODF package's own manifest may carry the OASIS manifest DOCTYPE.
                                 allow_odf_manifest_doctype=looks_odf and plow == "meta-inf/manifest.xml",
                             )
                             if guard_s.saw_eocd:
@@ -5331,21 +5586,23 @@ def audit_ooxml_zip_stream(
                             break
                         except (ValueError, TimeoutError):
                             raise
-                        except Exception:  # noqa: BLE001
+                        except Exception:
                             if must_be_xml:
-                                violations.append({"kind": "malformed_xml", "part": pname, "reason": "malformed XML"})
+                                violations.append(
+                                    {"kind": "malformed_xml", "part": pname, "reason": "malformed XML"}
+                                )
                                 break
-                            # L-2: XML-looking non-XML entry (`<a/>` + appended ZIP at `xl/media/x.dat`) falls through to nested check!
                             fell_through_to_nested = True
                         if not fell_through_to_nested:
                             continue
 
-                    # Non-XML entry (or XML-looking entry with trailing/appended ZIP bytes, L-2):
-                    # enforce actual decompressed size AND detect nested ZIP/tar/gz/bz2/xz/OOXML!
                     if fell_through_to_nested:
                         with zf.open(info, "r") as mf_chk:
                             bs2 = _BoundedZipStream(
-                                mf_chk, max_entry_bytes=max_entry_bytes, deadline=deadline, cancel_event=cancel_event
+                                mf_chk,
+                                max_entry_bytes=max_entry_bytes,
+                                deadline=deadline,
+                                cancel_event=cancel_event,
                             )
                             zip_tail = ZipTailBuffer()
                             while True:
@@ -5354,7 +5611,9 @@ def audit_ooxml_zip_stream(
                                     break
                                 zip_tail.push(chunk)
                             may_be_nested = (
-                                is_known_nested or zip_tail.has_eocd() or _looks_like_nested_archive(head, head)
+                                is_known_nested
+                                or zip_tail.has_eocd()
+                                or _looks_like_nested_archive(head, head)
                             )
                     else:
                         may_be_nested = is_known_nested or _looks_like_nested_archive(head, head)
@@ -5369,7 +5628,10 @@ def audit_ooxml_zip_stream(
                     if may_be_nested and on_nested is not None:
                         with zf.open(info, "r") as mf2:
                             nested_raw = _BoundedZipStream(
-                                mf2, max_entry_bytes=max_entry_bytes, deadline=deadline, cancel_event=cancel_event
+                                mf2,
+                                max_entry_bytes=max_entry_bytes,
+                                deadline=deadline,
+                                cancel_event=cancel_event,
                             ).read(-1)
                         extra = max(0, len(nested_raw) - bs.bytes_read)
                         budget[0] -= extra
@@ -5457,7 +5719,7 @@ def audit_odf_flat_xml(
         return None
     except TimeoutError as exc:
         return f"workbook export blocked: {exc}"
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return f"workbook export blocked: unreadable or unsafe flat ODF XML ({exc})"
 
 
@@ -5563,16 +5825,13 @@ def verify_office_output_invariants(
         raise ValueError("Office output is not a valid OOXML package")
     parts, infos, archive_comment = _read_zip_parts_with_meta(out_bytes)
 
-    # 1. Zero dangerous parts, relationships, macro sheets, connections, customUI, altChunk, or Word DDE fields!
     removed = _sanitize_ooxml_parts(dict(parts))
     if removed:
         raise ValueError("Office output contains disallowed active content or relationships")
 
-    # 2. Comprehensive part-name- & namespace-agnostic Excel formula audit across ALL XML parts!
     if _audit_xlsx_xml_formulas(parts):
         raise ValueError("workbook contains disallowed formulas")
 
-    # 3. Verify server-issued Conclave provenance properties match expected_provenance!
     out_props: dict[str, str] | None = None
     if expected_provenance is not None:
         out_props = _extract_file_custom_properties(parts=parts)
@@ -5587,7 +5846,6 @@ def verify_office_output_invariants(
             if out_props.get(k) != exp_v:
                 raise ValueError("Office output provenance mismatch")
 
-    # 4. Verify Purview/MIP metadata & MSIP_Label_* properties survived mutation!
     orig_parts: dict[str, bytes] | None = None
     if original_bytes and original_bytes[:4] == b"PK\x03\x04":
         orig_parts = _read_zip_parts(original_bytes)
@@ -5601,8 +5859,6 @@ def verify_office_output_invariants(
             if pk.startswith("MSIP_Label_") and out_props.get(pk) != pv:
                 raise ValueError("Office output stripped sensitivity label metadata")
 
-    # 5. Verify zero NEWLY INTRODUCED dangling internal relationships or broken presentation refs (H2, N1)
-    #    (OPC case-insensitive, supports literal `%20` names, and tolerates pre-existing stray rels on inputs.)
     orig_dangling = _dangling_internal_rels(orig_parts) if orig_parts is not None else set()
     new_dangling = _dangling_internal_rels(parts) - orig_dangling
     if new_dangling:
@@ -5615,11 +5871,6 @@ def verify_office_output_invariants(
         ref_tag, rid = min(new_pres_bad)
         raise ValueError(f"Office output presentation.xml has dangling {ref_tag} reference: {rid}")
 
-    # 6. Verify PowerPoint slide XML structural invariants (M5):
-    #    - no empty <p:custDataLst> or <p:tags> without r:id
-    #    - no <a14:imgLayer> without r:embed
-    #    - no <c:chart> without r:id
-    #    - no <mc:Choice Requires="..."> referencing an undeclared XML namespace prefix
     orig_struct_bad = _pptx_slide_structural_defects(orig_parts) if orig_parts is not None else set()
     new_struct_bad = _pptx_slide_structural_defects(parts) - orig_struct_bad
     if new_struct_bad:
@@ -5639,7 +5890,7 @@ def _pptx_slide_structural_defects(parts: dict[str, bytes]) -> set[tuple[str, st
             continue
         try:
             root = _parse_xml(raw)
-        except Exception:  # noqa: BLE001
+        except Exception:
             defects.add((pname, "unparseable slide XML"))
             continue
         for el in root.iter():
@@ -5681,7 +5932,6 @@ def _rewrite_sheet_refs_in_formula(formula: str, rename_map: dict[str, str]) -> 
     n = len(formula)
     while i < n:
         ch = formula[i]
-        # Copy double-quoted string literals verbatim!
         if ch == '"':
             j = i + 1
             while j < n:
@@ -5694,7 +5944,6 @@ def _rewrite_sheet_refs_in_formula(formula: str, rename_map: dict[str, str]) -> 
             out.append(formula[i : j + 1])
             i = j + 1
             continue
-        # Quoted sheet reference `'Old Name'!`
         if ch == "'":
             j = i + 1
             while j < n:
@@ -5713,7 +5962,6 @@ def _rewrite_sheet_refs_in_formula(formula: str, rename_map: dict[str, str]) -> 
             out.append(formula[i : j + 1])
             i = j + 1
             continue
-        # Unquoted sheet reference `OldName!`
         m = _UNQUOTED_IDENT_RE.match(formula[i:])
         if m:
             ident = m.group(0)
@@ -5804,8 +6052,12 @@ def _shift_formula_row_refs(formula: str, old_row: int, new_row: int) -> str:
         if m:
             prev_ch = formula[i - 1] if i > 0 else ""
             next_ch = formula[m.end()] if m.end() < n else ""
-            # Never rewrite inside identifiers/sheet-qualified refs (e.g. Sheet2!B5:C5, AB5_foo) or function names (LOG10().
-            if prev_ch not in ("!", "_", ".") and not prev_ch.isalnum() and next_ch not in ("_", "(", "!", ".") and not next_ch.isalnum():
+            if (
+                prev_ch not in ("!", "_", ".")
+                and not prev_ch.isalnum()
+                and next_ch not in ("_", "(", "!", ".")
+                and not next_ch.isalnum()
+            ):
                 col_part, row_abs, row_str = m.group(1), m.group(2), m.group(3)
                 if not row_abs and int(row_str) == old_row:
                     out.append(f"{col_part}{new_row}")
@@ -5826,7 +6078,9 @@ def _normalize_duke_style(style: dict[str, Any]) -> dict[str, Any]:
         out["font"] = font
     if "fill" in style:
         raw_fill = style["fill"]
-        if raw_fill is None or (isinstance(raw_fill, str) and raw_fill.strip().lower() in ("none", "clear", "")):
+        if raw_fill is None or (
+            isinstance(raw_fill, str) and raw_fill.strip().lower() in ("none", "clear", "")
+        ):
             out["fill"] = {"fill_type": "none"}
         elif isinstance(raw_fill, dict):
             fill = dict(raw_fill)
@@ -5872,14 +6126,20 @@ _STYLE_SUBHEADER = _normalize_duke_style(
     {
         "font": {"bold": True, "size": 11, "color": "#1E3F9E", "name": "Calibri"},
         "fill": {"color": "#E8EEF9"},
-        "border": {"top": {"style": "thin", "color": "#1E3F9E"}, "bottom": {"style": "double", "color": "#1E3F9E"}},
+        "border": {
+            "top": {"style": "thin", "color": "#1E3F9E"},
+            "bottom": {"style": "double", "color": "#1E3F9E"},
+        },
     }
 )
 _STYLE_TOTAL_NUM = _normalize_duke_style(
     {
         "font": {"bold": True, "size": 11, "color": "#1E3F9E", "name": "Calibri"},
         "fill": {"color": "#E8EEF9"},
-        "border": {"top": {"style": "thin", "color": "#1E3F9E"}, "bottom": {"style": "double", "color": "#1E3F9E"}},
+        "border": {
+            "top": {"style": "thin", "color": "#1E3F9E"},
+            "bottom": {"style": "double", "color": "#1E3F9E"},
+        },
         "number_format": "#,##0.00",
     }
 )
@@ -5887,13 +6147,18 @@ _STYLE_TOTAL_PCT = _normalize_duke_style(
     {
         "font": {"bold": True, "size": 11, "color": "#1E3F9E", "name": "Calibri"},
         "fill": {"color": "#E8EEF9"},
-        "border": {"top": {"style": "thin", "color": "#1E3F9E"}, "bottom": {"style": "double", "color": "#1E3F9E"}},
+        "border": {
+            "top": {"style": "thin", "color": "#1E3F9E"},
+            "bottom": {"style": "double", "color": "#1E3F9E"},
+        },
         "number_format": "0.0%",
     }
 )
 _STYLE_NUM = _normalize_duke_style({"font": {"size": 11, "name": "Calibri"}, "number_format": "#,##0.00"})
 _STYLE_PCT = _normalize_duke_style({"font": {"size": 11, "name": "Calibri"}, "number_format": "0.0%"})
-_STYLE_MUTED = _normalize_duke_style({"font": {"italic": True, "size": 9, "color": "#5A6475", "name": "Calibri"}})
+_STYLE_MUTED = _normalize_duke_style(
+    {"font": {"italic": True, "size": 9, "color": "#5A6475", "name": "Calibri"}}
+)
 
 _PROVENANCE_LEDGER_BANNER = "Conclave Provenance & Compliance Ledger"
 
@@ -5912,9 +6177,7 @@ def _write_provenance_sheet(
     target_name = "Provenance"
     if "provenance" in all_taken_lower:
         can_replace = False
-        if "Provenance" in wb.sheet_names and (
-            reserved_names is None or "Provenance" in reserved_names
-        ):
+        if "Provenance" in wb.sheet_names and (reserved_names is None or "Provenance" in reserved_names):
             existing_ws = wb.get_sheet("Provenance")
             a1 = existing_ws.get_cell("A1").as_text() if not existing_ws.get_cell("A1").is_empty else ""
             if prefer_existing_provenance or a1 == _PROVENANCE_LEDGER_BANNER:
@@ -5925,11 +6188,11 @@ def _write_provenance_sheet(
                 wb.remove_sheet(idx)
         else:
             target_name = "Conclave Provenance"
-            if target_name in wb.sheet_names and (
-                reserved_names is None or target_name in reserved_names
-            ):
+            if target_name in wb.sheet_names and (reserved_names is None or target_name in reserved_names):
                 existing_ap = wb.get_sheet(target_name)
-                a1_ap = existing_ap.get_cell("A1").as_text() if not existing_ap.get_cell("A1").is_empty else ""
+                a1_ap = (
+                    existing_ap.get_cell("A1").as_text() if not existing_ap.get_cell("A1").is_empty else ""
+                )
                 if a1_ap == _PROVENANCE_LEDGER_BANNER:
                     idx = wb.sheet_index(target_name)
                     if idx is not None:
@@ -5984,7 +6247,7 @@ def _open_csv(data: bytes) -> duke_sheets.Workbook:
     """A CSV with its cells as written. DukeSheets' own import turns 1 into TRUE, 00123 into 123 and 1E5 into 100000."""
     text = data.decode("utf-8", errors="replace").removeprefix("\ufeff")
     separator = csv_separator(text[:CSV_SAMPLE_CHARS])
-    csv.field_size_limit(MAX_OFFICE_INPUT_BYTES)  # Python refuses cells over 131,072 characters otherwise
+    csv.field_size_limit(MAX_OFFICE_INPUT_BYTES)
     wb = duke_sheets.Workbook()
     ws = wb.get_sheet(0)
     for r, row in enumerate(csv.reader(io.StringIO(text, newline=""), delimiter=separator)):
@@ -5992,7 +6255,6 @@ def _open_csv(data: bytes) -> duke_sheets.Workbook:
             if not value:
                 continue
             ref = f"{col_letter(c + 1)}{r + 1}"
-            # A number only when it still looks the same; with semicolons, 1.255 is most likely 1255 and stays text.
             if separator == "," and _CSV_NUMBER_RE.fullmatch(value):
                 ws.set_cell(ref, float(value))
                 if ws.get_formatted_value_at(r, c) == value:
@@ -6022,7 +6284,7 @@ def inspect_xlsx(
     target_names = [sheet_name] if sheet_name else all_sheet_names[:MAX_INSPECT_SHEETS]
     sheets_out: list[dict[str, Any]] = []
     formula_errors: list[dict[str, Any]] = []
-    truncated = (not sheet_name and len(all_sheet_names) > MAX_INSPECT_SHEETS)
+    truncated = not sheet_name and len(all_sheet_names) > MAX_INSPECT_SHEETS
     used_chars = 0
 
     for sname in target_names:
@@ -6064,7 +6326,9 @@ def inspect_xlsx(
                             err_s = calc_v.as_error()
                             entry["error"] = err_s
                             if len(formula_errors) < 50:
-                                formula_errors.append({"sheet": sname, "cell": ref, "formula": f_str[:120], "error": err_s})
+                                formula_errors.append(
+                                    {"sheet": sname, "cell": ref, "formula": f_str[:120], "error": err_s}
+                                )
                         else:
                             entry["calculated"] = calc_v.to_python()
                     cells_in_row.append(entry)
@@ -6108,13 +6372,10 @@ def inspect_xlsx(
     return _enforce_inspect_total_budget(out, list_key="sheets")
 
 
-# What a column's header says about its numbers, matched on whole words ("Corporate" is not a rate).
 _PCT_SIGN_RE = re.compile(r"%|(?<![a-z])pct(?![a-z])")
 _RATE_WORD_RE = re.compile(r"(?<![a-z])(?:rate|margin)s?(?![a-z])")
 _MONEY = r"(?:[$€£¥]|(?<![a-z])(?:usd|eur|gbp|jpy|chf|cad|aud)(?![a-z]))"
-# Amounts of money despite the word: run-rate revenue, margin loans, "Gross Margin ($M)".
 _AMOUNT_RE = re.compile(rf"run[\s_-]*rate|margin[\s_-]*(?:loan|call|debt|balance)|margin.*{_MONEY}")
-# Rates that are not percentages: exchange rates, prices per unit, basis points.
 _PLAIN_RATE_RE = re.compile(rf"(?:fx|forex|exchange|currency)[\s_-]*rate|{_MONEY}|(?<![a-z])bps?(?![a-z])")
 
 
@@ -6226,7 +6487,7 @@ def create_xlsx(
                         numeric_cells.setdefault(ci, []).append(ref)
                 r += 1
             if has_formula:
-                wb.calculate()  # so a formula's result counts when choosing its column's format
+                wb.calculate()
             rate_cols: dict[int, tuple[bool, bool]] = {}
             col_values: dict[int, list[float]] = {}
             for ci, refs in numeric_cells.items():
@@ -6249,7 +6510,10 @@ def create_xlsx(
                         is_rate, is_pct = rate_cols[ci]
                         func = "AVERAGE" if is_rate else "SUM"
                         ws.set_formula(ref, f"={func}({col_l}{data_start}:{col_l}{data_end})")
-                        ws.set_cell_style(ref, _number_style(_STYLE_TOTAL_PCT if is_pct else _STYLE_TOTAL_NUM, col_values[ci]))
+                        ws.set_cell_style(
+                            ref,
+                            _number_style(_STYLE_TOTAL_PCT if is_pct else _STYLE_TOTAL_NUM, col_values[ci]),
+                        )
                     else:
                         ws.set_cell(ref, "")
                         ws.set_cell_style(ref, _STYLE_SUBHEADER)
@@ -6311,13 +6575,15 @@ class _OpSpec(dict):
 
     def __init__(self, index: int, spec: Any) -> None:
         if not isinstance(spec, dict):
-            raise ValueError(f"operation {index} must be an object with an `op`, not {type(spec).__name__}")  # noqa: TRY004
+            raise ValueError(f"operation {index} must be an object with an `op`, not {type(spec).__name__}")
         super().__init__(spec)
         self.index = index
 
     def __missing__(self, key: str) -> Any:
         given = ", ".join(sorted(str(k) for k in self if k != "op"))[:200] or "none"
-        raise ValueError(f"operation {self.index} ({self.get('op')}) is missing `{key}`; fields given: {given}")
+        raise ValueError(
+            f"operation {self.index} ({self.get('op')}) is missing `{key}`; fields given: {given}"
+        )
 
 
 def mutate_xlsx(
@@ -6333,7 +6599,6 @@ def mutate_xlsx(
     Purview/MIP label preservation, and live recalculation (C1, H3, H5, M4, N1, N4, N8, N10)."""
     validate_office_input_bounds(data)
     operations = [_OpSpec(i, spec) for i, spec in enumerate(operations)]
-    # Audit XML-level formulas (definedName, cfRule, dataValidation, cell formulas) in input OOXML BEFORE mutating!
     if data[:4] == b"PK\x03\x04":
         input_parts = _read_zip_parts(data)
         if _audit_xlsx_xml_formulas(input_parts):
@@ -6341,7 +6606,6 @@ def mutate_xlsx(
 
     wb = duke_sheets.Workbook.from_bytes(data)
 
-    # Pre-audit existing defined names so safe names can be referenced and unsafe ones are caught immediately (C1, N1).
     existing_safe_names: set[str] = set()
     for nr_name, refers_to in _extract_named_range_defs(wb):
         if is_safe_excel_formula(
@@ -6351,10 +6615,8 @@ def mutate_xlsx(
         else:
             raise ValueError("workbook contains disallowed formulas")
 
-    # Track logical renames (new_name -> current duke_sheets internal name) so subsequent ops see renamed sheets!
     rename_new_to_internal: dict[str, str] = {}
     internal_to_final: dict[str, str] = {}
-    # Track which internal sheets are renamed from real pre-existing names (for formula rewriting) vs fresh temp names
     formula_rename_map: dict[str, str] = {}
     sheet_freezes: list[tuple[str, int, int]] = []
     neutralized_formulas: list[dict[str, str]] = []
@@ -6371,7 +6633,6 @@ def mutate_xlsx(
             internal = rename_new_to_internal[s_name]
             if internal in wb.sheet_names:
                 return wb.get_sheet(internal)
-        # Only match a raw duke internal name if it has NOT been logically renamed away!
         if s_name in wb.sheet_names and s_name not in internal_to_final:
             return wb.get_sheet(s_name)
         raise ValueError("requested worksheet not found")
@@ -6392,7 +6653,15 @@ def mutate_xlsx(
             )
             if op_spec.get("style"):
                 ws.set_cell_style(cell, _normalize_duke_style(op_spec["style"]))
-            applied.append({"index": idx, "op": "set_cell", "sheet": internal_to_final.get(ws.name, ws.name), "cell": cell, "formula": wrote_f})
+            applied.append(
+                {
+                    "index": idx,
+                    "op": "set_cell",
+                    "sheet": internal_to_final.get(ws.name, ws.name),
+                    "cell": cell,
+                    "formula": wrote_f,
+                }
+            )
         elif op == "set_cells":
             ws = _resolve_logical_sheet(op_spec.get("sheet"))
             cells = op_spec.get("cells") or {}
@@ -6450,11 +6719,15 @@ def mutate_xlsx(
             if op_spec.get("range"):
                 rng = str(op_spec["range"]).strip().upper()
                 ws.set_range_style(rng, {"fill": {"fill_type": "none"}})
-                applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "range": rng})
+                applied.append(
+                    {"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "range": rng}
+                )
             elif op_spec.get("cell"):
                 cell = str(op_spec["cell"]).strip().upper()
                 ws.set_cell_style(cell, {"fill": {"fill_type": "none"}})
-                applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "cell": cell})
+                applied.append(
+                    {"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "cell": cell}
+                )
             else:
                 ur = ws.used_range
                 if ur is not None:
@@ -6462,7 +6735,9 @@ def mutate_xlsx(
                     ws.set_range_style(rng, {"fill": {"fill_type": "none"}})
                 else:
                     rng = ""
-                applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "range": rng})
+                applied.append(
+                    {"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "range": rng}
+                )
         elif op == "sort_rows":
             ws = _resolve_logical_sheet(op_spec.get("sheet"))
             start_row = int(op_spec["start_row"])
@@ -6482,9 +6757,18 @@ def mutate_xlsx(
                 raise ValueError(f"invalid sort_rows order: {order_raw!r} (use 'asc' or 'desc')")
             ur = ws.used_range
             if ur is None:
-                applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "rows_sorted": 0})
+                applied.append(
+                    {
+                        "index": idx,
+                        "op": op,
+                        "sheet": internal_to_final.get(ws.name, ws.name),
+                        "rows_sorted": 0,
+                    }
+                )
                 continue
-            start_col_1 = _parse_col_1based(op_spec["start_col"]) if op_spec.get("start_col") is not None else 1
+            start_col_1 = (
+                _parse_col_1based(op_spec["start_col"]) if op_spec.get("start_col") is not None else 1
+            )
             end_col_1 = (
                 _parse_col_1based(op_spec["end_col"])
                 if op_spec.get("end_col") is not None
@@ -6495,7 +6779,9 @@ def mutate_xlsx(
             for mr in ws.merged_regions:
                 if mr.end_row >= start_row - 1 and mr.start_row <= end_row - 1:
                     raise ValueError(f"cannot sort rows overlapping merged region {mr.range}")
-            if any(ws.get_formula_at(r - 1, sort_col_1 - 1) is not None for r in range(start_row, end_row + 1)):
+            if any(
+                ws.get_formula_at(r - 1, sort_col_1 - 1) is not None for r in range(start_row, end_row + 1)
+            ):
                 wb.calculate()
             captured_rows: list[tuple[int, Any, list[tuple[int, str | None, Any, Any]]]] = []
             for r in range(start_row, end_row + 1):
@@ -6506,7 +6792,11 @@ def mutate_xlsx(
                     raw_v = ws.get_cell_at(r - 1, c1 - 1).to_python()
                     st_obj = ws.get_cell_style_at(r - 1, c1 - 1)
                     if c1 == sort_col_1:
-                        sort_val = ws.get_calculated_value_at(r - 1, c1 - 1).to_python() if f_str is not None else raw_v
+                        sort_val = (
+                            ws.get_calculated_value_at(r - 1, c1 - 1).to_python()
+                            if f_str is not None
+                            else raw_v
+                        )
                     cells_in_row.append((c1, f_str, raw_v, st_obj))
                 captured_rows.append((r, sort_val, cells_in_row))
 
@@ -6524,7 +6814,9 @@ def mutate_xlsx(
             non_empty.sort(key=_sort_key, reverse=descending)
             sorted_rows = non_empty + empty
 
-            for target_r, (old_r, _sv, cells_in_row) in zip(range(start_row, end_row + 1), sorted_rows, strict=True):
+            for target_r, (old_r, _sv, cells_in_row) in zip(
+                range(start_row, end_row + 1), sorted_rows, strict=True
+            ):
                 for c1, f_str, raw_v, st_obj in cells_in_row:
                     ref = f"{col_letter(c1)}{target_r}"
                     if f_str is not None:
@@ -6557,42 +6849,82 @@ def mutate_xlsx(
             ws = _resolve_logical_sheet(op_spec.get("sheet"))
             cell = str(op_spec["cell"]).strip().upper()
             ws.set_cell_style(cell, _normalize_duke_style(op_spec["style"]))
-            applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "cell": cell})
+            applied.append(
+                {"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "cell": cell}
+            )
         elif op == "set_range_style":
             ws = _resolve_logical_sheet(op_spec.get("sheet"))
             rng = str(op_spec["range"]).strip().upper()
             ws.set_range_style(rng, _normalize_duke_style(op_spec["style"]))
-            applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "range": rng})
+            applied.append(
+                {"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "range": rng}
+            )
         elif op == "set_column_width":
             ws = _resolve_logical_sheet(op_spec.get("sheet"))
             col = int(op_spec["col"])
             width = float(op_spec["width"])
             ws.set_column_width(col, width)
-            applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "col": col, "width": width})
+            applied.append(
+                {
+                    "index": idx,
+                    "op": op,
+                    "sheet": internal_to_final.get(ws.name, ws.name),
+                    "col": col,
+                    "width": width,
+                }
+            )
         elif op == "set_row_height":
             ws = _resolve_logical_sheet(op_spec.get("sheet"))
             row = int(op_spec["row"])
             height = float(op_spec["height"])
             ws.set_row_height(row, height)
-            applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "row": row, "height": height})
+            applied.append(
+                {
+                    "index": idx,
+                    "op": op,
+                    "sheet": internal_to_final.get(ws.name, ws.name),
+                    "row": row,
+                    "height": height,
+                }
+            )
         elif op == "merge_cells":
             ws = _resolve_logical_sheet(op_spec.get("sheet"))
             ws.merge_cells(str(op_spec["range"]).strip().upper())
-            applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "range": op_spec["range"]})
+            applied.append(
+                {
+                    "index": idx,
+                    "op": op,
+                    "sheet": internal_to_final.get(ws.name, ws.name),
+                    "range": op_spec["range"],
+                }
+            )
         elif op == "unmerge_cells":
             ws = _resolve_logical_sheet(op_spec.get("sheet"))
             ws.unmerge_cells(str(op_spec["range"]).strip().upper())
-            applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "range": op_spec["range"]})
+            applied.append(
+                {
+                    "index": idx,
+                    "op": op,
+                    "sheet": internal_to_final.get(ws.name, ws.name),
+                    "range": op_spec["range"],
+                }
+            )
         elif op == "freeze_panes":
             ws = _resolve_logical_sheet(op_spec.get("sheet"))
             f_row = max(0, int(op_spec.get("row", 1)))
             f_col = max(0, int(op_spec.get("col", 0)))
             sheet_freezes.append((ws.name, f_row, f_col))
-            applied.append({"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "row": f_row, "col": f_col})
+            applied.append(
+                {
+                    "index": idx,
+                    "op": op,
+                    "sheet": internal_to_final.get(ws.name, ws.name),
+                    "row": f_row,
+                    "col": f_col,
+                }
+            )
         elif op == "add_sheet":
             name = _validate_sheet_name(str(op_spec["name"]), _effective_sheet_names())
-            # N4c: If `name` collides with a duke internal sheet name already logically renamed away,
-            # allocate a unique temporary internal name and map it back to `name` on XML save!
             existing_internal_lower = {s.lower() for s in wb.sheet_names}
             if name.lower() in existing_internal_lower:
                 tmp_n = f"__conclave_new_{idx}"
@@ -6608,7 +6940,6 @@ def mutate_xlsx(
             if len(wb.sheet_names) <= 1:
                 raise ValueError("cannot remove the last remaining worksheet")
             ws = _resolve_logical_sheet(op_spec["sheet"])
-            # N4a: Capture internal and logical names BEFORE removing the worksheet!
             internal_name = ws.name
             logical_name = internal_to_final.get(internal_name, internal_name)
             s_idx = wb.sheet_index(internal_name)
@@ -6639,7 +6970,6 @@ def mutate_xlsx(
             refers_to = strip_xml_ctrl(str(op_spec["refers_to"])).strip()
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,127}", nr_name):
                 raise ValueError("invalid defined name")
-            # C1: Strictly validate refers_to with the lexical allow-list formula parser!
             if not is_safe_excel_formula(
                 refers_to, allowed_names=None, require_leading_equals=False, allow_multi_area=True
             ):
@@ -6655,7 +6985,6 @@ def mutate_xlsx(
                 "merge_cells, unmerge_cells, freeze_panes, add_sheet, remove_sheet, rename_sheet, define_name"
             )
 
-    # Strict allow-list audit over EVERY formula cell AND EVERY defined name (C1, H3, N1).
     violations = _audit_workbook_formulas(wb)
     if violations:
         raise ValueError("workbook contains disallowed formulas")
@@ -6695,7 +7024,6 @@ def mutate_xlsx(
                 svs = ws_root.find(f"{{{_NS_S}}}sheetViews")
                 if svs is None:
                     svs = LET.Element(f"{{{_NS_S}}}sheetViews")
-                    # OOXML schema order: sheetPr -> dimension -> sheetViews -> sheetFormatPr -> cols -> sheetData
                     ins_at = 0
                     for idx_c, ch in enumerate(ws_root):
                         if ch.tag in (f"{{{_NS_S}}}sheetPr", f"{{{_NS_S}}}dimension"):
@@ -6725,7 +7053,6 @@ def mutate_xlsx(
                 parts[spart] = _to_xml_bytes(ws_root)
 
         if internal_to_final:
-            # Update sheet names simultaneously (no collision when swapping/reusing names, N4)!
             for sh in wb_root.findall(f".//{{{_NS_S}}}sheet"):
                 cur_n = sh.get("name")
                 if cur_n in internal_to_final:
@@ -6766,14 +7093,12 @@ def mutate_xlsx(
             parts["xl/workbook.xml"] = _to_xml_bytes(wb_root)
         raw_bytes = _write_zip_parts(parts)
 
-        # Re-calculate after rename so cross-sheet formulas verify & cache cleanly!
         if internal_to_final:
             recalc_wb = duke_sheets.Workbook.from_bytes(raw_bytes)
             calc_stats = _calc_stats_dict(recalc_wb.calculate())
             if not sheet_freezes:
                 raw_bytes = _duke_save_bytes(recalc_wb)
 
-    # Final XML-level formula audit over saved workbook (C1, N1).
     if _audit_xlsx_xml_formulas(_read_zip_parts(raw_bytes)):
         raise ValueError("workbook contains disallowed formulas")
 
@@ -6799,15 +7124,10 @@ def mutate_xlsx(
     return final_bytes, meta_out
 
 
-# ==============================================================================
-# WORD PROCESSOR (Extend-HQ extend-pages + lxml namespace-preserving mutator)
-# ==============================================================================
-
-
 _DOCX_STYLES_XML = (
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
     '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-    '<w:docDefaults><w:rPrDefault><w:rPr>'
+    "<w:docDefaults><w:rPrDefault><w:rPr>"
     '<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/>'
     '<w:sz w:val="22"/><w:szCs w:val="22"/><w:color w:val="1B1E23"/>'
     "</w:rPr></w:rPrDefault></w:docDefaults>"
@@ -6892,7 +7212,12 @@ def _make_docx_table(columns: list[str], rows: list[list[Any]]) -> LET._Element:
         LET.SubElement(
             borders,
             f"{{{_NS_W}}}{side}",
-            {f"{{{_NS_W}}}val": "single", f"{{{_NS_W}}}sz": "4", f"{{{_NS_W}}}space": "0", f"{{{_NS_W}}}color": "C9D6F2"},
+            {
+                f"{{{_NS_W}}}val": "single",
+                f"{{{_NS_W}}}sz": "4",
+                f"{{{_NS_W}}}space": "0",
+                f"{{{_NS_W}}}color": "C9D6F2",
+            },
         )
     all_rows = [(columns, True)] + [([str(v) for v in row], False) for row in rows]
     for r_idx, (vals, is_hdr) in enumerate(all_rows):
@@ -6904,9 +7229,13 @@ def _make_docx_table(columns: list[str], rows: list[list[Any]]) -> LET._Element:
             tc = LET.SubElement(tr, f"{{{_NS_W}}}tc")
             tcpr = LET.SubElement(tc, f"{{{_NS_W}}}tcPr")
             if is_hdr:
-                LET.SubElement(tcpr, f"{{{_NS_W}}}shd", {f"{{{_NS_W}}}val": "clear", f"{{{_NS_W}}}fill": "1E3F9E"})
+                LET.SubElement(
+                    tcpr, f"{{{_NS_W}}}shd", {f"{{{_NS_W}}}val": "clear", f"{{{_NS_W}}}fill": "1E3F9E"}
+                )
             elif r_idx % 2 == 0:
-                LET.SubElement(tcpr, f"{{{_NS_W}}}shd", {f"{{{_NS_W}}}val": "clear", f"{{{_NS_W}}}fill": "F4F7FC"})
+                LET.SubElement(
+                    tcpr, f"{{{_NS_W}}}shd", {f"{{{_NS_W}}}val": "clear", f"{{{_NS_W}}}fill": "F4F7FC"}
+                )
             tc.append(
                 _make_docx_paragraph(
                     str(cell_text),
@@ -6990,7 +7319,9 @@ def _verify_docx_block_match(target_el: LET._Element, expected_blk: dict[str, An
         raise ValueError("target block_id content verification mismatch")
 
 
-def _summarize_word_bundle(bundle: dict[str, Any], *, max_blocks: int = 200) -> tuple[list[dict[str, Any]], bool]:
+def _summarize_word_bundle(
+    bundle: dict[str, Any], *, max_blocks: int = 200
+) -> tuple[list[dict[str, Any]], bool]:
     raw_blocks = bundle.get("blocks") or []
     truncated = len(raw_blocks) > max_blocks
     out: list[dict[str, Any]] = []
@@ -7021,7 +7352,9 @@ def _summarize_word_bundle(bundle: dict[str, Any], *, max_blocks: int = 200) -> 
     return out, truncated
 
 
-def _trim_word_metadata_list(items: list[Any], *, limit: int, char_budget: int) -> tuple[list[dict[str, Any]], bool]:
+def _trim_word_metadata_list(
+    items: list[Any], *, limit: int, char_budget: int
+) -> tuple[list[dict[str, Any]], bool]:
     out: list[dict[str, Any]] = []
     truncated = len(items) > limit
     used = 0
@@ -7054,7 +7387,6 @@ def _enforce_inspect_total_budget(
     if raw_len <= max_bytes:
         return out
     out["truncated"] = True
-    # 1. Trim exported_html first if present
     if "exported_html" in out and isinstance(out["exported_html"], str):
         excess = raw_len - max_bytes + 128
         keep = max(0, len(out["exported_html"]) - excess)
@@ -7062,7 +7394,6 @@ def _enforce_inspect_total_budget(
         raw_len = len(json.dumps(out, default=str))
         if raw_len <= max_bytes:
             return out
-    # 2. Trim file_custom_properties if bloated (Issue 5)
     fcp = out.get("file_custom_properties")
     if isinstance(fcp, dict) and len(json.dumps(fcp, default=str)) > 4_000:
         trimmed_fcp: dict[str, str] = {}
@@ -7073,7 +7404,6 @@ def _enforce_inspect_total_budget(
         out["file_custom_properties"] = trimmed_fcp
         if len(json.dumps(out, default=str)) <= max_bytes:
             return out
-    # 3. Trim primary list (`blocks` / `slides` / `sheets`) while keeping at least 1 item when populated (M6, N2)
     items = out.get(list_key)
     min_keep = 1 if (isinstance(items, list) and len(items) > 0) else 0
     if isinstance(items, list):
@@ -7087,7 +7417,6 @@ def _enforce_inspect_total_budget(
                         sub.pop()
     if len(json.dumps(out, default=str)) <= max_bytes:
         return out
-    # 4. Trim `template_info` gracefully (preserving `truncated=True`) if it still exceeds budget
     tinfo = out.get("template_info")
     if isinstance(tinfo, dict):
         tinfo = dict(tinfo)
@@ -7226,7 +7555,9 @@ def _add_word_comment_to_parts(
             )
         rels_path = "word/_rels/document.xml.rels"
         if rels_path not in parts:
-            parts[rels_path] = _to_xml_bytes(LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL}))
+            parts[rels_path] = _to_xml_bytes(
+                LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
+            )
         parts[rels_path], _ = _ensure_relationship(parts[rels_path], _REL_COMMENTS, "comments.xml")
 
     c_el = LET.SubElement(
@@ -7268,7 +7599,9 @@ def create_docx(
     body.append(_make_docx_paragraph(subtitle or "Conclave Verified Memorandum", style="Subtitle"))
     body.append(_make_docx_paragraph(provenance.watermark, style="Watermark"))
 
-    for sec in sections or [{"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}]:
+    for sec in sections or [
+        {"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}
+    ]:
         heading = str(sec.get("heading") or "Section")
         level = int(sec.get("level", 1))
         body.append(_make_docx_paragraph(heading, style="Heading2" if level >= 2 else "Heading1"))
@@ -7298,12 +7631,19 @@ def create_docx(
     body.append(_make_docx_table(["Field", "Value"], prov_table_rows))
 
     sect_pr = LET.SubElement(body, f"{{{_NS_W}}}sectPr")
-    LET.SubElement(sect_pr, f"{{{_NS_W}}}footerReference", {f"{{{_NS_W}}}type": "default", f"{{{_NS_OREL}}}id": "rId2"})
+    LET.SubElement(
+        sect_pr, f"{{{_NS_W}}}footerReference", {f"{{{_NS_W}}}type": "default", f"{{{_NS_OREL}}}id": "rId2"}
+    )
     LET.SubElement(sect_pr, f"{{{_NS_W}}}pgSz", {f"{{{_NS_W}}}w": "12240", f"{{{_NS_W}}}h": "15840"})
     LET.SubElement(
         sect_pr,
         f"{{{_NS_W}}}pgMar",
-        {f"{{{_NS_W}}}top": "1440", f"{{{_NS_W}}}right": "1440", f"{{{_NS_W}}}bottom": "1440", f"{{{_NS_W}}}left": "1440"},
+        {
+            f"{{{_NS_W}}}top": "1440",
+            f"{{{_NS_W}}}right": "1440",
+            f"{{{_NS_W}}}bottom": "1440",
+            f"{{{_NS_W}}}left": "1440",
+        },
     )
 
     ftr = LET.Element(f"{{{_NS_W}}}ftr", nsmap={"w": _NS_W})
@@ -7380,7 +7720,6 @@ def _direct_word_text_segments(p: LET._Element) -> list[tuple[LET._Element, LET.
     for ch in p:
         if ch.tag != f"{{{_NS_W}}}r":
             continue
-        # Do not splice runs containing drawings/objects/fields/breaks alongside text.
         if ch.find(f"{{{_NS_W}}}drawing") is not None or ch.find(f"{{{_NS_W}}}fldChar") is not None:
             continue
         for t_el in ch.findall(f"{{{_NS_W}}}t"):
@@ -7391,7 +7730,7 @@ def _direct_word_text_segments(p: LET._Element) -> list[tuple[LET._Element, LET.
 def _splice_word_paragraph_replace(p: LET._Element, find_s: str, repl_s: str) -> int:
     """Run-level text replacement preserving hyperlinks, inline images, drawings, comments, fields & formatting (H6)."""
     replacements = 0
-    search_from = 0  # behind the text just written, which may contain find_s itself ("5%" -> "5.5%")
+    search_from = 0
     while True:
         segs = _direct_word_text_segments(p)
         if not segs:
@@ -7427,7 +7766,9 @@ def _splice_word_paragraph_replace(p: LET._Element, find_s: str, repl_s: str) ->
     return replacements
 
 
-def _splice_word_tracked_deletion(p: LET._Element, find_s: str, rev_id: int, author: str, date_iso: str) -> bool:
+def _splice_word_tracked_deletion(
+    p: LET._Element, find_s: str, rev_id: int, author: str, date_iso: str
+) -> bool:
     """Splice a tracked `<w:del>` ONLY across overlapping runs, preserving hyperlinks, images, and formatting (H6)."""
     segs = _direct_word_text_segments(p)
     spans: list[tuple[int, int, LET._Element, LET._Element, str]] = []
@@ -7453,10 +7794,13 @@ def _splice_word_tracked_deletion(p: LET._Element, find_s: str, rev_id: int, aut
     last_s, _last_e, last_r, last_t, last_txt = overlapping[-1]
     suffix = last_txt[min(len(last_txt), hit_end - last_s) :]
 
-    # Build the `<w:del>` element carrying the deleted text & preserving run formatting.
     del_el = _w_el(
         "del",
-        {f"{{{_NS_W}}}id": str(rev_id), f"{{{_NS_W}}}author": strip_xml_ctrl(author), f"{{{_NS_W}}}date": date_iso},
+        {
+            f"{{{_NS_W}}}id": str(rev_id),
+            f"{{{_NS_W}}}author": strip_xml_ctrl(author),
+            f"{{{_NS_W}}}date": date_iso,
+        },
     )
     r_d = LET.SubElement(del_el, f"{{{_NS_W}}}r")
     if first_rpr is not None:
@@ -7498,7 +7842,9 @@ def _replace_word_paragraph_full(p: LET._Element, new_text: str) -> None:
     }
     first_r = p.find(f"{{{_NS_W}}}r")
     saved_rpr = first_r.find(f"{{{_NS_W}}}rPr") if first_r is not None else None
-    comment_ref_runs = [ch for ch in p if ch.tag == f"{{{_NS_W}}}r" and ch.find(f"{{{_NS_W}}}commentReference") is not None]
+    comment_ref_runs = [
+        ch for ch in p if ch.tag == f"{{{_NS_W}}}r" and ch.find(f"{{{_NS_W}}}commentReference") is not None
+    ]
     for child in list(p):
         if child.tag not in keep_tags and child not in comment_ref_runs:
             p.remove(child)
@@ -7507,7 +7853,6 @@ def _replace_word_paragraph_full(p: LET._Element, new_text: str) -> None:
         r.append(LET.fromstring(LET.tostring(saved_rpr)))
     t = LET.SubElement(r, f"{{{_NS_W}}}t", {f"{{{_NS_XML}}}space": "preserve"})
     t.text = strip_xml_ctrl(new_text)
-    # Insert right after pPr/commentRangeStart
     ins_pos = 0
     for idx_c, ch in enumerate(p):
         if ch.tag in (f"{{{_NS_W}}}pPr", f"{{{_NS_W}}}commentRangeStart", f"{{{_NS_W}}}bookmarkStart"):
@@ -7515,7 +7860,9 @@ def _replace_word_paragraph_full(p: LET._Element, new_text: str) -> None:
     p.insert(ins_pos, r)
 
 
-def _insert_body_element(body: LET._Element, el: LET._Element, anchor: tuple[LET._Element, bool] | None = None) -> None:
+def _insert_body_element(
+    body: LET._Element, el: LET._Element, anchor: tuple[LET._Element, bool] | None = None
+) -> None:
     if anchor is not None:
         ref_el, after = anchor
         parent = ref_el.getparent()
@@ -7580,9 +7927,7 @@ def mutate_docx(
         str(b["id"]): b for b in (initial_bundle.get("blocks") or []) if isinstance(b, dict) and b.get("id")
     }
     body_idx_map = {
-        bi: b
-        for bid, b in block_id_map.items()
-        if (bi := _body_index_from_block_id(bid)) is not None
+        bi: b for bid, b in block_id_map.items() if (bi := _body_index_from_block_id(bid)) is not None
     }
     parts = _read_zip_parts(data)
     if "word/document.xml" not in parts:
@@ -7593,7 +7938,6 @@ def mutate_docx(
     if body is None:
         raise ValueError("malformed .docx: missing w:body")
 
-    # C3 & N2: Pre-resolve EVERY target against the initial `extend_pages` block list and verify exact content match!
     initial_blocks = _docx_body_blocks(body)
     initial_tables = [el for el in initial_blocks if el.tag == f"{{{_NS_W}}}tbl"]
     resolved_targets: list[tuple[int | None, LET._Element | None, tuple[LET._Element, bool] | None]] = []
@@ -7604,14 +7948,30 @@ def mutate_docx(
         target_el: LET._Element | None = None
         insert_anchor: tuple[LET._Element, bool] | None = None
 
-        if op in ("update_paragraph", "delete_block", "add_tracked_insertion", "add_tracked_deletion", "add_comment"):
-            target_idx, target_el = _resolve_initial_docx_target(initial_blocks, op_spec, block_id_map, body_idx_map)
+        if op in (
+            "update_paragraph",
+            "delete_block",
+            "add_tracked_insertion",
+            "add_tracked_deletion",
+            "add_comment",
+        ):
+            target_idx, target_el = _resolve_initial_docx_target(
+                initial_blocks, op_spec, block_id_map, body_idx_map
+            )
         elif op == "replace_text":
-            if op_spec.get("block_id") or op_spec.get("body_index") is not None or op_spec.get("paragraph_index") is not None:
-                target_idx, target_el = _resolve_initial_docx_target(initial_blocks, op_spec, block_id_map, body_idx_map)
+            if (
+                op_spec.get("block_id")
+                or op_spec.get("body_index") is not None
+                or op_spec.get("paragraph_index") is not None
+            ):
+                target_idx, target_el = _resolve_initial_docx_target(
+                    initial_blocks, op_spec, block_id_map, body_idx_map
+                )
         elif op == "update_table_cell":
             if op_spec.get("block_id") or op_spec.get("body_index") is not None:
-                target_idx, target_el = _resolve_initial_docx_target(initial_blocks, op_spec, block_id_map, body_idx_map)
+                target_idx, target_el = _resolve_initial_docx_target(
+                    initial_blocks, op_spec, block_id_map, body_idx_map
+                )
             else:
                 t_idx = int(op_spec.get("table_index", 0))
                 if t_idx < 0 or t_idx >= len(initial_tables):
@@ -7656,7 +8016,9 @@ def mutate_docx(
     removed_els: set[LET._Element] = set()
     applied: list[dict[str, Any]] = []
 
-    for idx, (op_spec, (b_idx, target_el, insert_anchor)) in enumerate(zip(operations, resolved_targets, strict=True)):
+    for idx, (op_spec, (b_idx, target_el, insert_anchor)) in enumerate(
+        zip(operations, resolved_targets, strict=True)
+    ):
         op = str(op_spec.get("op") or "").strip().lower()
         if target_el is not None and target_el in removed_els:
             raise ValueError("target block was deleted by an earlier operation")
@@ -7667,7 +8029,9 @@ def mutate_docx(
             if not find_s:
                 raise ValueError("replace_text requires non-empty find")
             if target_el is not None:
-                targets = [target_el] if target_el.tag == f"{{{_NS_W}}}p" else target_el.findall(f".//{{{_NS_W}}}p")
+                targets = (
+                    [target_el] if target_el.tag == f"{{{_NS_W}}}p" else target_el.findall(f".//{{{_NS_W}}}p")
+                )
             else:
                 targets = body.findall(f".//{{{_NS_W}}}p")
             hits = 0
@@ -7701,7 +8065,9 @@ def mutate_docx(
         elif op == "append_section":
             heading = str(op_spec.get("heading") or "Section")
             level = int(op_spec.get("level", 1))
-            _insert_body_element(body, _make_docx_paragraph(heading, style="Heading2" if level >= 2 else "Heading1"))
+            _insert_body_element(
+                body, _make_docx_paragraph(heading, style="Heading2" if level >= 2 else "Heading1")
+            )
             if op_spec.get("text"):
                 _insert_body_element(body, _make_docx_paragraph(str(op_spec["text"]), style="Normal"))
             for b in op_spec.get("bullets") or []:
@@ -7740,7 +8106,11 @@ def mutate_docx(
             author = strip_xml_ctrl(op_spec.get("author") or "Conclave Agent")
             ins = _w_el(
                 "ins",
-                {f"{{{_NS_W}}}id": str(next_rev_id), f"{{{_NS_W}}}author": author, f"{{{_NS_W}}}date": date_iso},
+                {
+                    f"{{{_NS_W}}}id": str(next_rev_id),
+                    f"{{{_NS_W}}}author": author,
+                    f"{{{_NS_W}}}date": date_iso,
+                },
             )
             next_rev_id += 1
             r = LET.SubElement(ins, f"{{{_NS_W}}}r")
@@ -7752,7 +8122,9 @@ def mutate_docx(
         elif op == "add_tracked_deletion":
             if target_el is None or target_el.tag != f"{{{_NS_W}}}p":
                 raise ValueError("add_tracked_deletion requires a paragraph target")
-            find_s = str(op_spec.get("find") if op_spec.get("find") is not None else op_spec.get("text") or "")
+            find_s = str(
+                op_spec.get("find") if op_spec.get("find") is not None else op_spec.get("text") or ""
+            )
             if not find_s:
                 raise ValueError("add_tracked_deletion requires non-empty find")
             author = strip_xml_ctrl(op_spec.get("author") or "Conclave Agent")
@@ -7803,11 +8175,6 @@ def mutate_docx(
     }
 
 
-# ==============================================================================
-# POWERPOINT PROCESSOR (Extend-HQ extend-slides + lxml namespace-preserving mutator)
-# ==============================================================================
-
-
 _PPTX_THEME_XML = (
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
     '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="ConclaveTheme">'
@@ -7827,12 +8194,13 @@ _PPTX_THEME_XML = (
     '<a:fmtScheme name="Conclave">'
     '<a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
     '<a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>'
-    '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>'
+    "<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>"
     '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>'
     "</a:fmtScheme>"
     "</a:themeElements>"
     "</a:theme>"
 )
+
 
 def _pptx_slide_master_xml(*, is_dark: bool = False) -> str:
     clr_map = (
@@ -7876,7 +8244,7 @@ _PPTX_SLIDE_LAYOUT_XML = (
     '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
     '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
     "</p:spTree></p:cSld>"
-    '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>'
+    "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>"
     "</p:sldLayout>"
 )
 
@@ -7986,7 +8354,9 @@ def _pptx_table_frame(
     tr_xml = [f'<a:tr h="420000">{"".join(_cell(str(c), header=True) for c in columns)}</a:tr>']
     for r_i, row in enumerate(rows):
         padded = list(row) + [""] * max(0, ncols - len(row))
-        tr_xml.append(f'<a:tr h="360000">{"".join(_cell(str(v), alt=(r_i % 2 == 1)) for v in padded[:ncols])}</a:tr>')
+        tr_xml.append(
+            f'<a:tr h="360000">{"".join(_cell(str(v), alt=(r_i % 2 == 1)) for v in padded[:ncols])}</a:tr>'
+        )
 
     return (
         "<p:graphicFrame>"
@@ -8012,7 +8382,7 @@ def _pptx_slide_xml(shapes: list[str], *, bg_hex: str = "FFFFFF") -> str:
         '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
         + "".join(shapes)
         + "</p:spTree></p:cSld>"
-        '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>'
+        "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>"
         "</p:sld>"
     )
 
@@ -8031,7 +8401,7 @@ def _pptx_notes_xml(notes_text: str) -> str:
         '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
         '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
         '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes Placeholder"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>'
-        f'<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{paras}</p:txBody></p:sp>'
+        f"<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{paras}</p:txBody></p:sp>"
         "</p:spTree></p:cSld></p:notes>"
     )
 
@@ -8053,7 +8423,6 @@ def _ensure_pptx_notes_master(parts: dict[str, bytes]) -> str:
     if pres_root.find(f"{{{_NS_P}}}notesMasterIdLst") is None:
         nm_lst = LET.Element(f"{{{_NS_P}}}notesMasterIdLst")
         LET.SubElement(nm_lst, f"{{{_NS_P}}}notesMasterId", {f"{{{_NS_OREL}}}id": nm_rid})
-        # OOXML schema order: sldMasterIdLst -> notesMasterIdLst -> handoutMasterIdLst -> sldIdLst
         sld_master_lst = pres_root.find(f"{{{_NS_P}}}sldMasterIdLst")
         if sld_master_lst is not None:
             pres_root.insert(pres_root.index(sld_master_lst) + 1, nm_lst)
@@ -8081,9 +8450,7 @@ def _write_notes_slide(parts: dict[str, bytes], slide_part: str, notes_text: str
         notes_part = existing_notes
     else:
         used_nums = [
-            int(m.group(1))
-            for p in parts
-            if (m := re.fullmatch(r"ppt/notesSlides/notesSlide(\d+)\.xml", p))
+            int(m.group(1)) for p in parts if (m := re.fullmatch(r"ppt/notesSlides/notesSlide(\d+)\.xml", p))
         ]
         next_n = (max(used_nums) + 1) if used_nums else 1
         notes_part = f"ppt/notesSlides/notesSlide{next_n}.xml"
@@ -8091,11 +8458,21 @@ def _write_notes_slide(parts: dict[str, bytes], slide_part: str, notes_text: str
     notes_base = posixpath.basename(notes_part)
     parts[notes_part] = _pptx_notes_xml(notes_text).encode()
     n_rels_root = LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
-    LET.SubElement(n_rels_root, f"{{{_NS_REL}}}Relationship", {"Id": "rId1", "Type": _REL_SLIDE, "Target": f"../slides/{s_base}"})
-    LET.SubElement(n_rels_root, f"{{{_NS_REL}}}Relationship", {"Id": "rId2", "Type": _REL_NOTES_MASTER, "Target": nm_target})
+    LET.SubElement(
+        n_rels_root,
+        f"{{{_NS_REL}}}Relationship",
+        {"Id": "rId1", "Type": _REL_SLIDE, "Target": f"../slides/{s_base}"},
+    )
+    LET.SubElement(
+        n_rels_root,
+        f"{{{_NS_REL}}}Relationship",
+        {"Id": "rId2", "Type": _REL_NOTES_MASTER, "Target": nm_target},
+    )
     parts[f"ppt/notesSlides/_rels/{notes_base}.rels"] = _to_xml_bytes(n_rels_root)
 
-    parts[s_rels_path], _ = _ensure_relationship(s_rels_bytes, _REL_NOTES_SLIDE, f"../notesSlides/{notes_base}")
+    parts[s_rels_path], _ = _ensure_relationship(
+        s_rels_bytes, _REL_NOTES_SLIDE, f"../notesSlides/{notes_base}"
+    )
     parts["[Content_Types].xml"] = _ensure_content_type_override(
         parts["[Content_Types].xml"], f"/{notes_part}", _CT_NOTES_SLIDE
     )
@@ -8116,14 +8493,15 @@ def inspect_pptx(
     with strict total-output budget while preserving `template_info` (M6, M7)."""
     validate_office_input_bounds(data)
     fmt = extend_slides.detect_format(data)
-    bundle = extend_slides.parse_bundle(data, {"includeNotes": include_notes, "includeCharts": include_charts})
+    bundle = extend_slides.parse_bundle(
+        data, {"includeNotes": include_notes, "includeCharts": include_charts}
+    )
 
     tinfo_dict: dict[str, Any] | None = None
     if data[:4] == b"PK\x03\x04":
         try:
-            # N2: Compact layout summary in default inspect (preserves slide budget), full placeholder detail in template_only
             tinfo_dict = _inspect_pptx_template(_read_zip_parts(data)).to_inspect_dict(detailed=template_only)
-        except Exception:  # noqa: BLE001
+        except Exception:
             tinfo_dict = None
 
     raw_slides = bundle.get("slides") or []
@@ -8161,7 +8539,6 @@ def inspect_pptx(
 
         if len(raw_slides) > eff_max_slides:
             truncated = True
-        # Reserve budget for `template_info` and envelope metadata so heavy templates keep full layout/theme details (M6)
         tinfo_reserve = (len(json.dumps(tinfo_dict, default=str)) + 512) if tinfo_dict is not None else 0
         slide_char_budget = max(4_000, MAX_INSPECT_JSON_BYTES - min(tinfo_reserve, 24_000) - 4_000)
         used_chars = 0
@@ -8326,7 +8703,7 @@ def _safe_int_attr(val: str | None, default: int = 0) -> int:
         if not s or len(s) > 18:
             return default
         v = int(s)
-        return v if -10**12 <= v <= 10**12 else default
+        return v if -(10**12) <= v <= 10**12 else default
     except (ValueError, TypeError, AttributeError):
         return default
 
@@ -8339,7 +8716,7 @@ def _safe_audit_pptx_layout(
     """Run automated geometric/visual QA without ever failing an otherwise valid deck build or edit (M3)."""
     try:
         return _audit_pptx_layout(parts, slide_indices=slide_indices)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return {
             "score": 100,
             "passed": True,
@@ -8384,8 +8761,6 @@ def _pick_layout_for_section(
             warnings.append(f"template layout {explicit!r} not found; fell back to default layout")
 
     if cat.styling_mode == "slide_shapes":
-        # Canva / Google Slides shape-styled exports paint every slide on BLANK while unused CUSTOM_* layouts
-        # often carry incompatible banners; default to BLANK so generated slides look clean and cohesive!
         return cat.pick_layout(prefer_roles=("blank", "title_only", "content"))
 
     has_rich = bool(
@@ -8401,7 +8776,12 @@ def _pick_layout_for_section(
     has_col_icons = any(isinstance(c, dict) and c.get("icon") for c in cols)
     if (not has_rich) and len(cols) == 2 and (not has_col_icons) and not norm.get("subtitle"):
         return cat.pick_layout(prefer_roles=("two_column", "content", "title_only", "blank"))
-    if (not has_rich) and (not cols) and bool(norm.get("bullets") or norm.get("text")) and not norm.get("subtitle"):
+    if (
+        (not has_rich)
+        and (not cols)
+        and bool(norm.get("bullets") or norm.get("text"))
+        and not norm.get("subtitle")
+    ):
         return cat.pick_layout(prefer_roles=("content", "title_only", "blank"))
     return cat.pick_layout(prefer_roles=("title_only", "content", "blank"))
 
@@ -8436,7 +8816,6 @@ def _safe_emu(
             raise ValueError(f"{name} must be a finite number") from exc
     if not math.isfinite(n):
         raise ValueError(f"{name} must be a finite number")
-    # L3: Clamp in inches BEFORE multiplying by 914_400 so values like 1e308 never raise OverflowError
     lo_in = min_emu / 914_400.0
     hi_in = max_emu / 914_400.0
     clamped = max(lo_in, min(hi_in, n))
@@ -8460,7 +8839,7 @@ def _read_slide_notes_text(parts: dict[str, bytes], slide_part: str) -> str:
                         if txt and not txt.isdigit():
                             lines.append(txt)
                     return "\n".join(lines)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return ""
     return ""
 
@@ -8472,7 +8851,8 @@ def _strip_pptx_template_metadata(parts: dict[str, bytes]) -> None:
     drop_parts = {
         p
         for p in parts
-        if p in (
+        if p
+        in (
             "docProps/app.xml",
             "docProps/core.xml",
             "ppt/commentAuthors.xml",
@@ -8496,15 +8876,16 @@ def _strip_pptx_template_metadata(parts: dict[str, bytes]) -> None:
         parts.pop(dp, None)
         parts.pop(_pptx_rel_path_for(dp), None)
         if "[Content_Types].xml" in parts:
-            parts["[Content_Types].xml"] = _remove_content_type_override(parts["[Content_Types].xml"], f"/{dp}")
-    # Remove any relationship targeting a dropped metadata part AND scrub dangling r:id elements (e.g. <p:tags> / <p:custDataLst>)
+            parts["[Content_Types].xml"] = _remove_content_type_override(
+                parts["[Content_Types].xml"], f"/{dp}"
+            )
     for rpath in list(parts.keys()):
         if not rpath.endswith(".rels"):
             continue
         owner = _owner_part_from_rels_path(rpath) or "_"
         try:
             rroot = _parse_xml(parts[rpath])
-        except Exception:  # noqa: BLE001, S112
+        except Exception:
             continue
         bad_rids: set[str] = set()
         for rel in list(rroot.findall(f"{{{_NS_REL}}}Relationship")):
@@ -8521,21 +8902,22 @@ def _strip_pptx_template_metadata(parts: dict[str, bytes]) -> None:
             if owner in parts and owner.lower().endswith(".xml"):
                 cleaned = _strip_dangling_rid_elements(parts[owner], bad_rids)
                 if cleaned is not None:
-                    # Prune empty <p:custDataLst/> left behind after removing <p:tags r:id="..."/>
                     try:
                         croot = _parse_xml(cleaned)
                         for cdl in list(croot.findall(f".//{{{_NS_P}}}custDataLst")):
                             if len(cdl) == 0 and cdl.getparent() is not None:
                                 cdl.getparent().remove(cdl)
                         cleaned = _to_xml_bytes(croot)
-                    except Exception:  # noqa: BLE001, S110
+                    except Exception:
                         pass
                     parts[owner] = cleaned
 
 
 def _pptx_theme_fingerprint(cat: _PptxTemplateCatalog) -> str:
     """Stable SHA-256 fingerprint of the actual `theme1.xml` colors & fonts written into the package (N4)."""
-    payload = json.dumps([sorted(cat.clr_scheme.items()), cat.major_font, cat.minor_font], separators=(",", ":"))
+    payload = json.dumps(
+        [sorted(cat.clr_scheme.items()), cat.major_font, cat.minor_font], separators=(",", ":")
+    )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
@@ -8558,7 +8940,7 @@ def _load_saved_pptx_theme(parts: dict[str, bytes], cat: _PptxTemplateCatalog) -
         if not isinstance(parsed, dict) or parsed.get("theme_sig") != _pptx_theme_fingerprint(cat):
             return None
         return _PptxDeckTheme.from_metadata_dict(parsed, slide_w=cat.slide_w, slide_h=cat.slide_h)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -8609,7 +8991,9 @@ def _prepare_logo_assets(
     return light_asset, dark_asset
 
 
-def _make_slide_image_asset(raw_bytes: bytes | None, img_spec: dict[str, Any] | None) -> _PptxSlideImageAsset | None:
+def _make_slide_image_asset(
+    raw_bytes: bytes | None, img_spec: dict[str, Any] | None
+) -> _PptxSlideImageAsset | None:
     if not raw_bytes:
         return None
     w, h, ext = _validate_pptx_image(raw_bytes)
@@ -8632,7 +9016,9 @@ def _shape_text_snapshot(sp: LET._Element) -> list[str]:
     return out
 
 
-def _collect_slide_text_boxes(slide_root: LET._Element, *, limit: int = 250) -> list[tuple[LET._Element, int, int, int]]:
+def _collect_slide_text_boxes(
+    slide_root: LET._Element, *, limit: int = 250
+) -> list[tuple[LET._Element, int, int, int]]:
     """Precompute `(sp_el, x, y, cx)` for up to `limit` text shapes on a slide so batch `replace_text`
     autofitting stays O(N) instead of O(N^2) on large slides (Low #3)."""
     out: list[tuple[LET._Element, int, int, int]] = []
@@ -8646,10 +9032,10 @@ def _collect_slide_text_boxes(slide_root: LET._Element, *, limit: int = 250) -> 
         oext = oxfrm.find(f"{{{_NS_A}}}ext")
         if ooff is None or oext is None:
             continue
-        ox = _safe_int_attr(ooff.get("x"), -10**12 - 1)
-        oy = _safe_int_attr(ooff.get("y"), -10**12 - 1)
+        ox = _safe_int_attr(ooff.get("x"), -(10**12) - 1)
+        oy = _safe_int_attr(ooff.get("y"), -(10**12) - 1)
         ocx = _safe_int_attr(oext.get("cx"), 0)
-        if ox < -10**12 or oy < -10**12 or ocx <= 0:
+        if ox < -(10**12) or oy < -(10**12) or ocx <= 0:
             continue
         out.append((other, ox, oy, ocx))
     return out
@@ -8690,7 +9076,6 @@ def _autofit_edited_pptx_shape(
     t_ins = _safe_int_attr(body_pr.get("tIns") if body_pr is not None else None, 45_720)
     b_ins = _safe_int_attr(body_pr.get("bIns") if body_pr is not None else None, 45_720)
 
-    # Collect explicit run sizes across the shape
     p_els = txbody.findall(f"{{{_NS_A}}}p")
     para_infos: list[tuple[str, int, bool]] = []
     max_sz = 0
@@ -8715,7 +9100,6 @@ def _autofit_edited_pptx_shape(
         return False
 
     avail_w_emu = max(120_000, cx - l_ins - r_ins)
-    # Clamp effective height against both shape `cy`, slide bottom edge, and any text shape immediately underneath
     eff_cy = min(cy, max(120_000, slide_h - y - 45_720))
     boxes = neighbor_boxes if neighbor_boxes is not None else _collect_slide_text_boxes(slide_root)
     for other, ox, oy, ocx in boxes:
@@ -8732,7 +9116,6 @@ def _autofit_edited_pptx_shape(
         pt = max(6.0, sz_val / 100.0)
         w_pt = max(12.0, avail_w_emu / 12_700.0)
         up_r = sum(1 for c in clean if c.isupper()) / max(1, len(clean))
-        # Display uppercase/bold faces (Roboto Black / Arial Bold) average ~0.64em per glyph
         c_fac = 0.64 if (up_r >= 0.65 and (is_b or pt >= 24.0)) else (0.58 if is_b else 0.54)
         cpl = max(2.0, w_pt / (pt * c_fac))
         words = clean.split()
@@ -8769,7 +9152,6 @@ def _autofit_edited_pptx_shape(
             total_h_pt += lines * (eff_sz / 100.0) * 1.18
         return total_h_pt <= (avail_h_emu / 12_700.0) * 0.98
 
-    # Detect single-line display headlines or tight single-line labels (e.g. cover titles, corner eyebrows)
     orig_nonempty = [t.strip() for t in orig_paras if t.strip()]
     new_nonempty = [t.strip() for t, _, _ in para_infos if t.strip()]
     was_single_line = (
@@ -8782,7 +9164,6 @@ def _autofit_edited_pptx_shape(
     if _fits(1.0, force_single_line=was_single_line):
         return False
 
-    # Binary search / step down scale factor to fit cleanly without clipping or wrapping into neighbors
     chosen_scale = 0.42
     for pct in range(96, 39, -2):
         sc = pct / 100.0
@@ -8790,7 +9171,6 @@ def _autofit_edited_pptx_shape(
             chosen_scale = sc
             break
     else:
-        # If single-line required too extreme a shrink (<40%), retry allowing clean multi-line inside box height
         if was_single_line:
             for pct in range(96, 39, -2):
                 sc = pct / 100.0
@@ -8813,8 +9193,6 @@ def _autofit_edited_pptx_shape(
         ):
             if old_af is not None:
                 body_pr.remove(old_af)
-        # H2: Strict CT_TextBodyProperties XSD child order:
-        # prstTxWarp? -> (noAutofit | normAutofit | spAutoFit)? -> scene3d? -> sp3d? -> flatTx? -> extLst?
         prst_warp = body_pr.find(f"{{{_NS_A}}}prstTxWarp")
         insert_idx = (list(body_pr).index(prst_warp) + 1) if prst_warp is not None else 0
         body_pr.insert(insert_idx, LET.Element(f"{{{_NS_A}}}normAutofit"))
@@ -8853,12 +9231,11 @@ def _apply_inline_slide_edits(
             if sld_sz is not None:
                 slide_w = int(sld_sz.get("cx", str(slide_w)))
                 slide_h = int(sld_sz.get("cy", str(slide_h)))
-        except Exception:  # noqa: BLE001, S110
+        except Exception:
             pass
     changed = False
     edited_shapes: dict[LET._Element, list[str]] = {}
 
-    # 1. Text replacements: supports {find: replace} dict or [{find, replace, source_id?}] list
     rep_items: list[tuple[str, str, str | None]] = []
     if isinstance(replacements, dict):
         for k, v in replacements.items():
@@ -8897,7 +9274,6 @@ def _apply_inline_slide_edits(
         else:
             report["missed_replacements"].append(find_s[:80])
 
-    # 2. Targeted shape updates: [{source_id|shape_name, text|paragraphs}]
     if isinstance(shape_updates, list):
         for su in shape_updates:
             if not isinstance(su, dict):
@@ -8937,11 +9313,12 @@ def _apply_inline_slide_edits(
             changed = True
 
     for sp_el, orig_p in edited_shapes.items():
-        if _autofit_edited_pptx_shape(sp_el, orig_paras=orig_p, slide_root=root, slide_w=slide_w, slide_h=slide_h):
+        if _autofit_edited_pptx_shape(
+            sp_el, orig_paras=orig_p, slide_root=root, slide_w=slide_w, slide_h=slide_h
+        ):
             report["shapes_autofitted"] += 1
             changed = True
 
-    # 3. Table cell updates: [{table_index?, row, col, text}]
     if isinstance(table_updates, list):
         tbls = root.findall(f".//{{{_NS_A}}}tbl")
         for tu in table_updates:
@@ -8979,7 +9356,9 @@ def _apply_inline_slide_edits(
     return report
 
 
-def _clone_edit_warnings(prefix: str, report: dict[str, Any], *, ignored_fields: list[str] | None = None) -> list[str]:
+def _clone_edit_warnings(
+    prefix: str, report: dict[str, Any], *, ignored_fields: list[str] | None = None
+) -> list[str]:
     warns: list[str] = []
     if report.get("missed_replacements"):
         warns.append(f"{prefix}: replacements matched 0 times: {report['missed_replacements'][:6]}")
@@ -9034,7 +9413,6 @@ def _replace_slide_picture(
     if blip is None:
         raise ValueError("picture shape has no blip element")
 
-    # Collect every old relationship ID referenced by this picture (embed, link, svgBlip) before mutating
     old_rids: set[str] = set()
     for attr_k in (f"{{{_NS_OREL}}}embed", f"{{{_NS_OREL}}}link"):
         old_v = blip.get(attr_k)
@@ -9043,7 +9421,6 @@ def _replace_slide_picture(
     if f"{{{_NS_OREL}}}link" in blip.attrib:
         del blip.attrib[f"{{{_NS_OREL}}}link"]
 
-    # Strip `<asvg:svgBlip>` and `<a14:imgProps>` extensions so modern PowerPoint never renders the old vector
     blip_ext_lst = blip.find(f"{{{_NS_A}}}extLst")
     if blip_ext_lst is not None:
         for ext_el in list(blip_ext_lst):
@@ -9060,7 +9437,6 @@ def _replace_slide_picture(
         if len(blip_ext_lst) == 0:
             blip.remove(blip_ext_lst)
 
-    # Clear inherited crop (`a:srcRect`) from the old picture so the replacement image isn't mis-cropped
     if blip_fill is not None:
         for sr in list(blip_fill.findall(f"{{{_NS_A}}}srcRect")):
             blip_fill.remove(sr)
@@ -9082,7 +9458,6 @@ def _replace_slide_picture(
     blip.set(f"{{{_NS_OREL}}}embed", new_rid)
     parts[slide_part] = _to_xml_bytes(root)
 
-    # Prune old relationships (only if no other element on this slide still uses them) and unreferenced media
     still_used_on_slide: set[str] = set()
     for el in root.iter():
         for ak, av in el.attrib.items():
@@ -9169,7 +9544,6 @@ def _remove_slides_and_prune(parts: dict[str, bytes], entries: list[tuple[str, s
     del_spaths = {spath for _, _, spath in entries}
     del_srels = {f"ppt/slides/_rels/{posixpath.basename(sp)}.rels" for sp in del_spaths}
 
-    # 1. Clean ppt/presentation.xml: sldIdLst, custShowLst, and p14:sectionLst (including empty <p:ext>)
     pres_root = _parse_xml(parts["ppt/presentation.xml"])
     sld_lst = pres_root.find(f"{{{_NS_P}}}sldIdLst")
     if sld_lst is not None:
@@ -9191,7 +9565,6 @@ def _remove_slides_and_prune(parts: dict[str, bytes], entries: list[tuple[str, s
     _remove_pptx_section_lst(pres_root)
     parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
 
-    # 2. Clean ppt/_rels/presentation.xml.rels
     rels_root = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
     for rel in list(rels_root.findall(f"{{{_NS_REL}}}Relationship")):
         if rel.get("Id") in del_rids:
@@ -9229,7 +9602,6 @@ def _remove_slides_and_prune(parts: dict[str, bytes], entries: list[tuple[str, s
                     break
         return out_t
 
-    # 3. Collect owned sub-parts and delete the removed slides
     candidates: set[str] = set()
     ct_root = _parse_xml(parts["[Content_Types].xml"]) if "[Content_Types].xml" in parts else None
     removed_ct_names: set[str] = set()
@@ -9240,14 +9612,13 @@ def _remove_slides_and_prune(parts: dict[str, bytes], entries: list[tuple[str, s
     for sr in del_srels:
         parts.pop(sr, None)
 
-    # 4. Scrub any remaining `.rels` referencing a removed slide (e.g., agenda links or slide zooms) (H2)
     for rpath in list(parts.keys()):
         if not rpath.endswith(".rels"):
             continue
         owner = _owner_part_from_rels_path(rpath) or "_"
         try:
             rroot = _parse_xml(parts[rpath])
-        except Exception:  # noqa: BLE001, S112
+        except Exception:
             continue
         bad_rids: set[str] = set()
         for rel in list(rroot.findall(f"{{{_NS_REL}}}Relationship")):
@@ -9268,11 +9639,9 @@ def _remove_slides_and_prune(parts: dict[str, bytes], entries: list[tuple[str, s
                 if cleaned is not None:
                     parts[owner] = cleaned
 
-    # 5. Fixed-point pruning of orphaned owned sub-parts (O(N) passes instead of per-slide quadratic scans)
     while candidates:
         cand_rels = {f"{posixpath.dirname(c)}/_rels/{posixpath.basename(c)}.rels" for c in candidates}
         still_ref = _referenced_targets_across_rels(parts, exclude_rels=cand_rels)
-        # Also include internal references from surviving candidates to other candidates
         surviving = [c for c in candidates if c in still_ref and c in parts]
         for sc in surviving:
             still_ref.update(_rels_targets_of(sc))
@@ -9336,7 +9705,9 @@ def _build_content_slide(
         sec["bullets"] = list(bullets)
     if table is not None and not sec.get("table"):
         sec["table"] = table
-    resolved = _resolve_pptx_theme(theme_name, brand=brand, template_catalog=template_catalog, saved_theme=saved_theme)
+    resolved = _resolve_pptx_theme(
+        theme_name, brand=brand, template_catalog=template_catalog, saved_theme=saved_theme
+    )
     if template_layout is not None:
         return _build_pptx_tpl_content_slide(
             layout=template_layout,
@@ -9395,7 +9766,9 @@ def create_pptx(
         else (
             []
             if tables
-            else [{"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}]
+            else [
+                {"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}
+            ]
         )
     )
     img_map = slide_images or {}
@@ -9425,12 +9798,19 @@ def create_pptx(
 
     extra_tables = list(tables or [])
     omit_cover = bool(skip_cover) or (bool(norm_sections) and norm_sections[0]["clone_slide"] == 0)
-    total_slides = (0 if omit_cover else 1) + len(norm_sections) + len(extra_tables) + (1 if include_provenance_slide else 0)
+    total_slides = (
+        (0 if omit_cover else 1)
+        + len(norm_sections)
+        + len(extra_tables)
+        + (1 if include_provenance_slide else 0)
+    )
     if total_slides <= 0:
         raise ValueError("presentation must contain at least one slide")
     date_label = str(provenance.generated_at or "").split("T")[0] or "Conclave"
     slide_footer_wm = f"CONCLAVE VERIFIED · {date_label}"
-    cover_kicker = (kicker or ("INVESTMENT COMMITTEE MEMORANDUM" if template == "ic_memo_pptx" else "EXECUTIVE BRIEFING")).strip()
+    cover_kicker = (
+        kicker or ("INVESTMENT COMMITTEE MEMORANDUM" if template == "ic_memo_pptx" else "EXECUTIVE BRIEFING")
+    ).strip()
     cover_notes = "\n".join(
         [
             f"Conclave Provenance — {provenance.watermark}",
@@ -9444,9 +9824,6 @@ def create_pptx(
     layouts_used: list[str] = []
     build_warnings: list[str] = []
 
-    # ------------------------------------------------------------------
-    # PATH A: Corporate Template-Backed Creation (.pptx / .potx)
-    # ------------------------------------------------------------------
     if template_bytes is not None:
         validate_office_input_bounds(template_bytes)
         if template_bytes[:4] != b"PK\x03\x04":
@@ -9470,7 +9847,9 @@ def create_pptx(
                 theme_name=deck_theme.brand_name or deck_theme.name,
             )
 
-        logo_light, logo_dark = _prepare_logo_assets(parts, logo_bytes=logo_bytes, logo_dark_bytes=logo_dark_bytes)
+        logo_light, logo_dark = _prepare_logo_assets(
+            parts, logo_bytes=logo_bytes, logo_dark_bytes=logo_dark_bytes
+        )
         orig_ordered = _pptx_ordered_slide_parts(parts)
         pack_icon_ctx = _PptxPackIconContext(src_parts=parts, icons=list(cat.icons)) if cat.icons else None
         media_counter = [
@@ -9478,7 +9857,13 @@ def create_pptx(
                 (
                     int(m.group(1))
                     for p in parts
-                    if (m := re.fullmatch(r"ppt/media/(?:chart|slide_img|corp_icon_)(\d+)\.(?:png|jpe?g|svg|gif)", p, re.IGNORECASE))
+                    if (
+                        m := re.fullmatch(
+                            r"ppt/media/(?:chart|slide_img|corp_icon_)(\d+)\.(?:png|jpe?g|svg|gif)",
+                            p,
+                            re.IGNORECASE,
+                        )
+                    )
                 ),
                 default=0,
             )
@@ -9520,7 +9905,9 @@ def create_pptx(
             if norm["clone_slide"] is not None:
                 c_idx = int(norm["clone_slide"])
                 if not (0 <= c_idx < len(orig_ordered)):
-                    raise ValueError(f"clone_slide index {c_idx} out of range (template has {len(orig_ordered)} slide(s))")
+                    raise ValueError(
+                        f"clone_slide index {c_idx} out of range (template has {len(orig_ordered)} slide(s))"
+                    )
                 src_part = orig_ordered[c_idx][2]
                 spart, _ = _clone_pptx_slide(parts, src_part, copy_notes=(norm["notes"] is None))
                 edit_report = _apply_inline_slide_edits(
@@ -9531,14 +9918,32 @@ def create_pptx(
                     table_updates=norm["table_updates"],
                     replace_image_bytes=img_map.get(sec_idx),
                 )
-                raw_sec_obj = raw_sections[sec_idx] if sec_idx < len(raw_sections) and isinstance(raw_sections[sec_idx], dict) else {}
+                raw_sec_obj = (
+                    raw_sections[sec_idx]
+                    if sec_idx < len(raw_sections) and isinstance(raw_sections[sec_idx], dict)
+                    else {}
+                )
                 ignored = [
                     k
-                    for k in ("heading", "title", "bullets", "text", "metrics", "chart", "table", "columns", "icon_items", "steps", "callout")
+                    for k in (
+                        "heading",
+                        "title",
+                        "bullets",
+                        "text",
+                        "metrics",
+                        "chart",
+                        "table",
+                        "columns",
+                        "icon_items",
+                        "steps",
+                        "callout",
+                    )
                     if raw_sec_obj.get(k)
                 ]
                 build_warnings.extend(
-                    _clone_edit_warnings(f"section {sec_idx + 1} (clone_slide={c_idx})", edit_report, ignored_fields=ignored)
+                    _clone_edit_warnings(
+                        f"section {sec_idx + 1} (clone_slide={c_idx})", edit_report, ignored_fields=ignored
+                    )
                 )
                 if norm["notes"]:
                     _write_notes_slide(parts, spart, norm["notes"])
@@ -9555,7 +9960,9 @@ def create_pptx(
                 div_lay = (
                     cat.pick_layout(prefer_roles=("blank", "section", "cover", "title_only"))
                     if cat.styling_mode == "slide_shapes"
-                    else cat.pick_layout(name_or_role=norm["layout"], prefer_roles=("section", "cover", "title_only", "blank"))
+                    else cat.pick_layout(
+                        name_or_role=norm["layout"], prefer_roles=("section", "cover", "title_only", "blank")
+                    )
                 )
                 assert div_lay is not None
                 div_dark = _is_dark_color(div_lay.bg_hex) if div_lay.bg_hex else deck_theme.is_dark
@@ -9692,9 +10099,7 @@ def create_pptx(
             )
             layouts_used.append(play.name)
 
-        # Batch-remove original template sample slides & scrub dangling slide links/custShowLst (H2)
         _remove_slides_and_prune(parts, orig_ordered)
-        # Strip prior client thumbnail, app.xml, core.xml creator, and comment authors (M2)
         _strip_pptx_template_metadata(parts)
         _prune_unused_brand_logos(parts)
         _ensure_pptx_media_content_types(parts)
@@ -9732,14 +10137,15 @@ def create_pptx(
             "theme_applied": deck_theme.name[:64],
             "template_used": True,
             "layouts_used": [lu[:80] for lu in layouts_used[:40]],
-            **({"pack_icons_used": pack_icon_ctx.used_icons[:40]} if pack_icon_ctx and pack_icon_ctx.used_icons else {}),
+            **(
+                {"pack_icons_used": pack_icon_ctx.used_icons[:40]}
+                if pack_icon_ctx and pack_icon_ctx.used_icons
+                else {}
+            ),
             "qa": qa_report,
             "warnings": all_warnings[:50],
         }
 
-    # ------------------------------------------------------------------
-    # PATH B: Standalone Branded Creation (Presets or Custom Brand Kit)
-    # ------------------------------------------------------------------
     if any(norm["clone_slide"] is not None for norm in norm_sections):
         raise ValueError("clone_slide requires template_path or template_artifact_id")
 
@@ -9762,7 +10168,9 @@ def create_pptx(
         "ppt/slideLayouts/_rels/slideLayout1.xml.rels": _PPTX_SLIDE_LAYOUT_RELS.encode(),
         "ppt/theme/theme1.xml": theme_xml.encode(),
     }
-    logo_light, logo_dark = _prepare_logo_assets(parts, logo_bytes=logo_bytes, logo_dark_bytes=logo_dark_bytes)
+    logo_light, logo_dark = _prepare_logo_assets(
+        parts, logo_bytes=logo_bytes, logo_dark_bytes=logo_dark_bytes
+    )
     cover_logo = logo_dark or logo_light
     content_logo = (logo_dark or logo_light) if deck_theme.is_dark else (logo_light or logo_dark)
 
@@ -9871,9 +10279,7 @@ def create_pptx(
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-        '<Default Extension="xml" ContentType="application/xml"/>'
-        + "".join(overrides)
-        + "</Types>"
+        '<Default Extension="xml" ContentType="application/xml"/>' + "".join(overrides) + "</Types>"
     )
     root_rels = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -9910,7 +10316,6 @@ def create_pptx(
     _prune_unused_brand_logos(parts)
     _ensure_pptx_media_content_types(parts)
 
-    # Write any speaker notes with proper notesMaster wiring (M3).
     for i, (_, notes_txt, _) in enumerate(slides, start=1):
         if notes_txt:
             _write_notes_slide(parts, f"ppt/slides/slide{i}.xml", notes_txt)
@@ -9958,16 +10363,16 @@ def _pptx_ordered_slide_parts(parts: dict[str, bytes]) -> list[tuple[str, str, s
     pres = _parse_xml(parts["ppt/presentation.xml"])
     rels = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
     rid_to_target = {
-        rel.get("Id", ""): rel.get("Target", "")
-        for rel in rels.findall(f"{{{_NS_REL}}}Relationship")
+        rel.get("Id", ""): rel.get("Target", "") for rel in rels.findall(f"{{{_NS_REL}}}Relationship")
     }
     ordered: list[tuple[str, str, str]] = []
     for sld_id in pres.findall(f".//{{{_NS_P}}}sldIdLst/{{{_NS_P}}}sldId"):
         sid = sld_id.get("id", "")
         rid = sld_id.get(f"{{{_NS_OREL}}}id", "")
         if rid not in rid_to_target:
-            raise ValueError(f"malformed .pptx: ppt/_rels/presentation.xml.rels has no relationship {rid!r} for slide {sid}")
-        # A target may be absolute ("/ppt/slides/slide1.xml"), as python-pptx and hand-written decks have them.
+            raise ValueError(
+                f"malformed .pptx: ppt/_rels/presentation.xml.rels has no relationship {rid!r} for slide {sid}"
+            )
         part = _resolve_ooxml_rel_target("ppt/presentation.xml", rid_to_target[rid])
         if part not in parts:
             raise ValueError(f"malformed .pptx: slide part {rid_to_target[rid]!r} is missing from the file")
@@ -9978,7 +10383,7 @@ def _pptx_ordered_slide_parts(parts: dict[str, bytes]) -> list[tuple[str, str, s
 def _splice_pptx_paragraph_replace(p_el: LET._Element, find_s: str, repl_s: str) -> int:
     """Run-level replacement in DrawingML `<a:p>` preserving hyperlinks (`a:hlinkClick`), fields, breaks & styling (H6)."""
     replacements = 0
-    search_from = 0  # behind the text just written, which may contain find_s itself ("5%" -> "5.5%")
+    search_from = 0
     while True:
         segs: list[tuple[int, int, LET._Element, str]] = []
         pos = 0
@@ -10048,7 +10453,7 @@ def _referenced_targets_across_rels(parts: dict[str, bytes], exclude_rels: set[s
         owner = _owner_part_from_rels_path(rpath) or "_"
         try:
             root = _parse_xml(rbytes)
-        except Exception:  # noqa: BLE001, S112
+        except Exception:
             continue
         for rel in root.findall(f"{{{_NS_REL}}}Relationship"):
             if (rel.get("TargetMode") or "").lower() == "external":
@@ -10104,8 +10509,6 @@ def mutate_pptx(
     _normalize_pptx_template_cts(parts)
     deck_cat = _inspect_pptx_template(parts)
     saved_theme = _load_saved_pptx_theme(parts, deck_cat)
-    # M7: ONLY use an explicit corporate slide pack template as an icon source during mutate_pptx
-    # (never treat an ordinary deck's own slide shapes as an icon pack).
     pack_icon_ctx: _PptxPackIconContext | None = None
     if pack_template_bytes is not None:
         validate_office_input_bounds(pack_template_bytes)
@@ -10148,7 +10551,9 @@ def mutate_pptx(
                         sorted(
                             p
                             for p in parts
-                            if re.fullmatch(r"ppt/(?:slideMasters/slideMaster|slideLayouts/slideLayout)\d+\.xml", p)
+                            if re.fullmatch(
+                                r"ppt/(?:slideMasters/slideMaster|slideLayouts/slideLayout)\d+\.xml", p
+                            )
                         )
                     )
             hits = 0
@@ -10158,11 +10563,16 @@ def mutate_pptx(
                 if src_filter is not None:
                     containers = [
                         node
-                        for node in (root.findall(f".//{{{_NS_P}}}sp") + root.findall(f".//{{{_NS_P}}}graphicFrame"))
-                        if (cnv := node.find(f".//{{{_NS_P}}}cNvPr")) is not None and cnv.get("id") == src_filter
+                        for node in (
+                            root.findall(f".//{{{_NS_P}}}sp") + root.findall(f".//{{{_NS_P}}}graphicFrame")
+                        )
+                        if (cnv := node.find(f".//{{{_NS_P}}}cNvPr")) is not None
+                        and cnv.get("id") == src_filter
                     ]
                 else:
-                    containers = root.findall(f".//{{{_NS_P}}}sp") + root.findall(f".//{{{_NS_P}}}graphicFrame")
+                    containers = root.findall(f".//{{{_NS_P}}}sp") + root.findall(
+                        f".//{{{_NS_P}}}graphicFrame"
+                    )
                 changed = False
                 cached_neighbors: list[tuple[LET._Element, int, int, int]] | None = None
                 for cont in containers:
@@ -10216,7 +10626,6 @@ def mutate_pptx(
             snap_b = _shape_text_snapshot(target_sp)
             txbody = target_sp.find(f"{{{_NS_P}}}txBody")
             if txbody is None:
-                # OOXML schema order inside `p:sp`: `nvSpPr -> spPr -> style -> txBody -> extLst`!
                 txbody = LET.Element(f"{{{_NS_P}}}txBody")
                 ext_lst = target_sp.find(f"{{{_NS_P}}}extLst")
                 if ext_lst is not None:
@@ -10237,7 +10646,9 @@ def mutate_pptx(
             )
             parts[spath] = _to_xml_bytes(root)
             touched_slide_parts.add(spath)
-            applied.append({"index": idx, "op": op, "slide_index": s_idx, "source_id": src_id, "shape_name": sname})
+            applied.append(
+                {"index": idx, "op": op, "slide_index": s_idx, "source_id": src_id, "shape_name": sname}
+            )
 
         elif op == "update_table_cell":
             s_idx = int(op_spec["slide_index"])
@@ -10259,7 +10670,6 @@ def mutate_pptx(
             tc = tcs[col_i]
             txbody = tc.find(f"{{{_NS_A}}}txBody")
             if txbody is None:
-                # OOXML schema order inside `a:tc`: `a:txBody` MUST precede `a:tcPr`!
                 txbody = LET.Element(f"{{{_NS_A}}}txBody")
                 tc.insert(0, txbody)
             _pptx_replace_txbody(txbody, [str(op_spec["text"])])
@@ -10279,12 +10689,20 @@ def mutate_pptx(
             existing_media_nums = [
                 int(m.group(1))
                 for p in parts
-                if (m := re.fullmatch(r"ppt/media/(?:chart|slide_img|corp_icon_)(\d+)\.(?:png|jpe?g|svg|gif)", p, re.IGNORECASE))
+                if (
+                    m := re.fullmatch(
+                        r"ppt/media/(?:chart|slide_img|corp_icon_)(\d+)\.(?:png|jpe?g|svg|gif)",
+                        p,
+                        re.IGNORECASE,
+                    )
+                )
             ]
             add_media: list[tuple[str, bytes]] = []
             add_counter = [max(existing_media_nums, default=0)]
             raw_img_b = _extract_op_image_bytes(op_spec, "add_slide")
-            s_img = _make_slide_image_asset(raw_img_b, op_spec.get("image") if isinstance(op_spec.get("image"), dict) else None)
+            s_img = _make_slide_image_asset(
+                raw_img_b, op_spec.get("image") if isinstance(op_spec.get("image"), dict) else None
+            )
             norm_op = _normalize_pptx_section(dict(op_spec))
 
             use_tpl_layout: _PptxLayoutSpec | None = None
@@ -10335,7 +10753,9 @@ def mutate_pptx(
                 new_xml, extra_img_rels = _build_content_slide(
                     heading=str(op_spec.get("heading") or op_spec.get("title") or "New Slide"),
                     text=op_spec.get("text"),
-                    bullets=list(op_spec.get("bullets") or []) if op_spec.get("bullets") is not None else None,
+                    bullets=list(op_spec.get("bullets") or [])
+                    if op_spec.get("bullets") is not None
+                    else None,
                     table=op_spec.get("table"),
                     watermark=watermark,
                     section=dict(op_spec),
@@ -10453,13 +10873,25 @@ def mutate_pptx(
             _, _, spath = ordered[s_idx]
             raw_img_b = _extract_op_image_bytes(op_spec, "add_image", required=True)
             assert raw_img_b is not None
-            x_emu = _safe_emu(op_spec.get("x_in"), 0.7, min_emu=0, max_emu=max(0, deck_cat.slide_w - 91_440), name="x_in")
-            y_emu = _safe_emu(op_spec.get("y_in"), 1.5, min_emu=0, max_emu=max(0, deck_cat.slide_h - 91_440), name="y_in")
+            x_emu = _safe_emu(
+                op_spec.get("x_in"), 0.7, min_emu=0, max_emu=max(0, deck_cat.slide_w - 91_440), name="x_in"
+            )
+            y_emu = _safe_emu(
+                op_spec.get("y_in"), 1.5, min_emu=0, max_emu=max(0, deck_cat.slide_h - 91_440), name="y_in"
+            )
             w_emu = _safe_emu(
-                op_spec.get("width_in"), 4.5, min_emu=91_440, max_emu=max(91_440, deck_cat.slide_w - x_emu), name="width_in"
+                op_spec.get("width_in"),
+                4.5,
+                min_emu=91_440,
+                max_emu=max(91_440, deck_cat.slide_w - x_emu),
+                name="width_in",
             )
             h_emu = _safe_emu(
-                op_spec.get("height_in"), 3.5, min_emu=91_440, max_emu=max(91_440, deck_cat.slide_h - y_emu), name="height_in"
+                op_spec.get("height_in"),
+                3.5,
+                min_emu=91_440,
+                max_emu=max(91_440, deck_cat.slide_h - y_emu),
+                name="height_in",
             )
             media_p = _add_slide_picture(
                 parts,
@@ -10494,15 +10926,21 @@ def mutate_pptx(
             if sp_tree is None:
                 raise ValueError("malformed slide XML: missing spTree")
             deck_t = _resolve_pptx_theme(None, template_catalog=deck_cat, saved_theme=saved_theme)
-            ic_color = str(op_spec.get("color") or ("scheme:accent1" if deck_t.use_scheme_clr else deck_t.accent))
-            x_emu = _safe_emu(op_spec.get("x_in"), 0.7, min_emu=0, max_emu=max(0, deck_cat.slide_w - 120_000), name="x_in")
-            y_emu = _safe_emu(op_spec.get("y_in"), 1.5, min_emu=0, max_emu=max(0, deck_cat.slide_h - 120_000), name="y_in")
-            max_sz = min(3_657_600, max(120_000, deck_cat.slide_w - x_emu), max(120_000, deck_cat.slide_h - y_emu))
+            ic_color = str(
+                op_spec.get("color") or ("scheme:accent1" if deck_t.use_scheme_clr else deck_t.accent)
+            )
+            x_emu = _safe_emu(
+                op_spec.get("x_in"), 0.7, min_emu=0, max_emu=max(0, deck_cat.slide_w - 120_000), name="x_in"
+            )
+            y_emu = _safe_emu(
+                op_spec.get("y_in"), 1.5, min_emu=0, max_emu=max(0, deck_cat.slide_h - 120_000), name="y_in"
+            )
+            max_sz = min(
+                3_657_600, max(120_000, deck_cat.slide_w - x_emu), max(120_000, deck_cat.slide_h - y_emu)
+            )
             sz_emu = _safe_emu(op_spec.get("size_in"), 0.55, min_emu=120_000, max_emu=max_sz, name="size_in")
             badge_fill = (
-                str(op_spec.get("badge_color") or deck_t.accent_soft)
-                if op_spec.get("badge", True)
-                else None
+                str(op_spec.get("badge_color") or deck_t.accent_soft) if op_spec.get("badge", True) else None
             )
 
             class _MutSeq:
@@ -10536,7 +10974,13 @@ def mutate_pptx(
                 existing_m_nums = [
                     int(m.group(1))
                     for p in parts
-                    if (m := re.fullmatch(r"ppt/media/(?:chart|slide_img|corp_icon_)(\d+)\.(?:png|jpe?g|svg|gif)", p, re.IGNORECASE))
+                    if (
+                        m := re.fullmatch(
+                            r"ppt/media/(?:chart|slide_img|corp_icon_)(\d+)\.(?:png|jpe?g|svg|gif)",
+                            p,
+                            re.IGNORECASE,
+                        )
+                    )
                 ]
                 add_m: list[tuple[str, bytes]] = []
                 add_mc = [max(existing_m_nums, default=0)]
@@ -10650,7 +11094,6 @@ def mutate_pptx(
                     sld_lst.remove(el)
                 for i in new_order:
                     sld_lst.append(els[i])
-            # Keep `<p14:sectionLst>` consistent with the reordered slide sequence (N10; remove enclosing <p:ext>)
             _remove_pptx_section_lst(pres_root)
             parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
             audit_all_slides = True
@@ -10698,11 +11141,6 @@ def mutate_pptx(
     }
 
 
-# ==============================================================================
-# UNIFIED DISPATCHERS
-# ==============================================================================
-
-
 def inspect_office(
     data: bytes,
     *,
@@ -10748,7 +11186,6 @@ def export_office_content(
     if family == "powerpoint":
         return export_pptx_html(data, table_format=table_format, include_notes=include_notes)
 
-    # Excel / CSV -> HTML table, Markdown table, or formula-safe CSV (using csv.writer) via DukeSheets!
     if (filename or "").lower().endswith(".csv"):
         wb = _open_csv(data)
     else:

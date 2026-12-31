@@ -213,7 +213,14 @@ def scan_work(
     do_hash: bool = False,
 ) -> dict[str, Any]:
     """Compare ``work`` against ``known_compact`` without following symlinks."""
-    lost = {"unchanged": [], "changed": [], "deleted": [], "unstable": [], "over_limit": [], "workspace_lost": True}
+    lost = {
+        "unchanged": [],
+        "changed": [],
+        "deleted": [],
+        "unstable": [],
+        "over_limit": [],
+        "workspace_lost": True,
+    }
     if ended or check_mark(work, control_dir, expected_mark) != "ok":
         return lost
 
@@ -275,9 +282,10 @@ def scan_work(
     unstable: list[str] = []
     seen_paths: set[str] = set()
 
-    # Remote /proc scan checks open-for-write before unchanged; local defers lsof until candidates exist.
     inos: set[int] = set()
-    dev_inos: set[tuple[int, int]] = _proc_open_for_write() if (check_open and open_writer_fn is None) else set()
+    dev_inos: set[tuple[int, int]] = (
+        _proc_open_for_write() if (check_open and open_writer_fn is None) else set()
+    )
 
     for item in seen:
         rel, size, mtime_ns, mode, dev, ino = item
@@ -760,7 +768,9 @@ def dispatch_remote(op: str, args: dict[str, Any]) -> Any:
             f.write(base64.b64decode(args["b64"]))
         return {"ok": True}
     if op == "place_file":
-        place_file(".", args["src"], args["rel"], mtime_ns=int(args.get("mt", 0)), mode=int(args.get("mode", 0)))
+        place_file(
+            ".", args["src"], args["rel"], mtime_ns=int(args.get("mt", 0)), mode=int(args.get("mode", 0))
+        )
         return {"ok": True}
     if op == "get_file":
         return {"b64": base64.b64encode(get_file(".", args["rel"], int(args["limit"]))).decode("ascii")}

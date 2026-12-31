@@ -12,7 +12,9 @@ from starlette.testclient import TestClient
 
 def test_untrusted_sandbox_envs_never_receive_platform_trace_context(tmp_path, monkeypatch):
     """M9: Untrusted sandbox code & disposable workers must not receive spoofable/unused trace env vars."""
-    setup_telemetry("conclave-sandbox-test", instrument_httpx=False, instrument_psycopg=False, instrument_botocore=False)
+    setup_telemetry(
+        "conclave-sandbox-test", instrument_httpx=False, instrument_psycopg=False, instrument_botocore=False
+    )
     backend = LocalBackend(root=str(tmp_path))
     with start_span("sandbox.exec"):
         env = backend._env(str(tmp_path))

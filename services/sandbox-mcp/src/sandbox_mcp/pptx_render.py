@@ -52,7 +52,7 @@ _MAX_CANVAS_HEIGHT = 1800
 _MAX_CANVAS_PIXELS = 1_600_000
 _MAX_EMBEDDED_IMAGE_PIXELS = 16_000_000
 _MAX_EMBEDDED_IMAGE_DIM = 10_000
-_MAX_OUTPUT_IMAGE_BYTES = 285_000  # 6 x 285 KB = 1.71 MB < 1.8 MB server aggregate cap (L1, Low #9)
+_MAX_OUTPUT_IMAGE_BYTES = 285_000
 _MAX_NODES_PER_SLIDE = 500
 _MAX_CUST_PATHS = 64
 _MAX_CUST_CMDS = 512
@@ -81,11 +81,11 @@ def _find_font_paths() -> tuple[str | None, str | None, str | None, str | None]:
         import matplotlib
 
         dirs.append(Path(matplotlib.get_data_path()) / "fonts" / "ttf")
-    except Exception:  # noqa: BLE001, S110
+    except Exception:
         pass
     try:
         dirs.append(Path(__file__).resolve().parent / "fonts")
-    except Exception:  # noqa: BLE001, S110
+    except Exception:
         pass
     dirs.extend(
         [
@@ -116,7 +116,9 @@ def _find_font_paths() -> tuple[str | None, str | None, str | None, str | None]:
 _FONT_PATHS: tuple[str | None, str | None, str | None, str | None] | None = None
 
 
-def _get_font(ImageFont: Any, *, size_px: int, bold: bool = False, serif: bool = False, cache: dict[Any, Any]) -> Any:
+def _get_font(
+    ImageFont: Any, *, size_px: int, bold: bool = False, serif: bool = False, cache: dict[Any, Any]
+) -> Any:
     global _FONT_PATHS
     if _FONT_PATHS is None:
         _FONT_PATHS = _find_font_paths()
@@ -130,7 +132,7 @@ def _get_font(ImageFont: Any, *, size_px: int, bold: bool = False, serif: bool =
     if path:
         try:
             font = ImageFont.truetype(path, sz)
-        except Exception:  # noqa: BLE001
+        except Exception:
             font = None
     if font is None:
         try:
@@ -217,7 +219,9 @@ def _resolve_fill(
     return None
 
 
-def _resolve_bg_color(root: LET._Element | None, clr_scheme: dict[str, str], clr_map: dict[str, str]) -> str | None:
+def _resolve_bg_color(
+    root: LET._Element | None, clr_scheme: dict[str, str], clr_map: dict[str, str]
+) -> str | None:
     if root is None:
         return None
     bg = root.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}bg")
@@ -249,7 +253,7 @@ def _rel_map_for(parts: dict[str, bytes], owner_part: str) -> dict[str, str]:
             tgt = _resolve_part_key(parts, owner_part, rel.get("Target", ""))
             if rid and tgt:
                 out[rid] = tgt
-    except Exception:  # noqa: BLE001, S110
+    except Exception:
         pass
     return out
 
@@ -272,7 +276,7 @@ def _wrap_runs(
     def _tw(s: str, f: Any) -> float:
         try:
             return float(draw.textlength(s, font=f))
-        except Exception:  # noqa: BLE001
+        except Exception:
             bb = f.getbbox(s)
             return float(bb[2] - bb[0]) if bb else len(s) * 7.0
 
@@ -353,18 +357,31 @@ def _draw_cust_geom(
                 cur_poly = []
                 pt = cmd.find(f"{{{_NS_A}}}pt")
                 if pt is not None:
-                    cur_poly.append((x0 + _safe_float(pt.get("x"), 0.0) * sx, y0 + _safe_float(pt.get("y"), 0.0) * sy))
+                    cur_poly.append(
+                        (x0 + _safe_float(pt.get("x"), 0.0) * sx, y0 + _safe_float(pt.get("y"), 0.0) * sy)
+                    )
             elif loc == "lnTo":
                 pt = cmd.find(f"{{{_NS_A}}}pt")
                 if pt is not None:
-                    cur_poly.append((x0 + _safe_float(pt.get("x"), 0.0) * sx, y0 + _safe_float(pt.get("y"), 0.0) * sy))
+                    cur_poly.append(
+                        (x0 + _safe_float(pt.get("x"), 0.0) * sx, y0 + _safe_float(pt.get("y"), 0.0) * sy)
+                    )
             elif loc == "cubicBezTo":
                 pts = cmd.findall(f"{{{_NS_A}}}pt")
                 if len(pts) == 3 and cur_poly:
                     p0 = cur_poly[-1]
-                    p1 = (x0 + _safe_float(pts[0].get("x"), 0.0) * sx, y0 + _safe_float(pts[0].get("y"), 0.0) * sy)
-                    p2 = (x0 + _safe_float(pts[1].get("x"), 0.0) * sx, y0 + _safe_float(pts[1].get("y"), 0.0) * sy)
-                    p3 = (x0 + _safe_float(pts[2].get("x"), 0.0) * sx, y0 + _safe_float(pts[2].get("y"), 0.0) * sy)
+                    p1 = (
+                        x0 + _safe_float(pts[0].get("x"), 0.0) * sx,
+                        y0 + _safe_float(pts[0].get("y"), 0.0) * sy,
+                    )
+                    p2 = (
+                        x0 + _safe_float(pts[1].get("x"), 0.0) * sx,
+                        y0 + _safe_float(pts[1].get("y"), 0.0) * sy,
+                    )
+                    p3 = (
+                        x0 + _safe_float(pts[2].get("x"), 0.0) * sx,
+                        y0 + _safe_float(pts[2].get("y"), 0.0) * sy,
+                    )
                     for step in range(1, 7):
                         t = step / 6.0
                         mt = 1.0 - t
@@ -391,7 +408,6 @@ def _encode_bounded_preview_image(rgb: Any, Image: Any) -> tuple[bytes, str, int
     if len(img_bytes) <= 190_000:
         return img_bytes, "image/png", cur.width, cur.height
 
-    # Borderline slide: a slightly tighter zlib level often keeps lossless PNG under 190 KB without JPEG.
     if len(img_bytes) <= 260_000:
         buf2 = io.BytesIO()
         cur.save(buf2, format="PNG", compress_level=6)
@@ -399,14 +415,12 @@ def _encode_bounded_preview_image(rgb: Any, Image: Any) -> tuple[bytes, str, int
         if len(img_bytes2) <= 190_000:
             return img_bytes2, "image/png", cur.width, cur.height
 
-    # Fast JPEG without expensive Huffman optimize pass first.
     jbuf = io.BytesIO()
     cur.save(jbuf, format="JPEG", quality=84)
     img_bytes = jbuf.getvalue()
     if len(img_bytes) <= _MAX_OUTPUT_IMAGE_BYTES:
         return img_bytes, "image/jpeg", cur.width, cur.height
 
-    # Estimate whether lower quality fits directly, skipping redundant intermediate passes.
     qualities = (66,) if len(img_bytes) > int(_MAX_OUTPUT_IMAGE_BYTES * 1.35) else (74, 62)
     for quality in qualities:
         jbuf = io.BytesIO()
@@ -415,9 +429,9 @@ def _encode_bounded_preview_image(rgb: Any, Image: Any) -> tuple[bytes, str, int
         if len(img_bytes) <= _MAX_OUTPUT_IMAGE_BYTES:
             return img_bytes, "image/jpeg", cur.width, cur.height
 
-    # Still over budget (rare extremely noisy/dense slide): estimate starting scale and continue
-    # monotonically downward until encoded bytes fit within `_MAX_OUTPUT_IMAGE_BYTES`.
-    est_scale = min(0.85, max(0.22, math.sqrt(_MAX_OUTPUT_IMAGE_BYTES / float(max(1, len(img_bytes)))) * 0.92))
+    est_scale = min(
+        0.85, max(0.22, math.sqrt(_MAX_OUTPUT_IMAGE_BYTES / float(max(1, len(img_bytes)))) * 0.92)
+    )
     base_scales = (1.0, 0.85, 0.72, 0.60, 0.50, 0.40, 0.30, 0.22)
     scales = sorted({round(est_scale, 3), *(s for s in base_scales if s < est_scale)}, reverse=True)
     for scale_f in scales:
@@ -471,7 +485,6 @@ def render_pptx_slides(
     else:
         chosen = list(range(min(cap, total)))
 
-    # M1: Strictly bound canvas dimensions & total pixel count even for extreme aspect ratios
     slide_w = max(914_400, cat.slide_w)
     slide_h = max(914_400, cat.slide_h)
     w_px = max(320, min(_MAX_CANVAS_WIDTH, _safe_int(width_px, DEFAULT_PREVIEW_WIDTH)))
@@ -502,7 +515,7 @@ def render_pptx_slides(
         if p not in parsed_xml:
             try:
                 parsed_xml[p] = _parse_xml(parts[p])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 parsed_xml[p] = None
         return parsed_xml[p]
 
@@ -589,18 +602,26 @@ def render_pptx_slides(
                     rpr = ch.find(f"{{{_NS_A}}}rPr")
                     rsz = _safe_int(rpr.get("sz") if rpr is not None else None, 0) or default_sz
                     rsz = max(400, min(40_000, rsz))
-                    rbold = (rpr.get("b") == "1") if (rpr is not None and rpr.get("b") is not None) else default_bold
+                    rbold = (
+                        (rpr.get("b") == "1")
+                        if (rpr is not None and rpr.get("b") is not None)
+                        else default_bold
+                    )
                     rserif = default_serif
                     if rpr is not None:
                         lat = rpr.find(f"{{{_NS_A}}}latin")
                         if lat is not None and lat.get("typeface"):
                             tf_l = lat.get("typeface", "").lower()
-                            rserif = any(k in tf_l for k in ("georgia", "times", "serif", "garamond", "cambria"))
+                            rserif = any(
+                                k in tf_l for k in ("georgia", "times", "serif", "garamond", "cambria")
+                            )
                     clr_res = _resolve_fill(rpr, clr_scheme, clr_map) if rpr is not None else None
                     fg_rgba = _hex_to_rgba(clr_res[0], clr_res[1]) if clr_res else _hex_to_rgba(default_fg)
                     f_px = max(7.0, min(320.0, (rsz / 100.0) * pt_to_px * scale_mult))
                     max_f_px = max(max_f_px, f_px)
-                    font = _get_font(ImageFont, size_px=round(f_px), bold=rbold, serif=rserif, cache=font_cache)
+                    font = _get_font(
+                        ImageFont, size_px=round(f_px), bold=rbold, serif=rserif, cache=font_cache
+                    )
                     runs.append((txt, font, fg_rgba))
                 if not runs:
                     continue
@@ -610,7 +631,9 @@ def render_pptx_slides(
                     continue
                 line_h = max_f_px * ln_mult
                 p_h = spc_bef + len(wrapped) * line_h + spc_aft
-                blocks.append({"lines": wrapped, "algn": algn, "line_h": line_h, "spc_bef": spc_bef, "spc_aft": spc_aft})
+                blocks.append(
+                    {"lines": wrapped, "algn": algn, "line_h": line_h, "spc_bef": spc_bef, "spc_aft": spc_aft}
+                )
                 tot_h += p_h
             return blocks, tot_h
 
@@ -640,7 +663,7 @@ def render_pptx_slides(
                 for seg_t, seg_f, _ in line_runs:
                     try:
                         line_w += float(draw.textlength(seg_t, font=seg_f))
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         line_w += len(seg_t) * 7.0
                 if algn == "ctr":
                     cx = inner_x + max(0.0, (inner_w - line_w) / 2.0)
@@ -652,7 +675,7 @@ def render_pptx_slides(
                     draw.text((cx, cy), seg_t, font=seg_f, fill=seg_c)
                     try:
                         cx += float(draw.textlength(seg_t, font=seg_f))
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         cx += len(seg_t) * 7.0
                 cy += lh
             cy += blk["spc_aft"]
@@ -726,7 +749,7 @@ def render_pptx_slides(
                             tx_map=(sub_ox, sub_oy, sub_sx, sub_sy),
                             budget=budget,
                         )
-                    except Exception:  # noqa: BLE001, S112
+                    except Exception:
                         continue
             return
 
@@ -744,8 +767,6 @@ def render_pptx_slides(
             if not mpart or mpart not in parts:
                 return
 
-            # M1: Compute visible intersection with the canvas BEFORE resizing so an arbitrarily huge
-            # shape extent (e.g. 100x slide size) can NEVER allocate multi-GB resize buffers!
             px0_f = (ox + x * sx) * emu_to_px_x
             py0_f = (oy + y * sy) * emu_to_px_y
             pw_f = (cx * sx) * emu_to_px_x
@@ -767,7 +788,6 @@ def render_pptx_slides(
             Image.MAX_IMAGE_PIXELS = _MAX_EMBEDDED_IMAGE_PIXELS
             try:
                 with Image.open(io.BytesIO(parts[mpart])) as raw_im:
-                    # M1: Explicit pre-decode pixel check (Pillow raises only above 2 * MAX_IMAGE_PIXELS)
                     rw0, rh0 = raw_im.size
                     if (
                         rw0 <= 0
@@ -786,7 +806,6 @@ def render_pptx_slides(
                         cr = max(cl + 1, min(iw, iw - int(iw * _safe_int(sr.get("r"), 0) / 100_000)))
                         cb = max(ct + 1, min(ih, ih - int(ih * _safe_int(sr.get("b"), 0) / 100_000)))
                         im = im.crop((cl, ct, cr, cb))
-                    # Crop to the visible canvas portion when the target box extends past canvas edges
                     if vx0 > px0_f or vy0 > py0_f or vx1 < px1_f or vy1 < py1_f:
                         iw, ih = im.size
                         u0 = max(0.0, min(1.0, (vx0 - px0_f) / pw_f))
@@ -800,7 +819,7 @@ def render_pptx_slides(
                         im = im.crop((sc_x0, sc_y0, sc_x1, sc_y1))
                     im = im.resize((vis_w, vis_h), Image.Resampling.LANCZOS)
                     canvas.alpha_composite(im, (vx0, vy0))
-            except Exception:  # noqa: BLE001, S110
+            except Exception:
                 pass
             finally:
                 Image.MAX_IMAGE_PIXELS = prev_max
@@ -858,8 +877,15 @@ def render_pptx_slides(
                             parts_f = (gd.get("fmla") or "").split()
                             if len(parts_f) >= 2:
                                 adj = _safe_int(parts_f[1], 12_000)
-                    rad = max(2, min(int(min(pw, ph) * 0.45), int(min(pw, ph) * (max(0, min(50_000, adj)) / 100_000.0))))
-                    draw.rounded_rectangle([px0, py0, px1, py1], radius=rad, fill=fill_rgba, outline=ln_rgba, width=ln_w_px)
+                    rad = max(
+                        2,
+                        min(
+                            int(min(pw, ph) * 0.45), int(min(pw, ph) * (max(0, min(50_000, adj)) / 100_000.0))
+                        ),
+                    )
+                    draw.rounded_rectangle(
+                        [px0, py0, px1, py1], radius=rad, fill=fill_rgba, outline=ln_rgba, width=ln_w_px
+                    )
                 elif prst == "line":
                     draw.line([(px0, py0), (px1, py1)], fill=ln_rgba or fill_rgba, width=max(1, ln_w_px))
                 else:
@@ -869,7 +895,13 @@ def render_pptx_slides(
             if txbody is not None:
                 if ph_type:
                     def_sz, def_b, inh_algn, inh_fg = _extract_placeholder_default_style(
-                        lroot, mroot, ph_type, ph_idx, scale=canvas_scale, clr_scheme=clr_scheme, clr_map=clr_map
+                        lroot,
+                        mroot,
+                        ph_type,
+                        ph_idx,
+                        scale=canvas_scale,
+                        clr_scheme=clr_scheme,
+                        clr_map=clr_map,
                     )
                 else:
                     def_sz, def_b, inh_algn, inh_fg = int(1400 * canvas_scale), False, None, None
@@ -919,7 +951,9 @@ def render_pptx_slides(
                     tc_pr = tc.find(f"{{{_NS_A}}}tcPr")
                     c_fill = _resolve_fill(tc_pr, clr_scheme, clr_map)
                     if c_fill:
-                        draw.rectangle([c_x0, c_y0, c_x0 + c_w, c_y0 + c_h], fill=_hex_to_rgba(c_fill[0], c_fill[1]))
+                        draw.rectangle(
+                            [c_x0, c_y0, c_x0 + c_w, c_y0 + c_h], fill=_hex_to_rgba(c_fill[0], c_fill[1])
+                        )
                     if tc_pr is not None:
                         for btag, seg in (
                             ("lnT", [(c_x0, c_y0), (c_x0 + c_w, c_y0)]),
@@ -931,13 +965,25 @@ def render_pptx_slides(
                             bf = _resolve_fill(bel, clr_scheme, clr_map) if bel is not None else None
                             if bf:
                                 bw_emu = _safe_int(bel.get("w") if bel is not None else None, 9525)
-                                draw.line(seg, fill=_hex_to_rgba(bf[0], bf[1]), width=max(1, min(12, round(bw_emu * emu_to_px_y))))
+                                draw.line(
+                                    seg,
+                                    fill=_hex_to_rgba(bf[0], bf[1]),
+                                    width=max(1, min(12, round(bw_emu * emu_to_px_y))),
+                                )
                     ctx = tc.find(f"{{{_NS_A}}}txBody")
                     if ctx is not None:
-                        mar_l = _safe_int(tc_pr.get("marL") if tc_pr is not None else None, 91_440) * emu_to_px_x
-                        mar_r = _safe_int(tc_pr.get("marR") if tc_pr is not None else None, 91_440) * emu_to_px_x
-                        mar_t = _safe_int(tc_pr.get("marT") if tc_pr is not None else None, 45_720) * emu_to_px_y
-                        mar_b = _safe_int(tc_pr.get("marB") if tc_pr is not None else None, 45_720) * emu_to_px_y
+                        mar_l = (
+                            _safe_int(tc_pr.get("marL") if tc_pr is not None else None, 91_440) * emu_to_px_x
+                        )
+                        mar_r = (
+                            _safe_int(tc_pr.get("marR") if tc_pr is not None else None, 91_440) * emu_to_px_x
+                        )
+                        mar_t = (
+                            _safe_int(tc_pr.get("marT") if tc_pr is not None else None, 45_720) * emu_to_px_y
+                        )
+                        mar_b = (
+                            _safe_int(tc_pr.get("marB") if tc_pr is not None else None, 45_720) * emu_to_px_y
+                        )
                         _draw_txbody(
                             draw,
                             ctx,
@@ -1010,9 +1056,11 @@ def render_pptx_slides(
         snum = str(s_idx + 1)
         node_budget = [_MAX_NODES_PER_SLIDE]
 
-        # H3d: Honour showMasterSp on BOTH slide and layout
         slide_shows_master = (sroot.get("showMasterSp") or "1").strip().lower() not in ("0", "false")
-        layout_shows_master = lroot is None or (lroot.get("showMasterSp") or "1").strip().lower() not in ("0", "false")
+        layout_shows_master = lroot is None or (lroot.get("showMasterSp") or "1").strip().lower() not in (
+            "0",
+            "false",
+        )
         layers: list[tuple[LET._Element | None, dict[str, str], bool]] = []
         if slide_shows_master and layout_shows_master:
             layers.append((mroot, m_rels, True))
@@ -1048,8 +1096,7 @@ def render_pptx_slides(
                             tx_map=ident_tx,
                             budget=node_budget,
                         )
-                    except Exception:  # noqa: BLE001, S112
-                        # L2: A single malformed shape attribute never aborts the slide preview
+                    except Exception:
                         continue
 
         rgb = canvas.convert("RGB")
@@ -1073,7 +1120,7 @@ def render_pptx_slides(
     if include_qa:
         try:
             out["qa"] = audit_pptx_layout(parts)
-        except Exception:  # noqa: BLE001
+        except Exception:
             out["qa"] = {
                 "score": 100,
                 "passed": True,

@@ -12,7 +12,6 @@ from pathlib import Path
 from . import py_worker, sandbox_helpers
 from .backends import Backend
 
-#: Seconds a cell gets to stop by itself after its time is up, before its Python is ended.
 GRACE = 5
 PREWARM = [m for m in os.environ.get("CONCLAVE_SANDBOX_PREWARM", "numpy,pandas").split(",") if m]
 
@@ -91,7 +90,9 @@ class Worker:
         if r.exit_code != 0 or r.stdout.strip() != "ready":
             raise RuntimeError(f"Python did not start: {r.stderr.strip()[-300:]}")
 
-    async def ask(self, handle: dict, key: str, gen: int, op: str, *, wait: int = 15, **fields: object) -> dict:
+    async def ask(
+        self, handle: dict, key: str, gen: int, op: str, *, wait: int = 15, **fields: object
+    ) -> dict:
         b = self.backend
         nonce = secrets.token_hex(16)
         raw = bytes.fromhex(key)
@@ -104,7 +105,6 @@ class Worker:
             r.timed_out or r.exit_code not in (0, py_worker.EXIT_NO_WORKER, py_worker.EXIT_CUT)
         ):
             raise WorkerUnreachable(f"{op} failed transiently (exit={r.exit_code}, timed_out={r.timed_out})")
-        # Whatever came back, only a reply sealed with the key for this very question counts.
         body = py_worker.unseal(raw, "reply", r.stdout.encode()) if r.exit_code == 0 else None
         if not body or body.get("nonce") != nonce or body.get("gen") != gen:
             if op == "run" and r.exit_code != py_worker.EXIT_NO_WORKER:
@@ -113,8 +113,9 @@ class Worker:
         return body
 
     async def run(self, handle: dict, key: str, gen: int, cell: str, code: str, timeout: int) -> dict:
-        # The supervisor enforces the limit itself; ours only matters if it has stopped answering.
-        got = await self.ask(handle, key, gen, "run", wait=timeout + GRACE + 150, cell=cell, code=code, timeout=timeout)
+        got = await self.ask(
+            handle, key, gen, "run", wait=timeout + GRACE + 150, cell=cell, code=code, timeout=timeout
+        )
         if not got.get("ok"):
             if got.get("busy"):
                 raise WorkerBusy(got["busy"])

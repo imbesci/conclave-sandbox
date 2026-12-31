@@ -48,16 +48,15 @@ from .pptx_templates import (
     validate_font_bytes,
 )
 
-# Default 16:9 widescreen dimensions in EMU (1 inch = 914,400 EMU)
-SLIDE_W = 12_192_000  # 13.333 in
-SLIDE_H = 6_858_000   # 7.500 in
-MARGIN_X = 640_000    # 0.70 in
-CONTENT_W = SLIDE_W - 2 * MARGIN_X  # 10,912,000 (~11.93 in)
+SLIDE_W = 12_192_000
+SLIDE_H = 6_858_000
+MARGIN_X = 640_000
+CONTENT_W = SLIDE_W - 2 * MARGIN_X
 
 HEADER_RULE_Y = 1_160_000
 BODY_TOP = 1_300_000
 BODY_BOT = 6_260_000
-BODY_H = BODY_BOT - BODY_TOP  # 4,960,000 (~5.42 in)
+BODY_H = BODY_BOT - BODY_TOP
 FOOTER_RULE_Y = 6_360_000
 FOOTER_TEXT_Y = 6_410_000
 
@@ -72,11 +71,11 @@ _BOLD_SPAN_RE = re.compile(r"\*\*([^*]+)\*\*")
 class BrandLogoAsset:
     """Validated raster logo ready for deduplicated embedding across slides."""
 
-    media_path: str  # e.g. "ppt/media/brand_logo.png"
-    rel_target: str  # e.g. "../media/brand_logo.png"
+    media_path: str
+    rel_target: str
     width_px: int
     height_px: int
-    ext: str  # "png" | "jpeg"
+    ext: str
 
 
 @dataclass(frozen=True)
@@ -86,10 +85,10 @@ class SlideImageAsset:
     data: bytes
     width_px: int
     height_px: int
-    ext: str  # "png" | "jpeg"
+    ext: str
     caption: str = ""
-    position: str = "right"  # "right" | "left" | "full" | "top"
-    fit: str = "contain"  # "contain" | "cover"
+    position: str = "right"
+    fit: str = "contain"
 
 
 @dataclass(frozen=True)
@@ -493,7 +492,6 @@ def _synthesize_theme_from_colors(
     eff_primary = normalize_hex(primary) or ("1E293B" if eff_dark else "0F172A")
     eff_accent = normalize_hex(accent) or ("38BDF8" if eff_dark else "2563EB")
 
-    # Derive cohesive surface, border, text, title, muted, cover, and table colors
     bg_is_tinted = (not eff_dark) and (relative_luminance(eff_bg) < 0.86)
     if eff_dark:
         surface = normalize_hex(ov.get("surface")) or blend_hex(eff_bg, "FFFFFF", 0.06)
@@ -515,12 +513,13 @@ def _synthesize_theme_from_colors(
         surface = normalize_hex(ov.get("surface")) or (
             blend_hex("FFFFFF", eff_bg, 0.10) if bg_is_tinted else blend_hex(eff_bg, eff_primary, 0.035)
         )
-        border = normalize_hex(ov.get("border")) or blend_hex(eff_bg, eff_primary, 0.22 if bg_is_tinted else 0.14)
+        border = normalize_hex(ov.get("border")) or blend_hex(
+            eff_bg, eff_primary, 0.22 if bg_is_tinted else 0.14
+        )
         title = normalize_hex(ov.get("title")) or ensure_contrast(eff_primary, eff_bg, 5.5)
         text = normalize_hex(ov.get("text")) or (
             blend_hex(eff_primary, "111827", 0.20) if bg_is_tinted else "1E293B"
         )
-        # Derive muted & footer in the palette's own hue family so warm/tinted decks never get cool-slate grays
         muted = normalize_hex(ov.get("muted")) or (
             blend_hex(text, eff_bg, 0.34) if bg_is_tinted else "64748B"
         )
@@ -545,7 +544,6 @@ def _synthesize_theme_from_colors(
         negative = normalize_hex(ov.get("negative")) or ("A62626" if bg_is_tinted else "DC2626")
         warning = normalize_hex(ov.get("warning")) or ("B45309" if bg_is_tinted else "D97706")
 
-    # WCAG contrast hardening across every foreground/background surface
     title = ensure_contrast(title, eff_bg, 4.5)
     title = ensure_contrast(title, surface, 4.5)
     text = ensure_contrast(text, eff_bg, 4.5)
@@ -556,14 +554,18 @@ def _synthesize_theme_from_colors(
     eff_accent = ensure_contrast(eff_accent, eff_bg, 2.8)
     eff_accent = ensure_contrast(eff_accent, surface, 2.8)
     table_hdr_fg = normalize_hex(ov.get("table_hdr_fg")) or (
-        "FFFFFF" if contrast_ratio("FFFFFF", table_hdr_bg) >= contrast_ratio("0F172A", table_hdr_bg) else "0F172A"
+        "FFFFFF"
+        if contrast_ratio("FFFFFF", table_hdr_bg) >= contrast_ratio("0F172A", table_hdr_bg)
+        else "0F172A"
     )
     table_hdr_fg = ensure_contrast(table_hdr_fg, table_hdr_bg, 4.5)
-    cover_sub = normalize_hex(ov.get("cover_sub")) or ensure_contrast(blend_hex("FFFFFF", cover_bg, 0.20), cover_bg, 4.5)
-    cover_meta = normalize_hex(ov.get("cover_meta")) or ensure_contrast(blend_hex("FFFFFF", cover_bg, 0.35), cover_bg, 3.5)
+    cover_sub = normalize_hex(ov.get("cover_sub")) or ensure_contrast(
+        blend_hex("FFFFFF", cover_bg, 0.20), cover_bg, 4.5
+    )
+    cover_meta = normalize_hex(ov.get("cover_meta")) or ensure_contrast(
+        blend_hex("FFFFFF", cover_bg, 0.35), cover_bg, 3.5
+    )
 
-    # Chart palette: honor explicit caller palette first; otherwise derive a harmonious brand-matched
-    # palette with guaranteed contrast against BOTH canvas `bg` and card `surface` (zero white-on-white or random blue!)
     explicit_pal = ov.get("chart_palette")
     if isinstance(explicit_pal, (list, tuple)) and explicit_pal:
         pal: list[str] = []
@@ -581,7 +583,12 @@ def _synthesize_theme_from_colors(
         if isinstance(chart_palette, (list, tuple)):
             for c in chart_palette:
                 hx = normalize_hex(c)
-                if hx and hx not in seed_pal and contrast_ratio(hx, eff_bg) >= 2.1 and contrast_ratio(hx, surface) >= 2.1:
+                if (
+                    hx
+                    and hx not in seed_pal
+                    and contrast_ratio(hx, eff_bg) >= 2.1
+                    and contrast_ratio(hx, surface) >= 2.1
+                ):
                     seed_pal.append(hx)
         pal = list(
             harmonious_palette_colors(
@@ -622,7 +629,9 @@ def _synthesize_theme_from_colors(
         body_font=_clean_font_name(body_font),
         mono_font=_clean_font_name(mono_font, "Consolas"),
         brand_name=str(ov.get("brand_name") or ov.get("name") or "").strip()[:80],
-        footer_text=str(ov.get("footer_text") or ov.get("confidentiality") or ov.get("disclaimer") or "").strip()[:140],
+        footer_text=str(
+            ov.get("footer_text") or ov.get("confidentiality") or ov.get("disclaimer") or ""
+        ).strip()[:140],
         use_scheme_clr=bool(use_scheme_clr),
         logo_position=str(ov.get("logo_position") or "top_right").strip().lower(),
         logo_width_in=_safe_logo_width(ov.get("logo_width_in"), 1.35),
@@ -633,7 +642,6 @@ def _synthesize_theme_from_colors(
 
 def theme_from_template_catalog(cat: TemplateCatalog) -> DeckTheme:
     """Derive a WCAG-safe `DeckTheme` directly from an inspected corporate PowerPoint template."""
-    # H3: Exact round-trip for Conclave's own built-in presets when theme XML matches the preset unchanged
     preset_key = (cat.theme_name or "").strip().lower()
     if preset_key in THEMES:
         p = THEMES[preset_key]
@@ -650,7 +658,6 @@ def theme_from_template_catalog(cat: TemplateCatalog) -> DeckTheme:
     if cat.styling_mode == "slide_shapes" and (cat.detected_slide_palette or cat.detected_text_hex):
         bg = cat.detected_slide_bg or cat.master_bg_hex or cat.resolve_scheme_hex("bg1") or "FFFFFF"
         surf = cat.detected_surface_hex
-        # Exclude canvas bg and elevated card surface from foreground/accent palette candidates
         pal = [
             c
             for c in cat.detected_slide_palette
@@ -661,13 +668,16 @@ def theme_from_template_catalog(cat: TemplateCatalog) -> DeckTheme:
         ]
         primary = cat.detected_text_hex or (pal[0] if pal else "0F172A")
         accent = next((c for c in pal if c != primary), primary)
-        # Prefer the primary clean body family (skip "Black"/"Heavy" ultra-condensed display faces for body text)
         clean_fonts = [
             f
             for f in cat.detected_fonts
             if not any(tag in f.lower() for tag in (" black", " heavy", " ultra", " extrabold"))
         ]
-        h_font = clean_fonts[0] if clean_fonts else (cat.detected_fonts[0] if cat.detected_fonts else cat.major_font)
+        h_font = (
+            clean_fonts[0]
+            if clean_fonts
+            else (cat.detected_fonts[0] if cat.detected_fonts else cat.major_font)
+        )
         b_font = clean_fonts[0] if clean_fonts else h_font
         ov_shape: dict[str, Any] = {}
         if surf:
@@ -701,15 +711,16 @@ def theme_from_template_catalog(cat: TemplateCatalog) -> DeckTheme:
         if k in cat.clr_scheme
     ]
     accent = accents[0] if accents else "2563EB"
-    # N4: On dark decks `tx2` is a light text slot; derive dark `primary` from dark `bg2`/`bg` so cover/table headers stay dark!
     if dark_bg:
         primary = bg2 if (bg2 and is_dark_color(bg2)) else bg
     else:
         primary = tx2 if (tx2 and contrast_ratio(tx2, bg) >= 2.5) else tx1
-    # Check if the cover layout has an explicit dark brand background
     cover_layout = cat.pick_layout(prefer_roles=("cover",))
     cover_bg = cover_layout.bg_hex if (cover_layout and cover_layout.bg_hex) else None
-    ov: dict[str, Any] = {"title": tx1, "text": tx2 if (dark_bg and tx2 and contrast_ratio(tx2, bg) >= 4.5) else tx1}
+    ov: dict[str, Any] = {
+        "title": tx1,
+        "text": tx2 if (dark_bg and tx2 and contrast_ratio(tx2, bg) >= 4.5) else tx1,
+    }
     if bg2 and bg2 != bg and is_dark_color(bg2) == dark_bg:
         ov["surface"] = bg2
     if cover_bg:
@@ -750,7 +761,6 @@ def resolve_theme(
         preset_name = name.strip()
 
     if isinstance(brand, dict):
-        # Flatten nested `colors` dict if provided
         if isinstance(brand.get("colors"), dict):
             explicit_dict.update(brand["colors"])
         for k, v in brand.items():
@@ -765,12 +775,13 @@ def resolve_theme(
         nested = explicit_dict.pop("colors")
         explicit_dict = {**nested, **explicit_dict}
 
-    # Base theme: persisted ConclaveDeckTheme (for exact dark/brand mutate round-trip, N4) or corporate template
     if saved_theme is not None and (not preset_name or preset_name.lower() in ("auto", "template")):
         base = saved_theme
         if template_catalog is not None:
             base = replace(base, slide_w=template_catalog.slide_w, slide_h=template_catalog.slide_h)
-    elif template_catalog is not None and (not preset_name or preset_name.lower() in ("auto", "template", "institutional")):
+    elif template_catalog is not None and (
+        not preset_name or preset_name.lower() in ("auto", "template", "institutional")
+    ):
         base = theme_from_template_catalog(template_catalog)
     else:
         key = _PRESET_ALIASES.get((preset_name or "institutional").strip().lower(), "institutional")
@@ -781,7 +792,6 @@ def resolve_theme(
     if not explicit_dict:
         return base
 
-    # Check whether custom colors were provided
     color_keys = {
         "primary",
         "secondary",
@@ -833,7 +843,9 @@ def resolve_theme(
             heading_font=h_font,
             body_font=b_font,
             mono_font=m_font,
-            brand_name=str(explicit_dict.get("brand_name") or explicit_dict.get("name") or base.brand_name).strip()[:80],
+            brand_name=str(
+                explicit_dict.get("brand_name") or explicit_dict.get("name") or base.brand_name
+            ).strip()[:80],
             footer_text=str(
                 explicit_dict.get("footer_text")
                 or explicit_dict.get("confidentiality")
@@ -867,7 +879,8 @@ def resolve_theme(
         is_dark_flag = base.is_dark
 
     return _synthesize_theme_from_colors(
-        name=str(explicit_dict.get("name") or explicit_dict.get("brand_name") or "custom").strip()[:48] or "custom",
+        name=str(explicit_dict.get("name") or explicit_dict.get("brand_name") or "custom").strip()[:48]
+        or "custom",
         primary=primary,
         accent=accent,
         bg=bg,
@@ -915,7 +928,28 @@ def _tone_color(theme: DeckTheme, tone: str | None) -> str:
 
 def _tone_scheme(theme: DeckTheme, tone: str | None) -> str | None:
     t = (tone or "").strip().lower()
-    if t in ("positive", "good", "green", "up", "bullish", "ok", "success", "negative", "bad", "red", "down", "bearish", "risk", "danger", "alert", "warning", "warn", "amber", "caution", "neutral_warn"):
+    if t in (
+        "positive",
+        "good",
+        "green",
+        "up",
+        "bullish",
+        "ok",
+        "success",
+        "negative",
+        "bad",
+        "red",
+        "down",
+        "bearish",
+        "risk",
+        "danger",
+        "alert",
+        "warning",
+        "warn",
+        "amber",
+        "caution",
+        "neutral_warn",
+    ):
         return None
     return "accent1" if theme.use_scheme_clr else None
 
@@ -952,7 +986,7 @@ def _runs_xml(
     if not raw:
         return (
             f'<a:endParaRPr lang="en-US" sz="{sz}">'
-            f'<a:solidFill>{_color_xml(color, scheme_slot=scheme_slot, theme=theme)}</a:solidFill>'
+            f"<a:solidFill>{_color_xml(color, scheme_slot=scheme_slot, theme=theme)}</a:solidFill>"
             f'<a:latin typeface="{f_esc}"/></a:endParaRPr>'
         )
 
@@ -961,7 +995,7 @@ def _runs_xml(
         return (
             "<a:r>"
             f'<a:rPr lang="en-US" sz="{sz}"{b_attr} dirty="0">'
-            f'<a:solidFill>{_color_xml(clr, scheme_slot=slot, theme=theme)}</a:solidFill>'
+            f"<a:solidFill>{_color_xml(clr, scheme_slot=slot, theme=theme)}</a:solidFill>"
             f'<a:latin typeface="{f_esc}"/><a:cs typeface="{f_esc}"/>'
             "</a:rPr>"
             f"<a:t>{_esc_text(chunk)}</a:t>"
@@ -972,7 +1006,9 @@ def _runs_xml(
         if parse_bold and not bold and bold_color and ": " in raw:
             head, rest = raw.split(": ", 1)
             if 2 <= len(head) <= 44 and not head.startswith(("http", "www")):
-                return _run(head + ": ", True, bold_color, bold_scheme_slot) + _run(rest, False, color, scheme_slot)
+                return _run(head + ": ", True, bold_color, bold_scheme_slot) + _run(
+                    rest, False, color, scheme_slot
+                )
         return _run(raw, bold, color, scheme_slot)
 
     parts: list[str] = []
@@ -1019,14 +1055,14 @@ def _rect_shape(
         else '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
     )
     fill_xml = (
-        f'<a:solidFill>{_color_xml(fill, scheme_slot=fill_scheme, theme=theme)}</a:solidFill>'
+        f"<a:solidFill>{_color_xml(fill, scheme_slot=fill_scheme, theme=theme)}</a:solidFill>"
         if fill
         else "<a:noFill/>"
     )
     ln_xml = (
         f'<a:ln w="{border_w}"><a:solidFill>{_color_xml(border)}</a:solidFill></a:ln>'
         if border
-        else '<a:ln><a:noFill/></a:ln>'
+        else "<a:ln><a:noFill/></a:ln>"
     )
     return (
         "<p:sp>"
@@ -1056,14 +1092,14 @@ def _ellipse_shape(
     theme: DeckTheme | None = None,
 ) -> str:
     fill_xml = (
-        f'<a:solidFill>{_color_xml(fill, scheme_slot=fill_scheme, theme=theme)}</a:solidFill>'
+        f"<a:solidFill>{_color_xml(fill, scheme_slot=fill_scheme, theme=theme)}</a:solidFill>"
         if fill
         else "<a:noFill/>"
     )
     ln_xml = (
         f'<a:ln w="{border_w}"><a:solidFill>{_color_xml(border)}</a:solidFill></a:ln>'
         if border
-        else '<a:ln><a:noFill/></a:ln>'
+        else "<a:ln><a:noFill/></a:ln>"
     )
     tx = "".join(paragraphs_xml) if paragraphs_xml else "<a:p/>"
     return (
@@ -1107,7 +1143,7 @@ def _text_shape(
     ln_xml = (
         f'<a:ln w="9525"><a:solidFill><a:srgbClr val="{border}"/></a:solidFill></a:ln>'
         if border
-        else '<a:ln><a:noFill/></a:ln>'
+        else "<a:ln><a:noFill/></a:ln>"
     )
     body_pr = (
         f'<a:bodyPr wrap="square" lIns="{l_ins}" tIns="{t_ins}" '
@@ -1120,7 +1156,7 @@ def _text_shape(
         f'<a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
         f"{geom}{fill_xml}{ln_xml}"
         "</p:spPr>"
-        f'<p:txBody>{body_pr}<a:lstStyle/>{"".join(paragraphs_xml) or "<a:p/>"}</p:txBody>'
+        f"<p:txBody>{body_pr}<a:lstStyle/>{''.join(paragraphs_xml) or '<a:p/>'}</p:txBody>"
         "</p:sp>"
     )
 
@@ -1144,7 +1180,7 @@ def _placeholder_shape(
         "<p:sp>"
         f'<p:nvSpPr><p:cNvPr id="{seq.next()}" name="{_esc_attr(ph.name)}"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr>{ph_xml}</p:nvPr></p:nvSpPr>'
         "<p:spPr/>"
-        f'<p:txBody>{body_pr}<a:lstStyle/>{"".join(paragraphs_xml) or "<a:p/>"}</p:txBody>'
+        f"<p:txBody>{body_pr}<a:lstStyle/>{''.join(paragraphs_xml) or '<a:p/>'}</p:txBody>"
         "</p:sp>"
     )
 
@@ -1162,11 +1198,17 @@ def _inherited_para(text: str, *, bold_lead: bool = False, level: int = 0, sz: i
         pos = 0
         for m in _BOLD_SPAN_RE.finditer(raw):
             if m.start() > pos:
-                parts.append(f'<a:r><a:rPr lang="en-US"{sz_attr} dirty="0"/><a:t>{_esc_text(raw[pos:m.start()])}</a:t></a:r>')
-            parts.append(f'<a:r><a:rPr lang="en-US"{sz_attr} b="1" dirty="0"/><a:t>{_esc_text(m.group(1))}</a:t></a:r>')
+                parts.append(
+                    f'<a:r><a:rPr lang="en-US"{sz_attr} dirty="0"/><a:t>{_esc_text(raw[pos : m.start()])}</a:t></a:r>'
+                )
+            parts.append(
+                f'<a:r><a:rPr lang="en-US"{sz_attr} b="1" dirty="0"/><a:t>{_esc_text(m.group(1))}</a:t></a:r>'
+            )
             pos = m.end()
         if pos < len(raw):
-            parts.append(f'<a:r><a:rPr lang="en-US"{sz_attr} dirty="0"/><a:t>{_esc_text(raw[pos:])}</a:t></a:r>')
+            parts.append(
+                f'<a:r><a:rPr lang="en-US"{sz_attr} dirty="0"/><a:t>{_esc_text(raw[pos:])}</a:t></a:r>'
+            )
         return f"<a:p>{ppr}{''.join(parts)}</a:p>"
     if bold_lead and ": " in raw:
         head, rest = raw.split(": ", 1)
@@ -1214,7 +1256,7 @@ def _para(
         prefix = (
             "<a:r>"
             f'<a:rPr lang="en-US" sz="{max(900, sz - 150)}" b="1" dirty="0">'
-            f'<a:solidFill>{_color_xml(bullet_color, scheme_slot=bullet_scheme, theme=theme)}</a:solidFill>'
+            f"<a:solidFill>{_color_xml(bullet_color, scheme_slot=bullet_scheme, theme=theme)}</a:solidFill>"
             f'<a:latin typeface="{f_esc}"/></a:rPr>'
             "<a:t>▪  </a:t>"
             "</a:r>"
@@ -1252,7 +1294,7 @@ def _slide_shell(shapes: list[str], *, bg_hex: str | None = None) -> str:
         '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
         + "".join(shapes)
         + "</p:spTree></p:cSld>"
-        '<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>'
+        "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>"
         "</p:sld>"
     )
 
@@ -1294,12 +1336,7 @@ def _boxes_overlap(
     bx, by, bw, bh = b
     if aw <= 0 or ah <= 0 or bw <= 0 or bh <= 0:
         return False
-    return not (
-        ax + aw + pad <= bx
-        or bx + bw + pad <= ax
-        or ay + ah + pad <= by
-        or by + bh + pad <= ay
-    )
+    return not (ax + aw + pad <= bx or bx + bw + pad <= ax or ay + ah + pad <= by or by + bh + pad <= ay)
 
 
 def _place_logo(
@@ -1356,13 +1393,17 @@ def _place_logo(
     ctx = f" on {slide_label}" if slide_label else ""
     if chosen is None:
         if warnings is not None:
-            warnings.append(f"brand logo omitted{ctx}: all corner positions overlapped template placeholders or master graphics")
+            warnings.append(
+                f"brand logo omitted{ctx}: all corner positions overlapped template placeholders or master graphics"
+            )
         return None, 0
 
     cand_pos, lx, ly, lw, lh = chosen
     if avoid_boxes and cand_pos != candidates[0] and warnings is not None:
         orig_lbl = "top_left" if candidates[0] == "cover_default" else candidates[0]
-        warnings.append(f"brand logo relocated from {orig_lbl!r} to {cand_pos!r}{ctx} to avoid overlapping template elements")
+        warnings.append(
+            f"brand logo relocated from {orig_lbl!r} to {cand_pos!r}{ctx} to avoid overlapping template elements"
+        )
     rid = f"rId{10 + len(extra_rels)}"
     extra_rels.append((rid, logo.rel_target))
     xml = _pic_shape(seq, "BrandLogo", rid, lx, ly, lw, lh)
@@ -1382,7 +1423,6 @@ def _estimate_wrapped_lines(
         return 1
     w_pt = max(16.0, box_w_emu / 12_700.0)
     pt = max(6.0, sz_hundredths / 100.0)
-    # Account for uppercase / bold wider glyphs
     upper_ratio = sum(1 for c in clean_t if c.isupper()) / max(1, len(clean_t))
     char_w_factor = 0.59 if (bold and upper_ratio >= 0.55) else (0.56 if bold else 0.53)
     chars_per_line = max(6.0, w_pt / (pt * char_w_factor))
@@ -1428,7 +1468,9 @@ def _estimate_text_block_h_emu(
         return 0
     pt = max(6.0, sz_hundredths / 100.0)
     spc_pt = max(0.0, spc_aft_hundredths / 100.0)
-    total_lines = sum(_estimate_wrapped_lines(t, box_w_emu, sz_hundredths=sz_hundredths, bold=bold) for t in texts)
+    total_lines = sum(
+        _estimate_wrapped_lines(t, box_w_emu, sz_hundredths=sz_hundredths, bold=bold) for t in texts
+    )
     est_pt = total_lines * pt * line_mult + max(0, len(texts) - 1) * spc_pt + pt * 0.25
     return round(est_pt * 12_700.0)
 
@@ -1458,7 +1500,11 @@ def _estimate_fit_font_sz(
 
 
 def _is_numeric_col(rows: list[list[Any]], col_idx: int) -> bool:
-    non_empty = [str(r[col_idx]).strip() for r in rows if col_idx < len(r) and str(r[col_idx]).strip() not in ("", "-", "—", "N/A")]
+    non_empty = [
+        str(r[col_idx]).strip()
+        for r in rows
+        if col_idx < len(r) and str(r[col_idx]).strip() not in ("", "-", "—", "N/A")
+    ]
     if not non_empty:
         return False
     hits = sum(1 for v in non_empty if _NUMERIC_CELL_RE.match(v))
@@ -1482,11 +1528,7 @@ def _table_shape_sized(
     columns = [
         str(c)
         for c in (
-            table.get("columns")
-            or table.get("headers")
-            or table.get("header")
-            or table.get("cols")
-            or []
+            table.get("columns") or table.get("headers") or table.get("header") or table.get("cols") or []
         )
     ]
     if raw_rows and isinstance(raw_rows[0], dict):
@@ -1509,7 +1551,6 @@ def _table_shape_sized(
 
     numeric_cols = [_is_numeric_col(rows, ci) for ci in range(ncols)]
 
-    # True proportional column widths weighted by content length & numeric compactness
     weights: list[float] = []
     for ci in range(ncols):
         lengths = [len(columns[ci])] + [len(r[ci]) for r in rows[:24]]
@@ -1523,7 +1564,6 @@ def _table_shape_sized(
             weights.append(float(max(8.0, min(38.0, eff_len + 2.6))))
     w_sum = sum(weights) or 1.0
     col_widths = [max(int(cx * 0.06), int(cx * (w / w_sum))) for w in weights]
-    # Re-normalize so column widths sum strictly to `cx`
     cur_sum = sum(col_widths)
     if cur_sum != cx:
         scale_c = cx / max(1, cur_sum)
@@ -1543,7 +1583,6 @@ def _table_shape_sized(
     mar_tb = _sc(52_000, s)
     min_body_sz = _fs(800, s)
 
-    # Pick largest font size whose per-row wrapped heights fit comfortably within `cy`
     hdr_sz, body_sz = base_hdr_sz, base_body_sz
     hdr_h = _sc(420_000, s)
     row_heights: list[int] = [_sc(360_000, s)] * nrows
@@ -1551,10 +1590,15 @@ def _table_shape_sized(
         cand_body = max(min_body_sz, base_body_sz - step * 50)
         cand_hdr = max(min_body_sz, base_hdr_sz - step * 50)
         h_lines = max(
-            _estimate_wrapped_lines(columns[ci], max(120_000, col_widths[ci] - 2 * mar_lr), sz_hundredths=cand_hdr, bold=True)
+            _estimate_wrapped_lines(
+                columns[ci], max(120_000, col_widths[ci] - 2 * mar_lr), sz_hundredths=cand_hdr, bold=True
+            )
             for ci in range(ncols)
         )
-        c_hdr_h = max(_sc(400_000, s), round((h_lines * (cand_hdr / 100.0) * 1.24) * 12_700.0) + 2 * mar_tb + _sc(50_000, s))
+        c_hdr_h = max(
+            _sc(400_000, s),
+            round((h_lines * (cand_hdr / 100.0) * 1.24) * 12_700.0) + 2 * mar_tb + _sc(50_000, s),
+        )
         c_row_hs: list[int] = []
         for row in rows:
             r_lines = max(
@@ -1575,7 +1619,6 @@ def _table_shape_sized(
         if hdr_h + sum(row_heights) <= cy or cand_body <= min_body_sz:
             break
 
-    # If still taller than `cy`, compress gently down to minimum safe row floor
     total_h = hdr_h + sum(row_heights)
     if total_h > cy and total_h > 0:
         shrink = cy / total_h
@@ -1583,7 +1626,6 @@ def _table_shape_sized(
         row_heights = [max(_sc(200_000, s), int(rh * shrink)) for rh in row_heights]
         total_h = hdr_h + sum(row_heights)
     elif target_min_h > total_h and nrows > 0:
-        # Give compact tables balanced breathing room when paired with a taller side card
         cap_target = min(cy, target_min_h, hdr_h + nrows * _sc(640_000, s))
         extra = max(0, cap_target - total_h)
         if extra > 0:
@@ -1615,12 +1657,12 @@ def _table_shape_sized(
         ln_t = (
             f'<a:lnT w="{ln_hdr_w}"><a:solidFill><a:srgbClr val="{top_border}"/></a:solidFill></a:lnT>'
             if top_border
-            else '<a:lnT><a:noFill/></a:lnT>'
+            else "<a:lnT><a:noFill/></a:lnT>"
         )
         ln_b = (
             f'<a:lnB w="{bot_w}"><a:solidFill><a:srgbClr val="{bot_border}"/></a:solidFill></a:lnB>'
             if bot_border
-            else '<a:lnB><a:noFill/></a:lnB>'
+            else "<a:lnB><a:noFill/></a:lnB>"
         )
         return (
             "<a:tc>"
@@ -1633,7 +1675,7 @@ def _table_shape_sized(
             f"<a:t>{_esc_text(val)}</a:t>"
             "</a:r></a:p></a:txBody>"
             f'<a:tcPr marL="{mar_lr}" marR="{mar_lr}" marT="{mar_tb}" marB="{mar_tb}" anchor="ctr">'
-            '<a:lnL><a:noFill/></a:lnL><a:lnR><a:noFill/></a:lnR>'
+            "<a:lnL><a:noFill/></a:lnL><a:lnR><a:noFill/></a:lnR>"
             f"{ln_t}{ln_b}"
             f'<a:solidFill><a:srgbClr val="{fill}"/></a:solidFill>'
             "</a:tcPr>"
@@ -1789,7 +1831,7 @@ def _register_brand_fonts(custom_fonts: list[tuple[str, bytes]] | None, fm: Any)
             _BRAND_FONT_FAMILIES[digest] = fam
             if fam and fam not in font_chain:
                 font_chain.append(fam)
-        except Exception:  # noqa: BLE001
+        except Exception:
             _BRAND_FONT_FAMILIES[digest] = ""
     return font_chain
 
@@ -1810,7 +1852,7 @@ def _render_chart_png(
         matplotlib.use("Agg")
         import matplotlib.font_manager as fm
         import matplotlib.pyplot as plt
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
     from .sandbox_helpers import waterfall_totals
@@ -1838,7 +1880,9 @@ def _render_chart_png(
                 for k in dict.fromkeys(k for r in dict_rows for k in r)
                 if k != x_key
                 and k not in ("isTotal", "is_total")
-                and any(isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) for r in dict_rows)
+                and any(
+                    isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) for r in dict_rows
+                )
             ]
             raw_series = [{"name": k, "values": [r.get(k) for r in dict_rows]} for k in num_keys]
 
@@ -1936,8 +1980,17 @@ def _render_chart_png(
                 lo, hi = min(0.0, *every), max(0.0, *every)
                 span = (hi - lo) or 1.0
                 for si, (sname, vals, clr) in enumerate(series_clean):
-                    given = [(i + (si - (n_s - 1) / 2) * bar_h, v) for i, v in enumerate(vals) if v is not None]
-                    ax.barh([o for o, _ in given], [v for _, v in given], height=bar_h * 0.9, label=sname, color=clr, zorder=3)
+                    given = [
+                        (i + (si - (n_s - 1) / 2) * bar_h, v) for i, v in enumerate(vals) if v is not None
+                    ]
+                    ax.barh(
+                        [o for o, _ in given],
+                        [v for _, v in given],
+                        height=bar_h * 0.9,
+                        label=sname,
+                        color=clr,
+                        zorder=3,
+                    )
                     for o, v in given:
                         ax.text(
                             v + span * (0.015 if v >= 0 else -0.015),
@@ -1963,7 +2016,15 @@ def _render_chart_png(
                     vals = [v or 0.0 for v in given]
                     starts = [t if v >= 0 else low for t, low, v in zip(tops, lows, vals)]
                     at = [i for i in x_idx if given[i] is not None]
-                    ax.bar(at, [vals[i] for i in at], width=0.56, bottom=[starts[i] for i in at], label=sname, color=clr, zorder=3)
+                    ax.bar(
+                        at,
+                        [vals[i] for i in at],
+                        width=0.56,
+                        bottom=[starts[i] for i in at],
+                        label=sname,
+                        color=clr,
+                        zorder=3,
+                    )
                     tops = [t + max(v, 0.0) for t, v in zip(tops, vals)]
                     lows = [low + min(v, 0.0) for low, v in zip(lows, vals)]
                 if min(lows) < 0:
@@ -1983,17 +2044,26 @@ def _render_chart_png(
                         color=fg_c,
                     )
                 ax.set_xticks(x_idx)
-                ax.set_xticklabels([lbl[:16] for lbl in labels], fontsize=9 * cs, color=fg_c, rotation=18 if len(labels) > 6 else 0)
+                ax.set_xticklabels(
+                    [lbl[:16] for lbl in labels],
+                    fontsize=9 * cs,
+                    color=fg_c,
+                    rotation=18 if len(labels) > 6 else 0,
+                )
                 ax.grid(axis="y", linestyle="--", linewidth=0.7 * cs, color=grid_c, zorder=0)
                 ax.set_xlim(-0.6, len(labels) - 0.4)
-                ax.set_ylim(min(lows or [0.0]) * 1.18, (max(tops or [1.0]) or -min(lows) * 0.15 or 1.0) * 1.18)
+                ax.set_ylim(
+                    min(lows or [0.0]) * 1.18, (max(tops or [1.0]) or -min(lows) * 0.15 or 1.0) * 1.18
+                )
             elif ctype == "waterfall":
                 _, steps, _ = series_clean[0]
                 vals = [v or 0.0 for v in steps]
                 n_v = len(vals)
                 given = chart.get("totals")
                 if isinstance(given, list):
-                    totals = {i + n_v if i < 0 else i for i in given if isinstance(i, int) and -n_v <= i < n_v}
+                    totals = {
+                        i + n_v if i < 0 else i for i in given if isinstance(i, int) and -n_v <= i < n_v
+                    }
                 else:
                     totals = waterfall_totals(labels, vals, marks)
                 running = 0.0
@@ -2012,7 +2082,16 @@ def _render_chart_png(
                     ax.bar(i, h, bottom=bot, width=0.56, color=clr, zorder=3)
                     top_y = bot + h
                     lbl_s = ("+" if v > 0 and i not in totals else "") + _fmt_val(v, prefix, suffix)
-                    ax.text(i, top_y + (max(abs(x) for x in vals) or 1.0) * 0.02, lbl_s, ha="center", va="bottom", fontsize=8.5 * cs, fontweight="bold", color=fg_c)
+                    ax.text(
+                        i,
+                        top_y + (max(abs(x) for x in vals) or 1.0) * 0.02,
+                        lbl_s,
+                        ha="center",
+                        va="bottom",
+                        fontsize=8.5 * cs,
+                        fontweight="bold",
+                        color=fg_c,
+                    )
                 ax.set_xticks(x_idx)
                 ax.set_xticklabels([lbl[:15] for lbl in labels], fontsize=9 * cs, color=fg_c)
                 ax.set_xlim(-0.6, len(labels) - 0.4)
@@ -2020,14 +2099,32 @@ def _render_chart_png(
             elif ctype in ("line", "area"):
                 for sname, given, clr in series_clean:
                     vals = [math.nan if v is None else v for v in given]
-                    ax.plot(x_idx, vals, marker="o", linewidth=2.4 * cs, markersize=5.5 * cs, label=sname, color=clr, zorder=4)
+                    ax.plot(
+                        x_idx,
+                        vals,
+                        marker="o",
+                        linewidth=2.4 * cs,
+                        markersize=5.5 * cs,
+                        label=sname,
+                        color=clr,
+                        zorder=4,
+                    )
                     if ctype == "area":
                         ax.fill_between(x_idx, vals, alpha=0.14, color=clr, zorder=2)
                     if len(series_clean) <= 2 and len(labels) <= 8:
                         for i, v in enumerate(given):
                             if v is None:
                                 continue
-                            ax.text(i, v, f" {_fmt_val(v, prefix, suffix)}", ha="center", va="bottom", fontsize=8 * cs, fontweight="bold", color=fg_c)
+                            ax.text(
+                                i,
+                                v,
+                                f" {_fmt_val(v, prefix, suffix)}",
+                                ha="center",
+                                va="bottom",
+                                fontsize=8 * cs,
+                                fontweight="bold",
+                                color=fg_c,
+                            )
                 ax.set_xticks(x_idx)
                 ax.set_xticklabels([lbl[:15] for lbl in labels], fontsize=9 * cs, color=fg_c)
                 ax.grid(axis="y", linestyle="--", linewidth=0.7 * cs, color=grid_c, zorder=0)
@@ -2037,8 +2134,17 @@ def _render_chart_png(
                 max_v, min_v = max(every), min(every)
                 span = max(1.0, max_v - min(0.0, min_v))
                 for si, (sname, vals, clr) in enumerate(series_clean):
-                    given = [(i + (si - (n_s - 1) / 2) * bar_w, v) for i, v in enumerate(vals) if v is not None]
-                    ax.bar([o for o, _ in given], [v for _, v in given], width=bar_w * 0.9, label=sname, color=clr, zorder=3)
+                    given = [
+                        (i + (si - (n_s - 1) / 2) * bar_w, v) for i, v in enumerate(vals) if v is not None
+                    ]
+                    ax.bar(
+                        [o for o, _ in given],
+                        [v for _, v in given],
+                        width=bar_w * 0.9,
+                        label=sname,
+                        color=clr,
+                        zorder=3,
+                    )
                     if len(labels) * n_s <= 14:
                         for o, v in given:
                             y_pos = v + span * 0.02 if v >= 0 else v - span * 0.04
@@ -2053,10 +2159,18 @@ def _render_chart_png(
                                 color=fg_c,
                             )
                 ax.set_xticks(x_idx)
-                ax.set_xticklabels([lbl[:16] for lbl in labels], fontsize=9 * cs, color=fg_c, rotation=18 if len(labels) > 6 else 0)
+                ax.set_xticklabels(
+                    [lbl[:16] for lbl in labels],
+                    fontsize=9 * cs,
+                    color=fg_c,
+                    rotation=18 if len(labels) > 6 else 0,
+                )
                 ax.grid(axis="y", linestyle="--", linewidth=0.7 * cs, color=grid_c, zorder=0)
                 ax.set_xlim(-0.6, len(labels) - 0.4)
-                ax.set_ylim(min(0.0, min_v * 1.18), max_v * 1.18 if max_v > 0 else (1.0 if min_v >= 0 else span * 0.06))
+                ax.set_ylim(
+                    min(0.0, min_v * 1.18),
+                    max_v * 1.18 if max_v > 0 else (1.0 if min_v >= 0 else span * 0.06),
+                )
 
             for spine in ("top", "right"):
                 ax.spines[spine].set_visible(False)
@@ -2077,9 +2191,24 @@ def _render_chart_png(
 
         if ctitle:
             if ctype in ("donut", "pie"):
-                fig.suptitle(ctitle, x=0.04, y=0.96, ha="left", fontsize=11.5 * cs, fontweight="bold", color=f"#{theme.title}")
+                fig.suptitle(
+                    ctitle,
+                    x=0.04,
+                    y=0.96,
+                    ha="left",
+                    fontsize=11.5 * cs,
+                    fontweight="bold",
+                    color=f"#{theme.title}",
+                )
             else:
-                ax.set_title(ctitle, fontsize=11.5 * cs, fontweight="bold", color=f"#{theme.title}", loc="left", pad=(30 if len(series_clean) > 1 else 12) * cs)
+                ax.set_title(
+                    ctitle,
+                    fontsize=11.5 * cs,
+                    fontweight="bold",
+                    color=f"#{theme.title}",
+                    loc="left",
+                    pad=(30 if len(series_clean) > 1 else 12) * cs,
+                )
 
         if ctitle and ctype in ("donut", "pie"):
             fig.tight_layout(pad=0.6, rect=[0.0, 0.0, 1.0, 0.90])
@@ -2088,7 +2217,7 @@ def _render_chart_png(
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=220, facecolor=bg_c, metadata={"Software": ""})
         return buf.getvalue()
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
     finally:
         plt.close(fig)
@@ -2122,14 +2251,12 @@ def _normalize_section(raw: dict[str, Any]) -> dict[str, Any]:
         }
 
     heading = str(
-        raw.get("heading")
-        or raw.get("title")
-        or raw.get("slide_title")
-        or raw.get("name")
-        or ""
+        raw.get("heading") or raw.get("title") or raw.get("slide_title") or raw.get("name") or ""
     ).strip()
     subtitle = str(raw.get("subtitle") or raw.get("takeaway") or raw.get("subhead") or "").strip()
-    kicker = str(raw.get("kicker") or raw.get("category") or raw.get("eyebrow") or raw.get("tag") or "").strip()
+    kicker = str(
+        raw.get("kicker") or raw.get("category") or raw.get("eyebrow") or raw.get("tag") or ""
+    ).strip()
     raw_layout = raw.get("layout") if raw.get("layout") is not None else raw.get("layout_name")
     if raw_layout is None and raw.get("layout_index") is not None:
         raw_layout = raw.get("layout_index")
@@ -2148,14 +2275,15 @@ def _normalize_section(raw: dict[str, Any]) -> dict[str, Any]:
     metrics: list[dict[str, Any]] = []
     raw_metrics = raw.get("metrics") or raw.get("kpis") or raw.get("stats")
     if isinstance(raw_metrics, list):
-        metrics = [m for m in raw_metrics if isinstance(m, dict) and (m.get("value") is not None or m.get("label"))]
+        metrics = [
+            m for m in raw_metrics if isinstance(m, dict) and (m.get("value") is not None or m.get("label"))
+        ]
 
     columns: list[dict[str, Any]] = []
     raw_cols = raw.get("columns") or raw.get("panels")
     if isinstance(raw_cols, list):
         columns = [c for c in raw_cols if isinstance(c, dict)]
 
-    # Icon grid items (`icon_items` or `items` of dicts with icons/headings)
     icon_items: list[dict[str, Any]] = []
     raw_items = raw.get("icon_items") if raw.get("icon_items") is not None else raw.get("items")
     if isinstance(raw_items, list) and raw_items:
@@ -2169,7 +2297,6 @@ def _normalize_section(raw: dict[str, Any]) -> dict[str, Any]:
             elif not columns:
                 columns = raw_items
 
-    # Process / timeline steps
     steps: list[dict[str, Any]] = []
     raw_steps = raw.get("steps") or raw.get("timeline") or raw.get("milestones")
     if isinstance(raw_steps, list):
@@ -2200,7 +2327,11 @@ def _normalize_section(raw: dict[str, Any]) -> dict[str, Any]:
     chart = raw.get("chart") if isinstance(raw.get("chart"), dict) else None
     callout = raw.get("callout")
     image = raw.get("image") if isinstance(raw.get("image"), dict) else None
-    clone_slide = raw.get("clone_slide") if isinstance(raw.get("clone_slide"), int) and not isinstance(raw.get("clone_slide"), bool) else None
+    clone_slide = (
+        raw.get("clone_slide")
+        if isinstance(raw.get("clone_slide"), int) and not isinstance(raw.get("clone_slide"), bool)
+        else None
+    )
 
     return {
         "heading": heading or ("Section" if layout_low == "section" else "Key Highlights"),
@@ -2314,7 +2445,19 @@ def _emit_icon_shapes(
                     pack_icon_ctx.used_icons.append(matched.icon_id)
                 out: list[str] = []
                 if badge_fill:
-                    out.append(_rect_shape(seq, f"{name_prefix}_Bg", x, y, size, size, fill=badge_fill, rounded=True, radius_adj=22000))
+                    out.append(
+                        _rect_shape(
+                            seq,
+                            f"{name_prefix}_Bg",
+                            x,
+                            y,
+                            size,
+                            size,
+                            fill=badge_fill,
+                            rounded=True,
+                            radius_adj=22000,
+                        )
+                    )
                 out.append(ic_xml)
                 return out
 
@@ -2322,9 +2465,8 @@ def _emit_icon_shapes(
     if not builtin_name:
         builtin_name = fallback_builtin
     if explicit_pack:
-        msg = (
-            f"slide pack icon {raw_s!r} was not found in the active slide pack; "
-            + (f"fell back to built-in icon {builtin_name!r}" if builtin_name else "omitted")
+        msg = f"slide pack icon {raw_s!r} was not found in the active slide pack; " + (
+            f"fell back to built-in icon {builtin_name!r}" if builtin_name else "omitted"
         )
         if warnings is not None and msg not in warnings:
             warnings.append(msg)
@@ -2436,7 +2578,6 @@ def _render_kpi_strip(
 
         text_w = max(400_000, card_w - l_ins - r_ins)
         base_val_sz = _fs(2600 if len(val) <= 9 else (2200 if len(val) <= 13 else 1850), s)
-        # Keep headline KPI figure on 1 crisp line whenever possible
         val_sz = _estimate_fit_font_sz(
             [val],
             text_w,
@@ -2452,12 +2593,32 @@ def _render_kpi_strip(
         if delta and _estimate_wrapped_lines(delta, text_w, sz_hundredths=delta_sz) > 2:
             delta_sz = _fs(900, s)
         paras = [
-            _para(lbl, sz=lbl_sz, color=theme.muted, bold=True, spc_aft=_fs(550, s), parse_bold=False, font=theme.heading_font),
-            _para(val, sz=val_sz, color=theme.title, bold=True, spc_aft=_fs(400, s) if delta else 0, parse_bold=False, font=theme.heading_font),
+            _para(
+                lbl,
+                sz=lbl_sz,
+                color=theme.muted,
+                bold=True,
+                spc_aft=_fs(550, s),
+                parse_bold=False,
+                font=theme.heading_font,
+            ),
+            _para(
+                val,
+                sz=val_sz,
+                color=theme.title,
+                bold=True,
+                spc_aft=_fs(400, s) if delta else 0,
+                parse_bold=False,
+                font=theme.heading_font,
+            ),
         ]
         if delta:
             d_clr = _tone_color(theme, tone) if tone else theme.muted
-            paras.append(_para(delta, sz=delta_sz, color=d_clr, bold=bool(tone), parse_bold=False, font=theme.body_font))
+            paras.append(
+                _para(
+                    delta, sz=delta_sz, color=d_clr, bold=bool(tone), parse_bold=False, font=theme.body_font
+                )
+            )
         shapes.append(
             _text_shape(
                 seq,
@@ -2504,7 +2665,6 @@ def _render_column_cards(
     bar_h = _sc(50_000, s)
     ic_sz = _sc(400_000, s)
 
-    # Pre-measure tallest column so concise 2-3 bullet cards don't stretch into giant hollow rectangles
     needed_heights: list[int] = []
     for col in cols:
         hdr = str(col.get("heading") or col.get("title") or col.get("name") or "Column").strip()
@@ -2513,8 +2673,15 @@ def _render_column_cards(
         bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
         all_lines = ([body_txt] if body_txt else []) + bullets
         base_b_sz = _fs(1250 if len(bullets) <= 5 else 1150, s)
-        hdr_h_est = _sc(640_000, s) if col.get("icon") else (
-            _estimate_text_block_h_emu([hdr], col_w - l_ins - r_ins, sz_hundredths=_fs(1450, s), bold=True) + _sc(240_000, s)
+        hdr_h_est = (
+            _sc(640_000, s)
+            if col.get("icon")
+            else (
+                _estimate_text_block_h_emu(
+                    [hdr], col_w - l_ins - r_ins, sz_hundredths=_fs(1450, s), bold=True
+                )
+                + _sc(240_000, s)
+            )
         )
         body_h_est = _estimate_text_block_h_emu(
             all_lines,
@@ -2598,7 +2765,9 @@ def _render_column_cards(
         if ic_shapes:
             shapes.extend(ic_shapes)
             hdr_w = max(400_000, col_w - _sc(340_000, s) - ic_sz - _sc(120_000, s))
-            hdr_sz = _estimate_fit_font_sz([hdr], hdr_w, _sc(430_000, s), base_sz=hdr_sz, min_sz=_fs(1150, s), bold=True)
+            hdr_sz = _estimate_fit_font_sz(
+                [hdr], hdr_w, _sc(430_000, s), base_sz=hdr_sz, min_sz=_fs(1150, s), bold=True
+            )
             shapes.append(
                 _text_shape(
                     seq,
@@ -2607,17 +2776,43 @@ def _render_column_cards(
                     y_off + _sc(145_000, s),
                     hdr_w,
                     _sc(430_000, s),
-                    [_para(hdr, sz=hdr_sz, color=theme.title, bold=True, parse_bold=False, font=theme.heading_font)],
+                    [
+                        _para(
+                            hdr,
+                            sz=hdr_sz,
+                            color=theme.title,
+                            bold=True,
+                            parse_bold=False,
+                            font=theme.heading_font,
+                        )
+                    ],
                     anchor="ctr",
                 )
             )
             body_top_y = y_off + _sc(630_000, s)
             paras: list[str] = []
         else:
-            paras = [_para(hdr, sz=hdr_sz, color=theme.title, bold=True, spc_aft=_fs(850, s), parse_bold=False, font=theme.heading_font)]
+            paras = [
+                _para(
+                    hdr,
+                    sz=hdr_sz,
+                    color=theme.title,
+                    bold=True,
+                    spc_aft=_fs(850, s),
+                    parse_bold=False,
+                    font=theme.heading_font,
+                )
+            ]
 
         all_lines = ([body_txt] if body_txt else []) + bullets
-        hdr_reserve = 0 if ic_shapes else (_estimate_text_block_h_emu([hdr], col_w - l_ins - r_ins, sz_hundredths=hdr_sz, bold=True) + _sc(220_000, s))
+        hdr_reserve = (
+            0
+            if ic_shapes
+            else (
+                _estimate_text_block_h_emu([hdr], col_w - l_ins - r_ins, sz_hundredths=hdr_sz, bold=True)
+                + _sc(220_000, s)
+            )
+        )
         body_avail_h = max(_sc(600_000, s), (y_off + eff_h) - body_top_y - hdr_reserve - _sc(220_000, s))
         b_sz = _estimate_fit_font_sz(
             all_lines,
@@ -2628,7 +2823,17 @@ def _render_column_cards(
             extra_para_pt=6.5 * s,
         )
         if body_txt:
-            paras.append(_para(body_txt, sz=b_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(750, s), ln_spc_pct=122_000, font=theme.body_font))
+            paras.append(
+                _para(
+                    body_txt,
+                    sz=b_sz,
+                    color=theme.text,
+                    bold_color=theme.title,
+                    spc_aft=_fs(750, s),
+                    ln_spc_pct=122_000,
+                    font=theme.body_font,
+                )
+            )
         for b in bullets:
             paras.append(
                 _para(
@@ -2697,7 +2902,6 @@ def _render_icon_grid(
     card_h = (h - gap_y * (rows_n - 1)) // rows_n
     y_start = y
     if rows_n == 1:
-        # Avoid stretching 1-row icon cards into tall empty voids when content is concise
         max_need = 0
         for item in cards:
             hdr = str(item.get("heading") or item.get("title") or item.get("label") or "").strip()
@@ -2706,8 +2910,12 @@ def _render_icon_grid(
             bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
             est = (
                 _sc(820_000, s)
-                + _estimate_text_block_h_emu([hdr], card_w - _sc(320_000, s), sz_hundredths=_fs(1400, s), bold=True)
-                + _estimate_text_block_h_emu(([desc] if desc else []) + bullets, card_w - _sc(340_000, s), sz_hundredths=_fs(1200, s))
+                + _estimate_text_block_h_emu(
+                    [hdr], card_w - _sc(320_000, s), sz_hundredths=_fs(1400, s), bold=True
+                )
+                + _estimate_text_block_h_emu(
+                    ([desc] if desc else []) + bullets, card_w - _sc(340_000, s), sz_hundredths=_fs(1200, s)
+                )
                 + _sc(360_000, s)
             )
             max_need = max(max_need, est)
@@ -2722,7 +2930,9 @@ def _render_icon_grid(
         cx = x + ci * (card_w + gap_x)
         cy = y_start + ri * (card_h + gap_y)
 
-        hdr = str(item.get("heading") or item.get("title") or item.get("label") or f"Pillar {idx + 1}").strip()
+        hdr = str(
+            item.get("heading") or item.get("title") or item.get("label") or f"Pillar {idx + 1}"
+        ).strip()
         desc = str(item.get("text") or item.get("body") or item.get("description") or "").strip()
         raw_b = item.get("bullets") or item.get("points") or []
         bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
@@ -2785,10 +2995,11 @@ def _render_icon_grid(
             )
         )
 
-        # Place heading alongside icon in 2-row compact mode, or below icon in tall single-row mode
         if rows_n == 2:
             gh_w = max(400_000, card_w - _sc(310_000, s) - ic_sz - _sc(120_000, s))
-            gh_sz = _estimate_fit_font_sz([hdr], gh_w, ic_sz + _sc(40_000, s), base_sz=_fs(1350, s), min_sz=_fs(1050, s), bold=True)
+            gh_sz = _estimate_fit_font_sz(
+                [hdr], gh_w, ic_sz + _sc(40_000, s), base_sz=_fs(1350, s), min_sz=_fs(1050, s), bold=True
+            )
             shapes.append(
                 _text_shape(
                     seq,
@@ -2797,7 +3008,16 @@ def _render_icon_grid(
                     cy + _sc(150_000, s),
                     gh_w,
                     ic_sz + _sc(40_000, s),
-                    [_para(hdr, sz=gh_sz, color=theme.title, bold=True, parse_bold=False, font=theme.heading_font)],
+                    [
+                        _para(
+                            hdr,
+                            sz=gh_sz,
+                            color=theme.title,
+                            bold=True,
+                            parse_bold=False,
+                            font=theme.heading_font,
+                        )
+                    ],
                     anchor="ctr",
                 )
             )
@@ -2805,7 +3025,17 @@ def _render_icon_grid(
             paras: list[str] = []
         else:
             text_y = cy + _sc(165_000, s) + ic_sz + _sc(125_000, s)
-            paras = [_para(hdr, sz=_fs(1450, s), color=theme.title, bold=True, spc_aft=_fs(700, s), parse_bold=False, font=theme.heading_font)]
+            paras = [
+                _para(
+                    hdr,
+                    sz=_fs(1450, s),
+                    color=theme.title,
+                    bold=True,
+                    spc_aft=_fs(700, s),
+                    parse_bold=False,
+                    font=theme.heading_font,
+                )
+            ]
 
         body_h = max(_sc(400_000, s), (cy + card_h) - text_y - _sc(115_000, s))
         fit_sz = _estimate_fit_font_sz(
@@ -2817,9 +3047,32 @@ def _render_icon_grid(
             extra_para_pt=5.5 * s,
         )
         if desc:
-            paras.append(_para(desc, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(550, s), ln_spc_pct=120_000, font=theme.body_font))
+            paras.append(
+                _para(
+                    desc,
+                    sz=fit_sz,
+                    color=theme.text,
+                    bold_color=theme.title,
+                    spc_aft=_fs(550, s),
+                    ln_spc_pct=120_000,
+                    font=theme.body_font,
+                )
+            )
         for b in bullets:
-            paras.append(_para(b, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(450, s), ln_spc_pct=116_000, bullet_color=tone_clr, bullet_scheme=tone_sch, font=theme.body_font, theme=theme))
+            paras.append(
+                _para(
+                    b,
+                    sz=fit_sz,
+                    color=theme.text,
+                    bold_color=theme.title,
+                    spc_aft=_fs(450, s),
+                    ln_spc_pct=116_000,
+                    bullet_color=tone_clr,
+                    bullet_scheme=tone_sch,
+                    font=theme.body_font,
+                    theme=theme,
+                )
+            )
         shapes.append(
             _text_shape(
                 seq,
@@ -2875,7 +3128,6 @@ def _render_process_steps(
     hdr_sz = _fs(1300 if n <= 4 else 1200, s)
     base_body_sz = _fs(1150 if n <= 4 else 1050, s)
 
-    # Compute exact needed card height across all stages so cards hug content cleanly instead of stretching empty space
     max_card_avail = max(_sc(1_200_000, s), h - node_sz - node_gap - _sc(120_000, s))
     needed_card_hs: list[int] = []
     inner_w = max(240_000, col_w - l_ins - r_ins)
@@ -2887,12 +3139,16 @@ def _render_process_steps(
         bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
         est = bar_h + t_ins + b_ins + _sc(160_000, s)
         if date_lbl:
-            est += _estimate_text_block_h_emu([date_lbl], inner_w, sz_hundredths=date_sz, bold=True) + _sc(70_000, s)
+            est += _estimate_text_block_h_emu([date_lbl], inner_w, sz_hundredths=date_sz, bold=True) + _sc(
+                70_000, s
+            )
         est += _estimate_text_block_h_emu([hdr], inner_w, sz_hundredths=hdr_sz, bold=True) + _sc(110_000, s)
         if desc:
             est += _estimate_text_block_h_emu([desc], inner_w, sz_hundredths=base_body_sz) + _sc(80_000, s)
         if bullets:
-            est += _estimate_text_block_h_emu(bullets, max(200_000, inner_w - _sc(180_000, s)), sz_hundredths=base_body_sz)
+            est += _estimate_text_block_h_emu(
+                bullets, max(200_000, inner_w - _sc(180_000, s)), sz_hundredths=base_body_sz
+            )
         needed_card_hs.append(est)
 
     tallest_need = max(needed_card_hs, default=max_card_avail)
@@ -2904,11 +3160,20 @@ def _render_process_steps(
     card_y = node_y + node_sz + node_gap
     shapes: list[str] = []
 
-    # Connecting horizontal track line across milestone centers
     if n > 1:
         first_cx = x + col_w // 2
         last_cx = x + (n - 1) * (col_w + gap) + col_w // 2
-        shapes.append(_rect_shape(seq, "ProcessTrack", first_cx, track_y, max(100_000, last_cx - first_cx), _sc(32_000, s), fill=theme.border))
+        shapes.append(
+            _rect_shape(
+                seq,
+                "ProcessTrack",
+                first_cx,
+                track_y,
+                max(100_000, last_cx - first_cx),
+                _sc(32_000, s),
+                fill=theme.border,
+            )
+        )
 
     for i, st in enumerate(stages):
         cx = x + i * (col_w + gap)
@@ -2928,7 +3193,6 @@ def _render_process_steps(
         raw_b = st.get("bullets") or st.get("points") or []
         bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
 
-        # Clean halo ring separating each milestone node from the track line
         shapes.append(
             _ellipse_shape(
                 seq,
@@ -2941,7 +3205,9 @@ def _render_process_steps(
             )
         )
 
-        node_fg = "FFFFFF" if contrast_ratio("FFFFFF", tone_clr) >= contrast_ratio("0F172A", tone_clr) else "0F172A"
+        node_fg = (
+            "FFFFFF" if contrast_ratio("FFFFFF", tone_clr) >= contrast_ratio("0F172A", tone_clr) else "0F172A"
+        )
         ic_pad = int(node_sz * 0.24)
         ic_shapes = (
             _emit_icon_shapes(
@@ -2962,7 +3228,19 @@ def _render_process_steps(
             else []
         )
         if ic_shapes:
-            shapes.append(_ellipse_shape(seq, f"StepNode_{i}", node_x, node_y, node_sz, node_sz, fill=tone_clr, fill_scheme=tone_sch, theme=theme))
+            shapes.append(
+                _ellipse_shape(
+                    seq,
+                    f"StepNode_{i}",
+                    node_x,
+                    node_y,
+                    node_sz,
+                    node_sz,
+                    fill=tone_clr,
+                    fill_scheme=tone_sch,
+                    theme=theme,
+                )
+            )
             shapes.extend(ic_shapes)
         else:
             shapes.append(
@@ -2975,7 +3253,17 @@ def _render_process_steps(
                     node_sz,
                     fill=tone_clr,
                     fill_scheme=tone_sch,
-                    paragraphs_xml=[_para(num_lbl, sz=_fs(1350, s), color=node_fg, bold=True, align="ctr", parse_bold=False, font=theme.heading_font)],
+                    paragraphs_xml=[
+                        _para(
+                            num_lbl,
+                            sz=_fs(1350, s),
+                            color=node_fg,
+                            bold=True,
+                            align="ctr",
+                            parse_bold=False,
+                            font=theme.heading_font,
+                        )
+                    ],
                     theme=theme,
                 )
             )
@@ -3014,10 +3302,36 @@ def _render_process_steps(
         if date_lbl:
             date_clr = ensure_contrast(tone_clr, theme.surface, min_ratio=4.6)
             date_sch = tone_sch if date_clr == tone_clr else None
-            paras.append(_para(date_lbl.upper(), sz=date_sz, color=date_clr, bold=True, spc_aft=_fs(400, s), parse_bold=False, font=theme.heading_font, scheme_slot=date_sch, theme=theme))
-            hdr_used_h += _estimate_text_block_h_emu([date_lbl], inner_w, sz_hundredths=date_sz, bold=True) + _sc(60_000, s)
-        paras.append(_para(hdr, sz=hdr_sz, color=theme.title, bold=True, spc_aft=_fs(700, s), parse_bold=False, font=theme.heading_font))
-        hdr_used_h += _estimate_text_block_h_emu([hdr], inner_w, sz_hundredths=hdr_sz, bold=True) + _sc(90_000, s)
+            paras.append(
+                _para(
+                    date_lbl.upper(),
+                    sz=date_sz,
+                    color=date_clr,
+                    bold=True,
+                    spc_aft=_fs(400, s),
+                    parse_bold=False,
+                    font=theme.heading_font,
+                    scheme_slot=date_sch,
+                    theme=theme,
+                )
+            )
+            hdr_used_h += _estimate_text_block_h_emu(
+                [date_lbl], inner_w, sz_hundredths=date_sz, bold=True
+            ) + _sc(60_000, s)
+        paras.append(
+            _para(
+                hdr,
+                sz=hdr_sz,
+                color=theme.title,
+                bold=True,
+                spc_aft=_fs(700, s),
+                parse_bold=False,
+                font=theme.heading_font,
+            )
+        )
+        hdr_used_h += _estimate_text_block_h_emu([hdr], inner_w, sz_hundredths=hdr_sz, bold=True) + _sc(
+            90_000, s
+        )
 
         fit_sz = _estimate_fit_font_sz(
             ([desc] if desc else []) + bullets,
@@ -3028,9 +3342,32 @@ def _render_process_steps(
             extra_para_pt=5.5 * s,
         )
         if desc:
-            paras.append(_para(desc, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(550, s), ln_spc_pct=120_000, font=theme.body_font))
+            paras.append(
+                _para(
+                    desc,
+                    sz=fit_sz,
+                    color=theme.text,
+                    bold_color=theme.title,
+                    spc_aft=_fs(550, s),
+                    ln_spc_pct=120_000,
+                    font=theme.body_font,
+                )
+            )
         for b in bullets:
-            paras.append(_para(b, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(450, s), ln_spc_pct=116_000, bullet_color=tone_clr, bullet_scheme=tone_sch, font=theme.body_font, theme=theme))
+            paras.append(
+                _para(
+                    b,
+                    sz=fit_sz,
+                    color=theme.text,
+                    bold_color=theme.title,
+                    spc_aft=_fs(450, s),
+                    ln_spc_pct=116_000,
+                    bullet_color=tone_clr,
+                    bullet_scheme=tone_sch,
+                    font=theme.body_font,
+                    theme=theme,
+                )
+            )
 
         shapes.append(
             _text_shape(
@@ -3090,14 +3427,42 @@ def _render_callout(
                 "alert": "alert_circle",
             }.get(t_low)
     else:
-        title, text, tone_clr, tone_sch, icon_req = "Key Takeaway", str(callout).strip(), theme.accent, _tone_scheme(theme, None), None
+        title, text, tone_clr, tone_sch, icon_req = (
+            "Key Takeaway",
+            str(callout).strip(),
+            theme.accent,
+            _tone_scheme(theme, None),
+            None,
+        )
     if not text:
         return []
     s = _canvas_scale(theme)
     line = f"**{title}:** {text}" if title else text
     shapes = [
-        _rect_shape(seq, "CalloutBg", x, y, w, h, fill=theme.accent_soft, border=theme.border, border_w=_sc(9525, s), rounded=True, radius_adj=5000),
-        _rect_shape(seq, "CalloutStripe", x + _sc(36_000, s), y + _sc(72_000, s), _sc(52_000, s), max(_sc(100_000, s), h - _sc(144_000, s)), fill=tone_clr, fill_scheme=tone_sch, theme=theme),
+        _rect_shape(
+            seq,
+            "CalloutBg",
+            x,
+            y,
+            w,
+            h,
+            fill=theme.accent_soft,
+            border=theme.border,
+            border_w=_sc(9525, s),
+            rounded=True,
+            radius_adj=5000,
+        ),
+        _rect_shape(
+            seq,
+            "CalloutStripe",
+            x + _sc(36_000, s),
+            y + _sc(72_000, s),
+            _sc(52_000, s),
+            max(_sc(100_000, s), h - _sc(144_000, s)),
+            fill=tone_clr,
+            fill_scheme=tone_sch,
+            theme=theme,
+        ),
     ]
     text_x = x + _sc(105_000, s)
     if icon_req:
@@ -3123,7 +3488,15 @@ def _render_callout(
             shapes.extend(ic_shapes)
             text_x = ic_x + ic_sz + _sc(95_000, s)
     avail_txt_w = max(400_000, (x + w) - text_x - _sc(240_000, s))
-    c_sz = _estimate_fit_font_sz([line], avail_txt_w, max(_sc(260_000, s), h - _sc(120_000, s)), base_sz=_fs(1150, s), min_sz=_fs(900, s), line_mult=1.18, extra_para_pt=0.0)
+    c_sz = _estimate_fit_font_sz(
+        [line],
+        avail_txt_w,
+        max(_sc(260_000, s), h - _sc(120_000, s)),
+        base_sz=_fs(1150, s),
+        min_sz=_fs(900, s),
+        line_mult=1.18,
+        extra_para_pt=0.0,
+    )
     shapes.append(
         _text_shape(
             seq,
@@ -3132,7 +3505,16 @@ def _render_callout(
             y,
             max(400_000, (x + w) - text_x),
             h,
-            [_para(line, sz=c_sz, color=theme.text, bold_color=theme.title, ln_spc_pct=116_000, font=theme.body_font)],
+            [
+                _para(
+                    line,
+                    sz=c_sz,
+                    color=theme.text,
+                    bold_color=theme.title,
+                    ln_spc_pct=116_000,
+                    font=theme.body_font,
+                )
+            ],
             l_ins=_sc(95_000, s),
             r_ins=_sc(145_000, s),
             t_ins=_sc(60_000, s),
@@ -3163,25 +3545,104 @@ def _render_vector_fallback_chart(
     suffix = str(chart.get("value_suffix") or "")
     lo, hi = min(0.0, *given), max(0.0, *given)
     span = (hi - lo) or 1.0
-    shapes = [_rect_shape(seq, "ChartCard", x, y, w, h, fill=theme.surface, border=theme.border, rounded=True, radius_adj=3500)]
+    shapes = [
+        _rect_shape(
+            seq,
+            "ChartCard",
+            x,
+            y,
+            w,
+            h,
+            fill=theme.surface,
+            border=theme.border,
+            rounded=True,
+            radius_adj=3500,
+        )
+    ]
     cur_y = y + 140_000
     ctitle = str(chart.get("title") or "").strip()
     if ctitle:
-        shapes.append(_text_shape(seq, "ChartTitle", x + 160_000, cur_y, w - 320_000, 300_000, [_para(ctitle, sz=1300, color=theme.title, bold=True, parse_bold=False, font=theme.heading_font)]))
+        shapes.append(
+            _text_shape(
+                seq,
+                "ChartTitle",
+                x + 160_000,
+                cur_y,
+                w - 320_000,
+                300_000,
+                [
+                    _para(
+                        ctitle,
+                        sz=1300,
+                        color=theme.title,
+                        bold=True,
+                        parse_bold=False,
+                        font=theme.heading_font,
+                    )
+                ],
+            )
+        )
         cur_y += 340_000
     row_h = max(280_000, min(480_000, (y + h - 140_000 - cur_y) // len(labels)))
     lbl_w = int(w * 0.28)
     bar_max_w = int(w * 0.52)
     for i, (lbl, v) in enumerate(zip(labels, vals)):
         ry = cur_y + i * row_h
-        shapes.append(_text_shape(seq, f"BarLbl_{i}", x + 140_000, ry, lbl_w, row_h, [_para(lbl[:24], sz=1050, color=theme.text, align="r", parse_bold=False, font=theme.body_font)], anchor="ctr"))
+        shapes.append(
+            _text_shape(
+                seq,
+                f"BarLbl_{i}",
+                x + 140_000,
+                ry,
+                lbl_w,
+                row_h,
+                [
+                    _para(
+                        lbl[:24], sz=1050, color=theme.text, align="r", parse_bold=False, font=theme.body_font
+                    )
+                ],
+                anchor="ctr",
+            )
+        )
         if v is None:
             continue
         bw = max(60_000, int(bar_max_w * (abs(v) / span)))
         zero = x + 180_000 + lbl_w + int(bar_max_w * (-lo / span))
         left = max(x + 180_000 + lbl_w, zero - bw) if v < 0 else zero
-        shapes.append(_rect_shape(seq, f"Bar_{i}", left, ry + int(row_h * 0.2), bw, int(row_h * 0.6), fill=theme.chart_palette[i % len(theme.chart_palette)], rounded=True, radius_adj=12000))
-        shapes.append(_text_shape(seq, f"BarVal_{i}", max(zero, left + bw) + 40_000, ry, 950_000, row_h, [_para(_fmt_val(v, prefix, suffix), sz=1050, color=theme.title, bold=True, parse_bold=False, font=theme.heading_font)], anchor="ctr"))
+        shapes.append(
+            _rect_shape(
+                seq,
+                f"Bar_{i}",
+                left,
+                ry + int(row_h * 0.2),
+                bw,
+                int(row_h * 0.6),
+                fill=theme.chart_palette[i % len(theme.chart_palette)],
+                rounded=True,
+                radius_adj=12000,
+            )
+        )
+        shapes.append(
+            _text_shape(
+                seq,
+                f"BarVal_{i}",
+                max(zero, left + bw) + 40_000,
+                ry,
+                950_000,
+                row_h,
+                [
+                    _para(
+                        _fmt_val(v, prefix, suffix),
+                        sz=1050,
+                        color=theme.title,
+                        bold=True,
+                        parse_bold=False,
+                        font=theme.heading_font,
+                    )
+                ],
+                anchor="ctr",
+            )
+        )
     return shapes
 
 
@@ -3245,19 +3706,24 @@ def _render_slide_body_components(
         "warnings": warnings,
     }
 
-    # 1. KPI strip (or full KPI showcase if no other body)
     if metrics:
         if not has_main_body and len(metrics) > 4:
             half = (len(metrics) + 1) // 2
             rgap = _sc(200_000, s)
             row_h = max(_sc(750_000, s), (end_y - cur_y - rgap) // 2)
             shapes.extend(_render_kpi_strip(seq, metrics[:half], box_x, cur_y, box_w, row_h, theme, **ic_kw))
-            shapes.extend(_render_kpi_strip(seq, metrics[half:], box_x, cur_y + row_h + rgap, box_w, row_h, theme, **ic_kw))
+            shapes.extend(
+                _render_kpi_strip(
+                    seq, metrics[half:], box_x, cur_y + row_h + rgap, box_w, row_h, theme, **ic_kw
+                )
+            )
             cur_y = end_y
         elif not has_main_body:
             kpi_h = min(_sc(2_200_000, s), max(_sc(950_000, s), end_y - cur_y))
             top_pad = max(0, ((end_y - cur_y) - kpi_h) // 2)
-            shapes.extend(_render_kpi_strip(seq, metrics, box_x, cur_y + top_pad, box_w, kpi_h, theme, **ic_kw))
+            shapes.extend(
+                _render_kpi_strip(seq, metrics, box_x, cur_y + top_pad, box_w, kpi_h, theme, **ic_kw)
+            )
             cur_y = end_y
         else:
             kpi_h = min(_sc(1_320_000, s), max(_sc(880_000, s), int((end_y - cur_y) * 0.27)))
@@ -3267,7 +3733,6 @@ def _render_slide_body_components(
     avail_h = max(_sc(800_000, s), end_y - cur_y)
     bg_is_tinted = (not theme.is_dark) and (relative_luminance(theme.bg) < 0.86)
 
-    # 2. Main body layout
     if slide_image is not None and not chart:
         has_side = bool(bullets or text or table)
         pos = (slide_image.position or "right").strip().lower()
@@ -3297,7 +3762,21 @@ def _render_slide_body_components(
         media_out.append((f"ppt/media/{m_name}", slide_image.data))
         rid = _next_extra_rid(extra_rels)
         extra_rels.append((rid, f"../media/{m_name}"))
-        shapes.append(_rect_shape(seq, "ImageFrame", img_x, img_y, img_w, img_h, fill=theme.surface, border=theme.border, border_w=_sc(9525, s), rounded=True, radius_adj=2500))
+        shapes.append(
+            _rect_shape(
+                seq,
+                "ImageFrame",
+                img_x,
+                img_y,
+                img_w,
+                img_h,
+                fill=theme.surface,
+                border=theme.border,
+                border_w=_sc(9525, s),
+                rounded=True,
+                radius_adj=2500,
+            )
+        )
         pad_i = _sc(45_000, s)
         px, py, pw, ph, srect = fit_image_box(
             slide_image.width_px,
@@ -3318,21 +3797,88 @@ def _render_slide_body_components(
                     img_y + img_h + _sc(30_000, s),
                     img_w,
                     cap_h - _sc(30_000, s),
-                    [_para(slide_image.caption, sz=_fs(900, s), color=theme.muted, align="ctr", parse_bold=False, font=theme.body_font)],
+                    [
+                        _para(
+                            slide_image.caption,
+                            sz=_fs(900, s),
+                            color=theme.muted,
+                            align="ctr",
+                            parse_bold=False,
+                            font=theme.body_font,
+                        )
+                    ],
                 )
             )
         if has_side and txt_w > 0:
             if table:
                 shapes.append(_table_shape(seq, "ImgSideTable", txt_x, txt_y, txt_w, txt_h, table, theme))
             else:
-                fit_sz = _estimate_fit_font_sz(([text] if text else []) + bullets, txt_w - _sc(330_000, s), txt_h - _sc(260_000, s), base_sz=_fs(1200, s), min_sz=_fs(950, s), extra_para_pt=6.5 * s)
+                fit_sz = _estimate_fit_font_sz(
+                    ([text] if text else []) + bullets,
+                    txt_w - _sc(330_000, s),
+                    txt_h - _sc(260_000, s),
+                    base_sz=_fs(1200, s),
+                    min_sz=_fs(950, s),
+                    extra_para_pt=6.5 * s,
+                )
                 side_paras: list[str] = []
                 if text:
-                    side_paras.append(_para(text, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(750, s), ln_spc_pct=122_000, font=theme.body_font))
+                    side_paras.append(
+                        _para(
+                            text,
+                            sz=fit_sz,
+                            color=theme.text,
+                            bold_color=theme.title,
+                            spc_aft=_fs(750, s),
+                            ln_spc_pct=122_000,
+                            font=theme.body_font,
+                        )
+                    )
                 for b in bullets:
-                    side_paras.append(_para(b, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(650, s), ln_spc_pct=118_000, bullet_color=theme.accent, bullet_scheme="accent1", font=theme.body_font, theme=theme))
-                shapes.append(_rect_shape(seq, "ImgSideCard", txt_x, txt_y, txt_w, txt_h, fill=theme.surface, border=theme.border, border_w=_sc(9525, s), rounded=True, radius_adj=4000))
-                shapes.append(_text_shape(seq, "ImgSideBody", txt_x, txt_y, txt_w, txt_h, side_paras, l_ins=_sc(175_000, s), r_ins=_sc(165_000, s), t_ins=_sc(155_000, s), b_ins=_sc(135_000, s)))
+                    side_paras.append(
+                        _para(
+                            b,
+                            sz=fit_sz,
+                            color=theme.text,
+                            bold_color=theme.title,
+                            spc_aft=_fs(650, s),
+                            ln_spc_pct=118_000,
+                            bullet_color=theme.accent,
+                            bullet_scheme="accent1",
+                            font=theme.body_font,
+                            theme=theme,
+                        )
+                    )
+                shapes.append(
+                    _rect_shape(
+                        seq,
+                        "ImgSideCard",
+                        txt_x,
+                        txt_y,
+                        txt_w,
+                        txt_h,
+                        fill=theme.surface,
+                        border=theme.border,
+                        border_w=_sc(9525, s),
+                        rounded=True,
+                        radius_adj=4000,
+                    )
+                )
+                shapes.append(
+                    _text_shape(
+                        seq,
+                        "ImgSideBody",
+                        txt_x,
+                        txt_y,
+                        txt_w,
+                        txt_h,
+                        side_paras,
+                        l_ins=_sc(175_000, s),
+                        r_ins=_sc(165_000, s),
+                        t_ins=_sc(155_000, s),
+                        b_ins=_sc(135_000, s),
+                    )
+                )
     elif chart:
         has_side_text = bool(bullets or text or table)
         if has_side_text:
@@ -3353,8 +3899,32 @@ def _render_slide_body_components(
             extra_rels.append((rid, f"../media/{media_name}"))
             chart_card_fill = theme.surface if bg_is_tinted else theme.bg
             pad_c = _sc(60_000, s)
-            shapes.append(_rect_shape(seq, "ChartFrame", box_x, cur_y, chart_w, avail_h, fill=chart_card_fill, border=theme.border, border_w=_sc(9525, s), rounded=True, radius_adj=3000))
-            shapes.append(_pic_shape(seq, "ChartImg", rid, box_x + pad_c, cur_y + pad_c, chart_w - 2 * pad_c, avail_h - 2 * pad_c))
+            shapes.append(
+                _rect_shape(
+                    seq,
+                    "ChartFrame",
+                    box_x,
+                    cur_y,
+                    chart_w,
+                    avail_h,
+                    fill=chart_card_fill,
+                    border=theme.border,
+                    border_w=_sc(9525, s),
+                    rounded=True,
+                    radius_adj=3000,
+                )
+            )
+            shapes.append(
+                _pic_shape(
+                    seq,
+                    "ChartImg",
+                    rid,
+                    box_x + pad_c,
+                    cur_y + pad_c,
+                    chart_w - 2 * pad_c,
+                    avail_h - 2 * pad_c,
+                )
+            )
         else:
             shapes.extend(_render_vector_fallback_chart(seq, chart, box_x, cur_y, chart_w, avail_h, theme))
 
@@ -3362,16 +3932,96 @@ def _render_slide_body_components(
             if table:
                 shapes.append(_table_shape(seq, "SideTable", side_x, cur_y, side_w, avail_h, table, theme))
             else:
-                fit_sz = _estimate_fit_font_sz(([text] if text else []) + bullets, side_w - _sc(340_000, s), avail_h - _sc(540_000, s), base_sz=_fs(1200, s), min_sz=_fs(900, s), extra_para_pt=6.0 * s)
-                side_paras = [_para("Key Takeaways", sz=_fs(1350, s), color=theme.title, bold=True, spc_aft=_fs(800, s), parse_bold=False, font=theme.heading_font)]
+                fit_sz = _estimate_fit_font_sz(
+                    ([text] if text else []) + bullets,
+                    side_w - _sc(340_000, s),
+                    avail_h - _sc(540_000, s),
+                    base_sz=_fs(1200, s),
+                    min_sz=_fs(900, s),
+                    extra_para_pt=6.0 * s,
+                )
+                side_paras = [
+                    _para(
+                        "Key Takeaways",
+                        sz=_fs(1350, s),
+                        color=theme.title,
+                        bold=True,
+                        spc_aft=_fs(800, s),
+                        parse_bold=False,
+                        font=theme.heading_font,
+                    )
+                ]
                 if text:
-                    side_paras.append(_para(text, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(700, s), ln_spc_pct=122_000, font=theme.body_font))
+                    side_paras.append(
+                        _para(
+                            text,
+                            sz=fit_sz,
+                            color=theme.text,
+                            bold_color=theme.title,
+                            spc_aft=_fs(700, s),
+                            ln_spc_pct=122_000,
+                            font=theme.body_font,
+                        )
+                    )
                 for b in bullets:
-                    side_paras.append(_para(b, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(600, s), ln_spc_pct=118_000, bullet_color=theme.accent, bullet_scheme="accent1", font=theme.body_font, theme=theme))
+                    side_paras.append(
+                        _para(
+                            b,
+                            sz=fit_sz,
+                            color=theme.text,
+                            bold_color=theme.title,
+                            spc_aft=_fs(600, s),
+                            ln_spc_pct=118_000,
+                            bullet_color=theme.accent,
+                            bullet_scheme="accent1",
+                            font=theme.body_font,
+                            theme=theme,
+                        )
+                    )
                 bar_h = _sc(48_000, s)
-                shapes.append(_rect_shape(seq, "SideCard", side_x, cur_y, side_w, avail_h, fill=theme.surface, border=theme.border, border_w=_sc(9525, s), rounded=True, radius_adj=4000))
-                shapes.append(_rect_shape(seq, "SideBar", side_x + _sc(95_000, s), cur_y, max(100_000, side_w - _sc(190_000, s)), bar_h, fill=theme.accent, fill_scheme="accent1", theme=theme))
-                shapes.append(_text_shape(seq, "SideBody", side_x, cur_y + bar_h, side_w, avail_h - bar_h, side_paras, l_ins=_sc(165_000, s), r_ins=_sc(155_000, s), t_ins=_sc(145_000, s), b_ins=_sc(125_000, s)))
+                shapes.append(
+                    _rect_shape(
+                        seq,
+                        "SideCard",
+                        side_x,
+                        cur_y,
+                        side_w,
+                        avail_h,
+                        fill=theme.surface,
+                        border=theme.border,
+                        border_w=_sc(9525, s),
+                        rounded=True,
+                        radius_adj=4000,
+                    )
+                )
+                shapes.append(
+                    _rect_shape(
+                        seq,
+                        "SideBar",
+                        side_x + _sc(95_000, s),
+                        cur_y,
+                        max(100_000, side_w - _sc(190_000, s)),
+                        bar_h,
+                        fill=theme.accent,
+                        fill_scheme="accent1",
+                        theme=theme,
+                    )
+                )
+                shapes.append(
+                    _text_shape(
+                        seq,
+                        "SideBody",
+                        side_x,
+                        cur_y + bar_h,
+                        side_w,
+                        avail_h - bar_h,
+                        side_paras,
+                        l_ins=_sc(165_000, s),
+                        r_ins=_sc(155_000, s),
+                        t_ins=_sc(145_000, s),
+                        b_ins=_sc(125_000, s),
+                    )
+                )
     elif steps:
         shapes.extend(_render_process_steps(seq, steps, box_x, cur_y, box_w, avail_h, theme, **ic_kw))
     elif icon_items:
@@ -3380,15 +4030,15 @@ def _render_slide_body_components(
         if bullets or text:
             ncols = _table_col_count(table)
             side_by_side_tbl_w = int(box_w * 0.62)
-            # Wide tables (>=6 cols or narrow average col width) stack FULL-WIDTH on top with a sleek horizontal strip below!
             stack_wide = ncols >= 6 or (side_by_side_tbl_w / max(1, ncols) < _sc(1_220_000, s))
             if stack_wide:
                 stack_gap = _sc(200_000, s)
                 max_tbl_h = int(avail_h * 0.58)
-                tbl_xml, actual_tbl_h = _table_shape_sized(seq, "DataTable", box_x, cur_y, box_w, max_tbl_h, table, theme)
+                tbl_xml, actual_tbl_h = _table_shape_sized(
+                    seq, "DataTable", box_x, cur_y, box_w, max_tbl_h, table, theme
+                )
                 rem_h = max(_sc(900_000, s), avail_h - actual_tbl_h - stack_gap)
                 strip_bar_h = _sc(46_000, s)
-                # Render a crisp full-width Highlights strip (2-column bullet grid when >=3 bullets and no intro text)
                 use_two_col = (not text) and len(bullets) >= 3
                 if use_two_col:
                     mid = (len(bullets) + 1) // 2
@@ -3405,9 +4055,22 @@ def _render_slide_body_components(
                         min_sz=_fs(900, s),
                         extra_para_pt=5.5 * s,
                     )
-                    need_l = _estimate_text_block_h_emu(left_b, max(300_000, half_w - _sc(180_000, s)), sz_hundredths=fit_sz, spc_aft_hundredths=_fs(550, s))
-                    need_r = _estimate_text_block_h_emu(right_b, max(300_000, half_w - _sc(180_000, s)), sz_hundredths=fit_sz, spc_aft_hundredths=_fs(550, s))
-                    strip_h = min(rem_h, max(_sc(1_050_000, s), strip_bar_h + hdr_h + max(need_l, need_r) + _sc(340_000, s)))
+                    need_l = _estimate_text_block_h_emu(
+                        left_b,
+                        max(300_000, half_w - _sc(180_000, s)),
+                        sz_hundredths=fit_sz,
+                        spc_aft_hundredths=_fs(550, s),
+                    )
+                    need_r = _estimate_text_block_h_emu(
+                        right_b,
+                        max(300_000, half_w - _sc(180_000, s)),
+                        sz_hundredths=fit_sz,
+                        spc_aft_hundredths=_fs(550, s),
+                    )
+                    strip_h = min(
+                        rem_h,
+                        max(_sc(1_050_000, s), strip_bar_h + hdr_h + max(need_l, need_r) + _sc(340_000, s)),
+                    )
                 else:
                     hdr_sz = _fs(1300, s)
                     hdr_h = _sc(360_000, s)
@@ -3420,18 +4083,52 @@ def _render_slide_body_components(
                         min_sz=_fs(900, s),
                         extra_para_pt=5.5 * s,
                     )
-                    need_s = _estimate_text_block_h_emu(all_s, max(400_000, box_w - _sc(520_000, s)), sz_hundredths=fit_sz, spc_aft_hundredths=_fs(550, s))
-                    strip_h = min(rem_h, max(_sc(1_000_000, s), strip_bar_h + hdr_h + need_s + _sc(340_000, s)))
+                    need_s = _estimate_text_block_h_emu(
+                        all_s,
+                        max(400_000, box_w - _sc(520_000, s)),
+                        sz_hundredths=fit_sz,
+                        spc_aft_hundredths=_fs(550, s),
+                    )
+                    strip_h = min(
+                        rem_h, max(_sc(1_000_000, s), strip_bar_h + hdr_h + need_s + _sc(340_000, s))
+                    )
 
                 total_stack_h = actual_tbl_h + stack_gap + strip_h
                 y_shift = max(0, (avail_h - total_stack_h) // 3) if total_stack_h < int(avail_h * 0.88) else 0
                 if y_shift > 0:
-                    # Re-emit table cleanly at shifted Y so stacked pair looks centered and grounded
-                    tbl_xml, actual_tbl_h = _table_shape_sized(seq, "DataTable", box_x, cur_y + y_shift, box_w, max_tbl_h, table, theme)
+                    tbl_xml, actual_tbl_h = _table_shape_sized(
+                        seq, "DataTable", box_x, cur_y + y_shift, box_w, max_tbl_h, table, theme
+                    )
                 shapes.append(tbl_xml)
                 strip_y = cur_y + y_shift + actual_tbl_h + stack_gap
-                shapes.append(_rect_shape(seq, "TblSideCard", box_x, strip_y, box_w, strip_h, fill=theme.surface, border=theme.border, border_w=_sc(9525, s), rounded=True, radius_adj=3800))
-                shapes.append(_rect_shape(seq, "TblSideBar", box_x + _sc(95_000, s), strip_y, max(100_000, box_w - _sc(190_000, s)), strip_bar_h, fill=theme.accent, fill_scheme="accent1", theme=theme))
+                shapes.append(
+                    _rect_shape(
+                        seq,
+                        "TblSideCard",
+                        box_x,
+                        strip_y,
+                        box_w,
+                        strip_h,
+                        fill=theme.surface,
+                        border=theme.border,
+                        border_w=_sc(9525, s),
+                        rounded=True,
+                        radius_adj=3800,
+                    )
+                )
+                shapes.append(
+                    _rect_shape(
+                        seq,
+                        "TblSideBar",
+                        box_x + _sc(95_000, s),
+                        strip_y,
+                        max(100_000, box_w - _sc(190_000, s)),
+                        strip_bar_h,
+                        fill=theme.accent,
+                        fill_scheme="accent1",
+                        theme=theme,
+                    )
+                )
                 shapes.append(
                     _text_shape(
                         seq,
@@ -3440,25 +4137,117 @@ def _render_slide_body_components(
                         strip_y + strip_bar_h + _sc(85_000, s),
                         box_w - _sc(340_000, s),
                         hdr_h,
-                        [_para("Key Actions & Highlights", sz=hdr_sz, color=theme.title, bold=True, parse_bold=False, font=theme.heading_font)],
+                        [
+                            _para(
+                                "Key Actions & Highlights",
+                                sz=hdr_sz,
+                                color=theme.title,
+                                bold=True,
+                                parse_bold=False,
+                                font=theme.heading_font,
+                            )
+                        ],
                     )
                 )
                 body_sy = strip_y + strip_bar_h + hdr_h + _sc(45_000, s)
                 body_sh = max(_sc(300_000, s), (strip_y + strip_h) - body_sy - _sc(95_000, s))
                 if use_two_col:
-                    l_paras = [_para(b, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(500, s), ln_spc_pct=118_000, bullet_color=theme.accent, bullet_scheme="accent1", font=theme.body_font, theme=theme) for b in left_b]
-                    r_paras = [_para(b, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(500, s), ln_spc_pct=118_000, bullet_color=theme.accent, bullet_scheme="accent1", font=theme.body_font, theme=theme) for b in right_b]
-                    shapes.append(_text_shape(seq, "TblSideTextL", box_x + _sc(170_000, s), body_sy, half_w, body_sh, l_paras, anchor="t"))
-                    shapes.append(_text_shape(seq, "TblSideTextR", box_x + _sc(170_000, s) + half_w + col_gap, body_sy, half_w, body_sh, r_paras, anchor="t"))
+                    l_paras = [
+                        _para(
+                            b,
+                            sz=fit_sz,
+                            color=theme.text,
+                            bold_color=theme.title,
+                            spc_aft=_fs(500, s),
+                            ln_spc_pct=118_000,
+                            bullet_color=theme.accent,
+                            bullet_scheme="accent1",
+                            font=theme.body_font,
+                            theme=theme,
+                        )
+                        for b in left_b
+                    ]
+                    r_paras = [
+                        _para(
+                            b,
+                            sz=fit_sz,
+                            color=theme.text,
+                            bold_color=theme.title,
+                            spc_aft=_fs(500, s),
+                            ln_spc_pct=118_000,
+                            bullet_color=theme.accent,
+                            bullet_scheme="accent1",
+                            font=theme.body_font,
+                            theme=theme,
+                        )
+                        for b in right_b
+                    ]
+                    shapes.append(
+                        _text_shape(
+                            seq,
+                            "TblSideTextL",
+                            box_x + _sc(170_000, s),
+                            body_sy,
+                            half_w,
+                            body_sh,
+                            l_paras,
+                            anchor="t",
+                        )
+                    )
+                    shapes.append(
+                        _text_shape(
+                            seq,
+                            "TblSideTextR",
+                            box_x + _sc(170_000, s) + half_w + col_gap,
+                            body_sy,
+                            half_w,
+                            body_sh,
+                            r_paras,
+                            anchor="t",
+                        )
+                    )
                 else:
                     s_paras: list[str] = []
                     if text:
-                        s_paras.append(_para(text, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(600, s), ln_spc_pct=120_000, font=theme.body_font))
+                        s_paras.append(
+                            _para(
+                                text,
+                                sz=fit_sz,
+                                color=theme.text,
+                                bold_color=theme.title,
+                                spc_aft=_fs(600, s),
+                                ln_spc_pct=120_000,
+                                font=theme.body_font,
+                            )
+                        )
                     for b in bullets:
-                        s_paras.append(_para(b, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(500, s), ln_spc_pct=118_000, bullet_color=theme.accent, bullet_scheme="accent1", font=theme.body_font, theme=theme))
-                    shapes.append(_text_shape(seq, "TblSideText", box_x + _sc(170_000, s), body_sy, box_w - _sc(340_000, s), body_sh, s_paras, anchor="t"))
+                        s_paras.append(
+                            _para(
+                                b,
+                                sz=fit_sz,
+                                color=theme.text,
+                                bold_color=theme.title,
+                                spc_aft=_fs(500, s),
+                                ln_spc_pct=118_000,
+                                bullet_color=theme.accent,
+                                bullet_scheme="accent1",
+                                font=theme.body_font,
+                                theme=theme,
+                            )
+                        )
+                    shapes.append(
+                        _text_shape(
+                            seq,
+                            "TblSideText",
+                            box_x + _sc(170_000, s),
+                            body_sy,
+                            box_w - _sc(340_000, s),
+                            body_sh,
+                            s_paras,
+                            anchor="t",
+                        )
+                    )
             else:
-                # Compact table side-by-side with vertically balanced Highlights card (zero empty abyss!)
                 tbl_w = side_by_side_tbl_w
                 gap = _sc(220_000, s)
                 side_x = box_x + tbl_w + gap
@@ -3466,15 +4255,26 @@ def _render_slide_body_components(
                 bar_h = _sc(48_000, s)
                 side_inner_w = max(300_000, side_w - _sc(340_000, s))
                 all_s = ([text] if text else []) + bullets
-                fit_sz = _estimate_fit_font_sz(all_s, max(260_000, side_inner_w - _sc(160_000, s)), avail_h - _sc(560_000, s), base_sz=_fs(1200, s), min_sz=_fs(900, s), extra_para_pt=6.0 * s)
+                fit_sz = _estimate_fit_font_sz(
+                    all_s,
+                    max(260_000, side_inner_w - _sc(160_000, s)),
+                    avail_h - _sc(560_000, s),
+                    base_sz=_fs(1200, s),
+                    min_sz=_fs(900, s),
+                    extra_para_pt=6.0 * s,
+                )
                 need_side_h = (
                     bar_h
                     + _sc(480_000, s)
-                    + _estimate_text_block_h_emu(all_s, max(260_000, side_inner_w - _sc(160_000, s)), sz_hundredths=fit_sz, spc_aft_hundredths=_fs(600, s))
+                    + _estimate_text_block_h_emu(
+                        all_s,
+                        max(260_000, side_inner_w - _sc(160_000, s)),
+                        sz_hundredths=fit_sz,
+                        spc_aft_hundredths=_fs(600, s),
+                    )
                     + _sc(340_000, s)
                 )
                 target_side_h = min(avail_h, max(int(avail_h * 0.46), need_side_h))
-                # Measure table first with target_min_h so table gently breathes to match side card
                 tbl_xml, actual_tbl_h = _table_shape_sized(
                     seq, "DataTable", box_x, cur_y, tbl_w, avail_h, table, theme, target_min_h=target_side_h
                 )
@@ -3482,29 +4282,128 @@ def _render_slide_body_components(
                 y_shift = max(0, (avail_h - pair_h) // 3) if pair_h < int(avail_h * 0.86) else 0
                 if y_shift > 0:
                     tbl_xml, actual_tbl_h = _table_shape_sized(
-                        seq, "DataTable", box_x, cur_y + y_shift, tbl_w, avail_h - y_shift, table, theme, target_min_h=pair_h
+                        seq,
+                        "DataTable",
+                        box_x,
+                        cur_y + y_shift,
+                        tbl_w,
+                        avail_h - y_shift,
+                        table,
+                        theme,
+                        target_min_h=pair_h,
                     )
                 pair_y = cur_y + y_shift
                 shapes.append(tbl_xml)
-                side_paras = [_para("Highlights", sz=_fs(1350, s), color=theme.title, bold=True, spc_aft=_fs(800, s), parse_bold=False, font=theme.heading_font)]
+                side_paras = [
+                    _para(
+                        "Highlights",
+                        sz=_fs(1350, s),
+                        color=theme.title,
+                        bold=True,
+                        spc_aft=_fs(800, s),
+                        parse_bold=False,
+                        font=theme.heading_font,
+                    )
+                ]
                 if text:
-                    side_paras.append(_para(text, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(700, s), ln_spc_pct=122_000, font=theme.body_font))
+                    side_paras.append(
+                        _para(
+                            text,
+                            sz=fit_sz,
+                            color=theme.text,
+                            bold_color=theme.title,
+                            spc_aft=_fs(700, s),
+                            ln_spc_pct=122_000,
+                            font=theme.body_font,
+                        )
+                    )
                 for b in bullets:
-                    side_paras.append(_para(b, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(600, s), ln_spc_pct=118_000, bullet_color=theme.accent, bullet_scheme="accent1", font=theme.body_font, theme=theme))
-                shapes.append(_rect_shape(seq, "TblSideCard", side_x, pair_y, side_w, pair_h, fill=theme.surface, border=theme.border, border_w=_sc(9525, s), rounded=True, radius_adj=4000))
-                shapes.append(_rect_shape(seq, "TblSideBar", side_x + _sc(95_000, s), pair_y, max(100_000, side_w - _sc(190_000, s)), bar_h, fill=theme.accent, fill_scheme="accent1", theme=theme))
-                shapes.append(_text_shape(seq, "TblSideText", side_x, pair_y + bar_h, side_w, max(_sc(300_000, s), pair_h - bar_h), side_paras, l_ins=_sc(165_000, s), r_ins=_sc(155_000, s), t_ins=_sc(145_000, s), b_ins=_sc(125_000, s)))
+                    side_paras.append(
+                        _para(
+                            b,
+                            sz=fit_sz,
+                            color=theme.text,
+                            bold_color=theme.title,
+                            spc_aft=_fs(600, s),
+                            ln_spc_pct=118_000,
+                            bullet_color=theme.accent,
+                            bullet_scheme="accent1",
+                            font=theme.body_font,
+                            theme=theme,
+                        )
+                    )
+                shapes.append(
+                    _rect_shape(
+                        seq,
+                        "TblSideCard",
+                        side_x,
+                        pair_y,
+                        side_w,
+                        pair_h,
+                        fill=theme.surface,
+                        border=theme.border,
+                        border_w=_sc(9525, s),
+                        rounded=True,
+                        radius_adj=4000,
+                    )
+                )
+                shapes.append(
+                    _rect_shape(
+                        seq,
+                        "TblSideBar",
+                        side_x + _sc(95_000, s),
+                        pair_y,
+                        max(100_000, side_w - _sc(190_000, s)),
+                        bar_h,
+                        fill=theme.accent,
+                        fill_scheme="accent1",
+                        theme=theme,
+                    )
+                )
+                shapes.append(
+                    _text_shape(
+                        seq,
+                        "TblSideText",
+                        side_x,
+                        pair_y + bar_h,
+                        side_w,
+                        max(_sc(300_000, s), pair_h - bar_h),
+                        side_paras,
+                        l_ins=_sc(165_000, s),
+                        r_ins=_sc(155_000, s),
+                        t_ins=_sc(145_000, s),
+                        b_ins=_sc(125_000, s),
+                    )
+                )
         else:
             fn = str(table.get("footnote") or "").strip()
             fn_h = _sc(280_000, s) if fn else 0
             t_max_h = avail_h - fn_h
-            tbl_xml, actual_t_h = _table_shape_sized(seq, "DataTable", box_x, cur_y, box_w, t_max_h, table, theme)
+            tbl_xml, actual_t_h = _table_shape_sized(
+                seq, "DataTable", box_x, cur_y, box_w, t_max_h, table, theme
+            )
             y_shift = max(0, (t_max_h - actual_t_h) // 3) if actual_t_h < int(t_max_h * 0.80) else 0
             if y_shift > 0:
-                tbl_xml, actual_t_h = _table_shape_sized(seq, "DataTable", box_x, cur_y + y_shift, box_w, t_max_h - y_shift, table, theme)
+                tbl_xml, actual_t_h = _table_shape_sized(
+                    seq, "DataTable", box_x, cur_y + y_shift, box_w, t_max_h - y_shift, table, theme
+                )
             shapes.append(tbl_xml)
             if fn:
-                shapes.append(_text_shape(seq, "TableFootnote", box_x, cur_y + y_shift + actual_t_h + _sc(55_000, s), box_w, _sc(240_000, s), [_para(fn, sz=_fs(900, s), color=theme.muted, parse_bold=False, font=theme.body_font)]))
+                shapes.append(
+                    _text_shape(
+                        seq,
+                        "TableFootnote",
+                        box_x,
+                        cur_y + y_shift + actual_t_h + _sc(55_000, s),
+                        box_w,
+                        _sc(240_000, s),
+                        [
+                            _para(
+                                fn, sz=_fs(900, s), color=theme.muted, parse_bold=False, font=theme.body_font
+                            )
+                        ],
+                    )
+                )
     elif columns:
         shapes.extend(_render_column_cards(seq, columns, box_x, cur_y, box_w, avail_h, theme, **ic_kw))
     elif len(bullets) >= 6 and not text:
@@ -3516,20 +4415,87 @@ def _render_slide_body_components(
         shapes.extend(_render_column_cards(seq, auto_cols, box_x, cur_y, box_w, avail_h, theme, **ic_kw))
     elif bullets or text:
         all_lines = ([text] if text else []) + bullets
-        fit_sz = _estimate_fit_font_sz(all_lines, box_w - _sc(560_000, s), avail_h - _sc(400_000, s), base_sz=_fs(1400 if len(bullets) <= 4 else 1300, s), min_sz=_fs(950, s), extra_para_pt=8.0 * s)
-        need_h = _estimate_text_block_h_emu(all_lines, box_w - _sc(560_000, s), sz_hundredths=fit_sz, spc_aft_hundredths=_fs(800, s)) + _sc(480_000, s)
-        card_h = avail_h if need_h >= int(avail_h * 0.76) else max(int(avail_h * 0.56), min(avail_h, need_h + _sc(220_000, s)))
+        fit_sz = _estimate_fit_font_sz(
+            all_lines,
+            box_w - _sc(560_000, s),
+            avail_h - _sc(400_000, s),
+            base_sz=_fs(1400 if len(bullets) <= 4 else 1300, s),
+            min_sz=_fs(950, s),
+            extra_para_pt=8.0 * s,
+        )
+        need_h = _estimate_text_block_h_emu(
+            all_lines, box_w - _sc(560_000, s), sz_hundredths=fit_sz, spc_aft_hundredths=_fs(800, s)
+        ) + _sc(480_000, s)
+        card_h = (
+            avail_h
+            if need_h >= int(avail_h * 0.76)
+            else max(int(avail_h * 0.56), min(avail_h, need_h + _sc(220_000, s)))
+        )
         card_y = cur_y + max(0, (avail_h - card_h) // 2)
         paras = []
         if text:
-            paras.append(_para(text, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(1000, s), ln_spc_pct=128_000, font=theme.body_font))
+            paras.append(
+                _para(
+                    text,
+                    sz=fit_sz,
+                    color=theme.text,
+                    bold_color=theme.title,
+                    spc_aft=_fs(1000, s),
+                    ln_spc_pct=128_000,
+                    font=theme.body_font,
+                )
+            )
         for b in bullets:
-            paras.append(_para(b, sz=fit_sz, color=theme.text, bold_color=theme.title, spc_aft=_fs(800, s), ln_spc_pct=122_000, bullet_color=theme.accent, bullet_scheme="accent1", font=theme.body_font, theme=theme))
-        shapes.append(_rect_shape(seq, "ContentCard", box_x, card_y, box_w, card_h, fill=theme.surface, border=theme.border, border_w=_sc(9525, s), rounded=True, radius_adj=3200))
-        shapes.append(_text_shape(seq, "ContentBody", box_x, card_y, box_w, card_h, paras, l_ins=_sc(240_000, s), r_ins=_sc(240_000, s), t_ins=_sc(200_000, s), b_ins=_sc(180_000, s), anchor="t"))
+            paras.append(
+                _para(
+                    b,
+                    sz=fit_sz,
+                    color=theme.text,
+                    bold_color=theme.title,
+                    spc_aft=_fs(800, s),
+                    ln_spc_pct=122_000,
+                    bullet_color=theme.accent,
+                    bullet_scheme="accent1",
+                    font=theme.body_font,
+                    theme=theme,
+                )
+            )
+        shapes.append(
+            _rect_shape(
+                seq,
+                "ContentCard",
+                box_x,
+                card_y,
+                box_w,
+                card_h,
+                fill=theme.surface,
+                border=theme.border,
+                border_w=_sc(9525, s),
+                rounded=True,
+                radius_adj=3200,
+            )
+        )
+        shapes.append(
+            _text_shape(
+                seq,
+                "ContentBody",
+                box_x,
+                card_y,
+                box_w,
+                card_h,
+                paras,
+                l_ins=_sc(240_000, s),
+                r_ins=_sc(240_000, s),
+                t_ins=_sc(200_000, s),
+                b_ins=_sc(180_000, s),
+                anchor="t",
+            )
+        )
 
     if sec["callout"] and callout_h > 0:
-        shapes.extend(_render_callout(seq, sec["callout"], box_x, end_y + callout_gap, box_w, callout_h, theme, **ic_kw))
+        shapes.extend(
+            _render_callout(seq, sec["callout"], box_x, end_y + callout_gap, box_w, callout_h, theme, **ic_kw)
+        )
     return shapes
 
 
@@ -3562,7 +4528,6 @@ def _choose_non_colliding_footer_span(
     master footer boxes (Low #5). Returns `None` if the bottom band is occupied on both sides."""
     pad = _sc(180_000, scale)
     min_w = _sc(1_800_000, scale)
-    # Trim against any overlapping master box on the right or left
     lx, rx = pref_x, pref_right
     for mfx, mfy, mfw, mfh in master_footer_boxes:
         if not (y < mfy + mfh + pad and y + h > mfy - pad):
@@ -3575,7 +4540,6 @@ def _choose_non_colliding_footer_span(
     if rx - lx >= min_w and not _footer_rect_overlaps_any(lx, y, rx - lx, h, master_footer_boxes, pad // 2):
         algn = "r" if lx > sw * 0.45 else "l"
         return lx, rx - lx, algn
-    # Fallback: try right-aligned slot if master occupies bottom-left/center
     alt_x = sw // 2 + pad
     alt_w = sw - mx - alt_x
     if alt_w >= min_w and not _footer_rect_overlaps_any(alt_x, y, alt_w, h, master_footer_boxes, pad // 2):
@@ -3602,7 +4566,11 @@ def build_cover_slide(
     right_x = sw - right_w
     left_w = max(_sc(3_500_000, s), right_x - mx - _sc(300_000, s))
     extra_rels: list[tuple[str, str]] = []
-    title_clr = "FFFFFF" if contrast_ratio("FFFFFF", theme.cover_bg) >= contrast_ratio("0F172A", theme.cover_bg) else "0F172A"
+    title_clr = (
+        "FFFFFF"
+        if contrast_ratio("FFFFFF", theme.cover_bg) >= contrast_ratio("0F172A", theme.cover_bg)
+        else "0F172A"
+    )
     kicker_clr = ensure_contrast(theme.accent, theme.cover_bg, 4.5)
     stripe_clr = ensure_contrast(theme.accent, theme.cover_panel, 2.2)
     stripe_sch = "accent1" if stripe_clr == theme.accent else None
@@ -3611,12 +4579,47 @@ def build_cover_slide(
 
     shapes: list[str] = [
         _rect_shape(seq, "CoverPanel", right_x, 0, right_w, sh, fill=theme.cover_panel),
-        _rect_shape(seq, "CoverAccentStripe", right_x, 0, _sc(72_000, s), sh, fill=stripe_clr, fill_scheme=stripe_sch, theme=theme),
-        _rect_shape(seq, "CoverAccentCorner", sw - _sc(1_200_000, s), sh - _sc(1_200_000, s), _sc(1_200_000, s), _sc(1_200_000, s), fill=stripe_clr, fill_scheme=stripe_sch, theme=theme),
-        _rect_shape(seq, "CoverAccentMask", sw - _sc(1_120_000, s), sh - _sc(1_120_000, s), _sc(1_200_000, s), _sc(1_200_000, s), fill=theme.cover_panel),
+        _rect_shape(
+            seq,
+            "CoverAccentStripe",
+            right_x,
+            0,
+            _sc(72_000, s),
+            sh,
+            fill=stripe_clr,
+            fill_scheme=stripe_sch,
+            theme=theme,
+        ),
+        _rect_shape(
+            seq,
+            "CoverAccentCorner",
+            sw - _sc(1_200_000, s),
+            sh - _sc(1_200_000, s),
+            _sc(1_200_000, s),
+            _sc(1_200_000, s),
+            fill=stripe_clr,
+            fill_scheme=stripe_sch,
+            theme=theme,
+        ),
+        _rect_shape(
+            seq,
+            "CoverAccentMask",
+            sw - _sc(1_120_000, s),
+            sh - _sc(1_120_000, s),
+            _sc(1_200_000, s),
+            _sc(1_200_000, s),
+            fill=theme.cover_panel,
+        ),
     ]
     logo_xml, _ = _place_logo(
-        seq, logo, extra_rels, slide_w=sw, slide_h=sh, position=theme.logo_position, width_in=theme.logo_width_in * s, is_cover=True
+        seq,
+        logo,
+        extra_rels,
+        slide_w=sw,
+        slide_h=sh,
+        position=theme.logo_position,
+        width_in=theme.logo_width_in * s,
+        is_cover=True,
     )
     if logo_xml:
         shapes.append(logo_xml)
@@ -3636,7 +4639,6 @@ def build_cover_slide(
     meta_y = int(sh * 0.84)
     meta_h = _sc(600_000, s)
     if master_footer_boxes:
-        # Lift CoverMeta cleanly above any bottom-left/center master footer band (Low #5)
         pad = _sc(120_000, s)
         for mfx, mfy, mfw, mfh in master_footer_boxes:
             if (
@@ -3655,7 +4657,16 @@ def build_cover_slide(
                 int(sh * 0.19),
                 left_w,
                 _sc(300_000, s),
-                [_para(kicker_txt, sz=_fs(1050, s), color=kicker_clr, bold=True, parse_bold=False, font=theme.heading_font)],
+                [
+                    _para(
+                        kicker_txt,
+                        sz=_fs(1050, s),
+                        color=kicker_clr,
+                        bold=True,
+                        parse_bold=False,
+                        font=theme.heading_font,
+                    )
+                ],
             ),
             _text_shape(
                 seq,
@@ -3664,10 +4675,30 @@ def build_cover_slide(
                 int(sh * 0.25),
                 left_w,
                 cov_title_h,
-                [_para(title, sz=cov_title_sz, color=title_clr, bold=True, ln_spc_pct=112_000, parse_bold=False, font=theme.heading_font)],
+                [
+                    _para(
+                        title,
+                        sz=cov_title_sz,
+                        color=title_clr,
+                        bold=True,
+                        ln_spc_pct=112_000,
+                        parse_bold=False,
+                        font=theme.heading_font,
+                    )
+                ],
                 anchor="t",
             ),
-            _rect_shape(seq, "CoverRule", mx + _sc(120_000, s), int(sh * 0.55), _sc(1_100_000, s), _sc(48_000, s), fill=rule_clr, fill_scheme=rule_sch, theme=theme),
+            _rect_shape(
+                seq,
+                "CoverRule",
+                mx + _sc(120_000, s),
+                int(sh * 0.55),
+                _sc(1_100_000, s),
+                _sc(48_000, s),
+                fill=rule_clr,
+                fill_scheme=rule_sch,
+                theme=theme,
+            ),
             _text_shape(
                 seq,
                 "CoverSubtitle",
@@ -3675,7 +4706,16 @@ def build_cover_slide(
                 int(sh * 0.58),
                 left_w,
                 int(sh * 0.16),
-                [_para(subtitle or "Investment Committee Briefing", sz=_fs(1600, s), color=theme.cover_sub, ln_spc_pct=128_000, parse_bold=False, font=theme.body_font)],
+                [
+                    _para(
+                        subtitle or "Investment Committee Briefing",
+                        sz=_fs(1600, s),
+                        color=theme.cover_sub,
+                        ln_spc_pct=128_000,
+                        parse_bold=False,
+                        font=theme.body_font,
+                    )
+                ],
             ),
             _text_shape(
                 seq,
@@ -3685,8 +4725,22 @@ def build_cover_slide(
                 left_w,
                 meta_h,
                 [
-                    _para(date_label, sz=_fs(1100, s), color=theme.cover_sub, bold=True, spc_aft=_fs(250, s), parse_bold=False, font=theme.heading_font),
-                    _para(theme.footer_text or watermark, sz=_fs(850, s), color=theme.cover_meta, parse_bold=False, font=theme.body_font),
+                    _para(
+                        date_label,
+                        sz=_fs(1100, s),
+                        color=theme.cover_sub,
+                        bold=True,
+                        spc_aft=_fs(250, s),
+                        parse_bold=False,
+                        font=theme.heading_font,
+                    ),
+                    _para(
+                        theme.footer_text or watermark,
+                        sz=_fs(850, s),
+                        color=theme.cover_meta,
+                        parse_bold=False,
+                        font=theme.body_font,
+                    ),
                 ],
             ),
         ]
@@ -3709,16 +4763,39 @@ def build_section_divider_slide(
     sw, sh = theme.slide_w, theme.slide_h
     mx = max(_sc(457_200, s), int(sw * 0.052))
     extra_rels: list[tuple[str, str]] = []
-    title_clr = "FFFFFF" if contrast_ratio("FFFFFF", theme.cover_bg) >= contrast_ratio("0F172A", theme.cover_bg) else "0F172A"
+    title_clr = (
+        "FFFFFF"
+        if contrast_ratio("FFFFFF", theme.cover_bg) >= contrast_ratio("0F172A", theme.cover_bg)
+        else "0F172A"
+    )
     num_clr = ensure_contrast(theme.accent, theme.cover_bg, 4.5)
     stripe_clr = ensure_contrast(theme.accent, theme.cover_bg, 2.2)
     stripe_sch = "accent1" if stripe_clr == theme.accent else None
     sec_w = sw - mx - _sc(600_000, s)
     sec_title_h = int(sh * 0.19)
-    sec_title_sz = _estimate_fit_font_sz([heading], sec_w, sec_title_h, base_sz=_fs(3400, s), min_sz=_fs(2000, s), line_mult=1.14, extra_para_pt=0.0, bold=True)
+    sec_title_sz = _estimate_fit_font_sz(
+        [heading],
+        sec_w,
+        sec_title_h,
+        base_sz=_fs(3400, s),
+        min_sz=_fs(2000, s),
+        line_mult=1.14,
+        extra_para_pt=0.0,
+        bold=True,
+    )
 
     shapes = [
-        _rect_shape(seq, "SecLeftStripe", 0, 0, _sc(140_000, s), sh, fill=stripe_clr, fill_scheme=stripe_sch, theme=theme),
+        _rect_shape(
+            seq,
+            "SecLeftStripe",
+            0,
+            0,
+            _sc(140_000, s),
+            sh,
+            fill=stripe_clr,
+            fill_scheme=stripe_sch,
+            theme=theme,
+        ),
         _text_shape(
             seq,
             "SecNum",
@@ -3726,7 +4803,16 @@ def build_section_divider_slide(
             int(sh * 0.27),
             _sc(2_000_000, s),
             _sc(700_000, s),
-            [_para(f"{section_num:02d}", sz=_fs(4400, s), color=num_clr, bold=True, parse_bold=False, font=theme.heading_font)],
+            [
+                _para(
+                    f"{section_num:02d}",
+                    sz=_fs(4400, s),
+                    color=num_clr,
+                    bold=True,
+                    parse_bold=False,
+                    font=theme.heading_font,
+                )
+            ],
         ),
         _text_shape(
             seq,
@@ -3735,12 +4821,39 @@ def build_section_divider_slide(
             int(sh * 0.39),
             sec_w,
             sec_title_h,
-            [_para(heading, sz=sec_title_sz, color=title_clr, bold=True, ln_spc_pct=112_000, parse_bold=False, font=theme.heading_font)],
+            [
+                _para(
+                    heading,
+                    sz=sec_title_sz,
+                    color=title_clr,
+                    bold=True,
+                    ln_spc_pct=112_000,
+                    parse_bold=False,
+                    font=theme.heading_font,
+                )
+            ],
         ),
-        _rect_shape(seq, "SecRule", mx + _sc(200_000, s), int(sh * 0.59), _sc(1_100_000, s), _sc(44_000, s), fill=stripe_clr, fill_scheme=stripe_sch, theme=theme),
+        _rect_shape(
+            seq,
+            "SecRule",
+            mx + _sc(200_000, s),
+            int(sh * 0.59),
+            _sc(1_100_000, s),
+            _sc(44_000, s),
+            fill=stripe_clr,
+            fill_scheme=stripe_sch,
+            theme=theme,
+        ),
     ]
     logo_xml, _ = _place_logo(
-        seq, logo, extra_rels, slide_w=sw, slide_h=sh, position=theme.logo_position, width_in=theme.logo_width_in * s, is_cover=True
+        seq,
+        logo,
+        extra_rels,
+        slide_w=sw,
+        slide_h=sh,
+        position=theme.logo_position,
+        width_in=theme.logo_width_in * s,
+        is_cover=True,
     )
     if logo_xml:
         shapes.append(logo_xml)
@@ -3753,7 +4866,16 @@ def build_section_divider_slide(
                 int(sh * 0.62),
                 sw - mx - _sc(800_000, s),
                 _sc(900_000, s),
-                [_para(subtitle, sz=_fs(1500, s), color=theme.cover_sub, ln_spc_pct=125_000, parse_bold=False, font=theme.body_font)],
+                [
+                    _para(
+                        subtitle,
+                        sz=_fs(1500, s),
+                        color=theme.cover_sub,
+                        ln_spc_pct=125_000,
+                        parse_bold=False,
+                        font=theme.body_font,
+                    )
+                ],
             )
         )
     footer_lbl = theme.footer_text or watermark
@@ -3780,7 +4902,16 @@ def build_section_divider_slide(
                     ftr_y,
                     ftr_w,
                     ftr_h,
-                    [_para(footer_lbl, sz=_fs(850, s), color=theme.cover_meta, align=ftr_algn, parse_bold=False, font=theme.body_font)],
+                    [
+                        _para(
+                            footer_lbl,
+                            sz=_fs(850, s),
+                            color=theme.cover_meta,
+                            align=ftr_algn,
+                            parse_bold=False,
+                            font=theme.body_font,
+                        )
+                    ],
                 )
             )
     return _slide_shell(shapes, bg_hex=theme.cover_bg), extra_rels
@@ -3817,11 +4948,20 @@ def build_modern_content_slide(
     ftr_text_y = int(sh * 0.935)
 
     shapes: list[str] = [
-        _rect_shape(seq, "TopAccent", 0, 0, sw, _sc(54_000, s), fill=theme.accent, fill_scheme="accent1", theme=theme),
+        _rect_shape(
+            seq, "TopAccent", 0, 0, sw, _sc(54_000, s), fill=theme.accent, fill_scheme="accent1", theme=theme
+        ),
     ]
 
     logo_xml, reserved_right = _place_logo(
-        seq, logo, extra_rels, slide_w=sw, slide_h=sh, position=theme.logo_position, width_in=theme.logo_width_in * s, is_cover=False
+        seq,
+        logo,
+        extra_rels,
+        slide_w=sw,
+        slide_h=sh,
+        position=theme.logo_position,
+        width_in=theme.logo_width_in * s,
+        is_cover=False,
     )
     if logo_xml:
         shapes.append(logo_xml)
@@ -3838,7 +4978,18 @@ def build_modern_content_slide(
                 int(sh * 0.024),
                 hdr_w,
                 _sc(210_000, s),
-                [_para(sec["kicker"].upper(), sz=_fs(950, s), color=theme.accent, bold=True, parse_bold=False, font=theme.heading_font, scheme_slot="accent1", theme=theme)],
+                [
+                    _para(
+                        sec["kicker"].upper(),
+                        sz=_fs(950, s),
+                        color=theme.accent,
+                        bold=True,
+                        parse_bold=False,
+                        font=theme.heading_font,
+                        scheme_slot="accent1",
+                        theme=theme,
+                    )
+                ],
             )
         )
     title_y = int(sh * 0.052) if has_kicker else int(sh * 0.034)
@@ -3861,14 +5012,31 @@ def build_modern_content_slide(
             title_y,
             hdr_w,
             title_h,
-            [_para(sec["heading"], sz=title_sz, color=theme.title, bold=True, parse_bold=False, font=theme.heading_font)],
+            [
+                _para(
+                    sec["heading"],
+                    sz=title_sz,
+                    color=theme.title,
+                    bold=True,
+                    parse_bold=False,
+                    font=theme.heading_font,
+                )
+            ],
             anchor="ctr" if not has_sub else "t",
         )
     )
     if has_sub:
         sub_y = max(int(sh * 0.116), title_y + title_h + _sc(25_000, s))
         sub_h = max(_sc(280_000, s), hdr_rule_y - sub_y - _sc(45_000, s))
-        sub_sz = _estimate_fit_font_sz([sec["subtitle"]], hdr_w, sub_h, base_sz=_fs(1200, s), min_sz=_fs(950, s), line_mult=1.16, extra_para_pt=0.0)
+        sub_sz = _estimate_fit_font_sz(
+            [sec["subtitle"]],
+            hdr_w,
+            sub_h,
+            base_sz=_fs(1200, s),
+            min_sz=_fs(950, s),
+            line_mult=1.16,
+            extra_para_pt=0.0,
+        )
         shapes.append(
             _text_shape(
                 seq,
@@ -3877,7 +5045,11 @@ def build_modern_content_slide(
                 sub_y,
                 hdr_w,
                 sub_h,
-                [_para(sec["subtitle"], sz=sub_sz, color=theme.muted, parse_bold=False, font=theme.body_font)],
+                [
+                    _para(
+                        sec["subtitle"], sz=sub_sz, color=theme.muted, parse_bold=False, font=theme.body_font
+                    )
+                ],
                 anchor="t",
             )
         )
@@ -3915,7 +5087,15 @@ def build_modern_content_slide(
             ftr_text_y,
             cw - _sc(1_500_000, s),
             _sc(260_000, s),
-            [_para(left_footer[:130], sz=_fs(850, s), color=theme.footer, parse_bold=False, font=theme.body_font)],
+            [
+                _para(
+                    left_footer[:130],
+                    sz=_fs(850, s),
+                    color=theme.footer,
+                    parse_bold=False,
+                    font=theme.body_font,
+                )
+            ],
             anchor="ctr",
         )
     )
@@ -3928,7 +5108,17 @@ def build_modern_content_slide(
                 ftr_text_y,
                 _sc(1_400_000, s),
                 _sc(260_000, s),
-                [_para(f"{slide_num} / {total_slides}", sz=_fs(850, s), color=theme.muted, bold=True, align="r", parse_bold=False, font=theme.heading_font)],
+                [
+                    _para(
+                        f"{slide_num} / {total_slides}",
+                        sz=_fs(850, s),
+                        color=theme.muted,
+                        bold=True,
+                        align="r",
+                        parse_bold=False,
+                        font=theme.heading_font,
+                    )
+                ],
                 anchor="ctr",
             )
         )
@@ -3937,18 +5127,17 @@ def build_modern_content_slide(
     return _slide_shell(shapes, bg_hex=bg_override), extra_rels
 
 
-# ==============================================================================
-# CORPORATE TEMPLATE-NATIVE SLIDE BUILDERS (SLIDE LAYOUT & PLACEHOLDER BINDING)
-# ==============================================================================
-
-
-def _safe_placeholder_title_sz(ph: PlaceholderSpec, text: str, *, scale: float, is_cover: bool = False) -> int | None:
+def _safe_placeholder_title_sz(
+    ph: PlaceholderSpec, text: str, *, scale: float, is_cover: bool = False
+) -> int | None:
     """Return a capped explicit `sz` ONLY if a native placeholder title would overflow `(ph.cx, ph.cy)` at typical
     PowerPoint heading sizes; otherwise return `None` to inherit the layout's native font size untouched."""
     if ph.cx <= 0 or ph.cy <= 0 or not text:
         return None
     assumed_sz = _fs(4000 if is_cover else 2800, scale)
-    est_h = _estimate_text_block_h_emu([text], max(200_000, ph.cx - _sc(180_000, scale)), sz_hundredths=assumed_sz, line_mult=1.18, bold=True)
+    est_h = _estimate_text_block_h_emu(
+        [text], max(200_000, ph.cx - _sc(180_000, scale)), sz_hundredths=assumed_sz, line_mult=1.18, bold=True
+    )
     if est_h <= int(ph.cy * 0.94):
         return None
     return _estimate_fit_font_sz(
@@ -4026,18 +5215,28 @@ def build_template_cover_slide(
         sub_lines = [subtitle or kicker]
         if date_label and dt_ph is None:
             sub_lines.append(date_label)
-        shapes.append(_placeholder_shape(seq, sub_ph, [_inherited_para(ln) for ln in sub_lines if ln], norm_autofit=True))
+        shapes.append(
+            _placeholder_shape(
+                seq, sub_ph, [_inherited_para(ln) for ln in sub_lines if ln], norm_autofit=True
+            )
+        )
     if dt_ph is not None and date_label and (dt_ph.y <= 0 or dt_ph.y >= int(theme.slide_h * 0.78)):
         shapes.append(_placeholder_shape(seq, dt_ph, [_inherited_para(date_label)], norm_autofit=True))
     footer_lbl = theme.footer_text or watermark
     if ftr_ph is not None and footer_lbl and (ftr_ph.y <= 0 or ftr_ph.y >= int(theme.slide_h * 0.78)):
         ftr_sz = _safe_placeholder_footer_sz(ftr_ph, footer_lbl, scale=s)
-        shapes.append(_placeholder_shape(seq, ftr_ph, [_inherited_para(footer_lbl, sz=ftr_sz)], norm_autofit=True))
+        shapes.append(
+            _placeholder_shape(seq, ftr_ph, [_inherited_para(footer_lbl, sz=ftr_sz)], norm_autofit=True)
+        )
     if logo is not None:
         avoid = tuple(
             list(layout.master_pic_boxes)
             + list(layout.master_footer_boxes)
-            + [(p.x, p.y, p.cx, p.cy) for p in (title_ph, sub_ph, dt_ph, ftr_ph, sld_num_ph) if p and p.cx > 0 and p.cy > 0]
+            + [
+                (p.x, p.y, p.cx, p.cy)
+                for p in (title_ph, sub_ph, dt_ph, ftr_ph, sld_num_ph)
+                if p and p.cx > 0 and p.cy > 0
+            ]
         )
         logo_xml, _ = _place_logo(
             seq,
@@ -4089,18 +5288,26 @@ def build_template_divider_slide(
     extra_rels: list[tuple[str, str]] = []
     div_title = f"{section_num:02d}  {heading}"
     t_sz = _safe_placeholder_title_sz(title_ph, div_title, scale=s, is_cover=True)
-    shapes: list[str] = [_placeholder_shape(seq, title_ph, [_inherited_para(div_title, sz=t_sz)], norm_autofit=True)]
+    shapes: list[str] = [
+        _placeholder_shape(seq, title_ph, [_inherited_para(div_title, sz=t_sz)], norm_autofit=True)
+    ]
     if sub_ph is not None and subtitle:
         shapes.append(_placeholder_shape(seq, sub_ph, [_inherited_para(subtitle)], norm_autofit=True))
     footer_lbl = theme.footer_text or watermark
     if ftr_ph is not None and footer_lbl and (ftr_ph.y <= 0 or ftr_ph.y >= int(theme.slide_h * 0.78)):
         ftr_sz = _safe_placeholder_footer_sz(ftr_ph, footer_lbl, scale=s)
-        shapes.append(_placeholder_shape(seq, ftr_ph, [_inherited_para(footer_lbl, sz=ftr_sz)], norm_autofit=True))
+        shapes.append(
+            _placeholder_shape(seq, ftr_ph, [_inherited_para(footer_lbl, sz=ftr_sz)], norm_autofit=True)
+        )
     if logo is not None:
         avoid = tuple(
             list(layout.master_pic_boxes)
             + list(layout.master_footer_boxes)
-            + [(p.x, p.y, p.cx, p.cy) for p in (title_ph, sub_ph, ftr_ph, dt_ph, sld_num_ph) if p and p.cx > 0 and p.cy > 0]
+            + [
+                (p.x, p.y, p.cx, p.cy)
+                for p in (title_ph, sub_ph, ftr_ph, dt_ph, sld_num_ph)
+                if p and p.cx > 0 and p.cy > 0
+            ]
         )
         logo_xml, _ = _place_logo(
             seq,
@@ -4142,11 +5349,7 @@ def _effective_layout_theme(layout: LayoutSpec, theme: DeckTheme) -> DeckTheme:
 
     eff_bg_use = lay_bg or theme.bg
     eff_dark_use = is_dark_color(eff_bg_use)
-    eff_pri = (
-        (lay_tx2 or lay_tx1 or theme.table_hdr_bg)
-        if not eff_dark_use
-        else (lay_acc or theme.accent)
-    )
+    eff_pri = (lay_tx2 or lay_tx1 or theme.table_hdr_bg) if not eff_dark_use else (lay_acc or theme.accent)
     ov_lay: dict[str, Any] = {
         "brand_name": theme.brand_name,
         "footer_text": theme.footer_text,
@@ -4155,7 +5358,9 @@ def _effective_layout_theme(layout: LayoutSpec, theme: DeckTheme) -> DeckTheme:
     }
     if lay_tx1 and contrast_ratio(lay_tx1, eff_bg_use) >= 4.5:
         ov_lay["title"] = lay_tx1
-        ov_lay["text"] = lay_tx2 if (eff_dark_use and lay_tx2 and contrast_ratio(lay_tx2, eff_bg_use) >= 4.5) else lay_tx1
+        ov_lay["text"] = (
+            lay_tx2 if (eff_dark_use and lay_tx2 and contrast_ratio(lay_tx2, eff_bg_use) >= 4.5) else lay_tx1
+        )
     if lay_bg2 and lay_bg2 != eff_bg_use and is_dark_color(lay_bg2) == eff_dark_use:
         ov_lay["surface"] = lay_bg2
     return _synthesize_theme_from_colors(
@@ -4163,7 +5368,9 @@ def _effective_layout_theme(layout: LayoutSpec, theme: DeckTheme) -> DeckTheme:
         primary=eff_pri,
         accent=(lay_acc if (lay_acc and theme.use_scheme_clr) else theme.accent),
         bg=eff_bg_use,
-        heading_font=(layout.major_font if (layout.major_font and theme.use_scheme_clr) else theme.heading_font),
+        heading_font=(
+            layout.major_font if (layout.major_font and theme.use_scheme_clr) else theme.heading_font
+        ),
         body_font=(layout.minor_font if (layout.minor_font and theme.use_scheme_clr) else theme.body_font),
         mono_font=theme.mono_font,
         chart_palette=(lay_accents if (lay_accents and theme.use_scheme_clr) else theme.chart_palette),
@@ -4205,15 +5412,19 @@ def build_template_content_slide(
     body_phs = [b for _, b in col_pairs]
     raw_ftr_ph = layout.find_placeholder("ftr")
     raw_sld_num_ph = layout.find_placeholder("sldNum")
-    # Guard against unscaled Google Slides BLANK layouts whose ftr/sldNum sit in the middle of the canvas (y < 78%)
-    ftr_ph = raw_ftr_ph if (raw_ftr_ph is not None and (raw_ftr_ph.y <= 0 or raw_ftr_ph.y >= int(sh * 0.78))) else None
-    sld_num_ph = raw_sld_num_ph if (raw_sld_num_ph is not None and (raw_sld_num_ph.y <= 0 or raw_sld_num_ph.y >= int(sh * 0.78))) else None
+    ftr_ph = (
+        raw_ftr_ph
+        if (raw_ftr_ph is not None and (raw_ftr_ph.y <= 0 or raw_ftr_ph.y >= int(sh * 0.78)))
+        else None
+    )
+    sld_num_ph = (
+        raw_sld_num_ph
+        if (raw_sld_num_ph is not None and (raw_sld_num_ph.y <= 0 or raw_sld_num_ph.y >= int(sh * 0.78)))
+        else None
+    )
 
-    # M5: Resolve layout's own master background, clrMapOvr, theme palette, and fonts
-    # (Skip for shape-styled decks like Canva exports where the master is a blank white shell)
     eff_theme = theme if styling_mode == "slide_shapes" else _effective_layout_theme(layout, theme)
 
-    # 1. Populate native title placeholder OR draw a refined editorial header on Blank / shape-styled layouts
     synth_title_box: tuple[int, int, int, int] | None = None
     synth_header_bottom: int | None = None
     mx = max(_sc(457_200, s), int(sw * 0.052))
@@ -4222,7 +5433,9 @@ def build_template_content_slide(
     if title_ph is not None:
         heading_text = f"{sec['kicker'].upper()} — {sec['heading']}" if sec["kicker"] else sec["heading"]
         t_sz = _safe_placeholder_title_sz(title_ph, heading_text, scale=s, is_cover=False)
-        shapes.append(_placeholder_shape(seq, title_ph, [_inherited_para(heading_text, sz=t_sz)], norm_autofit=True))
+        shapes.append(
+            _placeholder_shape(seq, title_ph, [_inherited_para(heading_text, sz=t_sz)], norm_autofit=True)
+        )
     else:
         has_kicker = bool(sec["kicker"])
         has_sub = bool(sec["subtitle"])
@@ -4237,7 +5450,18 @@ def build_template_content_slide(
                     hdr_cur_y,
                     cw,
                     k_h,
-                    [_para(sec["kicker"].upper(), sz=_fs(950, s), color=eff_theme.accent, bold=True, parse_bold=False, font=eff_theme.heading_font, scheme_slot="accent1", theme=eff_theme)],
+                    [
+                        _para(
+                            sec["kicker"].upper(),
+                            sz=_fs(950, s),
+                            color=eff_theme.accent,
+                            bold=True,
+                            parse_bold=False,
+                            font=eff_theme.heading_font,
+                            scheme_slot="accent1",
+                            theme=eff_theme,
+                        )
+                    ],
                 )
             )
             hdr_cur_y += k_h + _sc(35_000, s)
@@ -4253,7 +5477,10 @@ def build_template_content_slide(
             bold=True,
         )
         t_lines = _estimate_wrapped_lines(sec["heading"], cw, sz_hundredths=title_sz, bold=True)
-        actual_title_h = min(max_title_h, max(_sc(420_000, s), round(t_lines * (title_sz / 100.0) * 1.18 * 12_700.0) + _sc(60_000, s)))
+        actual_title_h = min(
+            max_title_h,
+            max(_sc(420_000, s), round(t_lines * (title_sz / 100.0) * 1.18 * 12_700.0) + _sc(60_000, s)),
+        )
         synth_title_box = (mx, hdr_cur_y, cw, actual_title_h)
         shapes.append(
             _text_shape(
@@ -4263,16 +5490,37 @@ def build_template_content_slide(
                 hdr_cur_y,
                 cw,
                 actual_title_h,
-                [_para(sec["heading"], sz=title_sz, color=eff_theme.title, bold=True, ln_spc_pct=112_000, parse_bold=False, font=eff_theme.heading_font)],
+                [
+                    _para(
+                        sec["heading"],
+                        sz=title_sz,
+                        color=eff_theme.title,
+                        bold=True,
+                        ln_spc_pct=112_000,
+                        parse_bold=False,
+                        font=eff_theme.heading_font,
+                    )
+                ],
                 anchor="t",
             )
         )
         hdr_cur_y += actual_title_h + _sc(35_000, s)
         if has_sub:
             sub_max_h = _sc(340_000, s)
-            sub_sz = _estimate_fit_font_sz([sec["subtitle"]], cw, sub_max_h, base_sz=_fs(1200, s), min_sz=_fs(950, s), line_mult=1.18, extra_para_pt=0.0)
+            sub_sz = _estimate_fit_font_sz(
+                [sec["subtitle"]],
+                cw,
+                sub_max_h,
+                base_sz=_fs(1200, s),
+                min_sz=_fs(950, s),
+                line_mult=1.18,
+                extra_para_pt=0.0,
+            )
             s_lines = _estimate_wrapped_lines(sec["subtitle"], cw, sz_hundredths=sub_sz)
-            actual_sub_h = min(sub_max_h, max(_sc(240_000, s), round(s_lines * (sub_sz / 100.0) * 1.22 * 12_700.0) + _sc(40_000, s)))
+            actual_sub_h = min(
+                sub_max_h,
+                max(_sc(240_000, s), round(s_lines * (sub_sz / 100.0) * 1.22 * 12_700.0) + _sc(40_000, s)),
+            )
             shapes.append(
                 _text_shape(
                     seq,
@@ -4281,24 +5529,47 @@ def build_template_content_slide(
                     hdr_cur_y,
                     cw,
                     actual_sub_h,
-                    [_para(sec["subtitle"], sz=sub_sz, color=eff_theme.muted, parse_bold=False, font=eff_theme.body_font)],
+                    [
+                        _para(
+                            sec["subtitle"],
+                            sz=sub_sz,
+                            color=eff_theme.muted,
+                            parse_bold=False,
+                            font=eff_theme.body_font,
+                        )
+                    ],
                     anchor="t",
                 )
             )
             hdr_cur_y += actual_sub_h + _sc(65_000, s)
         else:
             hdr_cur_y += _sc(55_000, s)
-        # Subtle editorial header rule + brand accent pill
         rule_h = _sc(14_000, s)
         pill_h = _sc(36_000, s)
-        shapes.append(_rect_shape(seq, "HeaderRule", mx, hdr_cur_y + (pill_h - rule_h) // 2, cw, rule_h, fill=eff_theme.border))
-        shapes.append(_rect_shape(seq, "HeaderAccentPill", mx, hdr_cur_y, _sc(720_000, s), pill_h, fill=eff_theme.accent, fill_scheme="accent1", theme=eff_theme))
+        shapes.append(
+            _rect_shape(
+                seq, "HeaderRule", mx, hdr_cur_y + (pill_h - rule_h) // 2, cw, rule_h, fill=eff_theme.border
+            )
+        )
+        shapes.append(
+            _rect_shape(
+                seq,
+                "HeaderAccentPill",
+                mx,
+                hdr_cur_y,
+                _sc(720_000, s),
+                pill_h,
+                fill=eff_theme.accent,
+                fill_scheme="accent1",
+                theme=eff_theme,
+            )
+        )
         synth_header_bottom = hdr_cur_y + pill_h + _sc(145_000, s)
 
-    # Optional explicit logo overlay — avoid populated placeholders (title, content, ftr, sldNum), master logos & master footers (M8, N5)
-    # Content slides do not emit the date (`dt`) placeholder, keeping bottom_left available on standard Office layouts.
     if logo is not None:
-        avoid_list: list[tuple[int, int, int, int]] = list(layout.master_pic_boxes) + list(layout.master_footer_boxes)
+        avoid_list: list[tuple[int, int, int, int]] = list(layout.master_pic_boxes) + list(
+            layout.master_footer_boxes
+        )
         for ph_avoid in (title_ph, ftr_ph, sld_num_ph):
             if ph_avoid is not None and ph_avoid.cx > 0 and ph_avoid.cy > 0:
                 avoid_list.append((ph_avoid.x, ph_avoid.y, ph_avoid.cx, ph_avoid.cy))
@@ -4322,9 +5593,14 @@ def build_template_content_slide(
         if logo_xml:
             shapes.append(logo_xml)
 
-    # 2. Check if this slide maps 100% cleanly onto native layout placeholders (pure bullets/text or pure 2-column)
     has_rich = bool(
-        sec["metrics"] or sec["chart"] or sec["table"] or sec["icon_items"] or sec["steps"] or sec["callout"] or slide_image
+        sec["metrics"]
+        or sec["chart"]
+        or sec["table"]
+        or sec["icon_items"]
+        or sec["steps"]
+        or sec["callout"]
+        or slide_image
     )
     has_col_icons = any(isinstance(c, dict) and c.get("icon") for c in sec["columns"])
     pure_bullets_or_text = (not has_rich) and (not sec["columns"]) and bool(sec["bullets"] or sec["text"])
@@ -4339,7 +5615,6 @@ def build_template_content_slide(
             paras.append(_inherited_para(b, bold_lead=True))
         shapes.append(_placeholder_shape(seq, body_phs[0], paras, norm_autofit=True))
     elif pure_two_col and not sec["subtitle"]:
-        # M8: Pair each column left-to-right; on Comparison layouts populate separate header & body placeholders
         for ci in range(2):
             col = sec["columns"][ci]
             hdr_ph, bdy_ph = col_pairs[ci]
@@ -4366,17 +5641,19 @@ def build_template_content_slide(
                         c_paras.append(_inherited_para(bs, bold_lead=True, level=1 if chdr else 0))
             shapes.append(_placeholder_shape(seq, bdy_ph, c_paras, norm_autofit=True))
     else:
-        # Render rich components strictly inside the corporate layout's safe content box!
         bx, by, bw, bh = layout.content_box
         bot_limit = by + bh
         if synth_header_bottom is not None:
             bx = mx
             bw = cw
             by = synth_header_bottom
-            bot_limit = min(int(sh * 0.90), *(mf[1] - _sc(130_000, s) for mf in layout.master_footer_boxes)) if layout.master_footer_boxes else int(sh * 0.90)
+            bot_limit = (
+                min(int(sh * 0.90), *(mf[1] - _sc(130_000, s) for mf in layout.master_footer_boxes))
+                if layout.master_footer_boxes
+                else int(sh * 0.90)
+            )
             bh = max(_sc(1_000_000, s), bot_limit - by)
         else:
-            # Ensure body starts strictly below native title placeholder (never collides with wrapped title!)
             if title_ph is not None and title_ph.cy > 0 and title_ph.y + title_ph.cy < int(sh * 0.45):
                 min_by = title_ph.y + title_ph.cy + _sc(95_000, s)
                 if by < min_by:
@@ -4384,7 +5661,15 @@ def build_template_content_slide(
                     bh = max(_sc(900_000, s), bot_limit - by)
             if sec["subtitle"]:
                 sub_h = min(_sc(340_000, s), int(bh * 0.10))
-                sub_sz = _estimate_fit_font_sz([sec["subtitle"]], bw, sub_h, base_sz=_fs(1150, s), min_sz=_fs(900, s), line_mult=1.18, extra_para_pt=0.0)
+                sub_sz = _estimate_fit_font_sz(
+                    [sec["subtitle"]],
+                    bw,
+                    sub_h,
+                    base_sz=_fs(1150, s),
+                    min_sz=_fs(900, s),
+                    line_mult=1.18,
+                    extra_para_pt=0.0,
+                )
                 shapes.append(
                     _text_shape(
                         seq,
@@ -4393,7 +5678,15 @@ def build_template_content_slide(
                         by,
                         bw,
                         sub_h,
-                        [_para(sec["subtitle"], sz=sub_sz, color=eff_theme.muted, parse_bold=False, font=eff_theme.body_font)],
+                        [
+                            _para(
+                                sec["subtitle"],
+                                sz=sub_sz,
+                                color=eff_theme.muted,
+                                parse_bold=False,
+                                font=eff_theme.body_font,
+                            )
+                        ],
                     )
                 )
                 by += sub_h + _sc(75_000, s)
@@ -4419,12 +5712,13 @@ def build_template_content_slide(
             )
         )
 
-    # 3. Populate native corporate footer / slide number placeholders (or clean non-colliding footer on Blank layouts)
     footer_lbl = theme.footer_text or (f"{deck_title}  ·  {watermark}" if watermark else deck_title)
     if ftr_ph is not None and footer_lbl:
         ftr_txt = footer_lbl[:130]
         ftr_sz = _safe_placeholder_footer_sz(ftr_ph, ftr_txt, scale=s)
-        shapes.append(_placeholder_shape(seq, ftr_ph, [_inherited_para(ftr_txt, sz=ftr_sz)], norm_autofit=True))
+        shapes.append(
+            _placeholder_shape(seq, ftr_ph, [_inherited_para(ftr_txt, sz=ftr_sz)], norm_autofit=True)
+        )
     elif footer_lbl and (theme.footer_text or title_ph is None or not layout.placeholders):
         ftr_h = _sc(240_000, s)
         fy = max(body_bottom_used + _sc(65_000, s), sh - _sc(420_000, s))
@@ -4435,7 +5729,15 @@ def build_template_content_slide(
             if mfy >= body_bottom_used + _sc(40_000, s) and mfy + ftr_h <= sh - _sc(40_000, s):
                 fy = mfy
         if fy + ftr_h <= sh - _sc(40_000, s):
-            pref_right = sw - mx - (_sc(1_400_000, s) if (total_slides > 0 and sld_num_ph is None and not has_right_master_ftr) else 0)
+            pref_right = (
+                sw
+                - mx
+                - (
+                    _sc(1_400_000, s)
+                    if (total_slides > 0 and sld_num_ph is None and not has_right_master_ftr)
+                    else 0
+                )
+            )
             span = _choose_non_colliding_footer_span(
                 mx,
                 pref_right,
@@ -4456,16 +5758,25 @@ def build_template_content_slide(
                         fy,
                         fw,
                         ftr_h,
-                        [_para(footer_lbl[:130], sz=_fs(850, s), color=eff_theme.footer, align=falgn, parse_bold=False, font=eff_theme.body_font)],
+                        [
+                            _para(
+                                footer_lbl[:130],
+                                sz=_fs(850, s),
+                                color=eff_theme.footer,
+                                align=falgn,
+                                parse_bold=False,
+                                font=eff_theme.body_font,
+                            )
+                        ],
                         anchor="ctr",
                     )
                 )
             if total_slides > 0 and sld_num_ph is None and not has_right_master_ftr:
                 pg_x = sw - mx - _sc(1_300_000, s)
                 pg_w = _sc(1_300_000, s)
-                if not _footer_rect_overlaps_any(pg_x, fy, pg_w, ftr_h, layout.master_footer_boxes, _sc(120_000, s)) and (
-                    span is None or span[0] + span[1] <= pg_x - _sc(100_000, s)
-                ):
+                if not _footer_rect_overlaps_any(
+                    pg_x, fy, pg_w, ftr_h, layout.master_footer_boxes, _sc(120_000, s)
+                ) and (span is None or span[0] + span[1] <= pg_x - _sc(100_000, s)):
                     shapes.append(
                         _text_shape(
                             seq,
@@ -4474,7 +5785,17 @@ def build_template_content_slide(
                             fy,
                             pg_w,
                             ftr_h,
-                            [_para(f"{slide_num} / {total_slides}", sz=_fs(850, s), color=eff_theme.muted, bold=True, align="r", parse_bold=False, font=eff_theme.heading_font)],
+                            [
+                                _para(
+                                    f"{slide_num} / {total_slides}",
+                                    sz=_fs(850, s),
+                                    color=eff_theme.muted,
+                                    bold=True,
+                                    align="r",
+                                    parse_bold=False,
+                                    font=eff_theme.heading_font,
+                                )
+                            ],
                             anchor="ctr",
                         )
                     )
@@ -4485,9 +5806,12 @@ def build_template_content_slide(
         )
         shapes.append(_placeholder_shape(seq, sld_num_ph, [fld_para]))
 
-    # Apply shape-styled deck background when template paints slides directly (e.g. dark Canva export)
     final_bg = sec["override_bg"]
-    if final_bg is None and styling_mode == "slide_shapes" and eff_theme.bg.upper() != (layout.bg_hex or "FFFFFF").upper():
+    if (
+        final_bg is None
+        and styling_mode == "slide_shapes"
+        and eff_theme.bg.upper() != (layout.bg_hex or "FFFFFF").upper()
+    ):
         final_bg = eff_theme.bg
     return _slide_shell(shapes, bg_hex=final_bg), extra_rels
 
@@ -4527,7 +5851,9 @@ def build_provenance_appendix_slide(
             {
                 "heading": "Cited Data Sources",
                 "icon": "database",
-                "bullets": [f"**Source:** {s}" for s in (sources[:10] or ["Sandbox workspace / analytical model"])],
+                "bullets": [
+                    f"**Source:** {s}" for s in (sources[:10] or ["Sandbox workspace / analytical model"])
+                ],
             },
         ],
         "callout": {

@@ -57,3 +57,10 @@ addopts = "-q --import-mode=importlib"
 [tool.ruff]
 line-length = 110
 target-version = "py312"
+
+[tool.ruff.lint]
+extend-ignore = ["BLE001", "S102", "S110", "S112", "SIM114", "SIM115", "TRY004"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["F401", "F811"]
+"tests/**" = ["F401", "F811"]

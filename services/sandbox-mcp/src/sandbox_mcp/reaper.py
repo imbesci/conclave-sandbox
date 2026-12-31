@@ -23,7 +23,9 @@ async def reap(idle_minutes: float | None = None) -> dict:
     limits = Limits()
     if idle_minutes is not None:
         limits = limits.with_(idle_minutes=idle_minutes)
-    manager = SessionManager(CoreClient("sandbox-reaper"), backend_from_env(), SandboxStore(), SnapshotStore(), limits=limits)
+    manager = SessionManager(
+        CoreClient("sandbox-reaper"), backend_from_env(), SandboxStore(), SnapshotStore(), limits=limits
+    )
     try:
         return await manager.upkeep_once()
     finally:
@@ -35,7 +37,9 @@ def main() -> None:
 
     setup_telemetry("conclave-sandbox-reaper")
     try:
-        parser = argparse.ArgumentParser(description="Pause idle sessions, close ended ones, and maintain the warm pool")
+        parser = argparse.ArgumentParser(
+            description="Pause idle sessions, close ended ones, and maintain the warm pool"
+        )
         parser.add_argument("--idle-minutes", type=float, default=None)
         with start_span("sandbox.reap"):
             print(json.dumps(asyncio.run(reap(parser.parse_args().idle_minutes))))

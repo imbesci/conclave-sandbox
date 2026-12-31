@@ -85,24 +85,21 @@ def validate_font_bytes(raw: bytes) -> str:
         return ".ttc"
     return ".ttf"
 
-# PowerPoint's built-in Office default accent hexes (2007–2024, used to detect un-themed Canva/Google Slides exports)
+
 _DEFAULT_OFFICE_ACCENTS = frozenset(
     {
-        # Office 2007–2010
         "4F81BD",
         "C0504D",
         "9BBB59",
         "8064A2",
         "4BACC6",
         "F79646",
-        # Office 2013–2022
         "4472C4",
         "5B9BD5",
         "ED7D31",
         "A5A5A5",
         "FFC000",
         "70AD47",
-        # Office 2023+ (Aptos)
         "156082",
         "E97132",
         "196B24",
@@ -182,11 +179,6 @@ def _rel_path_for(part_path: str) -> str:
 
 def _rel_target_between(from_part: str, to_part: str) -> str:
     return posixpath.relpath(to_part, posixpath.dirname(from_part))
-
-
-# ==============================================================================
-# COLOR SCIENCE & WCAG CONTRAST HELPERS
-# ==============================================================================
 
 
 def normalize_hex(val: Any) -> str | None:
@@ -309,11 +301,14 @@ def harmonious_palette_colors(
         return h
 
     def _harden_dual(hx: str) -> str:
-        # Nudge lightness until contrast meets threshold against BOTH bg and surface
         h_deg, s, l = _hex_to_hsl(hx)
         if contrast_ratio(hx, bg_hex) >= min_bg and contrast_ratio(hx, surface_hex) >= min_surf:
             return hx
-        steps = [l + d for d in (0.12, 0.22, 0.32, 0.42)] if dark_bg else [l - d for d in (0.10, 0.20, 0.30, 0.40)]
+        steps = (
+            [l + d for d in (0.12, 0.22, 0.32, 0.42)]
+            if dark_bg
+            else [l - d for d in (0.10, 0.20, 0.30, 0.40)]
+        )
         for nl in steps:
             cand = _hsl_to_hex(h_deg, s, max(0.14, min(0.84, nl)))
             if contrast_ratio(cand, bg_hex) >= min_bg and contrast_ratio(cand, surface_hex) >= min_surf:
@@ -334,20 +329,18 @@ def harmonious_palette_colors(
         if _valid(adj, out):
             out.append(adj)
 
-    # Derive harmonious tonal + analogous + muted-complement variations from `accent_hex`
     ah, asat, al = _hex_to_hsl(normalize_hex(accent_hex) or "2563EB")
     ph, psat, _pl = _hex_to_hsl(normalize_hex(primary_hex) or "0F172A")
     base_s = max(0.28, min(0.76, asat if asat >= 0.18 else max(0.32, psat)))
-    # On light themes keep lightness <= 0.36 so every harmonic accent achieves >= 4.5:1 with crisp white text/icons
     base_l = max(0.54, min(0.72, al)) if dark_bg else max(0.24, min(0.35, al))
 
     harmonic_specs = (
-        (ah + 24.0, base_s * 0.90, base_l + (0.08 if dark_bg else 0.02)),   # warm analogous
-        (ah - 26.0, base_s * 0.90, base_l - (0.06 if dark_bg else 0.04)),   # deeper analogous
-        (ah + 145.0, min(0.55, base_s * 0.78), base_l),                     # muted natural complement
-        (ah + 52.0, base_s * 0.78, base_l + (0.04 if dark_bg else -0.03)),  # tertiary warm/cool shift
-        (ah + 195.0, min(0.52, base_s * 0.72), base_l),                     # restrained split-complement
-        (ph, max(0.18, psat * 0.85), 0.66 if dark_bg else 0.30),            # tonal neutral from primary
+        (ah + 24.0, base_s * 0.90, base_l + (0.08 if dark_bg else 0.02)),
+        (ah - 26.0, base_s * 0.90, base_l - (0.06 if dark_bg else 0.04)),
+        (ah + 145.0, min(0.55, base_s * 0.78), base_l),
+        (ah + 52.0, base_s * 0.78, base_l + (0.04 if dark_bg else -0.03)),
+        (ah + 195.0, min(0.52, base_s * 0.72), base_l),
+        (ph, max(0.18, psat * 0.85), 0.66 if dark_bg else 0.30),
     )
     for hh, ss, ll in harmonic_specs:
         if len(out) >= count:
@@ -356,12 +349,15 @@ def harmonious_palette_colors(
         if _valid(cand, out):
             out.append(cand)
 
-    # Final safety floor (dark/light neutral shades if palette still short)
-    for fb_l in ((0.70, 0.58, 0.80, 0.48) if dark_bg else (0.28, 0.42, 0.18, 0.50)):
+    for fb_l in (0.70, 0.58, 0.80, 0.48) if dark_bg else (0.28, 0.42, 0.18, 0.50):
         if len(out) >= count:
             break
         cand = _harden_dual(_hsl_to_hex(ah, max(0.15, base_s * 0.5), fb_l))
-        if cand not in out and contrast_ratio(cand, bg_hex) >= 1.8 and contrast_ratio(cand, surface_hex) >= 1.8:
+        if (
+            cand not in out
+            and contrast_ratio(cand, bg_hex) >= 1.8
+            and contrast_ratio(cand, surface_hex) >= 1.8
+        ):
             out.append(cand)
 
     return tuple(out[:count])
@@ -378,17 +374,14 @@ def ensure_contrast(
     """Adjust `fg` toward light or dark if needed so contrast against `bg` meets WCAG `min_ratio`."""
     if contrast_ratio(fg, bg) >= min_ratio:
         return fg
-    target = prefer_light if contrast_ratio(prefer_light, bg) >= contrast_ratio(prefer_dark, bg) else prefer_dark
+    target = (
+        prefer_light if contrast_ratio(prefer_light, bg) >= contrast_ratio(prefer_dark, bg) else prefer_dark
+    )
     for step in range(1, 11):
         cand = blend_hex(fg, target, step / 10.0)
         if contrast_ratio(cand, bg) >= min_ratio:
             return cand
     return target
-
-
-# ==============================================================================
-# IMAGE VALIDATION & ASPECT-RATIO MEASUREMENT
-# ==============================================================================
 
 
 def _parse_png_dims_pure(raw: bytes) -> tuple[int, int]:
@@ -504,16 +497,13 @@ def fit_image_box(
         if abs(img_ar - box_ar) < 1e-3:
             return box_x, box_y, box_w, box_h, None
         if img_ar > box_ar:
-            # Image wider than box -> crop left & right
             keep = box_ar / img_ar
             crop = round((1.0 - keep) * 50_000)
             return box_x, box_y, box_w, box_h, (crop, 0, crop, 0)
-        # Image taller than box -> crop top & bottom
         keep = img_ar / box_ar
         crop = round((1.0 - keep) * 50_000)
         return box_x, box_y, box_w, box_h, (0, crop, 0, crop)
 
-    # Contain: shrink to fit without distortion
     if img_ar >= box_ar:
         out_w = box_w
         out_h = max(1, round(box_w / img_ar))
@@ -538,14 +528,9 @@ def fit_image_box(
     return out_x, out_y, out_w, out_h, None
 
 
-# ==============================================================================
-# TEMPLATE & LAYOUT INSPECTION DATA STRUCTURES
-# ==============================================================================
-
-
 @dataclass(frozen=True)
 class PlaceholderSpec:
-    ph_type: str  # ctrTitle, title, subTitle, body, obj, pic, tbl, chart, dt, ftr, sldNum
+    ph_type: str
     idx: str | None
     name: str
     x: int
@@ -584,7 +569,9 @@ class LayoutSpec:
         mapped = self.clr_map.get(slot, slot)
         return self.clr_scheme.get(mapped) or self.clr_scheme.get(slot)
 
-    def find_placeholder(self, *types: str, exclude_idx: set[str | None] | None = None) -> PlaceholderSpec | None:
+    def find_placeholder(
+        self, *types: str, exclude_idx: set[str | None] | None = None
+    ) -> PlaceholderSpec | None:
         skip = exclude_idx or set()
         for t in types:
             for ph in self.placeholders:
@@ -603,7 +590,12 @@ class LayoutSpec:
         )
         col_groups: list[list[PlaceholderSpec]] = []
         for ph in sorted_by_x:
-            if col_groups and abs(ph.x - col_groups[-1][0].x) <= 900_000 and ph.cx > 0 and col_groups[-1][0].cx > 0:
+            if (
+                col_groups
+                and abs(ph.x - col_groups[-1][0].x) <= 900_000
+                and ph.cx > 0
+                and col_groups[-1][0].cx > 0
+            ):
                 col_groups[-1].append(ph)
             else:
                 col_groups.append([ph])
@@ -653,7 +645,7 @@ class HarvestedIcon:
     label: str
     alt_text: str
     category: str
-    kind: str  # "vector_shape" | "vector_group" | "svg_picture" | "raster_picture"
+    kind: str
     slide_index: int
     slide_part: str
     shape_id: str
@@ -691,7 +683,7 @@ class TemplateCatalog:
     major_font: str
     minor_font: str
     master_bg_hex: str | None
-    styling_mode: str  # "theme_master" | "slide_shapes"
+    styling_mode: str
     detected_slide_palette: list[str] = field(default_factory=list)
     detected_slide_bg: str | None = None
     detected_surface_hex: str | None = None
@@ -728,11 +720,9 @@ class TemplateCatalog:
                 if not allow_fallback:
                     return None
             low = raw.lower()
-            # 1. Exact layout name match
             for lay in self.layouts:
                 if lay.name.strip().lower() == low:
                     return lay
-            # 2. Exact role or OOXML layout_type match
             norm_role = {
                 "title": "cover",
                 "title_slide": "cover",
@@ -753,7 +743,6 @@ class TemplateCatalog:
             for lay in self.layouts:
                 if lay.role == norm_role or lay.layout_type.lower() == low:
                     return lay
-            # 3. Substring layout name match
             for lay in self.layouts:
                 if low in lay.name.strip().lower():
                     return lay
@@ -862,7 +851,12 @@ def _extract_xfrm_bounds(sp: LET._Element) -> tuple[int, int, int, int]:
     if off is None or ext is None:
         return 0, 0, 0, 0
     try:
-        return int(off.get("x", "0")), int(off.get("y", "0")), int(ext.get("cx", "0")), int(ext.get("cy", "0"))
+        return (
+            int(off.get("x", "0")),
+            int(off.get("y", "0")),
+            int(ext.get("cx", "0")),
+            int(ext.get("cy", "0")),
+        )
     except ValueError:
         return 0, 0, 0, 0
 
@@ -951,18 +945,25 @@ def _infer_layout_role(
     pic_phs = [p for p in phs if p.ph_type == "pic"]
     content_phs = text_phs + pic_phs
 
-    # Distinguish real content body placeholders from tiny header/caption strips (e.g. Canva CUSTOM_9/11)
     real_body_phs = [
         p
         for p in text_phs
         if (p.cx <= 0 or p.cy <= 0) or (p.cx >= int(slide_w * 0.25) and p.cy >= int(slide_h * 0.28))
     ]
 
-    if ltype in ("title", "ctrtitle") or "ctrTitle" in ph_types or any(k in lname for k in ("title slide", "cover", "front page")):
+    if (
+        ltype in ("title", "ctrtitle")
+        or "ctrTitle" in ph_types
+        or any(k in lname for k in ("title slide", "cover", "front page"))
+    ):
         return "cover"
     if ltype in ("sechead", "sechdr") or any(k in lname for k in ("section", "divider", "chapter")):
         return "section"
-    if ltype == "blank" or lname == "blank" or (not content_phs and "title" not in ph_types and "ctrTitle" not in ph_types):
+    if (
+        ltype == "blank"
+        or lname == "blank"
+        or (not content_phs and "title" not in ph_types and "ctrTitle" not in ph_types)
+    ):
         return "blank"
     if ltype in ("pictx", "txandmedia") or (pic_phs and len(text_phs) <= 1):
         return "picture"
@@ -976,7 +977,6 @@ def _infer_layout_role(
     if ltype in ("obj", "tx", "chart", "tbl", "dgm", "chartandtx"):
         return "content"
     if "title" in ph_types and real_body_phs:
-        # Reject layouts whose title sits in a narrow side strip alongside a non-content header body
         title_p = next((p for p in phs if p.ph_type == "title"), None)
         if title_p is None or title_p.cx <= 0 or title_p.cx >= int(slide_w * 0.45):
             return "content"
@@ -998,14 +998,12 @@ def _compute_content_box(
 ) -> tuple[int, int, int, int]:
     """Compute a safe `(x, y, w, h)` body region that avoids title (including side titles on Caption layouts, L5),
     logo, and footer placeholders."""
-    margin_x = max(457_200, int(slide_w * 0.052))  # ~0.5"-0.7"
+    margin_x = max(457_200, int(slide_w * 0.052))
     default_top = int(slide_h * 0.19)
     default_bot = int(slide_h * 0.90)
 
     title_boxes = [
-        (p.x, p.y, p.cx, p.cy)
-        for p in phs
-        if p.ph_type in ("title", "ctrTitle") and p.cx > 0 and p.cy > 0
+        (p.x, p.y, p.cx, p.cy) for p in phs if p.ph_type in ("title", "ctrTitle") and p.cx > 0 and p.cy > 0
     ]
 
     content_phs = [
@@ -1026,12 +1024,11 @@ def _compute_content_box(
             min(slide_w - max(0, min_x), max(1_000_000, max_x - min_x)),
             min(slide_h - max(0, min_y), max(1_000_000, max_y - min_y)),
         )
-        # L5: On side-title layouts ("Picture with Caption" / "Content with Caption"), the bounding union of
-        # a left caption + right media box envelops the left-side title placeholder. Prefer the largest
-        # non-overlapping content placeholder instead!
         if title_boxes and any(_rects_overlap(union_box, tb) for tb in title_boxes):
             non_overlap = [
-                p for p in content_phs if not any(_rects_overlap((p.x, p.y, p.cx, p.cy), tb) for tb in title_boxes)
+                p
+                for p in content_phs
+                if not any(_rects_overlap((p.x, p.y, p.cx, p.cy), tb) for tb in title_boxes)
             ]
             if non_overlap:
                 best = max(non_overlap, key=lambda p: p.cx * p.cy)
@@ -1087,7 +1084,9 @@ def _parse_theme_xml(raw: bytes) -> tuple[str, dict[str, str], str, str]:
                     continue
                 sysc = el.find(f"{{{_NS_A}}}sysClr")
                 if sysc is not None:
-                    h = normalize_hex(sysc.get("lastClr")) or _SYS_CLR_DEFAULTS.get((sysc.get("val") or "").lower())
+                    h = normalize_hex(sysc.get("lastClr")) or _SYS_CLR_DEFAULTS.get(
+                        (sysc.get("val") or "").lower()
+                    )
                     if h:
                         clr_scheme[slot] = h
         fs = troot.find(f"{{{_NS_A}}}themeElements/{{{_NS_A}}}fontScheme")
@@ -1102,7 +1101,7 @@ def _parse_theme_xml(raw: bytes) -> tuple[str, dict[str, str], str, str]:
                 tf = (minf.get("typeface") or "").strip()[:64]
                 if tf and not tf.startswith("+"):
                     minor_font = tf
-    except Exception:  # noqa: BLE001, S110
+    except Exception:
         pass
     return theme_name, clr_scheme, major_font, minor_font
 
@@ -1163,7 +1162,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                 if (ov.get("ContentType") or "").lower() in _TEMPLATE_MAIN_CTS:
                     is_template = True
                     break
-        except Exception:  # noqa: BLE001, S110
+        except Exception:
             pass
 
     pres_root: LET._Element | None = None
@@ -1177,7 +1176,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                 ch = int(sld_sz.get("cy", str(slide_h)))
                 if 1_000_000 <= cw <= 50_000_000 and 1_000_000 <= ch <= 50_000_000:
                     slide_w, slide_h = cw, ch
-        except Exception:  # noqa: BLE001, S110
+        except Exception:
             pass
 
     if "ppt/_rels/presentation.xml.rels" in parts:
@@ -1189,10 +1188,9 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                 tgt = _resolve_target("ppt/presentation.xml", rel.get("Target", ""))
                 if rid and tgt:
                     pres_rels[rid] = (rtype, tgt)
-        except Exception:  # noqa: BLE001, S110
+        except Exception:
             pass
 
-    # Collect ALL Slide Masters in presentation order (M5: multi-master corporate decks)
     ordered_masters: list[str] = []
     if pres_root is not None:
         for sm_id in pres_root.findall(f"{{{_NS_P}}}sldMasterIdLst/{{{_NS_P}}}sldMasterId"):
@@ -1224,7 +1222,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                         m_rels[rid] = (rtype, tgt)
                         if rtype.endswith("/theme") and tgt in parts and m_theme_part is None:
                             m_theme_part = tgt
-            except Exception:  # noqa: BLE001, S110
+            except Exception:
                 pass
         if m_theme_part is None:
             m_theme_part = default_theme_part
@@ -1261,7 +1259,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                     if lpart not in seen_layouts:
                         seen_layouts.add(lpart)
                         ordered_layout_parts.append((lpart, mpart))
-        except Exception:  # noqa: BLE001, S110
+        except Exception:
             pass
 
         master_info[mpart] = {
@@ -1298,8 +1296,12 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         master_bg_hex = None
 
     extra_layouts = sorted(
-        (k for k in parts if re.fullmatch(r"ppt/slideLayouts/slideLayout\d+\.xml", k) and k not in seen_layouts),
-        key=lambda p: int(re.search(r"(\d+)\.xml$", p).group(1)),  # type: ignore[union-attr]
+        (
+            k
+            for k in parts
+            if re.fullmatch(r"ppt/slideLayouts/slideLayout\d+\.xml", k) and k not in seen_layouts
+        ),
+        key=lambda p: int(re.search(r"(\d+)\.xml$", p).group(1)),
     )
     for k in extra_layouts:
         seen_layouts.add(k)
@@ -1319,7 +1321,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                             if mtgt in master_info:
                                 owner_master = mtgt
                             break
-                except Exception:  # noqa: BLE001, S110
+                except Exception:
                     pass
 
             minfo = master_info.get(owner_master) or primary_m
@@ -1335,10 +1337,10 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
             lroot = _parse_xml(parts[lpart])
             l_clr_map = _apply_clr_map_override(l_base_map, lroot)
             csld = lroot.find(f"{{{_NS_P}}}cSld")
-            lname = ((csld.get("name") if csld is not None else "") or f"Layout {idx + 1}").strip()[:80] or f"Layout {idx + 1}"
+            lname = ((csld.get("name") if csld is not None else "") or f"Layout {idx + 1}").strip()[
+                :80
+            ] or f"Layout {idx + 1}"
             ltype = (lroot.get("type") or "").strip()[:32]
-            # L1: When a layout overrides clrMap without its own <p:bg>, re-evaluate the master's <p:bg>
-            # against the layout's overridden clrMap so <a:schemeClr val="bg1"/> resolves accurately.
             lbg = _extract_bg_hex(lroot, l_clr_scheme, l_clr_map)
             if lbg is None and minfo.get("mroot") is not None:
                 lbg = _extract_bg_hex(minfo["mroot"], l_clr_scheme, l_clr_map)
@@ -1368,7 +1370,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
             )
             layouts.append(spec)
             layout_by_part[lpart] = spec
-        except Exception:  # noqa: BLE001, S112
+        except Exception:
             continue
 
     ordered_slides: list[str] = []
@@ -1390,7 +1392,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
     for si, spath in enumerate(ordered_slides[:20]):
         try:
             sroot = _parse_xml(parts[spath])
-        except Exception:  # noqa: BLE001, S112
+        except Exception:
             continue
         slayout: LayoutSpec | None = None
         sr_path = _rel_path_for(spath)
@@ -1401,7 +1403,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                         ltgt = _resolve_target(spath, rel.get("Target", ""))
                         slayout = layout_by_part.get(ltgt)
                         break
-            except Exception:  # noqa: BLE001, S110
+            except Exception:
                 pass
         if slayout is None or slayout.role == "blank":
             blank_slide_count += 1
@@ -1432,11 +1434,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
 
         if si < 10:
             sbg = _extract_bg_hex(sroot, clr_scheme, clr_map)
-            eff_sbg = (
-                sbg
-                or (slayout.bg_hex if slayout and slayout.bg_hex else None)
-                or master_bg_hex
-            )
+            eff_sbg = sbg or (slayout.bg_hex if slayout and slayout.bg_hex else None) or master_bg_hex
             if eff_sbg:
                 bg_counter[eff_sbg] += 1
                 if si >= 1:
@@ -1459,8 +1457,6 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                     font_counter[tf] += 1
 
     detected_palette = [c for c, _ in fill_counter.most_common(10)]
-    # Prefer content slides (si >= 1) over cover slide (si == 0) so a dark branded cover does not
-    # overwrite light/tinted content slide backgrounds (M4).
     detected_bg = (
         content_bg_counter.most_common(1)[0][0]
         if content_bg_counter
@@ -1484,10 +1480,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         sr, sg, sb = int(sc[0:2], 16) / 255.0, int(sc[2:4], 16) / 255.0, int(sc[4:6], 16) / 255.0
         chroma = max(sr, sg, sb) - min(sr, sg, sb)
         sc_h, _, _ = _hex_to_hsl(sc)
-        # _hex_to_hsl returns hue in degrees [0, 360)
         hue_diff = min(abs(sc_h - bg_h), 360.0 - abs(sc_h - bg_h))
-        # Card surfaces must be neutral/low-chroma or softly hue-matched — never bright saturated accents (M4).
-        # Use RGB chroma (not HSL saturation, which spikes to 1.0 for near-white tints like FFFDFC).
         if chroma > 0.22 and not (chroma <= 0.30 and hue_diff <= 42.0):
             continue
         sc_lum = relative_luminance(sc)
@@ -1500,11 +1493,9 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                 detected_surface_hex = sc
                 break
 
-    # H3: Trust a real non-default clrScheme (including Conclave's own decks) before falling back to
-    # Canva/shape heuristics; still detect shape-styled decks (e.g. Canva/Google Slides exports) when
-    # sample slides overwhelmingly use BLANK layouts with default Office theme colors/fonts.
     has_typed_layouts = any(
-        l.role in ("cover", "content", "section", "two_column", "title_only") and l.placeholders for l in layouts
+        l.role in ("cover", "content", "section", "two_column", "title_only") and l.placeholders
+        for l in layouts
     )
     accents_set = {clr_scheme.get(f"accent{i}") for i in range(1, 7) if clr_scheme.get(f"accent{i}")}
     looks_default_office = (not accents_set or accents_set.issubset(_DEFAULT_OFFICE_ACCENTS)) and (
@@ -1522,8 +1513,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         and (not detected_fonts or detected_fonts[0].lower() not in theme_font_set)
     )
     if (fill_counter or text_color_counter) and (
-        ((not has_typed_layouts or most_blank_slides) and looks_default_office)
-        or diverges_from_theme
+        ((not has_typed_layouts or most_blank_slides) and looks_default_office) or diverges_from_theme
     ):
         styling_mode = "slide_shapes"
     else:
@@ -1536,7 +1526,6 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
             sample_by_idx[s_idx]["is_icon_sheet"] = True
             sample_by_idx[s_idx]["icon_count"] = cnt
         elif len(sample_slides) < 30:
-            # Icon library slides often live at the back of corporate packs (e.g. slide 35+); surface them!
             spath = ordered_slides[s_idx]
             title_preview = ""
             try:
@@ -1546,7 +1535,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
                     if txt:
                         title_preview = txt[:80]
                         break
-            except Exception:  # noqa: BLE001, S110
+            except Exception:
                 pass
             sample_slides.append(
                 {
@@ -1582,11 +1571,6 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         sample_slides=sample_slides,
         icons=icons,
     )
-
-
-# ==============================================================================
-# OOXML THEME GENERATION & UPDATE
-# ==============================================================================
 
 
 def build_ooxml_theme_xml(
@@ -1634,7 +1618,7 @@ def build_ooxml_theme_xml(
         '<a:fmtScheme name="Corporate">'
         '<a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>'
         '<a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="25400"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>'
-        '<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>'
+        "<a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>"
         '<a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>'
         "</a:fmtScheme>"
         "</a:themeElements>"
@@ -1657,7 +1641,9 @@ def update_pptx_theme_part(
         raise ValueError("presentation has no theme XML part to update")
     root = _parse_xml(parts[tpart])
     if theme_name:
-        root.set("name", re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(theme_name)).strip()[:64] or "Theme")
+        root.set(
+            "name", re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(theme_name)).strip()[:64] or "Theme"
+        )
     te = root.find(f"{{{_NS_A}}}themeElements")
     if te is None:
         raise ValueError("malformed theme XML: missing themeElements")
@@ -1710,11 +1696,6 @@ def update_pptx_theme_part(
 
     parts[tpart] = _to_xml_bytes(root)
     return tpart
-
-
-# ==============================================================================
-# CONTENT-TYPE & RELATIONSHIP HELPERS FOR TEMPLATE PACKAGES & CLONING
-# ==============================================================================
 
 
 def normalize_template_content_types(parts: dict[str, bytes]) -> None:
@@ -1796,7 +1777,6 @@ def _clone_part_tree(
         ensure_override_content_type(parts, dst_part, override_ct)
     src_rels_path = _rel_path_for(src_part)
     if src_rels_path in parts:
-        # Preserve chart sub-relationships (e.g. chartStyle/chartColorStyle/embeddings) safely
         src_rroot = _parse_xml(parts[src_rels_path])
         dst_rroot = LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
         for rel in src_rroot.findall(f"{{{_NS_REL}}}Relationship"):
@@ -1814,7 +1794,6 @@ def _clone_part_tree(
             resolved = _resolve_target(src_part, tgt)
             if not resolved or resolved not in parts:
                 continue
-            # Clone chart style/color XML parts cleanly; share immutable resources otherwise
             if resolved.startswith("ppt/charts/") and resolved.endswith(".xml"):
                 base_stem = re.sub(r"\d+\.xml$", "", resolved)
                 sub_ct = None
@@ -1878,7 +1857,6 @@ def clone_pptx_slide(
                 dropped_rids.add(rid)
                 continue
             if (rtype == _REL_SLIDE or rtype.lower().endswith("/slide")) and not preserve_slide_links:
-                # H2: Never copy internal slide-to-slide links that would dangle when sample slides are pruned
                 dropped_rids.add(rid)
                 continue
             if tmode == "external":
@@ -1899,7 +1877,6 @@ def clone_pptx_slide(
                 new_notes = next_numbered_part(parts, "ppt/notesSlides/notesSlide", ".xml")
                 parts[new_notes] = parts[resolved]
                 ensure_override_content_type(parts, new_notes, _CT_NOTES_SLIDE)
-                # Wire new notesSlide's rels to point back to `new_slide_part` and existing notesMaster
                 old_nr_path = _rel_path_for(resolved)
                 n_rels = LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
                 if old_nr_path in parts:
@@ -1921,7 +1898,11 @@ def clone_pptx_slide(
                     LET.SubElement(
                         n_rels,
                         f"{{{_NS_REL}}}Relationship",
-                        {"Id": "rId1", "Type": _REL_SLIDE, "Target": _rel_target_between(new_notes, new_slide_part)},
+                        {
+                            "Id": "rId1",
+                            "Type": _REL_SLIDE,
+                            "Target": _rel_target_between(new_notes, new_slide_part),
+                        },
                     )
                 parts[_rel_path_for(new_notes)] = _to_xml_bytes(n_rels)
                 new_tgt = _rel_target_between(new_slide_part, new_notes)
@@ -1939,7 +1920,6 @@ def clone_pptx_slide(
                     {"Id": rid, "Type": rtype, "Target": new_tgt},
                 )
             else:
-                # Shared slideLayout, media, diagrams, etc.
                 new_tgt = _rel_target_between(new_slide_part, resolved)
                 LET.SubElement(
                     new_rels_root,
@@ -1959,17 +1939,19 @@ def clone_pptx_slide(
         if s_changed:
             parts[new_slide_part] = _to_xml_bytes(s_root)
 
-    # Register relationship in ppt/_rels/presentation.xml.rels
     pres_rels_root = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
     new_rid = next_rel_id(pres_rels_root)
     LET.SubElement(
         pres_rels_root,
         f"{{{_NS_REL}}}Relationship",
-        {"Id": new_rid, "Type": _REL_SLIDE, "Target": _rel_target_between("ppt/presentation.xml", new_slide_part)},
+        {
+            "Id": new_rid,
+            "Type": _REL_SLIDE,
+            "Target": _rel_target_between("ppt/presentation.xml", new_slide_part),
+        },
     )
     parts["ppt/_rels/presentation.xml.rels"] = _to_xml_bytes(pres_rels_root)
 
-    # Insert <p:sldId> into ppt/presentation.xml
     pres_root = _parse_xml(parts["ppt/presentation.xml"])
     sld_lst = pres_root.find(f"{{{_NS_P}}}sldIdLst")
     if sld_lst is None:
@@ -1990,7 +1972,6 @@ def clone_pptx_slide(
         sld_lst.insert(max(0, min(int(insert_at), len(sld_lst))), new_sid_el)
     else:
         sld_lst.append(new_sid_el)
-    # Drop stale PowerPoint 2010+ <p14:sectionLst> and its enclosing <p:ext> cleanly
     _remove_section_lst(pres_root)
     parts["ppt/presentation.xml"] = _to_xml_bytes(pres_root)
     return new_slide_part, new_rid
@@ -2016,7 +1997,9 @@ def register_new_slide(
         {"Id": "rId1", "Type": _REL_SLIDE_LAYOUT, "Target": _rel_target_between(new_slide_part, layout_part)},
     )
     for rid, rtype, target_part in extra_rels or []:
-        tgt = target_part if target_part.startswith("../") else _rel_target_between(new_slide_part, target_part)
+        tgt = (
+            target_part if target_part.startswith("../") else _rel_target_between(new_slide_part, target_part)
+        )
         LET.SubElement(rels_root, f"{{{_NS_REL}}}Relationship", {"Id": rid, "Type": rtype, "Target": tgt})
     parts[_rel_path_for(new_slide_part)] = _to_xml_bytes(rels_root)
 
@@ -2025,7 +2008,11 @@ def register_new_slide(
     LET.SubElement(
         pres_rels_root,
         f"{{{_NS_REL}}}Relationship",
-        {"Id": new_rid, "Type": _REL_SLIDE, "Target": _rel_target_between("ppt/presentation.xml", new_slide_part)},
+        {
+            "Id": new_rid,
+            "Type": _REL_SLIDE,
+            "Target": _rel_target_between("ppt/presentation.xml", new_slide_part),
+        },
     )
     parts["ppt/_rels/presentation.xml.rels"] = _to_xml_bytes(pres_rels_root)
 
@@ -2033,7 +2020,6 @@ def register_new_slide(
     sld_lst = pres_root.find(f"{{{_NS_P}}}sldIdLst")
     if sld_lst is None:
         sld_lst = LET.Element(f"{{{_NS_P}}}sldIdLst")
-        # OOXML schema order: sldMasterIdLst -> notesMasterIdLst -> handoutMasterIdLst -> sldIdLst -> sldSz
         sld_sz = pres_root.find(f"{{{_NS_P}}}sldSz")
         if sld_sz is not None:
             pres_root.insert(pres_root.index(sld_sz), sld_lst)
@@ -2055,12 +2041,8 @@ def register_new_slide(
     return new_slide_part, new_rid
 
 
-# ==============================================================================
-# ACCESSIBLE CORPORATE ICON HARVESTING & LOSSLESS CLONING
-# ==============================================================================
-
-_ICON_MIN_EMU = 137_160       # ~0.15 in
-_ICON_MAX_EMU = 2_286_000     # ~2.50 in
+_ICON_MIN_EMU = 137_160
+_ICON_MAX_EMU = 2_286_000
 _MAX_HARVESTED_ICONS = 200
 _DISALLOWED_ICON_LOCAL_TAGS = frozenset(
     {
@@ -2114,7 +2096,27 @@ _SAFE_ICON_MEDIA_EXTS = frozenset({".svg", ".png", ".jpg", ".jpeg", ".gif"})
 _ICON_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ICON_WS_RE = re.compile(r"[\r\n\t]+")
 _ICON_STOPWORDS = frozenset(
-    {"icon", "icons", "pictogram", "symbol", "shape", "graphic", "image", "picture", "the", "a", "an", "of", "for", "with", "and", "or", "in", "on", "to"}
+    {
+        "icon",
+        "icons",
+        "pictogram",
+        "symbol",
+        "shape",
+        "graphic",
+        "image",
+        "picture",
+        "the",
+        "a",
+        "an",
+        "of",
+        "for",
+        "with",
+        "and",
+        "or",
+        "in",
+        "on",
+        "to",
+    }
 )
 
 
@@ -2211,7 +2213,11 @@ def _el_icon_media_safe(
     for pnode in pic_nodes:
         bf = pnode.find(f"{{{_NS_P}}}blipFill")
         blip = bf.find(f"{{{_NS_A}}}blip") if bf is not None else None
-        if blip is None or not (blip.get(r_embed_attr) or "").strip() or (blip.get(r_link_attr) or "").strip():
+        if (
+            blip is None
+            or not (blip.get(r_embed_attr) or "").strip()
+            or (blip.get(r_link_attr) or "").strip()
+        ):
             return False
     for node in el.iter():
         if not isinstance(node.tag, str):
@@ -2249,7 +2255,6 @@ def _extract_slide_heading(sroot: LET._Element) -> str:
             txt = _el_plain_text(sp)
             if txt:
                 return txt[:64]
-    # Fallback: top-most text shape on the slide
     best: tuple[int, str] | None = None
     for sp in sp_tree.findall(f"{{{_NS_P}}}sp"):
         txt = _el_plain_text(sp)
@@ -2292,7 +2297,7 @@ def harvest_pptx_icons(
             continue
         try:
             sroot = _parse_xml(raw_slide)
-        except Exception:  # noqa: BLE001, S112
+        except Exception:
             continue
         sp_tree = sroot.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
         if sp_tree is None:
@@ -2303,9 +2308,8 @@ def harvest_pptx_icons(
         title_hints_icons = any(kw in heading_low for kw in _ICON_SHEET_KEYWORDS)
         slide_rels = _rel_map_for_slide(parts, spath)
 
-        # Pass 1: collect icon candidates and small caption text boxes on this slide
         candidates: list[dict[str, Any]] = []
-        captions: list[tuple[int, int, int, int, str]] = []  # (x, y, cx, cy, text)
+        captions: list[tuple[int, int, int, int, str]] = []
 
         for child_ord, child in enumerate(sp_tree):
             tag = child.tag.rsplit("}", 1)[-1]
@@ -2324,7 +2328,6 @@ def harvest_pptx_icons(
             if not sid:
                 continue
 
-            # Small standalone text box -> potential caption on an icon-sheet slide
             if tag == "sp":
                 txt = _el_plain_text(child)
                 sp_pr = child.find(f"{{{_NS_P}}}spPr")
@@ -2336,14 +2339,12 @@ def harvest_pptx_icons(
                         captions.append((x, y, cx, cy, txt))
                     continue
 
-            # Size & aspect-ratio check for icons
             if not (_ICON_MIN_EMU <= cx <= max_w and _ICON_MIN_EMU <= cy <= max_h):
                 continue
             aspect = cx / float(cy)
             if not (0.35 <= aspect <= 2.85):
                 continue
 
-            # M5 / M6: reject icons containing unsafe/unclonable elements or unsupported media (EMF/WMF/TIFF/external)
             if _el_has_disallowed_icon_xml(child):
                 continue
             if not _el_icon_media_safe(child, parts, spath, slide_rels):
@@ -2363,7 +2364,6 @@ def harvest_pptx_icons(
                 has_svg = blip.find(f".//{{{_NS_ASVG}}}svgBlip") is not None
                 kind = "svg_picture" if has_svg else "raster_picture"
             elif tag == "grpSp":
-                # Must contain at least one vector shape or embedded picture
                 has_visual = (
                     child.find(f".//{{{_NS_A}}}custGeom") is not None
                     or child.find(f".//{{{_NS_A}}}prstGeom") is not None
@@ -2372,7 +2372,6 @@ def harvest_pptx_icons(
                 if not has_visual:
                     continue
                 kind = "vector_group"
-                # Aggregate accessibility attributes from direct/nested children when group cNvPr is blank/generic
                 if not descr and not title_attr and not meaningful_name:
                     for sub_cnv in child.findall(f".//{{{_NS_P}}}cNvPr"):
                         if sub_cnv is cnv:
@@ -2388,16 +2387,17 @@ def harvest_pptx_icons(
                             meaningful_name = sn
                         if descr or title_attr:
                             break
-                # Check if a small label text sits inside the group itself (e.g. icon + text grouped)
                 grp_txt = _el_plain_text(child)
                 if grp_txt and 2 <= len(grp_txt) <= 48 and not title_attr and not meaningful_name:
                     meaningful_name = grp_txt
-            else:  # tag == "sp"
+            else:
                 sp_pr = child.find(f"{{{_NS_P}}}spPr")
                 has_cust = sp_pr is not None and sp_pr.find(f"{{{_NS_A}}}custGeom") is not None
                 prst_el = sp_pr.find(f"{{{_NS_A}}}prstGeom") if sp_pr is not None else None
                 prst = (prst_el.get("prst") or "") if prst_el is not None else ""
-                if not has_cust and (not prst or (prst in _TRIVIAL_PRST_GEOMS and not descr and not title_attr)):
+                if not has_cust and (
+                    not prst or (prst in _TRIVIAL_PRST_GEOMS and not descr and not title_attr)
+                ):
                     continue
                 txt = _el_plain_text(child)
                 if len(txt) > 3:
@@ -2420,16 +2420,13 @@ def harvest_pptx_icons(
         if not candidates:
             continue
 
-        has_long_prose = any(
-            len(_el_plain_text(sp)) > 80
-            for sp in sp_tree.findall(f"{{{_NS_P}}}sp")
+        has_long_prose = any(len(_el_plain_text(sp)) > 80 for sp in sp_tree.findall(f"{{{_NS_P}}}sp"))
+        is_icon_sheet = (title_hints_icons and len(candidates) >= 2) or (
+            len(candidates) >= 6 and not has_long_prose
         )
-        is_icon_sheet = (title_hints_icons and len(candidates) >= 2) or (len(candidates) >= 6 and not has_long_prose)
 
-        # Pass 2: on icon-sheet slides, pair nearest below caption text box with each icon
         used_captions: set[int] = set()
         if is_icon_sheet and captions:
-            # Sort icons top-to-bottom, left-to-right for deterministic caption matching
             candidates.sort(key=lambda c: (c["box"][1] // 200_000, c["box"][0]))
             for cand in candidates:
                 ix, iy, icx, icy = cand["box"]
@@ -2461,12 +2458,14 @@ def harvest_pptx_icons(
             name_attr = cand["name"]
             caption = cand.get("caption", "")
 
-            # Determine best human-readable label & full alt_text
             label = title_attr or caption or name_attr or (descr[:64] if descr else "")
             if not label:
                 continue
-            alt_text = descr or (f"{title_attr}: {caption}" if title_attr and caption and title_attr.lower() != caption.lower() else label)
-            # Clean redundant prefix like "Icon - " or "ic_" for cleaner slug/label
+            alt_text = descr or (
+                f"{title_attr}: {caption}"
+                if title_attr and caption and title_attr.lower() != caption.lower()
+                else label
+            )
             clean_lbl = re.sub(r"^(?:icon\s*[-:_]\s*|ic_)", "", label, flags=re.IGNORECASE).strip() or label
             base_slug = _slugify_icon(clean_lbl)
             icon_id = base_slug
@@ -2525,7 +2524,6 @@ def match_harvested_icon(icons: list[HarvestedIcon], query: str) -> HarvestedIco
     low = raw.lower()
     slug_q = _slugify_icon(raw)
 
-    # 1. Exact ID or exact label match
     for ic in icons:
         if ic.icon_id.lower() == low or ic.icon_id == slug_q:
             return ic
@@ -2533,9 +2531,6 @@ def match_harvested_icon(icons: list[HarvestedIcon], query: str) -> HarvestedIco
         if ic.label.lower() == low:
             return ic
 
-    # M7: If the caller requested a standard built-in icon name/alias (without `pack:`/`corp:` prefix),
-    # do NOT fuzzy-match it onto an incidental shape from a non-icon-sheet slide (e.g. "target" -> "Target Market").
-    # Icons harvested from a dedicated Icon Library sheet (non-empty `category`) remain eligible for semantic matching.
     is_builtin_query = (
         low in _BUILTIN_ICON_CATALOG
         or low in _BUILTIN_ICON_ALIASES
@@ -2543,7 +2538,6 @@ def match_harvested_icon(icons: list[HarvestedIcon], query: str) -> HarvestedIco
         or slug_q in _BUILTIN_ICON_ALIASES
     )
 
-    # 2. Token scoring across label, tags, alt_text, and category
     q_toks = _icon_tokens(raw)
     if not q_toks:
         return None
@@ -2561,10 +2555,14 @@ def match_harvested_icon(icons: list[HarvestedIcon], query: str) -> HarvestedIco
         hits = 0
         score = 0.0
         for qt in q_toks:
-            if qt in lbl_toks or any(lt.startswith(qt) or (len(lt) >= 4 and qt.startswith(lt)) for lt in lbl_toks):
+            if qt in lbl_toks or any(
+                lt.startswith(qt) or (len(lt) >= 4 and qt.startswith(lt)) for lt in lbl_toks
+            ):
                 hits += 1
                 score += 3.0
-            elif qt in tag_toks or any(tt.startswith(qt) or (len(tt) >= 4 and qt.startswith(tt)) for tt in tag_toks):
+            elif qt in tag_toks or any(
+                tt.startswith(qt) or (len(tt) >= 4 and qt.startswith(tt)) for tt in tag_toks
+            ):
                 hits += 1
                 score += 2.0
             elif qt in alt_toks:
@@ -2575,11 +2573,11 @@ def match_harvested_icon(icons: list[HarvestedIcon], query: str) -> HarvestedIco
                 score += 0.75
         if hits == 0:
             continue
-        # Require strong precision: all tokens for 1-2 word queries (or >=60% for longer queries)
-        min_hits = len(q_toks) if len(q_toks) <= 2 and not explicit_pack else max(1, (len(q_toks) * 3 + 4) // 5)
+        min_hits = (
+            len(q_toks) if len(q_toks) <= 2 and not explicit_pack else max(1, (len(q_toks) * 3 + 4) // 5)
+        )
         if hits < min_hits:
             continue
-        # Bonus for exact label word count match (prefer concise specific icons over broad descriptions)
         if lbl_toks and len(lbl_toks) == len(q_toks):
             score += 0.5
         if score > best_score:
@@ -2596,7 +2594,11 @@ def search_harvested_icons(
     limit: int = 40,
 ) -> list[dict[str, Any]]:
     """Search harvested corporate icons (dataclass or catalog dicts) by accessibility label/alt-text/category."""
-    dicts = [ic.to_dict() if isinstance(ic, HarvestedIcon) else dict(ic) for ic in icons if isinstance(ic, (HarvestedIcon, dict))]
+    dicts = [
+        ic.to_dict() if isinstance(ic, HarvestedIcon) else dict(ic)
+        for ic in icons
+        if isinstance(ic, (HarvestedIcon, dict))
+    ]
     q = (query or "").strip()
     if not q:
         return dicts[:limit]
@@ -2643,7 +2645,7 @@ def _rel_map_for_slide(parts: dict[str, bytes], slide_part: str) -> dict[str, tu
             tmode = (rel.get("TargetMode") or "").strip().lower()
             if rid:
                 out[rid] = (rtype, tgt, tmode)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return {}
     return out
 
@@ -2652,9 +2654,10 @@ def _resolve_media_part_case_insensitive(parts: dict[str, bytes], owner_part: st
     resolved = _resolve_part_key(parts, owner_part, target)
     if resolved and resolved in parts:
         return resolved
-    # Fallback: try raw target without unquoting or case-insensitive lookup
     lower_map = {k.lower(): k for k in parts}
-    cand_raw = posixpath.normpath(posixpath.join(posixpath.dirname(owner_part), target.split("#", 1)[0])).lstrip("/")
+    cand_raw = posixpath.normpath(
+        posixpath.join(posixpath.dirname(owner_part), target.split("#", 1)[0])
+    ).lstrip("/")
     if cand_raw in parts:
         return cand_raw
     return lower_map.get(cand_raw.lower())
@@ -2691,13 +2694,12 @@ def clone_harvested_icon_xml(
         return None
     try:
         sroot = _parse_xml(raw_slide)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
     sp_tree = sroot.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
     if sp_tree is None:
         return None
 
-    # Match by (shape_ordinal, shape_id) first so duplicate shape IDs never clone the wrong icon (M5).
     target_el: LET._Element | None = None
     if 0 <= icon.shape_ordinal < len(sp_tree):
         cand_el = sp_tree[icon.shape_ordinal]
@@ -2718,7 +2720,6 @@ def clone_harvested_icon_xml(
     added_rels: list[tuple[str, str]] = []
     rid_remap: dict[str, str] = {}
 
-    # 1. Scrub hyperlinks, custDataLst/tags, a14:imgProps/imgLayer; re-wire embedded media blips (M5)
     r_embed_attr = f"{{{_NS_OREL}}}embed"
     r_link_attr = f"{{{_NS_OREL}}}link"
     for el in list(cloned.iter()):
@@ -2764,7 +2765,6 @@ def clone_harvested_icon_xml(
             el.attrib[r_embed_attr] = new_rid
             added_rels.append((new_rid, f"../media/{posixpath.basename(dst_media)}"))
 
-    # 2. Scrub any remaining unmapped relationship attributes and drop non-svgBlip/empty ext wrappers (M5)
     valid_new_rids = set(rid_remap.values())
     for el in list(cloned.iter()):
         if not isinstance(el.tag, str):
@@ -2772,8 +2772,6 @@ def clone_harvested_icon_xml(
         for ak, av in list(el.attrib.items()):
             if "relationships" in ak.lower() and av not in valid_new_rids:
                 del el.attrib[ak]
-    # Remove any <a:ext>/<p:ext> inside an <extLst> that does not carry a valid remapped <asvg:svgBlip>,
-    # and prune empty extLst containers (never touch <a:xfrm>/<a:ext> geometry extents!).
     for ext_el in list(cloned.iter()):
         if not isinstance(ext_el.tag, str):
             continue
@@ -2794,7 +2792,6 @@ def clone_harvested_icon_xml(
             if par is not None:
                 par.remove(ext_lst)
 
-    # 3. Assign fresh unique shape IDs recursively & preserve accessibility alt-text on root cNvPr
     root_cnv = _el_cnvpr(cloned)
     for cnv in cloned.findall(f".//{{{_NS_P}}}cNvPr"):
         cnv.set("id", str(next_shape_id_fn()))
@@ -2804,7 +2801,6 @@ def clone_harvested_icon_xml(
         if icon.label and not (root_cnv.get("title") or "").strip():
             root_cnv.set("title", icon.label)
 
-    # 4. Proportionally fit root bounding box centered inside (x_emu, y_emu, w_emu, h_emu)
     src_w = max(1, icon.width_emu)
     src_h = max(1, icon.height_emu)
     scale = min(w_emu / float(src_w), h_emu / float(src_h))
@@ -2829,6 +2825,5 @@ def clone_harvested_icon_xml(
     ext.set("cx", str(fit_w))
     ext.set("cy", str(fit_h))
 
-    # Strip any XML declaration and emit clean fragment string
     xml_str = LET.tostring(cloned, encoding="unicode")
     return xml_str, added_rels

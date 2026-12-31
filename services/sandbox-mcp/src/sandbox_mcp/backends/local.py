@@ -45,8 +45,6 @@ if TYPE_CHECKING:
 log = logging.getLogger("conclave.sandbox.local")
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
-# Rules on the narrower operation win whatever their order, so reads are denied and allowed on the same operations.
-# Starting Python from a virtual environment follows links, hence the last read rule.
 SEATBELT = """
 (version 1)
 (allow default)
@@ -69,8 +67,6 @@ SEATBELT = """
 (deny appleevent-send)
 """.strip()
 
-# Linux, inside `unshare -rnm`: cover the sandboxes' folder with an empty one, put only our own work folder back, and give
-# up every capability so that session code can't take the cover off again.
 HIDE_OTHERS = """
 import ctypes, os, sys
 root, work = sys.argv[1:3]
@@ -113,7 +109,6 @@ FILE_BYTES = 512 * 1024**2
 
 def _limits(cpu_seconds: int) -> None:
     _set_clamped(resource.RLIMIT_CPU, cpu_seconds)
-    # On macOS arm64, dyld's shared cache maps >2 GiB virtual memory; RLIMIT_AS causes immediate exec failures.
     if sys.platform != "darwin":
         _set_clamped(resource.RLIMIT_AS, _address_space())
     _set_clamped(resource.RLIMIT_FSIZE, FILE_BYTES)
@@ -127,8 +122,6 @@ class LocalBackend(Backend):
         self.root = Path(root or os.environ.get("CONCLAVE_SANDBOX_ROOT", "/tmp/conclave-sandboxes"))
         self.isolate_net = os.environ.get("CONCLAVE_SANDBOX_LOCAL_NET", "none") == "none"
         self._warming: asyncio.subprocess.Process | None = None
-
-    # Confinement
 
     @functools.cached_property
     def confinement(self) -> str:
@@ -161,7 +154,9 @@ class LocalBackend(Backend):
         finally:
             shutil.rmtree(probe, ignore_errors=True)
 
-    def _prefix(self, kind: str, work: str, *, root: str | None = None, runner_mark: str = "/nonexistent") -> list[str]:
+    def _prefix(
+        self, kind: str, work: str, *, root: str | None = None, runner_mark: str = "/nonexistent"
+    ) -> list[str]:
         root = os.path.realpath(root or self.root)
         work = os.path.realpath(work)
         if kind == "seatbelt":
@@ -179,8 +174,15 @@ class LocalBackend(Backend):
         if kind == "mounts":
             return [
                 shutil.which("unshare") or "unshare",
-                "-rnm", sys.executable, "-I", "-S", "-c", HIDE_OTHERS, root, work,
-            ]  # fmt: skip
+                "-rnm",
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                HIDE_OTHERS,
+                root,
+                work,
+            ]
         if kind == "network":
             return [shutil.which("unshare") or "unshare", "-rn"]
         return []
@@ -209,7 +211,7 @@ class LocalBackend(Backend):
     def runner_config(self, handle: dict) -> dict:
         limits: dict[str, int] = {"RLIMIT_FSIZE": FILE_BYTES}
         if sys.platform != "darwin":
-            limits["RLIMIT_AS"] = 2 * _address_space()  # reserved, not used; the supervisor watches what is used
+            limits["RLIMIT_AS"] = 2 * _address_space()
         runner_mark = os.path.realpath(handle["work"])
         cfg: dict = {
             "memory_mb": self.memory_mb,
@@ -223,8 +225,6 @@ class LocalBackend(Backend):
         if self.confinement == "seatbelt":
             cfg["runner_mark"] = runner_mark
         return cfg
-
-    # The sandbox
 
     def handle_for(self, sandbox_id: str) -> dict:
         return {"work": str(self.root / sandbox_id / "work")}
@@ -250,23 +250,39 @@ class LocalBackend(Backend):
             for f in lists:
                 shutil.copy(f, into / f.name)
         elif self._warming is None:
-            env = {"PATH": os.environ.get("PATH", ""), "HOME": str(shared), "MPLCONFIGDIR": str(shared), "MPLBACKEND": "Agg"}
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(shared),
+                "MPLCONFIGDIR": str(shared),
+                "MPLBACKEND": "Agg",
+            }
             shared.mkdir(parents=True, exist_ok=True)
             with contextlib.suppress(OSError):
                 self._warming = await asyncio.create_subprocess_exec(
-                    sys.executable, "-I", "-c", "import matplotlib.font_manager",
-                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )  # fmt: skip
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    "import matplotlib.font_manager",
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
 
     async def run(
-        self, handle: dict, script: str, timeout: int, stdin: str | None = None, *,
-        trusted: bool = False, cpu_seconds: int | None = None,
-    ) -> ExecResult:  # fmt: skip
+        self,
+        handle: dict,
+        script: str,
+        timeout: int,
+        stdin: str | None = None,
+        *,
+        trusted: bool = False,
+        cpu_seconds: int | None = None,
+    ) -> ExecResult:
         work = handle["work"]
         argv = ["sh", "-c", script]
         if not trusted:
             argv = [*self._prefix(self.confinement, work), *argv]
-        # A supervisor outlives the command that starts it, so our own two commands get no CPU limit to pass on.
         cpu = cpu_seconds or timeout + 5
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -286,7 +302,6 @@ class LocalBackend(Backend):
             raise
 
         def kill() -> None:
-            # macOS returns EPERM (PermissionError) when signaling a process group whose leader is already exiting/zombie.
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
 
@@ -295,9 +310,10 @@ class LocalBackend(Backend):
             if cut == "size":
                 return ExecResult(1, "", TOO_MUCH)
             if cut:
-                return ExecResult(-9, out.decode(errors="replace"), err.decode(errors="replace"), timed_out=True)
+                return ExecResult(
+                    -9, out.decode(errors="replace"), err.decode(errors="replace"), timed_out=True
+                )
         finally:
-            # A foreground command (cpu_seconds is None) must not leave stray background processes running after it ends.
             if not trusted and cpu_seconds is None:
                 kill()
         return ExecResult(proc.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace"))
@@ -321,11 +337,15 @@ class LocalBackend(Backend):
         try:
             pid = int(Path(control, "pid").read_text())
             told = subprocess.run(
-                ["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10, check=False
+                ["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
             ).stdout
         except (OSError, ValueError, subprocess.SubprocessError):
             return
-        if control in told:  # process numbers are used again; make sure it is still ours
+        if control in told:
             with contextlib.suppress(OSError):
                 os.kill(pid, signal.SIGKILL)
         with contextlib.suppress(OSError):
@@ -383,8 +403,6 @@ class LocalBackend(Backend):
             for entry in self.root.iterdir()
             if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith(".")
         ]
-
-    # Fast, symlink-safe in-process workspace scan, streaming upload, and restore.
 
     def _open_for_write(self, work: str) -> tuple[set[int], set[tuple[int, int]]]:
         """Inodes (and (dev, ino) pairs on Linux) currently open for writing by any process in this sandbox."""
@@ -621,7 +639,7 @@ class LocalBackend(Backend):
 
             try:
                 ok = await (retry(_one) if retry is not None else _one())
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 results[sha] = ("error", str(exc)[:200] or type(exc).__name__)
                 continue
             results[sha] = ("ok", "") if ok else ("unstable", "file changed while saving")
@@ -732,7 +750,7 @@ class LocalBackend(Backend):
 def _seatbelt_pids(work: str, root: str) -> list[int]:
     """Ask the kernel which processes may read ``work`` but not the folder it sits in. Only this sandbox's own can."""
     libc = ctypes.CDLL(None, use_errno=True)
-    libc.sandbox_check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]  # the rest is variadic
+    libc.sandbox_check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
     no_report = 0x40000000
     path_filter = 1
 

@@ -98,7 +98,9 @@ class Served:
     def __init__(self, app, name: str) -> None:
         self.port = _free_port()
         self.url = f"http://127.0.0.1:{self.port}"
-        self.server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="warning"))
+        self.server = uvicorn.Server(
+            uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="warning")
+        )
         self.thread = threading.Thread(target=self.server.run, name=name, daemon=True)
         self.thread.start()
         deadline = time.time() + 15
@@ -191,7 +193,10 @@ def world(core, stack) -> dict:
     s, p = stack["session"].url, stack["policy"].url
     for g in ["research", "credit", "deal-falcon", "wealth-clients"]:
         core.post(f"{s}/v1/groups", json={"group_id": g, "display_name": g}).raise_for_status()
-    for pid, groups in {"ana": ["research", "credit", "deal-falcon"], "ben": ["research", "credit", "wealth-clients"]}.items():
+    for pid, groups in {
+        "ana": ["research", "credit", "deal-falcon"],
+        "ben": ["research", "credit", "wealth-clients"],
+    }.items():
         core.post(
             f"{s}/v1/principals",
             json={"principal_id": pid, "display_name": pid.title(), "barrier": "public", "groups": groups},
@@ -204,7 +209,9 @@ def world(core, stack) -> dict:
             "falcon": {"all_of": ["deal-falcon"]},
         }.items()
     }
-    core.post(f"{s}/v1/agent-definitions", json={"role": "analyst", "version": 1, "tools": ["sandbox.*"]}).raise_for_status()
+    core.post(
+        f"{s}/v1/agent-definitions", json={"role": "analyst", "version": 1, "tools": ["sandbox.*"]}
+    ).raise_for_status()
     core.post(
         f"{s}/v1/spaces",
         json={"kind": "private", "name": "Room", "created_by": "ana", "members": ["ben"], "space_id": "room"},

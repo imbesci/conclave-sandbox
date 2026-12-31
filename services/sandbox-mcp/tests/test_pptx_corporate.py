@@ -181,7 +181,9 @@ def _build_corporate_template(
             "Title Slide",
             "title",
             _ph_sp(2, "Title 1", 'type="ctrTitle"', 600_000, 1_500_000, slide_w - 1_200_000, 1_400_000)
-            + _ph_sp(3, "Subtitle 2", 'type="subTitle" idx="1"', 600_000, 3_100_000, slide_w - 1_200_000, 1_000_000)
+            + _ph_sp(
+                3, "Subtitle 2", 'type="subTitle" idx="1"', 600_000, 3_100_000, slide_w - 1_200_000, 1_000_000
+            )
             + _ph_sp(4, "Date 3", 'type="dt" idx="10"', 600_000, slide_h - 700_000, 3_000_000, 350_000),
             bg='<p:bg><p:bgPr><a:solidFill><a:srgbClr val="003A70"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>',
         ),
@@ -194,25 +196,48 @@ def _build_corporate_template(
         _layout_xml(
             "Title and Content",
             "obj",
-            # Title & Body intentionally omit xfrm so inheritance from Slide Master is tested!
             _ph_sp(2, "Title 1", 'type="title"')
             + _ph_sp(3, "Content Placeholder 2", 'idx="1"')
             + _ph_sp(4, "Footer 3", 'type="ftr" idx="11"', 600_000, slide_h - 450_000, 5_000_000, 300_000)
-            + _ph_sp(5, "Slide Number 4", 'type="sldNum" idx="12"', slide_w - 1_600_000, slide_h - 450_000, 1_000_000, 300_000),
+            + _ph_sp(
+                5,
+                "Slide Number 4",
+                'type="sldNum" idx="12"',
+                slide_w - 1_600_000,
+                slide_h - 450_000,
+                1_000_000,
+                300_000,
+            ),
         ),
         _layout_xml(
             "Two Content",
             "twoObj",
             _ph_sp(2, "Title 1", 'type="title"', 600_000, 260_000, slide_w - 2_400_000, 700_000)
             + _ph_sp(3, "Left Content", 'idx="1"', 600_000, 1_200_000, half_w, slide_h - 1_850_000)
-            + _ph_sp(4, "Right Content", 'idx="2"', 600_000 + half_w + 200_000, 1_200_000, half_w, slide_h - 1_850_000),
+            + _ph_sp(
+                4,
+                "Right Content",
+                'idx="2"',
+                600_000 + half_w + 200_000,
+                1_200_000,
+                half_w,
+                slide_h - 1_850_000,
+            ),
         ),
         _layout_xml(
             "Title Only",
             "titleOnly",
             _ph_sp(2, "Title 1", 'type="title"', 600_000, 260_000, slide_w - 2_400_000, 700_000)
             + _ph_sp(3, "Footer 2", 'type="ftr" idx="11"', 600_000, slide_h - 450_000, 5_000_000, 300_000)
-            + _ph_sp(4, "Slide Number 3", 'type="sldNum" idx="12"', slide_w - 1_600_000, slide_h - 450_000, 1_000_000, 300_000),
+            + _ph_sp(
+                4,
+                "Slide Number 3",
+                'type="sldNum" idx="12"',
+                slide_w - 1_600_000,
+                slide_h - 450_000,
+                1_000_000,
+                300_000,
+            ),
         ),
         _layout_xml("Blank", "blank", ""),
     ]
@@ -248,7 +273,6 @@ def _build_corporate_template(
     sld_ids_xml = ""
     pres_rels_extra = ""
     if not zero_slides:
-        # Sample Slide 1: Cover showcase with sample-only JPEG photo and custom placeholder text
         s1_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -272,7 +296,9 @@ def _build_corporate_template(
             b"</Relationships>"
         )
         parts["ppt/media/sample_only.jpg"] = sample_photo
-        overrides.append('<Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>')
+        overrides.append(
+            '<Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
+        )
         sld_ids_xml = '<p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst>'
         pres_rels_extra = '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>'
 
@@ -292,7 +318,9 @@ def _build_corporate_template(
     ).encode()
 
     if include_mip:
-        parts["docMetadata/LabelInfo.xml"] = b'<clbl:labelList xmlns:clbl="http://schemas.microsoft.com/office/2020/mipLabelMetadata"/>'
+        parts["docMetadata/LabelInfo.xml"] = (
+            b'<clbl:labelList xmlns:clbl="http://schemas.microsoft.com/office/2020/mipLabelMetadata"/>'
+        )
         parts["docProps/custom.xml"] = (
             b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             b'<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" '
@@ -301,7 +329,9 @@ def _build_corporate_template(
             b"<vt:lpwstr>true</vt:lpwstr></property></Properties>"
         )
         overrides.append('<Override PartName="/docMetadata/LabelInfo.xml" ContentType="application/xml"/>')
-        overrides.append('<Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/>')
+        overrides.append(
+            '<Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/>'
+        )
 
     if include_macros:
         parts["ppt/vbaProject.bin"] = b"FAKEVBA"
@@ -313,9 +343,7 @@ def _build_corporate_template(
         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
         '<Default Extension="xml" ContentType="application/xml"/>'
         '<Default Extension="png" ContentType="image/png"/>'
-        '<Default Extension="jpg" ContentType="image/jpeg"/>'
-        + "".join(overrides)
-        + "</Types>"
+        '<Default Extension="jpg" ContentType="image/jpeg"/>' + "".join(overrides) + "</Types>"
     ).encode()
 
     buf = io.BytesIO()
@@ -328,7 +356,9 @@ def _build_corporate_template(
 def test_offline_vector_icon_library_and_aliases():
     assert len(ICON_CATALOG) >= 75
     grouped = list_icons()
-    assert {"finance", "strategy", "people", "governance", "tech", "ops", "esg", "arrows"}.issubset(grouped.keys())
+    assert {"finance", "strategy", "people", "governance", "tech", "ops", "esg", "arrows"}.issubset(
+        grouped.keys()
+    )
     assert resolve_icon_name("revenue") == "dollar"
     assert resolve_icon_name("growth") == "trending_up"
     assert resolve_icon_name("compliance") == "shield_check"
@@ -351,16 +381,16 @@ def test_offline_vector_icon_library_and_aliases():
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
     )
     for icon_name in ICON_CATALOG:
-        shapes = render_icon_shapes(_Seq(), icon_name, 100_000, 100_000, 420_000, color="scheme:accent1", badge_fill="EFF6FF")
+        shapes = render_icon_shapes(
+            _Seq(), icon_name, 100_000, 100_000, 420_000, color="scheme:accent1", badge_fill="EFF6FF"
+        )
         assert shapes
         root = LET.fromstring((wrap + "".join(shapes) + "</root>").encode())
-        # Verify schemeClr is emitted for vector strokes/fills
         assert root.findall(f".//{{{_NS_A}}}schemeClr[@val='accent1']")
 
 
 def test_custom_brand_kit_wcag_contrast_presets_and_dynamic_theme_xml():
     prov = _prov()
-    # 1. All 7 built-in presets produce deterministic valid decks with matching theme1.xml
     for preset in THEMES:
         data, meta = create_pptx(
             title=f"Deck {preset}",
@@ -373,19 +403,23 @@ def test_custom_brand_kit_wcag_contrast_presets_and_dynamic_theme_xml():
             txml = zf.read("ppt/theme/theme1.xml").decode()
             assert THEMES[preset].accent in txml
 
-    # 2. Custom shorthand Brand Kit + low-contrast hardening check
-    bad_brand = resolve_theme({"bg": "#0A0A0A", "text": "#121212", "title": "#141414", "primary": "#003A70", "accent": "#C8102E"})
+    bad_brand = resolve_theme(
+        {"bg": "#0A0A0A", "text": "#121212", "title": "#141414", "primary": "#003A70", "accent": "#C8102E"}
+    )
     assert contrast_ratio(bad_brand.text, bad_brand.bg) >= 4.5
     assert contrast_ratio(bad_brand.title, bad_brand.bg) >= 4.5
     assert contrast_ratio(bad_brand.table_hdr_fg, bad_brand.table_hdr_bg) >= 4.5
 
-    # 3. Full executive deck with custom Brand Kit, logos, icons, icon_grid, process steps, chart & image
     logo_light = _make_png(160, 48, (0, 58, 112))
     logo_dark = _make_png(160, 48, (255, 255, 255))
     slide_photo = _make_jpeg(320, 200, (12, 120, 100))
 
     sections = [
-        {"heading": "Part 1: Executive Overview", "layout": "section", "subtitle": "Q4 Corporate Performance"},
+        {
+            "heading": "Part 1: Executive Overview",
+            "layout": "section",
+            "subtitle": "Q4 Corporate Performance",
+        },
         {
             "heading": "Key Performance Indicators",
             "kicker": "FINANCIALS",
@@ -403,7 +437,11 @@ def test_custom_brand_kit_wcag_contrast_presets_and_dynamic_theme_xml():
                 "value_suffix": "M",
             },
             "bullets": ["**Expansion:** Enterprise ARR grew 24% across EMEA and North America."],
-            "callout": {"title": "Board Takeaway", "text": "Ahead of plan on both revenue and margin.", "tone": "positive"},
+            "callout": {
+                "title": "Board Takeaway",
+                "text": "Ahead of plan on both revenue and margin.",
+                "tone": "positive",
+            },
         },
         {
             "heading": "Core Strategic Pillars",
@@ -419,9 +457,24 @@ def test_custom_brand_kit_wcag_contrast_presets_and_dynamic_theme_xml():
             "heading": "Execution Roadmap",
             "layout": "process",
             "steps": [
-                {"date": "Q1 2027", "icon": "search", "heading": "Discovery", "text": "Audit legacy systems."},
-                {"date": "Q2 2027", "icon": "wrench", "heading": "Build", "text": "Ship corporate brand engine."},
-                {"date": "Q3 2027", "icon": "rocket", "heading": "Rollout", "text": "Deploy across all divisions."},
+                {
+                    "date": "Q1 2027",
+                    "icon": "search",
+                    "heading": "Discovery",
+                    "text": "Audit legacy systems.",
+                },
+                {
+                    "date": "Q2 2027",
+                    "icon": "wrench",
+                    "heading": "Build",
+                    "text": "Ship corporate brand engine.",
+                },
+                {
+                    "date": "Q3 2027",
+                    "icon": "rocket",
+                    "heading": "Rollout",
+                    "text": "Deploy across all divisions.",
+                },
             ],
         },
         {
@@ -466,13 +519,11 @@ def test_custom_brand_kit_wcag_contrast_presets_and_dynamic_theme_xml():
 
     with zipfile.ZipFile(io.BytesIO(b1)) as zf:
         names = set(zf.namelist())
-        # Logos deduplicated once per variant in ppt/media/
         logo_files = [n for n in names if n.startswith("ppt/media/brand_logo")]
         assert len(logo_files) == 2
         txml = zf.read("ppt/theme/theme1.xml").decode()
         assert 'typeface="Georgia"' in txml and 'typeface="Arial"' in txml
         assert "C8102E" in txml
-        # Verify custom footer and cover-cropped image srcRect exist
         s3 = zf.read("ppt/slides/slide3.xml").decode()
         assert "CONFIDENTIAL — ACME CAPITAL PARTNERS" in s3
         assert "<a:custGeom>" in s3
@@ -486,7 +537,7 @@ def test_corporate_powerpoint_template_inheritance_potx_and_mip(is_potx: bool, z
     tpl = _build_corporate_template(
         is_potx=is_potx,
         zero_slides=zero_slides,
-        slide_w=9_144_000,  # 4:3 corporate template geometry test!
+        slide_w=9_144_000,
         slide_h=6_858_000,
         include_mip=True,
         include_macros=True,
@@ -499,7 +550,7 @@ def test_corporate_powerpoint_template_inheritance_potx_and_mip(is_potx: bool, z
     assert tinfo["slide_size"]["aspect"] == "4:3"
     assert tinfo["theme"]["name"] == "AcmeCorp"
     assert tinfo["theme"]["colors"]["accent1"] == "C8102E"
-    assert tinfo["theme"]["colors"]["dk1"] == "102030"  # resolved from sysClr lastClr!
+    assert tinfo["theme"]["colors"]["dk1"] == "102030"
     assert tinfo["theme"]["major_font"] == "Georgia"
     assert tinfo["theme"]["minor_font"] == "Arial"
     assert tinfo["layout_count"] == 6
@@ -509,7 +560,6 @@ def test_corporate_powerpoint_template_inheritance_potx_and_mip(is_potx: bool, z
     assert roles["Title and Content"] == "content"
     assert roles["Two Content"] == "two_column"
     assert roles["Title Only"] == "title_only"
-    # Default inspect emits compact layout summaries (N2); template_only=True emits full placeholder bounds
     tc_lay_compact = next(l for l in tinfo["layouts"] if l["name"] == "Title and Content")
     assert tc_lay_compact["role"] == "content" and "placeholders" not in tc_lay_compact
     insp_detail = inspect_pptx(tpl, template_only=True)
@@ -532,7 +582,11 @@ def test_corporate_powerpoint_template_inheritance_potx_and_mip(is_potx: bool, z
                 {"label": "ARR", "value": "$120M", "delta": "+22%", "icon": "dollar"},
                 {"label": "Enterprise Clients", "value": "1,420", "icon": "users"},
             ],
-            "table": {"columns": ["Region", "FY26 ($M)"], "rows": [["NA", "72.0"], ["EMEA", "48.0"]], "total_row": True},
+            "table": {
+                "columns": ["Region", "FY26 ($M)"],
+                "rows": [["NA", "72.0"], ["EMEA", "48.0"]],
+                "total_row": True,
+            },
         },
     ]
 
@@ -554,7 +608,7 @@ def test_corporate_powerpoint_template_inheritance_potx_and_mip(is_potx: bool, z
     )
     assert out1 == out2, "Template-backed corporate deck must be byte-deterministic"
     assert meta1["template_used"] is True
-    assert meta1["slide_count"] == 6  # Cover + 4 sections + Provenance
+    assert meta1["slide_count"] == 6
     assert meta1["layouts_used"][:5] == [
         "Title Slide",
         "Section Header",
@@ -562,32 +616,34 @@ def test_corporate_powerpoint_template_inheritance_potx_and_mip(is_potx: bool, z
         "Two Content",
         "Title Only",
     ]
-    # MIP labels survived & malicious VBA/OLE were stripped!
     verify_office_output_invariants(out1, original_bytes=tpl, fmt="pptx", expected_provenance=prov)
 
     with zipfile.ZipFile(io.BytesIO(out1)) as zf:
         names = set(zf.namelist())
         assert "ppt/vbaProject.bin" not in names
         assert "ppt/embeddings/evil.bin" not in names
-        assert "ppt/media/corp_master_logo.png" in names, "Master corporate logo must survive sample-slide cleanup!"
-        assert "ppt/media/sample_only.jpg" not in names, "Unreferenced sample-slide-only photo must be pruned!"
+        assert "ppt/media/corp_master_logo.png" in names, (
+            "Master corporate logo must survive sample-slide cleanup!"
+        )
+        assert "ppt/media/sample_only.jpg" not in names, (
+            "Unreferenced sample-slide-only photo must be pruned!"
+        )
         assert "docMetadata/LabelInfo.xml" in names
-        # Output ContentType MUST be standard .pptx even when input was .potx!
         ct = zf.read("[Content_Types].xml").decode()
         assert "presentationml.presentation.main+xml" in ct
         assert "presentationml.template.main+xml" not in ct
-        # Slide size preserved at 4:3 (9144000 x 6858000)
         pres = LET.fromstring(zf.read("ppt/presentation.xml"))
         sld_sz = pres.find(f"{{{_NS_P}}}sldSz")
         assert sld_sz is not None and sld_sz.get("cx") == "9144000" and sld_sz.get("cy") == "6858000"
-        # Read slides in presentation.xml order (slide numbers start after removed template slides)
         rels_root = LET.fromstring(zf.read("ppt/_rels/presentation.xml.rels"))
         rid_map = {r.get("Id"): r.get("Target") for r in rels_root.findall(f"{{{_NS_REL}}}Relationship")}
         ordered_parts = [
-            "ppt/" + rid_map[el.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")].lstrip("/")
+            "ppt/"
+            + rid_map[
+                el.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+            ].lstrip("/")
             for el in pres.findall(f".//{{{_NS_P}}}sldIdLst/{{{_NS_P}}}sldId")
         ]
-        # Native placeholders used & no opaque <p:bg> covering corporate master!
         s1_xml = zf.read(ordered_parts[0]).decode()
         assert '<p:ph type="ctrTitle"/>' in s1_xml
         assert "<p:bg>" not in s1_xml
@@ -603,7 +659,6 @@ def test_template_clone_slide_and_mutate_duplicate_image_icon_theme():
     tpl = _build_corporate_template(is_potx=False, zero_slides=False)
     new_hero = _make_png(200, 120, (0, 133, 124))
 
-    # 1. Clone bespoke template slide 0 via create_pptx(clone_slide=0, replacements=..., slide_images=...)
     deck, meta = create_pptx(
         title="Cloned Deal Deck",
         sections=[
@@ -618,14 +673,13 @@ def test_template_clone_slide_and_mutate_duplicate_image_icon_theme():
         template_bytes=tpl,
         slide_images={0: new_hero},
     )
-    assert meta["slide_count"] == 2  # skip cover auto-triggered when cloning slide 0
+    assert meta["slide_count"] == 2
     insp = inspect_pptx(deck, include_notes=True)
     all_txt = "\n".join(b["content"] for s in insp["slides"] for b in s["blocks"])
     assert "Project Helios" in all_txt
     assert "{{DECK_TITLE}}" not in all_txt
     assert "Custom cloned cover notes" in all_txt
 
-    # 2. Mutate: duplicate_slide, add_slide (inherits corporate layouts & theme), replace_image, add_image, add_icon, update_theme
     alt_img = _make_jpeg(180, 120, (50, 90, 160))
     mut, m_meta = mutate_pptx(
         deck,
@@ -647,9 +701,29 @@ def test_template_clone_slide_and_mutate_duplicate_image_icon_theme():
                 ],
             },
             {"op": "replace_image", "slide_index": 1, "shape_name": "HeroPhoto", "image_bytes": alt_img},
-            {"op": "add_image", "slide_index": 2, "x_in": 8.0, "y_in": 4.2, "width_in": 3.5, "height_in": 2.0, "image_bytes": new_hero},
-            {"op": "add_icon", "slide_index": 2, "icon": "shield_check", "x_in": 0.7, "y_in": 4.8, "size_in": 0.6},
-            {"op": "update_theme", "colors": {"accent1": "#0066CC"}, "heading_font": "Trebuchet MS", "body_font": "Verdana"},
+            {
+                "op": "add_image",
+                "slide_index": 2,
+                "x_in": 8.0,
+                "y_in": 4.2,
+                "width_in": 3.5,
+                "height_in": 2.0,
+                "image_bytes": new_hero,
+            },
+            {
+                "op": "add_icon",
+                "slide_index": 2,
+                "icon": "shield_check",
+                "x_in": 0.7,
+                "y_in": 4.8,
+                "size_in": 0.6,
+            },
+            {
+                "op": "update_theme",
+                "colors": {"accent1": "#0066CC"},
+                "heading_font": "Trebuchet MS",
+                "body_font": "Verdana",
+            },
         ],
         provenance=prov,
         title="Project Helios v2",
@@ -657,7 +731,6 @@ def test_template_clone_slide_and_mutate_duplicate_image_icon_theme():
     assert m_meta["slide_count"] == 4
     verify_office_output_invariants(mut, original_bytes=deck, fmt="pptx", expected_provenance=prov)
 
-    # Confirm cloned slide has its OWN distinct notesSlide part (never shared with slide 0!)
     with zipfile.ZipFile(io.BytesIO(mut)) as zf:
         notes_targets = []
         for rp in [k for k in zf.namelist() if k.startswith("ppt/slides/_rels/")]:
@@ -665,7 +738,6 @@ def test_template_clone_slide_and_mutate_duplicate_image_icon_theme():
             for rel in root.findall(f"{{{_NS_REL}}}Relationship"):
                 if (rel.get("Type") or "").endswith("/notesSlide"):
                     notes_targets.append((rp, rel.get("Target")))
-        # Every slide's notesSlide target must be unique (never double-linked!)
         unique_notes = {tgt for _, tgt in notes_targets}
         assert len(unique_notes) == len(notes_targets) and len(unique_notes) >= 2
 
@@ -698,11 +770,16 @@ def test_image_validation_guards_and_pure_python_fallback():
 
 @pytest.mark.asyncio
 async def test_office_worker_bundle_and_subprocess_with_template_and_logo():
-    # Verify runtime zipapp bundle includes the new modules
     bundle_bytes = base64.b64decode(_runtime_bundle_b64())
     with zipfile.ZipFile(io.BytesIO(bundle_bytes)) as zf:
         names = set(zf.namelist())
-        assert {"pptx_icons.py", "pptx_templates.py", "pptx_builder.py", "office.py", "office_worker.py"}.issubset(names)
+        assert {
+            "pptx_icons.py",
+            "pptx_templates.py",
+            "pptx_builder.py",
+            "office.py",
+            "office_worker.py",
+        }.issubset(names)
 
     tpl = _build_corporate_template(is_potx=True, zero_slides=True)
     logo = _make_png(100, 36)
@@ -752,7 +829,6 @@ def test_audit_h2_internal_slide_links_custshow_sectionlst_and_dangling_invarian
     prov = _prov()
 
     parts = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
-    # Add slide2 with internal link back to slide1
     parts["ppt/slides/slide2.xml"] = (
         b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         b'<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
@@ -783,16 +859,20 @@ def test_audit_h2_internal_slide_links_custshow_sectionlst_and_dangling_invarian
         b"</Relationships>",
         b'<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>',
     )
-    parts["ppt/presentation.xml"] = parts["ppt/presentation.xml"].replace(
-        b"</p:sldIdLst>",
-        b'<p:sldId id="257" r:id="rId3"/></p:sldIdLst>'
-        b'<p:custShowLst><p:custShow name="Exec" id="0"><p:sldLst><p:sld r:id="rId2"/></p:sldLst></p:custShow></p:custShowLst>',
-    ).replace(
-        b"</p:presentation>",
-        b'<p:extLst><p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}">'
-        b'<p14:sectionLst xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">'
-        b'<p14:section name="Intro" id="{11111111-1111-1111-1111-111111111111}"><p14:sldIdLst><p14:sldId id="256"/></p14:sldIdLst></p14:section>'
-        b"</p14:sectionLst></p:ext></p:extLst></p:presentation>",
+    parts["ppt/presentation.xml"] = (
+        parts["ppt/presentation.xml"]
+        .replace(
+            b"</p:sldIdLst>",
+            b'<p:sldId id="257" r:id="rId3"/></p:sldIdLst>'
+            b'<p:custShowLst><p:custShow name="Exec" id="0"><p:sldLst><p:sld r:id="rId2"/></p:sldLst></p:custShow></p:custShowLst>',
+        )
+        .replace(
+            b"</p:presentation>",
+            b'<p:extLst><p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}">'
+            b'<p14:sectionLst xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">'
+            b'<p14:section name="Intro" id="{11111111-1111-1111-1111-111111111111}"><p14:sldIdLst><p14:sldId id="256"/></p14:sldIdLst></p14:section>'
+            b"</p14:sectionLst></p:ext></p:extLst></p:presentation>",
+        )
     )
     tpl = _rezip(parts)
 
@@ -812,7 +892,6 @@ def test_audit_h2_internal_slide_links_custshow_sectionlst_and_dangling_invarian
         if k.startswith("ppt/slides/_rels/"):
             assert "slide1.xml" not in v.decode()
 
-    # Negative test: verify_office_output_invariants MUST reject dangling relationship!
     broken = dict(out_parts)
     first_srel = next(k for k in broken if k.startswith("ppt/slides/_rels/"))
     broken[first_srel] = broken[first_srel].replace(
@@ -912,7 +991,7 @@ def test_audit_m3_replace_image_purges_old_media_svgblip_link_and_crop():
         b'<a:blip r:embed="rId2" r:link="rId2"><a:extLst>'
         b'<a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}">'
         b'<asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rId3"/>'
-        b"</a:ext></a:extLst></a:blip><a:srcRect l=\"25000\" t=\"10000\" r=\"25000\" b=\"10000\"/>",
+        b'</a:ext></a:extLst></a:blip><a:srcRect l="25000" t="10000" r="25000" b="10000"/>',
     )
     deck = _rezip(parts)
     replacement = _make_png(120, 80, (10, 180, 90))
@@ -943,13 +1022,17 @@ def test_audit_m4_dotm_and_xltm_sanitizer_content_types():
         b"application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
     )
     dotm = _rezip(dp)
-    mut_d, _ = mutate_docx(dotm, [{"op": "replace_text", "find": "Body", "replace": "Updated"}], provenance=prov)
+    mut_d, _ = mutate_docx(
+        dotm, [{"op": "replace_text", "find": "Body", "replace": "Updated"}], provenance=prov
+    )
     verify_office_output_invariants(mut_d, fmt="docx", expected_provenance=prov)
     ct_d = _unzip(mut_d)["[Content_Types].xml"].decode()
     assert "wordprocessingml.document.main+xml" in ct_d
     assert "presentationml" not in ct_d
 
-    xlsx_b, _ = create_xlsx(title="XL Tpl", tables=[{"name": "Summary", "columns": ["A"], "rows": [[1]]}], provenance=prov)
+    xlsx_b, _ = create_xlsx(
+        title="XL Tpl", tables=[{"name": "Summary", "columns": ["A"], "rows": [[1]]}], provenance=prov
+    )
     xp = _unzip(xlsx_b)
     xp["[Content_Types].xml"] = xp["[Content_Types].xml"].replace(
         b"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
@@ -974,15 +1057,12 @@ def test_audit_m5_m6_m7_m8_m9_and_low_fixes():
 
     prov = _prov()
 
-    # M5: Multi-master template with dark Master 2
-
     parts = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
     parts["ppt/slideMasters/slideMaster2.xml"] = (
         parts["ppt/slideMasters/slideMaster1.xml"]
         .replace(b'bg1="lt1" tx1="dk1"', b'bg1="dk1" tx1="lt1"')
         .replace(b'r:id="rId1"', b'r:id="rId1"')
     )
-    # Minimal Master 2 pointing to slideLayout7 (Dark Title Only)
     parts["ppt/slideMasters/slideMaster2.xml"] = (
         b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         b'<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
@@ -1028,20 +1108,30 @@ def test_audit_m5_m6_m7_m8_m9_and_low_fixes():
     assert dark_lay.bg_hex == "102030"
     mm_deck, _ = create_pptx(
         title="Multi Master",
-        sections=[{"heading": "Dark Metric", "layout": "Dark Title Only", "metrics": [{"label": "ARR", "value": "$10M"}]}],
+        sections=[
+            {
+                "heading": "Dark Metric",
+                "layout": "Dark Title Only",
+                "metrics": [{"label": "ARR", "value": "$10M"}],
+            }
+        ],
         provenance=prov,
         template_bytes=_rezip(parts),
     )
     mm_parts = _unzip(mm_deck)
     dark_slide_xml = mm_parts["ppt/slides/slide3.xml"].decode()
-    assert "FFFFFF" in dark_slide_xml  # light foreground on dark second master!
+    assert "FFFFFF" in dark_slide_xml
 
-    # M6: Heavy 40-slide deck keeps full template_info + template_only mode works
     heavy_sections = [
-        {"heading": f"Slide {i + 1}", "bullets": [f"Detailed analytical point {j} " + ("x" * 120) for j in range(6)]}
+        {
+            "heading": f"Slide {i + 1}",
+            "bullets": [f"Detailed analytical point {j} " + ("x" * 120) for j in range(6)],
+        }
         for i in range(40)
     ]
-    heavy_deck, _ = create_pptx(title="Heavy 40", sections=heavy_sections, provenance=prov, template_bytes=_build_corporate_template())
+    heavy_deck, _ = create_pptx(
+        title="Heavy 40", sections=heavy_sections, provenance=prov, template_bytes=_build_corporate_template()
+    )
     insp_heavy = inspect_pptx(heavy_deck)
     assert len(json.dumps(insp_heavy)) <= 48_000
     assert "layouts" in insp_heavy["template_info"] and "theme" in insp_heavy["template_info"]
@@ -1049,20 +1139,22 @@ def test_audit_m5_m6_m7_m8_m9_and_low_fixes():
     assert insp_tpl_only["slides"] == []
     assert insp_tpl_only["template_info"]["layout_count"] == 6
 
-    # M7: sfnt validation + multi-chart persistent font registration
     with pytest.raises(ValueError, match="TrueType"):
         validate_font_bytes(b"NOT_A_FONT_HEADER" * 10)
     assert validate_font_bytes(b"\x00\x01\x00\x00" + b"\x00" * 64) == ".ttf"
     assert validate_font_bytes(b"OTTO" + b"\x00" * 64) == ".otf"
     th = resolve_theme("institutional")
-    chart = {"type": "bar", "title": "Rev", "labels": ["Q1", "Q2"], "series": [{"name": "s", "values": [10, 20]}]}
+    chart = {
+        "type": "bar",
+        "title": "Rev",
+        "labels": ["Q1", "Q2"],
+        "series": [{"name": "s", "values": [10, 20]}],
+    }
     p1 = _render_chart_png(chart, 5_000_000, 3_000_000, th)
     p2 = _render_chart_png(chart, 5_000_000, 3_000_000, th)
     assert p1 and p1 == p2
 
-    # M8: Comparison layout pairing, Picture-with-Caption role, light cover logo, content logo overlap avoidance
     p8 = _unzip(_build_corporate_template())
-    # Turn layout 4 into Comparison (4 body placeholders: left hdr, left body, right hdr, right body)
     p8["ppt/slideLayouts/slideLayout4.xml"] = (
         b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         b'<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
@@ -1082,7 +1174,6 @@ def test_audit_m5_m6_m7_m8_m9_and_low_fixes():
         b'<p:spPr><a:xfrm><a:off x="6000000" y="1800000"/><a:ext cx="5000000" cy="4000000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
         b"</p:spTree></p:cSld></p:sldLayout>"
     )
-    # Make layout 6 Picture with Caption (must be role='picture', not 'two_column')
     p8["ppt/slideLayouts/slideLayout6.xml"] = (
         b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         b'<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
@@ -1095,8 +1186,9 @@ def test_audit_m5_m6_m7_m8_m9_and_low_fixes():
         b'<p:sp><p:nvSpPr><p:cNvPr id="4" name="Cap"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="2"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
         b"</p:spTree></p:cSld></p:sldLayout>"
     )
-    # Light-grey cover background should choose light-surface logo (brand_logo1), not dark-surface logo
-    p8["ppt/slideLayouts/slideLayout1.xml"] = p8["ppt/slideLayouts/slideLayout1.xml"].replace(b'val="003A70"', b'val="F2F2F2"')
+    p8["ppt/slideLayouts/slideLayout1.xml"] = p8["ppt/slideLayouts/slideLayout1.xml"].replace(
+        b'val="003A70"', b'val="F2F2F2"'
+    )
     cat8 = inspect_pptx_template(p8)
     pic_lay = next(l for l in cat8.layouts if l.name == "Picture with Caption")
     assert pic_lay.role == "picture"
@@ -1122,16 +1214,12 @@ def test_audit_m5_m6_m7_m8_m9_and_low_fixes():
     )
     assert any("Nonexistent Layout Name" in w for w in meta8["warnings"])
     op8 = _unzip(out8)
-    # Cover uses light logo (`brand_logo1`), not dark logo (`brand_logo_dark`)
     assert "brand_logo1" in op8["ppt/slides/_rels/slide2.xml.rels"].decode()
-    # Comparison slide populated idx=1,2,3,4 (both left & right columns!)
     s_comp = op8["ppt/slides/slide3.xml"].decode()
     assert 'idx="1"' in s_comp and 'idx="2"' in s_comp and 'idx="3"' in s_comp and 'idx="4"' in s_comp
-    # Slide number on Title and Content uses real OOXML <a:fld type="slidenum">
     s_fb = op8["ppt/slides/slide4.xml"].decode()
     assert 'type="slidenum"' in s_fb
 
-    # M9: Zero-hit clone edits emit clear warnings (never silent)
     _, meta_clone = create_pptx(
         title="Clone Warn",
         sections=[
@@ -1152,14 +1240,28 @@ def test_audit_m5_m6_m7_m8_m9_and_low_fixes():
     assert "out of range" in warns_s
     assert "ignored non-clone fields" in warns_s
 
-    # Low: NaN geometry & huge JSON integers (10**400) rejected cleanly; finite floats clamp without OverflowError (L3)
     with pytest.raises(ValueError, match="finite number"):
-        mutate_pptx(out8, [{"op": "add_icon", "slide_index": 0, "icon": "target", "x_in": float("nan")}], provenance=prov)
+        mutate_pptx(
+            out8,
+            [{"op": "add_icon", "slide_index": 0, "icon": "target", "x_in": float("nan")}],
+            provenance=prov,
+        )
     with pytest.raises(ValueError, match="finite number"):
-        mutate_pptx(out8, [{"op": "add_icon", "slide_index": 0, "icon": "target", "x_in": 10**400}], provenance=prov)
+        mutate_pptx(
+            out8, [{"op": "add_icon", "slide_index": 0, "icon": "target", "x_in": 10**400}], provenance=prov
+        )
     clamped_mut, _ = mutate_pptx(
         out8,
-        [{"op": "add_icon", "slide_index": 0, "icon": "target", "x_in": 1e308, "y_in": -1e308, "size_in": 1e308}],
+        [
+            {
+                "op": "add_icon",
+                "slide_index": 0,
+                "icon": "target",
+                "x_in": 1e308,
+                "y_in": -1e308,
+                "size_in": 1e308,
+            }
+        ],
         provenance=prov,
     )
     verify_office_output_invariants(clamped_mut, original_bytes=out8, fmt="pptx", expected_provenance=prov)
@@ -1175,7 +1277,6 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
 
     prov = _prov()
 
-    # N1: Pre-existing dangling rels in DOCX/PPTX, case-mismatched targets, and literal `%20` filenames must succeed
     docx_b, _ = create_docx(title="Doc", sections=[{"heading": "H", "text": "Hello world"}], provenance=prov)
     dp = _unzip(docx_b)
     dp["word/_rels/document.xml.rels"] = dp["word/_rels/document.xml.rels"].replace(
@@ -1183,27 +1284,34 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
         b'<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/gone.png"/></Relationships>',
     )
     docx_stray = _rezip(dp)
-    mut_d, _ = mutate_docx(docx_stray, [{"op": "replace_text", "find": "Hello", "replace": "Updated"}], provenance=prov)
+    mut_d, _ = mutate_docx(
+        docx_stray, [{"op": "replace_text", "find": "Hello", "replace": "Updated"}], provenance=prov
+    )
     verify_office_output_invariants(mut_d, original_bytes=docx_stray, fmt="docx", expected_provenance=prov)
 
     pp = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
     pp["ppt/media/hero%20photo.jpg"] = pp.pop("ppt/media/sample_only.jpg")
-    pp["ppt/slides/_rels/slide1.xml.rels"] = pp["ppt/slides/_rels/slide1.xml.rels"].replace(
-        b"../media/sample_only.jpg", b"../media/hero%20photo.jpg"
-    ).replace(
-        b"</Relationships>",
-        b'<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/preexisting_missing.png"/></Relationships>',
+    pp["ppt/slides/_rels/slide1.xml.rels"] = (
+        pp["ppt/slides/_rels/slide1.xml.rels"]
+        .replace(b"../media/sample_only.jpg", b"../media/hero%20photo.jpg")
+        .replace(
+            b"</Relationships>",
+            b'<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/preexisting_missing.png"/></Relationships>',
+        )
     )
-    pp["ppt/slideMasters/_rels/slideMaster1.xml.rels"] = pp["ppt/slideMasters/_rels/slideMaster1.xml.rels"].replace(
-        b"../media/corp_master_logo.png", b"../media/CORP_MASTER_LOGO.PNG"
-    )
+    pp["ppt/slideMasters/_rels/slideMaster1.xml.rels"] = pp[
+        "ppt/slideMasters/_rels/slideMaster1.xml.rels"
+    ].replace(b"../media/corp_master_logo.png", b"../media/CORP_MASTER_LOGO.PNG")
     tpl_edge = _rezip(pp)
-    mut_e, _ = mutate_pptx(tpl_edge, [{"op": "replace_text", "find": "{{DECK_TITLE}}", "replace": "OK"}], provenance=prov)
+    mut_e, _ = mutate_pptx(
+        tpl_edge, [{"op": "replace_text", "find": "{{DECK_TITLE}}", "replace": "OK"}], provenance=prov
+    )
     verify_office_output_invariants(mut_e, original_bytes=tpl_edge, fmt="pptx", expected_provenance=prov)
-    cloned_e, _ = create_pptx(title="Pct", sections=[{"clone_slide": 0}], provenance=prov, template_bytes=tpl_edge)
+    cloned_e, _ = create_pptx(
+        title="Pct", sections=[{"clone_slide": 0}], provenance=prov, template_bytes=tpl_edge
+    )
     verify_office_output_invariants(cloned_e, original_bytes=tpl_edge, fmt="pptx", expected_provenance=prov)
     assert "ppt/media/hero%20photo.jpg" in _unzip(cloned_e)
-    # Non-cloned creation must prune orphan sample media even when named with `%20`
     fresh_e, _ = create_pptx(
         title="NoPctOrphan",
         sections=[{"heading": "Fresh", "bullets": ["Clean"]}],
@@ -1213,13 +1321,14 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
     verify_office_output_invariants(fresh_e, original_bytes=tpl_edge, fmt="pptx", expected_provenance=prov)
     assert "ppt/media/hero%20photo.jpg" not in _unzip(fresh_e)
 
-    # N2: 30-layout template does not starve slides in default inspect, and template_only=True lists all 30 layouts
     p30 = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
     extra_m_rels, extra_m_lids, extra_cts = [], [], []
     base_lay3 = p30["ppt/slideLayouts/slideLayout3.xml"]
     base_lay3_r = p30["ppt/slideLayouts/_rels/slideLayout3.xml.rels"]
     for i in range(7, 31):
-        p30[f"ppt/slideLayouts/slideLayout{i}.xml"] = base_lay3.replace(b'name="Title and Content"', f'name="Custom Layout {i}"'.encode())
+        p30[f"ppt/slideLayouts/slideLayout{i}.xml"] = base_lay3.replace(
+            b'name="Title and Content"', f'name="Custom Layout {i}"'.encode()
+        )
         p30[f"ppt/slideLayouts/_rels/slideLayout{i}.xml.rels"] = base_lay3_r
         extra_m_rels.append(
             f'<Relationship Id="rId{20 + i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout{i}.xml"/>'
@@ -1228,13 +1337,15 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
         extra_cts.append(
             f'<Override PartName="/ppt/slideLayouts/slideLayout{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
         )
-    p30["ppt/slideMasters/_rels/slideMaster1.xml.rels"] = p30["ppt/slideMasters/_rels/slideMaster1.xml.rels"].replace(
-        b"</Relationships>", "".join(extra_m_rels).encode() + b"</Relationships>"
-    )
+    p30["ppt/slideMasters/_rels/slideMaster1.xml.rels"] = p30[
+        "ppt/slideMasters/_rels/slideMaster1.xml.rels"
+    ].replace(b"</Relationships>", "".join(extra_m_rels).encode() + b"</Relationships>")
     p30["ppt/slideMasters/slideMaster1.xml"] = p30["ppt/slideMasters/slideMaster1.xml"].replace(
         b"</p:sldLayoutIdLst>", "".join(extra_m_lids).encode() + b"</p:sldLayoutIdLst>"
     )
-    p30["[Content_Types].xml"] = p30["[Content_Types].xml"].replace(b"</Types>", "".join(extra_cts).encode() + b"</Types>")
+    p30["[Content_Types].xml"] = p30["[Content_Types].xml"].replace(
+        b"</Types>", "".join(extra_cts).encode() + b"</Types>"
+    )
     deck30, _ = create_pptx(
         title="30 Layouts",
         sections=[{"heading": f"S{i}", "bullets": [f"Bullet {i} analytical text"]} for i in range(25)],
@@ -1249,7 +1360,6 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
     assert insp_to["slides"] == [] and len(insp_to["template_info"]["layouts"]) == 30
     assert all("placeholders" in l for l in insp_to["template_info"]["layouts"])
 
-    # N4: Dark custom Brand Kit (with custom chart_palette!), template + Brand Kit override, AND external theme1 edit invalidation
     dark_kit = {
         "primary": "0B1220",
         "accent": "F59E0B",
@@ -1271,19 +1381,21 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
         dark_deck,
         [
             {"op": "add_slide", "heading": "Part 2", "layout": "section", "subtitle": "Next"},
-            {"op": "add_slide", "heading": "More Numbers", "table": {"columns": ["A", "B"], "rows": [["y", 2]]}},
+            {
+                "op": "add_slide",
+                "heading": "More Numbers",
+                "table": {"columns": ["A", "B"], "rows": [["y", 2]]},
+            },
         ],
         provenance=prov,
     )
     verify_office_output_invariants(dark_mut, original_bytes=dark_deck, fmt="pptx", expected_provenance=prov)
     dm = _unzip(dark_mut)
-    # Original divider (slide2) and added divider (slide4) share exact dark cover_bg + accent; footer preserved on slide5!
     assert '<a:srgbClr val="070C15"/>' in dm["ppt/slides/slide2.xml"].decode()
     assert '<a:srgbClr val="070C15"/>' in dm["ppt/slides/slide4.xml"].decode()
     assert '<a:srgbClr val="F59E0B"/>' in dm["ppt/slides/slide4.xml"].decode()
     assert "DARK CORP CONFIDENTIAL" in dm["ppt/slides/slide5.xml"].decode()
 
-    # N4b: Template + Brand Kit override (accent/font/footer) persists on add_slide, and external theme1 edit invalidates it
     tpl_brand_deck, _ = create_pptx(
         title="Tpl + Brand",
         sections=[{"heading": "S1", "metrics": [{"label": "ARR", "value": "$5M"}]}],
@@ -1300,19 +1412,22 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
     s_added = tbm["ppt/slides/slide4.xml"].decode()
     assert "7C3AED" in s_added and "ACME OVERRIDE FOOTER" in s_added
 
-    # External PowerPoint edit to theme1.xml invalidates persisted ConclaveDeckTheme so new theme wins
     ext_parts = _unzip(tpl_brand_deck)
     ext_parts["ppt/theme/theme1.xml"] = ext_parts["ppt/theme/theme1.xml"].replace(b"C8102E", b"16A34A")
     ext_mut, _ = mutate_pptx(
         _rezip(ext_parts),
-        [{"op": "add_slide", "heading": "After External Edit", "metrics": [{"label": "EBITDA", "value": "$2M"}]}],
+        [
+            {
+                "op": "add_slide",
+                "heading": "After External Edit",
+                "metrics": [{"label": "EBITDA", "value": "$2M"}],
+            }
+        ],
         provenance=prov,
     )
     s_ext = _unzip(ext_mut)["ppt/slides/slide4.xml"].decode()
     assert "ACME OVERRIDE FOOTER" not in s_ext
 
-    # N5: Logo avoids populated title/ftr/sldNum placeholders (relocates to free bottom_left on standard Office layout,
-    # and omits with warning when all 4 corners collide!)
     p_ms = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
     p_ms["ppt/slideLayouts/slideLayout3.xml"] = (
         b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -1343,7 +1458,6 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
     assert any("brand logo relocated" in w and "bottom_left" in w for w in meta_n5_reloc["warnings"])
     assert "BrandLogo" in _unzip(out_n5_reloc)["ppt/slides/slide3.xml"].decode()
 
-    # If footer spans bottom_left too, all 4 corners collide and logo is omitted with warning
     p_ms_full = dict(p_ms)
     p_ms_full["ppt/slideLayouts/slideLayout3.xml"] = p_ms["ppt/slideLayouts/slideLayout3.xml"].replace(
         b'x="4000000" y="6300000"/><a:ext cx="4000000"',
@@ -1359,11 +1473,12 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
     assert any("brand logo omitted" in w for w in meta_n5["warnings"])
     assert "BrandLogo" not in _unzip(out_n5)["ppt/slides/slide3.xml"].decode()
 
-    # N6: Strip ppt/changesInfos/*, customXml/*, ppt/tags/* and <p:custDataLst>
     pm2 = _unzip(_build_corporate_template(is_potx=True, include_mip=True))
     pm2["ppt/changesInfos/changesInfo1.xml"] = b'<?xml version="1.0"?><chg name="PRIORCLIENT-chg"/>'
     pm2["customXml/item1.xml"] = b'<?xml version="1.0"?><p>PRIORCLIENT-sp</p>'
-    pm2["ppt/tags/tag1.xml"] = b'<?xml version="1.0"?><p:tagLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:tag name="X" val="PRIORCLIENT-tag"/></p:tagLst>'
+    pm2["ppt/tags/tag1.xml"] = (
+        b'<?xml version="1.0"?><p:tagLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:tag name="X" val="PRIORCLIENT-tag"/></p:tagLst>'
+    )
     pm2["ppt/_rels/presentation.xml.rels"] = pm2["ppt/_rels/presentation.xml.rels"].replace(
         b"</Relationships>",
         b'<Relationship Id="rId23" Type="http://schemas.microsoft.com/office/2016/11/relationships/changesInfo" Target="changesInfos/changesInfo1.xml"/>'
@@ -1374,13 +1489,17 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
         b"</p:presentation>",
         b'<p:custDataLst><p:tags r:id="rId25"/></p:custDataLst></p:presentation>',
     )
-    out_n6, _ = create_pptx(title="Clean N6", sections=[{"heading": "H", "bullets": ["x"]}], provenance=prov, template_bytes=_rezip(pm2))
+    out_n6, _ = create_pptx(
+        title="Clean N6",
+        sections=[{"heading": "H", "bullets": ["x"]}],
+        provenance=prov,
+        template_bytes=_rezip(pm2),
+    )
     verify_office_output_invariants(out_n6, original_bytes=_rezip(pm2), fmt="pptx", expected_provenance=prov)
     on6 = _unzip(out_n6)
     assert not any(b"PRIORCLIENT" in v for v in on6.values())
     assert "custDataLst" not in on6["ppt/presentation.xml"].decode()
 
-    # L1: Layout with overrideClrMapping and NO <p:bg> of its own resolves dark bg from master's schemeClr bg1
     pl1 = _unzip(_build_corporate_template())
     pl1["ppt/slideLayouts/slideLayout5.xml"] = pl1["ppt/slideLayouts/slideLayout5.xml"].replace(
         b"<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>",
@@ -1390,7 +1509,6 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
     to_l1 = next(l for l in cat_l1.layouts if l.name == "Title Only")
     assert to_l1.bg_hex == "102030"
 
-    # L4: duplicate_slide preserves valid slide-to-slide hyperlinks
     pl4 = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
     pl4["ppt/slides/slide2.xml"] = pl4["ppt/slides/slide1.xml"].replace(b"{{DECK_TITLE}}", b"Target Slide")
     pl4["ppt/slides/_rels/slide2.xml.rels"] = (
@@ -1404,9 +1522,12 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
         b'<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slide2.xml"/></Relationships>',
     )
     pl4["ppt/slides/slide1.xml"] = pl4["ppt/slides/slide1.xml"].replace(
-        b'<a:rPr lang="en-US"/>', b'<a:rPr lang="en-US"><a:hlinkClick r:id="rId5" action="ppaction://hlinksldjump"/></a:rPr>'
+        b'<a:rPr lang="en-US"/>',
+        b'<a:rPr lang="en-US"><a:hlinkClick r:id="rId5" action="ppaction://hlinksldjump"/></a:rPr>',
     )
-    pl4["ppt/presentation.xml"] = pl4["ppt/presentation.xml"].replace(b"</p:sldIdLst>", b'<p:sldId id="257" r:id="rId3"/></p:sldIdLst>')
+    pl4["ppt/presentation.xml"] = pl4["ppt/presentation.xml"].replace(
+        b"</p:sldIdLst>", b'<p:sldId id="257" r:id="rId3"/></p:sldIdLst>'
+    )
     pl4["ppt/_rels/presentation.xml.rels"] = pl4["ppt/_rels/presentation.xml.rels"].replace(
         b"</Relationships>",
         b'<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>',
@@ -1419,7 +1540,6 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
     verify_office_output_invariants(dup_l4, original_bytes=_rezip(pl4), fmt="pptx", expected_provenance=prov)
     assert "hlinkClick" in _unzip(dup_l4)["ppt/slides/slide3.xml"].decode()
 
-    # L5: Picture with Caption side-title layout content_box does not overlap title
     pl5 = _unzip(_build_corporate_template())
     pl5["ppt/slideLayouts/slideLayout6.xml"] = (
         b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -1438,17 +1558,23 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
     )
     cat_l5 = inspect_pptx_template(pl5)
     pic_l5 = next(l for l in cat_l5.layouts if l.name == "Picture with Caption")
-    assert pic_l5.content_box[0] >= 4_200_000  # right of the side title (600k + 3.6M = 4.2M)!
+    assert pic_l5.content_box[0] >= 4_200_000
 
-    # L6: Real custom TTF font passed into _render_chart_png across 3 charts
     bundled_ttf = Path(__file__).resolve().parents[1] / "src" / "sandbox_mcp" / "fonts" / "DejaVuSans.ttf"
     if bundled_ttf.exists():
         fbytes = bundled_ttf.read_bytes()
         th = resolve_theme("institutional")
-        ch = {"type": "bar", "title": "FontTest", "labels": ["A", "B"], "series": [{"name": "s", "values": [1, 2]}]}
-        imgs_f = [_render_chart_png(ch, 5_000_000, 3_000_000, th, custom_fonts=[("Brand.ttf", fbytes)]) for _ in range(3)]
+        ch = {
+            "type": "bar",
+            "title": "FontTest",
+            "labels": ["A", "B"],
+            "series": [{"name": "s", "values": [1, 2]}],
+        }
+        imgs_f = [
+            _render_chart_png(ch, 5_000_000, 3_000_000, th, custom_fonts=[("Brand.ttf", fbytes)])
+            for _ in range(3)
+        ]
         assert all(imgs_f) and imgs_f[0] == imgs_f[1] == imgs_f[2]
-
 
 
 def _build_pack_with_accessible_icon_sheet() -> bytes:
@@ -1480,11 +1606,9 @@ def _build_pack_with_accessible_icon_sheet() -> bytes:
         b'xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main">'
         b"<p:cSld><p:spTree>"
         b'<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>'
-        # Title placeholder identifying this as an Icon Library slide
         b'<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
         b'<p:spPr><a:xfrm><a:off x="500000" y="300000"/><a:ext cx="10000000" cy="600000"/></a:xfrm></p:spPr>'
         b"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Brand Icons - Operations &amp; Security</a:t></a:r></a:p></p:txBody></p:sp>"
-        # 1. Grouped vector icon with alt text + internal hyperlink that must be scrubbed on clone
         b'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="10" name="Group 42" title="Supply Chain" '
         b'descr="Global supply chain and logistics delivery truck">'
         b'<a:hlinkClick r:id="rId9"/></p:cNvPr><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
@@ -1497,7 +1621,6 @@ def _build_pack_with_accessible_icon_sheet() -> bytes:
         b'<p:spPr><a:xfrm><a:off x="100000" y="420000"/><a:ext cx="120000" cy="120000"/></a:xfrm>'
         b'<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="C8102E"/></a:solidFill></p:spPr></p:sp>'
         b"</p:grpSp>"
-        # 2. SVG + PNG picture icon with generic name, paired with caption text box directly underneath
         b'<p:pic><p:nvPicPr><p:cNvPr id="20" name="Picture 4"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>'
         b'<p:blipFill><a:blip r:embed="rId2"><a:extLst>'
         b'<a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip r:embed="rId3"/></a:ext>'
@@ -1508,7 +1631,6 @@ def _build_pack_with_accessible_icon_sheet() -> bytes:
         b'<p:spPr><a:xfrm><a:off x="2350000" y="2180000"/><a:ext cx="900000" cy="300000"/></a:xfrm>'
         b'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>'
         b"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Cyber Shield</a:t></a:r></a:p></p:txBody></p:sp>"
-        # 3. Single custGeom vector icon with accessibility descr
         b'<p:sp><p:nvSpPr><p:cNvPr id="30" name="Freeform 9" descr="ESG sustainability leaf"/>'
         b"<p:cNvSpPr/><p:nvPr/></p:nvSpPr>"
         b'<p:spPr><a:xfrm><a:off x="4200000" y="1500000"/><a:ext cx="600000" cy="600000"/></a:xfrm>'
@@ -1516,7 +1638,6 @@ def _build_pack_with_accessible_icon_sheet() -> bytes:
         b'<a:pathLst><a:path w="24000" h="24000"><a:moveTo><a:pt x="12000" y="2000"/></a:moveTo>'
         b'<a:lnTo><a:pt x="20000" y="20000"/></a:lnTo><a:lnTo><a:pt x="4000" y="20000"/></a:lnTo><a:close/></a:path></a:pathLst>'
         b'</a:custGeom><a:solidFill><a:srgbClr val="16A34A"/></a:solidFill></p:spPr></p:sp>'
-        # 4. Unlabeled decorative rectangle (must NOT be harvested!)
         b'<p:sp><p:nvSpPr><p:cNvPr id="40" name="Rectangle 99"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
         b'<p:spPr><a:xfrm><a:off x="6000000" y="1500000"/><a:ext cx="500000" cy="500000"/></a:xfrm>'
         b'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></p:spPr></p:sp>'
@@ -1549,7 +1670,6 @@ def test_accessible_corporate_icon_harvesting_and_cloning():
     prov = _prov()
     pack_bytes = _build_pack_with_accessible_icon_sheet()
 
-    # 1. Inspect harvests all 3 accessible icons (vector_group, svg_picture via caption, vector_shape) and ignores unlabeled rect
     cat_dict = inspect_pptx_template_bytes(pack_bytes, filename="Acme_Pack.potx")
     assert cat_dict["icon_count"] == 3
     by_id = {ic["id"]: ic for ic in cat_dict["icons"]}
@@ -1560,12 +1680,9 @@ def test_accessible_corporate_icon_harvesting_and_cloning():
     assert by_id["esg_sustainability_leaf"]["kind"] == "vector_shape"
     assert any(s.get("is_icon_sheet") and s.get("icon_count") == 3 for s in cat_dict["sample_slides"])
 
-    # Search by accessibility alt text works!
     hits = search_harvested_icons(cat_dict["icons"], "logistics truck")
     assert hits and hits[0]["id"] == "supply_chain"
 
-    # 2. create_pptx automatically clones corporate icons (with SVG + PNG + grpSp + custGeom), scrubs hyperlinks,
-    # deduplicates repeated SVG icons, prunes the template icon-sheet slide, and falls back to built-in for unknown icons
     out, meta = create_pptx(
         title="Corporate Icon Pack Deck",
         sections=[
@@ -1584,22 +1701,27 @@ def test_accessible_corporate_icon_harvesting_and_cloning():
                     {"label": "On-Time", "value": "99.4%", "icon": "logistics"},
                     {"label": "Uptime", "value": "99.99%", "icon": "Cyber Shield"},
                 ],
-                "callout": {"title": "Security", "text": "All controls verified.", "icon": "pack:cyber_shield"},
+                "callout": {
+                    "title": "Security",
+                    "text": "All controls verified.",
+                    "icon": "pack:cyber_shield",
+                },
             },
         ],
         provenance=prov,
         template_bytes=pack_bytes,
     )
     verify_office_output_invariants(out, original_bytes=pack_bytes, fmt="pptx", expected_provenance=prov)
-    assert set(meta.get("pack_icons_used") or []) == {"supply_chain", "cyber_shield", "esg_sustainability_leaf"}
+    assert set(meta.get("pack_icons_used") or []) == {
+        "supply_chain",
+        "cyber_shield",
+        "esg_sustainability_leaf",
+    }
     out_parts = _unzip(out)
-    # Template's icon-sheet slide pruned -> 3 slides total (cover + 2 content)
     assert meta["slide_count"] == 3
-    # SVG content type registered and SVG media deduplicated to ONE copy despite 3 uses of cyber_shield!
     assert 'Extension="svg" ContentType="image/svg+xml"' in out_parts["[Content_Types].xml"].decode()
     svg_files = [k for k in out_parts if k.startswith("ppt/media/") and k.endswith(".svg")]
     assert len(svg_files) == 1
-    # Cloned grpSp had its internal hyperlink scrubbed & accessibility descr preserved
     from sandbox_mcp.office import _pptx_ordered_slide_parts
 
     out_slides = [sp for _, _, sp in _pptx_ordered_slide_parts(out_parts)]
@@ -1608,12 +1730,22 @@ def test_accessible_corporate_icon_harvesting_and_cloning():
     assert "Global supply chain and logistics delivery truck" in s2_xml
     assert "svgBlip" in s2_xml
 
-    # 3. mutate_pptx with pack_template_bytes clones corporate icons via add_icon and add_slide
     mut, mut_meta = mutate_pptx(
         out,
         [
-            {"op": "add_icon", "slide_index": 1, "icon": "pack:cyber_shield", "x_in": 10.5, "y_in": 1.2, "size_in": 0.6},
-            {"op": "add_slide", "heading": "Supply Chain Deep Dive", "metrics": [{"label": "Fulfillment", "value": "98%", "icon": "supply_chain"}]},
+            {
+                "op": "add_icon",
+                "slide_index": 1,
+                "icon": "pack:cyber_shield",
+                "x_in": 10.5,
+                "y_in": 1.2,
+                "size_in": 0.6,
+            },
+            {
+                "op": "add_slide",
+                "heading": "Supply Chain Deep Dive",
+                "metrics": [{"label": "Fulfillment", "value": "98%", "icon": "supply_chain"}],
+            },
         ],
         provenance=prov,
         pack_template_bytes=pack_bytes,
@@ -1637,11 +1769,6 @@ def test_phase2_audit_m5_m6_m7_icon_safety_and_invariants():
     base_bytes = _build_corporate_template(is_potx=False)
     parts = _unzip(base_bytes)
 
-    # Inject tricky icons onto slide 1:
-    # 1. TWO vector shapes with the EXACT SAME shape_id="777" ("Alpha Icon" and "Beta Icon") (M5)
-    # 2. A vector shape carrying <p:custDataLst><p:tags r:id="rId99"/></p:custDataLst> and <a:extLst><a14:imgProps/></a:extLst> (M5)
-    # 3. A shape wrapped in <mc:AlternateContent Requires="a14"> (M5 -> rejected at harvest!)
-    # 4. A <p:pic> pointing at an EMF file (M6 -> rejected at harvest!)
     parts["ppt/media/legacy.emf"] = b"\x01\x00\x00\x00" + b"\x00" * 64
     s1_rels = parts["ppt/slides/_rels/slide1.xml.rels"].decode()
     s1_rels = s1_rels.replace(
@@ -1683,7 +1810,11 @@ def test_phase2_audit_m5_m6_m7_icon_safety_and_invariants():
         '<p:spPr><a:xfrm><a:off x="2700000" y="2000000"/><a:ext cx="450000" cy="450000"/></a:xfrm>'
         '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
     )
-    s1_xml = parts["ppt/slides/slide1.xml"].decode().replace("</p:spTree>", dup_alpha + dup_beta + bad_mc + bad_emf + "</p:spTree>")
+    s1_xml = (
+        parts["ppt/slides/slide1.xml"]
+        .decode()
+        .replace("</p:spTree>", dup_alpha + dup_beta + bad_mc + bad_emf + "</p:spTree>")
+    )
     parts["ppt/slides/slide1.xml"] = s1_xml.encode()
     pack_bytes = _rezip(parts)
 
@@ -1691,11 +1822,9 @@ def test_phase2_audit_m5_m6_m7_icon_safety_and_invariants():
     by_id = {ic.icon_id: ic for ic in cat.icons}
     assert "alpha_star" in by_id
     assert "beta_diamond" in by_id
-    # M5 & M6: AlternateContent and EMF icons MUST NOT be harvested/advertised!
     assert "bad_alternate" not in by_id
     assert "legacy_emf" not in by_id
 
-    # Clone BOTH duplicate-id shapes (Beta must clone diamond, NOT Alpha's star!), plus test missed pack: icon warning (M6)
     out, meta = create_pptx(
         title="Audit Icon Verification",
         sections=[
@@ -1703,7 +1832,11 @@ def test_phase2_audit_m5_m6_m7_icon_safety_and_invariants():
                 "heading": "Icon Clone Check",
                 "icon_items": [
                     {"icon": "pack:beta_diamond", "heading": "Beta", "text": "Should clone diamond."},
-                    {"icon": "pack:alpha_star", "heading": "Alpha", "text": "Should scrub extra metadata cleanly."},
+                    {
+                        "icon": "pack:alpha_star",
+                        "heading": "Alpha",
+                        "text": "Should scrub extra metadata cleanly.",
+                    },
                     {"icon": "pack:nonexistent_bank", "heading": "Fallback", "text": "Should warn on miss."},
                 ],
             }
@@ -1720,10 +1853,8 @@ def test_phase2_audit_m5_m6_m7_icon_safety_and_invariants():
     assert "custDataLst" not in s2_xml
     assert "imgLayer" not in s2_xml
     assert "imgProps" not in s2_xml
-    # M6: missed pack:nonexistent_bank emits an explicit warning!
     assert any("nonexistent_bank" in w for w in (meta.get("warnings") or []))
 
-    # M5: verify_office_output_invariants rejects broken custDataLst / imgLayer / undeclared mc:Choice
     bad_parts = _unzip(out)
     bad_parts[out_slides[1]] = s2_xml.replace(
         "</p:spTree>",
@@ -1733,8 +1864,6 @@ def test_phase2_audit_m5_m6_m7_icon_safety_and_invariants():
     with pytest.raises(ValueError, match="custDataLst"):
         verify_office_output_invariants(_rezip(bad_parts), fmt="pptx")
 
-    # M7: mutate_pptx add_icon('target') on an ordinary deck with a shape named 'Target Market' uses built-in 'target',
-    # NOT the deck's own shape!
     ordinary, _ = create_pptx(
         title="Ordinary Deck",
         sections=[{"heading": "Market", "bullets": ["Focus on enterprise."]}],
@@ -1747,7 +1876,9 @@ def test_phase2_audit_m5_m6_m7_icon_safety_and_invariants():
         '<p:spPr><a:xfrm><a:off x="600000" y="2000000"/><a:ext cx="500000" cy="500000"/></a:xfrm>'
         '<a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
     )
-    ord_parts[ord_slides[1]] = ord_parts[ord_slides[1]].decode().replace("</p:spTree>", target_shape + "</p:spTree>").encode()
+    ord_parts[ord_slides[1]] = (
+        ord_parts[ord_slides[1]].decode().replace("</p:spTree>", target_shape + "</p:spTree>").encode()
+    )
     ordinary2 = _rezip(ord_parts)
 
     mut_ord, mut_meta = mutate_pptx(
@@ -1772,11 +1903,9 @@ def _build_canva_widescreen_template() -> bytes:
     import re
 
     parts = _unzip(_build_corporate_template(is_potx=False, zero_slides=False))
-    # 20" x 11.25" canvas (1.5x standard 16:9)
     parts["ppt/presentation.xml"] = parts["ppt/presentation.xml"].replace(
         b'cx="12192000" cy="6858000"', b'cx="18288000" cy="10287000"'
     )
-    # Office 2007 default theme
     parts["ppt/theme/theme1.xml"] = (
         b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         b'<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme">'
@@ -1792,9 +1921,8 @@ def _build_canva_widescreen_template() -> bytes:
         b'<a:fontScheme name="Office">'
         b'<a:majorFont><a:latin typeface="Arial"/></a:majorFont>'
         b'<a:minorFont><a:latin typeface="Arial"/></a:minorFont>'
-        b"</a:fontScheme><a:fmtScheme name=\"Office\"/></a:themeElements></a:theme>"
+        b'</a:fontScheme><a:fmtScheme name="Office"/></a:themeElements></a:theme>'
     )
-    # Master with warm tan background + bottom-right static footer text ("CANVA CORPORATION")
     parts["ppt/slideMasters/slideMaster1.xml"] = (
         b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         b'<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
@@ -1822,11 +1950,9 @@ def _build_canva_widescreen_template() -> bytes:
         b'<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>'
         b"</Relationships>"
     )
-    # Remove unused extra layouts from base helper so only BLANK (layout1) and CUSTOM_9 (layout2) exist
     for k in list(parts.keys()):
         if re.fullmatch(r"ppt/slideLayouts/(?:_rels/)?slideLayout[3-9]\.xml(?:\.rels)?", k):
             parts.pop(k, None)
-    # Layout 1: BLANK with mid-slide stale ftr/sldNum placeholders (y=6.95 in)
     parts["ppt/slideLayouts/slideLayout1.xml"] = (
         b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         b'<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
@@ -1840,7 +1966,6 @@ def _build_canva_widescreen_template() -> bytes:
         b'<p:spPr><a:xfrm><a:off x="6556000" y="6355000"/><a:ext cx="2130000" cy="365000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
         b"</p:spTree></p:cSld></p:sldLayout>"
     )
-    # Layout 2: Unused CUSTOM_9 banner layout (narrow 6.78" title beside tiny 1.53"-tall header body)
     parts["ppt/slideLayouts/slideLayout2.xml"] = (
         b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         b'<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
@@ -1854,7 +1979,6 @@ def _build_canva_widescreen_template() -> bytes:
         b'<p:spPr><a:xfrm><a:off x="7690000" y="713000"/><a:ext cx="9116000" cy="1399000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
         b"</p:spTree></p:cSld></p:sldLayout>"
     )
-    # Sample slide 1 using BLANK layout with Canva cover display text + warm palette shapes
     parts["ppt/slides/slide1.xml"] = (
         b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         b'<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
@@ -1918,7 +2042,6 @@ def test_canva_widescreen_scaling_palette_autofit_wide_table_and_master_replace(
     resolved = resolve_theme("institutional", template_catalog=cat)
     assert resolved.bg == "DFC7AB"
     assert resolved.surface == "FFFDFC"
-    # Every chart/step accent color must be visible on BOTH warm canvas AND ivory cards (no white-on-white!)
     for hx in resolved.chart_palette:
         assert contrast_ratio(hx, resolved.surface) >= 2.0
         assert contrast_ratio(hx, resolved.bg) >= 2.0
@@ -1979,22 +2102,25 @@ def test_canva_widescreen_scaling_palette_autofit_wide_table_and_master_replace(
 
     parts = _unzip(out)
     ordered = [sp for _, _, sp in _pptx_ordered_slide_parts(parts)]
-    # Cloned cover headlines were auto-fitted down from 9600/15581 with normAutofit
     s1 = parts[ordered[0]].decode()
     assert "normAutofit" in s1
     assert 'sz="15581"' not in s1
-    # Slide 2 uses 1.5x scaled typography (>= 30pt title) and does NOT drop footer in middle of slide
     s2 = parts[ordered[1]].decode()
     assert 'name="HeaderAccentPill"' in s2
     assert 'type="ftr"' not in s2
-    # Slide 3 wide 7-col table stacked full-width above 2-col highlights strip
     s3 = parts[ordered[2]].decode()
     assert 'name="TblSideTextL"' in s3 and 'name="TblSideTextR"' in s3
 
-    # Master footer replacement with include_masters=True updates & auto-fits master text cleanly
     mut, mut_meta = mutate_pptx(
         out,
-        [{"op": "replace_text", "find": "CANVA CORPORATION", "replace": "CONCLAVE INSTITUTIONAL MARKETS", "include_masters": True}],
+        [
+            {
+                "op": "replace_text",
+                "find": "CANVA CORPORATION",
+                "replace": "CONCLAVE INSTITUTIONAL MARKETS",
+                "include_masters": True,
+            }
+        ],
         provenance=prov,
     )
     verify_office_output_invariants(mut, original_bytes=out, fmt="pptx", expected_provenance=prov)
@@ -2025,7 +2151,10 @@ def test_pptx_qa_engine_detects_defects_and_preview_renders_images():
                     {"label": "Revenue", "value": "$410M", "delta": "+14% YoY", "tone": "positive"},
                     {"label": "EBITDA", "value": "$118M", "delta": "28.8% margin"},
                 ],
-                "bullets": ["**Growth:** Strong enterprise bookings.", "**Margin:** Operating leverage improved."],
+                "bullets": [
+                    "**Growth:** Strong enterprise bookings.",
+                    "**Margin:** Operating leverage improved.",
+                ],
                 "callout": {"title": "Outlook", "text": "FY27 guidance raised by 5%.", "tone": "positive"},
             }
         ],
@@ -2034,7 +2163,6 @@ def test_pptx_qa_engine_detects_defects_and_preview_renders_images():
     assert clean_meta["qa"]["passed"] is True
     assert clean_meta["qa"]["score"] == 100
 
-    # Render slides offline via preview_pptx_slides
     prev = preview_pptx_slides(clean_bytes, slides=[0, 1], width_px=960)
     assert prev["slide_count"] == 2
     assert prev["rendered_indices"] == [0, 1]
@@ -2046,22 +2174,19 @@ def test_pptx_qa_engine_detects_defects_and_preview_renders_images():
         raw = base64.b64decode(im["data_b64"])
         assert raw.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff"))
 
-    # Inject intentional defects (overlapping + overflowing + out-of-bounds + low-contrast + invisible accent bar)
     bad_parts = _unzip(clean_bytes)
     bad_s2 = bad_parts["ppt/slides/slide2.xml"].decode()
     defects_xml = (
-        # Overlapping overflowing headline extending past bottom edge
         '<p:sp><p:nvSpPr><p:cNvPr id="901" name="BadOverflow"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
         '<p:spPr><a:xfrm><a:off x="600000" y="6200000"/><a:ext cx="2500000" cy="400000"/></a:xfrm>'
         '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>'
         '<p:txBody><a:bodyPr wrap="square"/><a:lstStyle/>'
         '<a:p><a:r><a:rPr lang="en-US" sz="4800" b="1"><a:solidFill><a:srgbClr val="0D1426"/></a:solidFill></a:rPr>'
-        '<a:t>MASSIVE OVERFLOWING COLLIDING HEADLINE TEXT BEYOND SLIDE BOTTOM</a:t></a:r></a:p></p:txBody></p:sp>'
-        # Invisible accent bar matching card surface 131C31
+        "<a:t>MASSIVE OVERFLOWING COLLIDING HEADLINE TEXT BEYOND SLIDE BOTTOM</a:t></a:r></a:p></p:txBody></p:sp>"
         '<p:sp><p:nvSpPr><p:cNvPr id="902" name="StepBar_Invisible"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
         '<p:spPr><a:xfrm><a:off x="800000" y="1500000"/><a:ext cx="1500000" cy="42000"/></a:xfrm>'
         '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="131C31"/></a:solidFill></p:spPr>'
-        '<p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
+        "<p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>"
     )
     bad_parts["ppt/slides/slide2.xml"] = bad_s2.replace("</p:spTree>", defects_xml + "</p:spTree>").encode()
     bad_qa = audit_pptx_layout(bad_parts)
@@ -2094,13 +2219,17 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
 
     prov = _prov()
 
-    # L7: All 7 presets score 100/100 with full mix including 5-stage process timeline + date labels
     full_sections = [
         {
             "heading": "Executive Summary",
             "kicker": "OVERVIEW",
             "bullets": ["**Revenue:** up 12% YoY", "Costs held flat across desks"],
-            "callout": {"title": "Decision", "text": "Approve revised Q1 risk budget.", "tone": "positive", "icon": "check_circle"},
+            "callout": {
+                "title": "Decision",
+                "text": "Approve revised Q1 risk budget.",
+                "tone": "positive",
+                "icon": "check_circle",
+            },
         },
         {"layout": "section", "heading": "Roadmap", "subtitle": "Key delivery milestones"},
         {
@@ -2116,16 +2245,18 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
         },
     ]
     for pname in THEMES:
-        _pb, pmeta = create_pptx(title="Preset Check", subtitle="IC", sections=full_sections, theme=pname, provenance=prov)
+        _pb, pmeta = create_pptx(
+            title="Preset Check", subtitle="IC", sections=full_sections, theme=pname, provenance=prov
+        )
         assert pmeta["qa"]["score"] == 100 and pmeta["qa"]["passed"] is True, (pname, pmeta["qa"])
 
-    # H2: CT_TextBodyProperties child order with prstTxWarp + scene3d + sp3d + extLst (non-vacuous: assert normAutofit inserted!)
-    b0, _ = create_pptx(title="T", sections=[{"heading": "Short", "text": "Original short text"}], provenance=prov)
+    b0, _ = create_pptx(
+        title="T", sections=[{"heading": "Short", "text": "Original short text"}], provenance=prov
+    )
     p0 = _unzip(b0)
     s2 = LET.fromstring(p0["ppt/slides/slide2.xml"])
     for sp in s2.findall(f".//{{{_NS_P}}}sp"):
         if "Original short text" in "".join(t.text or "" for t in sp.findall(f".//{{{_NS_A}}}t")):
-            # Shrink box height so long replacement genuinely triggers autofit (Low #4)
             ext = sp.find(f".//{{{_NS_A}}}xfrm/{{{_NS_A}}}ext")
             assert ext is not None
             ext.set("cy", "450000")
@@ -2138,10 +2269,25 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
     p0["ppt/slides/slide2.xml"] = LET.tostring(s2, xml_declaration=True, encoding="UTF-8", standalone=True)
     b_h2, _ = mutate_pptx(
         _rezip(p0),
-        [{"op": "replace_text", "find": "Original short text", "replace": "Very long replacement text " * 40}],
+        [
+            {
+                "op": "replace_text",
+                "find": "Original short text",
+                "replace": "Very long replacement text " * 40,
+            }
+        ],
         provenance=prov,
     )
-    order_rank = {"prstTxWarp": 0, "noAutofit": 1, "normAutofit": 1, "spAutoFit": 1, "scene3d": 2, "sp3d": 3, "flatTx": 3, "extLst": 4}
+    order_rank = {
+        "prstTxWarp": 0,
+        "noAutofit": 1,
+        "normAutofit": 1,
+        "spAutoFit": 1,
+        "scene3d": 2,
+        "sp3d": 3,
+        "flatTx": 3,
+        "extLst": 4,
+    }
     saw_autofit_with_3d = False
     for n, raw in _unzip(b_h2).items():
         if n.startswith("ppt/") and n.endswith(".xml"):
@@ -2154,9 +2300,7 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
                     saw_autofit_with_3d = True
     assert saw_autofit_with_3d, "H2 test must trigger normAutofit alongside prstTxWarp and scene3d"
 
-    # H3a + H3b + H3c + H3d: mismatched master footer idx, duplicate master text, mixed run sizes, showMasterSp="0"
     p_h3 = _unzip(b0)
-    # Master has ftr idx="3" at 10pt and static text "ACME CORP"
     m1 = p_h3["ppt/slideMasters/slideMaster1.xml"].decode()
     m1_extra = (
         '<p:sp><p:nvSpPr><p:cNvPr id="701" name="MasterFooterPh"/><p:cNvSpPr/><p:nvPr><p:ph type="ftr" idx="3"/></p:nvPr></p:nvSpPr>'
@@ -2167,7 +2311,6 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
         '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="1000"/><a:t>ACME CORP</a:t></a:r></a:p></p:txBody></p:sp>'
     )
     p_h3["ppt/slideMasters/slideMaster1.xml"] = m1.replace("</p:spTree>", m1_extra + "</p:spTree>").encode()
-    # Replace slide 2 spTree cleanly with ONLY our H3 test shapes (no pre-existing footer/body collisions)
     s2_root = LET.fromstring(p_h3["ppt/slides/slide2.xml"])
     sp_tree_h3 = s2_root.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
     assert sp_tree_h3 is not None
@@ -2187,31 +2330,38 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
     s2_extra_3 = (
         f'<p:sp xmlns:p="{_NS_P}" xmlns:a="{_NS_A}"><p:nvSpPr><p:cNvPr id="803" name="MixedRuns"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
         '<p:spPr><a:xfrm><a:off x="640000" y="3400000"/><a:ext cx="9000000" cy="700000"/></a:xfrm></p:spPr>'
-        '<p:txBody><a:bodyPr/><a:lstStyle/><a:p>'
+        "<p:txBody><a:bodyPr/><a:lstStyle/><a:p>"
         '<a:r><a:rPr sz="3200" b="1"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill></a:rPr><a:t>$9.5M </a:t></a:r>'
         '<a:r><a:rPr sz="1400"><a:solidFill><a:srgbClr val="334155"/></a:solidFill></a:rPr><a:t>captured of Q1 trading pipeline across three desks</a:t></a:r>'
-        '</a:p></p:txBody></p:sp>'
+        "</a:p></p:txBody></p:sp>"
     )
     for frag in (s2_extra, s2_extra_2, s2_extra_3):
         sp_tree_h3.append(LET.fromstring(frag.encode()))
-    p_h3["ppt/slides/slide2.xml"] = LET.tostring(s2_root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    p_h3["ppt/slides/slide2.xml"] = LET.tostring(
+        s2_root, xml_declaration=True, encoding="UTF-8", standalone=True
+    )
     qa_h3 = audit_pptx_layout(p_h3, slide_indices=[1])
     assert qa_h3["high_count"] == 0, qa_h3
 
-    # H3d: layout showMasterSp="0" suppresses master shapes
     p_h3["ppt/slideLayouts/slideLayout1.xml"] = (
-        p_h3["ppt/slideLayouts/slideLayout1.xml"].decode().replace("<p:sldLayout ", '<p:sldLayout showMasterSp="0" ', 1).encode()
+        p_h3["ppt/slideLayouts/slideLayout1.xml"]
+        .decode()
+        .replace("<p:sldLayout ", '<p:sldLayout showMasterSp="0" ', 1)
+        .encode()
     )
     qa_h3d = audit_pptx_layout(p_h3, slide_indices=[1])
     assert not any("master:" in i["shape"] for i in qa_h3d["issues"])
 
-    # H3e: mutate_pptx scopes QA to touched slides only (pre-existing defect on slide 0 does not fail slide 1 edit)
     p_scope = _unzip(b0)
-    bad_s1 = p_scope["ppt/slides/slide1.xml"].decode().replace(
-        "</p:spTree>",
-        '<p:sp><p:nvSpPr><p:cNvPr id="950" name="PreExistingOOB"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
-        '<p:spPr><a:xfrm><a:off x="600000" y="6700000"/><a:ext cx="4000000" cy="900000"/></a:xfrm></p:spPr>'
-        '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="2400"/><a:t>Untouched OOB</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>',
+    bad_s1 = (
+        p_scope["ppt/slides/slide1.xml"]
+        .decode()
+        .replace(
+            "</p:spTree>",
+            '<p:sp><p:nvSpPr><p:cNvPr id="950" name="PreExistingOOB"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+            '<p:spPr><a:xfrm><a:off x="600000" y="6700000"/><a:ext cx="4000000" cy="900000"/></a:xfrm></p:spPr>'
+            '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="2400"/><a:t>Untouched OOB</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>',
+        )
     )
     p_scope["ppt/slides/slide1.xml"] = bad_s1.encode()
     _, m_scope = mutate_pptx(
@@ -2222,22 +2372,29 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
     assert m_scope["qa"].get("audited_slides") == [1]
     assert m_scope["qa"]["passed"] is True and m_scope["qa"]["high_count"] == 0
 
-    # M2: 30-row overflowing table must be caught by QA
     _, mt = create_pptx(
         title="T",
-        sections=[{"heading": "Big Table", "table": {"columns": ["Item", "Val"], "rows": [[f"Row {i}", str(i)] for i in range(30)]}}],
+        sections=[
+            {
+                "heading": "Big Table",
+                "table": {"columns": ["Item", "Val"], "rows": [[f"Row {i}", str(i)] for i in range(30)]},
+            }
+        ],
         provenance=prov,
     )
     assert mt["qa"]["passed"] is False
     assert any(i["code"] == "out_of_bounds" and i["severity"] == "high" for i in mt["qa"]["issues"])
 
-    # M3: Unicode digit lIns="²" does not crash mutate or QA, and 2,000-shape slide finishes fast
     p_m3 = _unzip(b0)
     s2_m3 = LET.fromstring(p_m3["ppt/slides/slide2.xml"])
     for bp in s2_m3.findall(f".//{{{_NS_A}}}bodyPr"):
         bp.set("lIns", "²")
-    p_m3["ppt/slides/slide2.xml"] = LET.tostring(s2_m3, xml_declaration=True, encoding="UTF-8", standalone=True)
-    _, mm3 = mutate_pptx(_rezip(p_m3), [{"op": "replace_text", "find": "Short", "replace": "Safe"}], provenance=prov)
+    p_m3["ppt/slides/slide2.xml"] = LET.tostring(
+        s2_m3, xml_declaration=True, encoding="UTF-8", standalone=True
+    )
+    _, mm3 = mutate_pptx(
+        _rezip(p_m3), [{"op": "replace_text", "find": "Short", "replace": "Safe"}], provenance=prov
+    )
     assert mm3["qa"]["passed"] is True
 
     p_perf = _unzip(b0)
@@ -2249,17 +2406,28 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
     proto_b = LET.tostring(proto)
     for _ in range(2000):
         stree.append(LET.fromstring(proto_b))
-    p_perf["ppt/slides/slide2.xml"] = LET.tostring(s2p, xml_declaration=True, encoding="UTF-8", standalone=True)
+    p_perf["ppt/slides/slide2.xml"] = LET.tostring(
+        s2p, xml_declaration=True, encoding="UTF-8", standalone=True
+    )
     t0 = time.monotonic()
     audit_pptx_layout(p_perf)
     assert time.monotonic() - t0 < 5.0
 
-    # M1 + L2: 100x picture extent, 1:50 tall canvas, 49MP PNG bomb, and bad custGeom w="abc"
     tiny_png = io.BytesIO()
     Image.new("RGB", (12, 12), (180, 40, 40)).save(tiny_png, "PNG")
     b_img, _ = mutate_pptx(
         b0,
-        [{"op": "add_image", "slide_index": 1, "image_bytes": tiny_png.getvalue(), "x_in": 1, "y_in": 1, "width_in": 4, "height_in": 3}],
+        [
+            {
+                "op": "add_image",
+                "slide_index": 1,
+                "image_bytes": tiny_png.getvalue(),
+                "x_in": 1,
+                "y_in": 1,
+                "width_in": 4,
+                "height_in": 3,
+            }
+        ],
         provenance=prov,
     )
     p_pic = _unzip(b_img)
@@ -2269,7 +2437,9 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
         if ext is not None:
             ext.set("cx", str(12_192_000 * 100))
             ext.set("cy", str(6_858_000 * 100))
-    p_pic["ppt/slides/slide2.xml"] = LET.tostring(spic, xml_declaration=True, encoding="UTF-8", standalone=True)
+    p_pic["ppt/slides/slide2.xml"] = LET.tostring(
+        spic, xml_declaration=True, encoding="UTF-8", standalone=True
+    )
     r100 = render_pptx_slides(_rezip(p_pic))
     assert len(r100["images"]) == 2
 
@@ -2279,7 +2449,9 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
     assert sz is not None
     sz.set("cx", "1000000")
     sz.set("cy", "50000000")
-    p_tall["ppt/presentation.xml"] = LET.tostring(pres, xml_declaration=True, encoding="UTF-8", standalone=True)
+    p_tall["ppt/presentation.xml"] = LET.tostring(
+        pres, xml_declaration=True, encoding="UTF-8", standalone=True
+    )
     rtall = render_pptx_slides(_rezip(p_tall))
     assert rtall["images"][0]["height_px"] <= 1800
     assert len(rtall["images"][0]["data_b64"]) <= 450_000
@@ -2309,22 +2481,24 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
     )
     assert len(render_pptx_slides(_rezip(p_bad))["images"]) == 2
 
-    # M4: Dark explicit cover (7B5325) + inherited beige content slides (DFC7AB) + saturated blue shape (2563EB)
     b_m4, _ = create_pptx(
         title="Cover",
         sections=[{"heading": "Content 1", "text": "Body 1"}, {"heading": "Content 2", "text": "Body 2"}],
         provenance=prov,
     )
     p_m4 = _unzip(b_m4)
-    # Set master bg to beige DFC7AB, slide 1 explicit brown 7B5325, slides 2 & 3 inherit master bg + saturated blue accent shape
     p_m4["ppt/slideMasters/slideMaster1.xml"] = (
         p_m4["ppt/slideMasters/slideMaster1.xml"]
         .decode()
-        .replace("<p:spTree>", '<p:bg><p:bgPr><a:solidFill><a:srgbClr val="DFC7AB"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>', 1)
+        .replace(
+            "<p:spTree>",
+            '<p:bg><p:bgPr><a:solidFill><a:srgbClr val="DFC7AB"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>',
+            1,
+        )
         .encode()
     )
     p_m4["ppt/slides/slide1.xml"] = re.sub(
-        r'<p:bg>.*?</p:bg>',
+        r"<p:bg>.*?</p:bg>",
         '<p:bg><p:bgPr><a:solidFill><a:srgbClr val="7B5325"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>',
         p_m4["ppt/slides/slide1.xml"].decode(),
         flags=re.DOTALL,
@@ -2337,9 +2511,6 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
     thm_m4 = theme_from_template_catalog(cat_m4)
     assert thm_m4.bg == "DFC7AB" and thm_m4.surface != "2563EB"
 
-    # v2 Re-audit regressions & Lows:
-    # 1. High (sibling placeholder leak): body idx="1" inheriting from master (18pt dark) MUST NOT inherit
-    #    from sibling layout body idx="14" (white centered) or idx="20" (9pt source note) or idx="15" (60pt bold)
     from sandbox_mcp.pptx_qa import _extract_placeholder_default_style
     from sandbox_mcp.server import _sanitize_qa_report
 
@@ -2348,7 +2519,7 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
         '<p:sp><p:nvSpPr><p:cNvPr id="10" name="BodyMain"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
         '<p:sp><p:nvSpPr><p:cNvPr id="11" name="SidebarDark"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="14"/></p:nvPr></p:nvSpPr><p:spPr/>'
         '<p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr algn="ctr"><a:defRPr sz="6000" b="1"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle><a:p/></p:txBody></p:sp>'
-        '</p:spTree></p:cSld></p:sldLayout>'.encode()
+        "</p:spTree></p:cSld></p:sldLayout>".encode()
     )
     mas_sib = LET.fromstring(
         f'<p:sldMaster xmlns:p="{_NS_P}" xmlns:a="{_NS_A}"><p:cSld><p:spTree>'
@@ -2356,66 +2527,99 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
         '<p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr algn="l"><a:defRPr sz="1800"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:defRPr></a:lvl1pPr></a:lstStyle><a:p/></p:txBody></p:sp>'
         '<p:sp><p:nvSpPr><p:cNvPr id="3" name="MasterFtr"/><p:cNvSpPr/><p:nvPr><p:ph type="ftr" idx="3"/></p:nvPr></p:nvSpPr><p:spPr/>'
         '<p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr><a:defRPr sz="1200"/></a:lvl1pPr></a:lstStyle><a:p/></p:txBody></p:sp>'
-        '</p:spTree></p:cSld></p:sldMaster>'.encode()
+        "</p:spTree></p:cSld></p:sldMaster>".encode()
     )
     sz_m, b_m, algn_m, fg_m = _extract_placeholder_default_style(
         lay_sib, mas_sib, "body", "1", scale=1.0, clr_scheme={}, clr_map={}
     )
     assert (sz_m, b_m, algn_m, fg_m) == (1800, False, "l", "112233")
-    # Master footer with mismatched idx ("11" on layout vs "3" on master) still resolves to 1200!
     sz_f, _, _, _ = _extract_placeholder_default_style(
         lay_sib, mas_sib, "ftr", "11", scale=1.0, clr_scheme={}, clr_map={}
     )
     assert sz_f == 1200
 
-    # 2. Medium (M2 residual): 9-row table grown by long update_table_cell text must fail QA as out_of_bounds
     b_tbl, _ = create_pptx(
         title="T",
-        sections=[{"heading": "Tbl", "table": {"columns": ["Col A", "Col B"], "rows": [[f"R{i}", "short"] for i in range(9)]}}],
+        sections=[
+            {
+                "heading": "Tbl",
+                "table": {"columns": ["Col A", "Col B"], "rows": [[f"R{i}", "short"] for i in range(9)]},
+            }
+        ],
         provenance=prov,
     )
     _, m_tbl_grow = mutate_pptx(
         b_tbl,
-        [{"op": "update_table_cell", "slide_index": 1, "row": r, "col": 1, "text": "Long cell overflow text " * 25} for r in range(1, 9)],
+        [
+            {
+                "op": "update_table_cell",
+                "slide_index": 1,
+                "row": r,
+                "col": 1,
+                "text": "Long cell overflow text " * 25,
+            }
+            for r in range(1, 9)
+        ],
         provenance=prov,
     )
     assert m_tbl_grow["qa"]["passed"] is False
     assert any(i["code"] == "out_of_bounds" and i["severity"] == "high" for i in m_tbl_grow["qa"]["issues"])
 
-    # 3. Low #2 (XML comments + 400-digit int), Low #7 (5% alpha occlusion), Low #8 (NaN/Inf sanitizer)
     p_cmt = _unzip(b0)
     p_cmt["ppt/slideLayouts/slideLayout1.xml"] = (
-        p_cmt["ppt/slideLayouts/slideLayout1.xml"].decode().replace("</p:spTree>", "<!-- layout comment --></p:spTree>").encode()
+        p_cmt["ppt/slideLayouts/slideLayout1.xml"]
+        .decode()
+        .replace("</p:spTree>", "<!-- layout comment --></p:spTree>")
+        .encode()
     )
     p_cmt["ppt/slides/slide2.xml"] = (
-        p_cmt["ppt/slides/slide2.xml"].decode().replace("<a:p>", "<a:p><!-- para comment -->", 1).replace('lIns="91440"', f'lIns="{"9" * 400}"', 1).encode()
+        p_cmt["ppt/slides/slide2.xml"]
+        .decode()
+        .replace("<a:p>", "<a:p><!-- para comment -->", 1)
+        .replace('lIns="91440"', f'lIns="{"9" * 400}"', 1)
+        .encode()
     )
     rcmt = render_pptx_slides(_rezip(p_cmt))
     assert len(rcmt["images"]) == 2
     assert rcmt["qa"].get("skipped") is not True
 
-    # Low #7: 5%-alpha translucent overlay MUST NOT hide a collision with master text underneath
     p_alpha = _unzip(b0)
-    p_alpha["ppt/slideMasters/slideMaster1.xml"] = p_alpha["ppt/slideMasters/slideMaster1.xml"].decode().replace(
-        "</p:spTree>",
-        '<p:sp><p:nvSpPr><p:cNvPr id="770" name="MasterNote"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
-        '<p:spPr><a:xfrm><a:off x="640000" y="6400000"/><a:ext cx="3000000" cy="300000"/></a:xfrm></p:spPr>'
-        '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="1000"/><a:t>MASTER FOOTER</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>',
-    ).encode()
-    p_alpha["ppt/slides/slide2.xml"] = p_alpha["ppt/slides/slide2.xml"].decode().replace(
-        "</p:spTree>",
-        '<p:sp><p:nvSpPr><p:cNvPr id="771" name="GhostPanel"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
-        '<p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="12192000" cy="6858000"/></a:xfrm>'
-        '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
-        '<a:solidFill><a:srgbClr val="FFFFFF"><a:alpha val="5000"/></a:srgbClr></a:solidFill></p:spPr></p:sp></p:spTree>',
-    ).encode()
+    p_alpha["ppt/slideMasters/slideMaster1.xml"] = (
+        p_alpha["ppt/slideMasters/slideMaster1.xml"]
+        .decode()
+        .replace(
+            "</p:spTree>",
+            '<p:sp><p:nvSpPr><p:cNvPr id="770" name="MasterNote"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+            '<p:spPr><a:xfrm><a:off x="640000" y="6400000"/><a:ext cx="3000000" cy="300000"/></a:xfrm></p:spPr>'
+            '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr sz="1000"/><a:t>MASTER FOOTER</a:t></a:r></a:p></p:txBody></p:sp></p:spTree>',
+        )
+        .encode()
+    )
+    p_alpha["ppt/slides/slide2.xml"] = (
+        p_alpha["ppt/slides/slide2.xml"]
+        .decode()
+        .replace(
+            "</p:spTree>",
+            '<p:sp><p:nvSpPr><p:cNvPr id="771" name="GhostPanel"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+            '<p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="12192000" cy="6858000"/></a:xfrm>'
+            '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+            '<a:solidFill><a:srgbClr val="FFFFFF"><a:alpha val="5000"/></a:srgbClr></a:solidFill></p:spPr></p:sp></p:spTree>',
+        )
+        .encode()
+    )
     qa_alpha = audit_pptx_layout(p_alpha, slide_indices=[1])
     assert any(i["code"] == "text_overlap" and "MasterNote" in i["shape"] for i in qa_alpha["issues"])
 
-    # Low #8: NaN / Infinity and negative slide_index safely clamped
     san = _sanitize_qa_report(
-        {"score": float("nan"), "slide_count": float("inf"), "issues": [{"slide_index": -5, "severity": "high", "code": "x", "shape": "s", "detail": "d"}]}
+        {
+            "score": float("nan"),
+            "slide_count": float("inf"),
+            "issues": [{"slide_index": -5, "severity": "high", "code": "x", "shape": "s", "detail": "d"}],
+        }
     )
-    assert san is not None and san["score"] == 100 and san["slide_count"] == 0 and san["issues"][0]["slide_index"] == 0
-
-
+    assert (
+        san is not None
+        and san["score"] == 100
+        and san["slide_count"] == 0
+        and san["issues"][0]["slide_index"] == 0
+    )

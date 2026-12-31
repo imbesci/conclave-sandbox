@@ -36,14 +36,14 @@ from decimal import Decimal
 from typing import Any
 
 PALETTE = [
-    "#1B365D",  # deep institutional navy
-    "#2B6CB0",  # steel blue
-    "#0F766E",  # muted teal
-    "#B45309",  # warm amber
-    "#BE123C",  # muted crimson
-    "#475569",  # cool slate
-    "#6D28D9",  # muted indigo
-    "#047857",  # emerald
+    "#1B365D",
+    "#2B6CB0",
+    "#0F766E",
+    "#B45309",
+    "#BE123C",
+    "#475569",
+    "#6D28D9",
+    "#047857",
 ]
 
 _THEMES: dict[str, dict[str, str]] = {
@@ -83,35 +83,78 @@ _THEMES: dict[str, dict[str, str]] = {
 }
 
 EXCEL_FORMATS: dict[str, str] = {
-    "$": "$#,##0;($#,##0);\"-\"",
-    "$0": "$#,##0;($#,##0);\"-\"",
-    "$2": "$#,##0.00;($#,##0.00);\"-\"",
-    "$M": "$#,##0.0;($#,##0.0);\"-\"",
-    "$K": "$#,##0.0;($#,##0.0);\"-\"",
-    "$B": "$#,##0.00;($#,##0.00);\"-\"",
+    "$": '$#,##0;($#,##0);"-"',
+    "$0": '$#,##0;($#,##0);"-"',
+    "$2": '$#,##0.00;($#,##0.00);"-"',
+    "$M": '$#,##0.0;($#,##0.0);"-"',
+    "$K": '$#,##0.0;($#,##0.0);"-"',
+    "$B": '$#,##0.00;($#,##0.00);"-"',
     "%": "0.0%",
     "%0": "0%",
     "%2": "0.00%",
     "%pts": '0.0"%"',
     "%pts0": '0"%"',
-    "bps": "#,##0\" bps\"",
-    "x": "0.0\"x\"",
-    "x2": "0.00\"x\"",
-    "int": "#,##0;(#,##0);\"-\"",
-    "dec": "#,##0.00;(#,##0.00);\"-\"",
-    "dec1": "#,##0.0;(#,##0.0);\"-\"",
+    "bps": '#,##0" bps"',
+    "x": '0.0"x"',
+    "x2": '0.00"x"',
+    "int": '#,##0;(#,##0);"-"',
+    "dec": '#,##0.00;(#,##0.00);"-"',
+    "dec1": '#,##0.0;(#,##0.0);"-"',
     "date": "yyyy-mm-dd",
 }
 
-_UNSAFE_FORMULA_FUNCS = frozenset({
-    "WEBSERVICE", "HYPERLINK", "IMPORTXML", "IMPORTHTML", "IMPORTDATA", "IMPORTFEED", "IMPORTRANGE",
-    "ENCODEURL", "FILTERXML", "IMAGE", "RTD", "DDE", "CALL", "REGISTER", "REGISTER.ID", "EUROCONVERT",
-    "SQL.REQUEST", "CUBEVALUE", "CUBEMEMBER", "CUBESET", "CUBERANKEDMEMBER", "CUBEMEMBERPROPERTY",
-    "CUBEKPIMEMBER", "CUBESETCOUNT", "STOCKHISTORY", "FIELDVALUE", "EXEC", "CMD", "SYSTEM",
-    "EVALUATE", "PY", "INDIRECT", "OFFSET", "INFO", "CELL", "FILES", "FOPEN", "FREAD", "FWRITE",
-    "GET.WORKBOOK", "GET.CELL", "GET.DOCUMENT", "GET.NAME", "SET.NAME", "RUN",
-})
-_UNSAFE_QUOTED_SHEET_RE = re.compile(r"\[[^\]]*\]|https?://|ftp://|file:|\\\\|//|^[A-Za-z]:[\\/]", re.IGNORECASE)
+_UNSAFE_FORMULA_FUNCS = frozenset(
+    {
+        "WEBSERVICE",
+        "HYPERLINK",
+        "IMPORTXML",
+        "IMPORTHTML",
+        "IMPORTDATA",
+        "IMPORTFEED",
+        "IMPORTRANGE",
+        "ENCODEURL",
+        "FILTERXML",
+        "IMAGE",
+        "RTD",
+        "DDE",
+        "CALL",
+        "REGISTER",
+        "REGISTER.ID",
+        "EUROCONVERT",
+        "SQL.REQUEST",
+        "CUBEVALUE",
+        "CUBEMEMBER",
+        "CUBESET",
+        "CUBERANKEDMEMBER",
+        "CUBEMEMBERPROPERTY",
+        "CUBEKPIMEMBER",
+        "CUBESETCOUNT",
+        "STOCKHISTORY",
+        "FIELDVALUE",
+        "EXEC",
+        "CMD",
+        "SYSTEM",
+        "EVALUATE",
+        "PY",
+        "INDIRECT",
+        "OFFSET",
+        "INFO",
+        "CELL",
+        "FILES",
+        "FOPEN",
+        "FREAD",
+        "FWRITE",
+        "GET.WORKBOOK",
+        "GET.CELL",
+        "GET.DOCUMENT",
+        "GET.NAME",
+        "SET.NAME",
+        "RUN",
+    }
+)
+_UNSAFE_QUOTED_SHEET_RE = re.compile(
+    r"\[[^\]]*\]|https?://|ftp://|file:|\\\\|//|^[A-Za-z]:[\\/]", re.IGNORECASE
+)
 _UNSAFE_FUNC_CALL_RE = re.compile(r"(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_.]*)\s*\(")
 _UNSAFE_STRUCT_EXT_RE = re.compile(r"https?://|ftp://|file:|\\\\|//|\||[A-Za-z]:[\\/]", re.IGNORECASE)
 _AFTER_BRACKET_BANG_RE = re.compile(r"^\s*[^+\-*/&,)=<>^;{}\s\[\]]+!")
@@ -120,22 +163,98 @@ _ROW_TMPL_RE = re.compile(r"\{(?:r|row)([+-]\d+)?\}")
 _CELL_COL_TMPL_RE = re.compile(r"(?<![A-Za-z0-9_!'])\$?([A-Za-z]{1,3})\$?\{(?:r|row)\}")
 _RATIO_FORMATS = frozenset({"%", "%0", "%2", "%pts", "%pts0", "x", "x2", "bps"})
 _XLWS_PREFIX_FUNCS = frozenset({"FILTER", "SORT"})
-_XLFN_PREFIX_FUNCS = frozenset({
-    "IFS", "IFNA", "XLOOKUP", "XMATCH", "MAXIFS", "MINIFS", "SWITCH", "TEXTJOIN", "CONCAT",
-    "TEXTBEFORE", "TEXTAFTER", "TEXTSPLIT", "SORTBY", "UNIQUE", "LET", "SEQUENCE", "TAKE", "DROP",
-    "HSTACK", "VSTACK", "CHOOSECOLS", "CHOOSEROWS", "TOCOL", "TOROW", "STDEV.S", "STDEV.P", "VAR.S",
-    "VAR.P", "PERCENTILE.INC", "PERCENTILE.EXC", "QUARTILE.INC", "QUARTILE.EXC", "PERCENTRANK.INC",
-    "PERCENTRANK.EXC", "RANK.EQ", "RANK.AVG", "MODE.SNGL", "COVARIANCE.P", "COVARIANCE.S",
-    "CONFIDENCE.NORM", "CONFIDENCE.T", "ERF.PRECISE", "ERFC.PRECISE", "FORECAST.LINEAR",
-    "NORM.S.DIST", "NORM.S.INV", "NORM.DIST", "NORM.INV", "T.DIST", "T.DIST.2T", "T.INV", "T.INV.2T",
-    "LOGNORM.DIST", "LOGNORM.INV", "EXPON.DIST", "POISSON.DIST", "BINOM.DIST", "CHISQ.DIST", "F.DIST",
-    "CEILING.MATH", "FLOOR.MATH", "DAYS", "ISOWEEKNUM", "PDURATION", "RRI", "XOR",
-    "NUMBERVALUE", "UNICHAR", "UNICODE",
-})
-_DYNAMIC_ARRAY_FUNCS = frozenset({
-    "FILTER", "SORT", "SORTBY", "UNIQUE", "SEQUENCE", "TAKE", "DROP",
-    "HSTACK", "VSTACK", "CHOOSECOLS", "CHOOSEROWS", "TOCOL", "TOROW", "TEXTSPLIT", "ANCHORARRAY",
-})
+_XLFN_PREFIX_FUNCS = frozenset(
+    {
+        "IFS",
+        "IFNA",
+        "XLOOKUP",
+        "XMATCH",
+        "MAXIFS",
+        "MINIFS",
+        "SWITCH",
+        "TEXTJOIN",
+        "CONCAT",
+        "TEXTBEFORE",
+        "TEXTAFTER",
+        "TEXTSPLIT",
+        "SORTBY",
+        "UNIQUE",
+        "LET",
+        "SEQUENCE",
+        "TAKE",
+        "DROP",
+        "HSTACK",
+        "VSTACK",
+        "CHOOSECOLS",
+        "CHOOSEROWS",
+        "TOCOL",
+        "TOROW",
+        "STDEV.S",
+        "STDEV.P",
+        "VAR.S",
+        "VAR.P",
+        "PERCENTILE.INC",
+        "PERCENTILE.EXC",
+        "QUARTILE.INC",
+        "QUARTILE.EXC",
+        "PERCENTRANK.INC",
+        "PERCENTRANK.EXC",
+        "RANK.EQ",
+        "RANK.AVG",
+        "MODE.SNGL",
+        "COVARIANCE.P",
+        "COVARIANCE.S",
+        "CONFIDENCE.NORM",
+        "CONFIDENCE.T",
+        "ERF.PRECISE",
+        "ERFC.PRECISE",
+        "FORECAST.LINEAR",
+        "NORM.S.DIST",
+        "NORM.S.INV",
+        "NORM.DIST",
+        "NORM.INV",
+        "T.DIST",
+        "T.DIST.2T",
+        "T.INV",
+        "T.INV.2T",
+        "LOGNORM.DIST",
+        "LOGNORM.INV",
+        "EXPON.DIST",
+        "POISSON.DIST",
+        "BINOM.DIST",
+        "CHISQ.DIST",
+        "F.DIST",
+        "CEILING.MATH",
+        "FLOOR.MATH",
+        "DAYS",
+        "ISOWEEKNUM",
+        "PDURATION",
+        "RRI",
+        "XOR",
+        "NUMBERVALUE",
+        "UNICHAR",
+        "UNICODE",
+    }
+)
+_DYNAMIC_ARRAY_FUNCS = frozenset(
+    {
+        "FILTER",
+        "SORT",
+        "SORTBY",
+        "UNIQUE",
+        "SEQUENCE",
+        "TAKE",
+        "DROP",
+        "HSTACK",
+        "VSTACK",
+        "CHOOSECOLS",
+        "CHOOSEROWS",
+        "TOCOL",
+        "TOROW",
+        "TEXTSPLIT",
+        "ANCHORARRAY",
+    }
+)
 _XLFN_IDENT_RE = re.compile(r"(?:[^\W\d]|[_$])(?:\w|[.$])*")
 _SPILL_CELL_REF_RE = re.compile(r"^\$?[A-Za-z]{1,3}\$?[1-9][0-9]{0,6}$")
 _ERROR_LITERAL_RE = re.compile(r"^#(?:N/A|REF!|DIV/0!|VALUE!|NAME\?|NUM!|NULL!|CALC!|SPILL!)", re.IGNORECASE)
@@ -253,7 +372,6 @@ def _normalize_xlfn_formula(expr: str) -> str:
     while i < n:
         kind, text = toks[i]
         if kind == "SHEET":
-            # Combine `'Sheet'!B2#` / `Sheet2!$B$2#` into `_xlfn.ANCHORARRAY(...)`.
             if (
                 i + 2 < n
                 and toks[i + 1][0] == "IDENT"
@@ -267,17 +385,11 @@ def _normalize_xlfn_formula(expr: str) -> str:
             i += 1
             continue
         if kind == "IDENT":
-            # Spill ref `B2#` -> `_xlfn.ANCHORARRAY(B2)`.
-            if (
-                _SPILL_CELL_REF_RE.fullmatch(text)
-                and i + 1 < n
-                and toks[i + 1][0] == "HASH"
-            ):
+            if _SPILL_CELL_REF_RE.fullmatch(text) and i + 1 < n and toks[i + 1][0] == "HASH":
                 out.append(f"_xlfn.ANCHORARRAY({text})")
                 i += 2
                 continue
             _nk, ntok = _next_non_ws(i)
-            # Function call
             if ntok is not None and ntok == ("PUNCT", "("):
                 up = text.upper()
                 base = up.removeprefix("_XLFN._XLWS.").removeprefix("_XLFN.")
@@ -290,7 +402,6 @@ def _normalize_xlfn_formula(expr: str) -> str:
                 pending_func = base
                 i += 1
                 continue
-            # Structured table name `Table1[...]` or sheet-prefixed ref
             _pk, ptok = _prev_non_ws(i)
             is_table_name = i + 1 < n and toks[i + 1][0] == "STRUCT"
             after_sheet = ptok is not None and ptok[0] == "SHEET"
@@ -325,7 +436,9 @@ def _normalize_xlfn_formula(expr: str) -> str:
             continue
         if kind == "PUNCT":
             if text in ("(", "{"):
-                call_stack.append({"is_let": text == "(" and pending_func == "LET", "arg_idx": 0, "locals": set()})
+                call_stack.append(
+                    {"is_let": text == "(" and pending_func == "LET", "arg_idx": 0, "locals": set()}
+                )
                 pending_func = None
             elif text == ",":
                 if call_stack:
@@ -397,14 +510,14 @@ def _inject_dynamic_array_metadata(path: str, da_cells: set[tuple[str, str]]) ->
     ns_ct = "http://schemas.openxmlformats.org/package/2006/content-types"
 
     try:
-        from lxml import etree as _ET  # type: ignore[import-untyped]
+        from lxml import etree as _ET
 
         def _parse(b: bytes):
             return _ET.fromstring(b)
 
         def _dump(el) -> bytes:
             return _ET.tostring(el, encoding="UTF-8", xml_declaration=True, standalone=True)
-    except Exception:  # noqa: BLE001
+    except Exception:
         ET.register_namespace("", ns_s)
 
         def _parse(b: bytes):
@@ -417,7 +530,6 @@ def _inject_dynamic_array_metadata(path: str, da_cells: set[tuple[str, str]]) ->
         entries = [(info, zin.read(info.filename)) for info in zin.infolist()]
     by_name = {info.filename: data for info, data in entries}
 
-    # Map sheet title -> worksheet XML path via xl/workbook.xml + xl/_rels/workbook.xml.rels
     wb_root = _parse(by_name["xl/workbook.xml"])
     rels_root = _parse(by_name["xl/_rels/workbook.xml.rels"])
     rid_to_target: dict[str, str] = {}
@@ -446,7 +558,6 @@ def _inject_dynamic_array_metadata(path: str, da_cells: set[tuple[str, str]]) ->
     if not cells_by_part:
         return
 
-    # Stamp `cm="1"` onto every dynamic-array `<c r="...">` cell
     for part, coords in cells_by_part.items():
         if part not in by_name:
             continue
@@ -459,7 +570,6 @@ def _inject_dynamic_array_metadata(path: str, da_cells: set[tuple[str, str]]) ->
         if changed:
             by_name[part] = _dump(s_root)
 
-    # Add `xl/metadata.xml`, relationship, and ContentTypes override
     by_name["xl/metadata.xml"] = _DA_METADATA_XML
     if not has_meta_rel:
         nxt = 1
@@ -513,13 +623,15 @@ def _is_ratio_format(spec: str | None) -> bool:
     return bool(re.search(r"0(?:\.0+)?\s*x(?:\s|$|;)", stripped))
 
 
-# Headers of columns whose sum means nothing. A bare "Year" or "Rank", not "Year 1" or "FY2024", which head amounts.
 _NAMES_ROWS_RE = re.compile(
     r"(?:(?:fiscal|calendar|reporting|vintage|maturity|founding|as of)\s+)?(?:years?|fy|cy|yrs?|quarters?|qtrs?|months?|weeks?|dates?|periods?"
     r"|vintages?|rank(?:ing)?|ids?|nos?\.?|#|codes?|cusip|isin|zip(?: code)?)",
     re.IGNORECASE,
 )
-_YEAR_WORD_RE = re.compile(r"(?<![a-z])(?:years?|yrs?|fy|vintages?|maturit(?:y|ies)|founded|built|established|since|due|expir(?:y|es|ation))(?![a-z]| ?\d)", re.IGNORECASE)
+_YEAR_WORD_RE = re.compile(
+    r"(?<![a-z])(?:years?|yrs?|fy|vintages?|maturit(?:y|ies)|founded|built|established|since|due|expir(?:y|es|ation))(?![a-z]| ?\d)",
+    re.IGNORECASE,
+)
 _RATE_NAME_RE = re.compile(
     r"%|\(x\)|(?<![a-z])(?:multiples?|ratios?|leverage|coverage|margins?|rates?|yields?|spreads?|average|avg|mean|median|irr|moic|tvpi|dpi|beta"
     r"|duration|dso|dpo|dscr|ltv|wacc|cagr|bps|pct|percent(?:age)?|growth$"
@@ -529,9 +641,15 @@ _RATE_NAME_RE = re.compile(
 _PART_OF_WHOLE_RE = re.compile(r"% of|(?:share|percent(?:age)?|pct) of|weight|allocation", re.IGNORECASE)
 
 
-_EACH_RE = re.compile(r"(?<![a-z])(?:unit|share|strike|closing|entry|exit) prices?(?![a-z])|(?<![a-z])(?:prices? )?per (?:share|unit)", re.IGNORECASE)
-_BASIS_POINTS_RE = re.compile(r"(?i:(?<![a-z])bps(?![a-z])|\(bp\))|(?<![A-Za-z])bp(?![A-Za-z])")  # "BP" is a company
-_OWED_RE = re.compile(r"(?<![a-z])(?:amounts?|balances?|payments?|principal|interest|fees?|tax(?:es)?) due(?![a-z])", re.IGNORECASE)
+_EACH_RE = re.compile(
+    r"(?<![a-z])(?:unit|share|strike|closing|entry|exit) prices?(?![a-z])|(?<![a-z])(?:prices? )?per (?:share|unit)",
+    re.IGNORECASE,
+)
+_BASIS_POINTS_RE = re.compile(r"(?i:(?<![a-z])bps(?![a-z])|\(bp\))|(?<![A-Za-z])bp(?![A-Za-z])")
+_OWED_RE = re.compile(
+    r"(?<![a-z])(?:amounts?|balances?|payments?|principal|interest|fees?|tax(?:es)?) due(?![a-z])",
+    re.IGNORECASE,
+)
 _AMOUNT_NAME_RE = re.compile(
     r"run[ -]?rate|margin (?:loan|call|debt|balance)|[$€£¥]|(?<![a-z])(?:notional|revenues?|amounts?|expenses?|costs?|income|profit|balance)(?![a-z])",
     re.IGNORECASE,
@@ -544,13 +662,22 @@ def adds_up(header: str, values: list[float], *, money: bool = False) -> bool:
     name = re.sub(r"[\s_]+", " ", header).strip()
     if _NAMES_ROWS_RE.fullmatch(name):
         return False
-    if values and _YEAR_WORD_RE.search(_OWED_RE.sub("", name)) and all(v == int(v) and 1900 <= v <= 2100 for v in values):
+    if (
+        values
+        and _YEAR_WORD_RE.search(_OWED_RE.sub("", name))
+        and all(v == int(v) and 1900 <= v <= 2100 for v in values)
+    ):
         return False
     if _EACH_RE.search(name) or _BASIS_POINTS_RE.search(name):
         return False
-    if money or _AMOUNT_NAME_RE.search(name) or _PART_OF_WHOLE_RE.search(name) or not _RATE_NAME_RE.search(name):
+    if (
+        money
+        or _AMOUNT_NAME_RE.search(name)
+        or _PART_OF_WHOLE_RE.search(name)
+        or not _RATE_NAME_RE.search(name)
+    ):
         return True
-    return any(abs(v) > 100 for v in values)  # such numbers are amounts: "Gross margin" in dollars
+    return any(abs(v) > 100 for v in values)
 
 
 def _formula_is_unsafe(expr: str) -> bool:
@@ -598,8 +725,6 @@ def _formula_is_unsafe(expr: str) -> bool:
                 return True
             out.append("'S'")
         elif ch == "[":
-            # Scan balanced structured table reference `[...]` (max depth 2, honoring Excel `'` single-char escape)
-            # while blocking external workbook references `[book.xlsx]Sheet1!A1` and quote-desync bypasses.
             prev_ch = expr[i - 1] if i > 0 else ""
             has_table_prefix = bool(prev_ch and (prev_ch.isalnum() or prev_ch in ("_", ".")))
             if not has_table_prefix and expr[i : i + 2] not in ("[@", "[#", "[["):
@@ -633,7 +758,11 @@ def _formula_is_unsafe(expr: str) -> bool:
             if depth != 0:
                 return True
             inner = "".join(sbuf)
-            if (not inner and not has_table_prefix) or _UNSAFE_STRUCT_EXT_RE.search(inner) or _AFTER_BRACKET_BANG_RE.match(expr[j:]):
+            if (
+                (not inner and not has_table_prefix)
+                or _UNSAFE_STRUCT_EXT_RE.search(inner)
+                or _AFTER_BRACKET_BANG_RE.match(expr[j:])
+            ):
                 return True
             out.append("[COL]")
             i = j
@@ -714,7 +843,6 @@ def _safe_cell_value(val: Any, *, allow_formula: bool = False) -> Any:
         return None
     if isinstance(val, bool):
         return val
-    # Handle pandas NA / NaT cleanly without eagerly importing pandas.
     tname = type(val).__name__
     tmod = type(val).__module__.split(".")[0]
     if tname in ("NAType", "NaTType") or (tmod in ("pandas", "numpy") and str(val) in ("<NA>", "NaT")):
@@ -725,7 +853,6 @@ def _safe_cell_value(val: Any, *, allow_formula: bool = False) -> Any:
         if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
             return None
         return val
-    # Convert numpy datetime64 cleanly into naive Python datetime (calling .item() on ns datetime64 returns raw int!).
     if tname == "datetime64" and tmod == "numpy":
         s_val = str(val)
         if s_val == "NaT":
@@ -734,7 +861,7 @@ def _safe_cell_value(val: Any, *, allow_formula: bool = False) -> Any:
             import pandas as pd
 
             return pd.Timestamp(val).to_pydatetime().replace(tzinfo=None)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return datetime.fromisoformat(s_val[:26])
     if tname == "timedelta64" and tmod == "numpy":
         s_val = str(val)
@@ -744,24 +871,21 @@ def _safe_cell_value(val: Any, *, allow_formula: bool = False) -> Any:
             import pandas as pd
 
             return str(pd.Timedelta(val))
-        except Exception:  # noqa: BLE001
+        except Exception:
             return s_val
-    # Convert pandas Period to clean string.
     if tname == "Period" and tmod == "pandas":
         return _ILLEGAL_XL_CTRL_RE.sub("", str(val))
-    # Strip timezone from tz-aware datetime / pandas Timestamp (openpyxl raises on tz-aware datetimes).
     if hasattr(val, "tzinfo") and getattr(val, "tzinfo", None) is not None:
         to_py = getattr(val, "to_pydatetime", None)
         dt = to_py() if callable(to_py) else val
         return dt.replace(tzinfo=None)
     if isinstance(val, (datetime, date, time)):
         return val
-    # Convert numpy / pandas scalar values cleanly without importing numpy/pandas eagerly.
     item_fn = getattr(val, "item", None)
     if callable(item_fn) and tmod in ("numpy", "pandas"):
         try:
             return _safe_cell_value(item_fn(), allow_formula=allow_formula)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return _ILLEGAL_XL_CTRL_RE.sub("", str(val))
     if isinstance(val, str):
         clean_str = _ILLEGAL_XL_CTRL_RE.sub("", val)
@@ -776,7 +900,6 @@ def _safe_cell_value(val: Any, *, allow_formula: bool = False) -> Any:
         except (TypeError, ValueError):
             raw_json = str(val)
         return _ILLEGAL_XL_CTRL_RE.sub("", raw_json)
-    # Any other Python object (pd.Interval, UUID, Enum, custom classes) -> clean string so openpyxl never crashes.
     return _ILLEGAL_XL_CTRL_RE.sub("", str(val))
 
 
@@ -826,17 +949,15 @@ def _is_numeric(val: Any) -> bool:
         try:
             inner = item_fn()
             return isinstance(inner, (int, float)) and not isinstance(inner, bool)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return False
     return False
 
 
 def _tabularize(data: Any, headers: list[str] | None = None) -> tuple[list[str], list[list[Any]]]:
     """Normalize a DataFrame, Series, column dict, list of dicts, or list of sequences into ``(headers, rows)``."""
-    # pandas Series (e.g. `df["x"].value_counts()`) -> DataFrame cleanly
     if hasattr(data, "to_frame") and not hasattr(data, "columns"):
         data = data.to_frame()
-    # pandas DataFrame duck-typing (avoids eager pandas import)
     if hasattr(data, "columns") and hasattr(data, "itertuples") and hasattr(data, "values"):
         frame = data
         idx = getattr(frame, "index", None)
@@ -855,23 +976,23 @@ def _tabularize(data: Any, headers: list[str] | None = None) -> tuple[list[str],
             else:
                 has_name = getattr(idx, "name", None) is not None
                 dtype_kind = getattr(getattr(idx, "dtype", None), "kind", "O")
-                # Never reset unnamed integer indexes left by sort_values/filtering/dropna/concat (H-A).
                 should_reset = has_name or (len(idx) > 0 and dtype_kind not in ("i", "u"))
             if should_reset:
                 existing_cols = set(frame.columns)
                 if idx_type == "MultiIndex":
-                    # Drop MultiIndex levels already present as identical columns (e.g. set_index(..., drop=False), M2).
                     keep_levels: list[int] = []
                     for k, nm in enumerate(getattr(idx, "names", ())):
                         if nm is not None and nm in existing_cols:
                             try:
                                 if list(idx.get_level_values(k)) == list(frame[nm]):
                                     continue
-                            except Exception:  # noqa: BLE001, S110
+                            except Exception:
                                 pass
                         keep_levels.append(k)
                     if keep_levels:
-                        drop_levels = [k for k in range(len(getattr(idx, "names", ()))) if k not in keep_levels]
+                        drop_levels = [
+                            k for k in range(len(getattr(idx, "names", ()))) if k not in keep_levels
+                        ]
                         frame = frame.copy()
                         if drop_levels:
                             frame.index = frame.index.droplevel(drop_levels)
@@ -903,7 +1024,7 @@ def _tabularize(data: Any, headers: list[str] | None = None) -> tuple[list[str],
                     if nm is not None and nm in existing_cols:
                         try:
                             same_col = list(idx) == list(frame[nm])
-                        except Exception:  # noqa: BLE001
+                        except Exception:
                             same_col = False
                         if not same_col:
                             cand = f"{nm}_index"
@@ -927,8 +1048,6 @@ def _tabularize(data: Any, headers: list[str] | None = None) -> tuple[list[str],
         cols = [str(c) for c in (headers if headers is not None else list(frame.columns))]
         rows = [list(r) for r in frame.itertuples(index=False, name=None)]
         return cols, rows
-    # Column-oriented dict of sequences (supports int/str keys, lists, tuples, ranges, Series, ndarrays;
-    # uses list(val) rather than val.tolist() so numpy datetime64/timedelta64 arrays keep scalar types, M1).
     if isinstance(data, dict):
         raw_keys = list(headers) if headers is not None else list(data.keys())
         str_map = {str(k): k for k in data}
@@ -941,7 +1060,10 @@ def _tabularize(data: Any, headers: list[str] | None = None) -> tuple[list[str],
             else:
                 col_vals.append([val])
         n_rows = max((len(v) for v in col_vals), default=0)
-        rows = [[col_vals[j][i] if i < len(col_vals[j]) else None for j in range(len(cols))] for i in range(n_rows)]
+        rows = [
+            [col_vals[j][i] if i < len(col_vals[j]) else None for j in range(len(cols))]
+            for i in range(n_rows)
+        ]
         return cols, rows
     seq = list(data) if data is not None else []
     if not seq:
@@ -955,11 +1077,7 @@ def _tabularize(data: Any, headers: list[str] | None = None) -> tuple[list[str],
     return cols, rows
 
 
-# ---------------------------------------------------------------- Schema & Data Helpers
-
-
-CSV_SAMPLE_CHARS = 65_536  # read to tell what separates the fields
-# 4.5 or 1,250.75: the dot is the decimal mark (1.250 could be either); 4,5 or 1.250,75: the comma is.
+CSV_SAMPLE_CHARS = 65_536
 _DOT_DECIMAL_RE = re.compile(r"[-+]?(?:\d+\.(?:\d{1,2}|\d{4,})|0\.\d+|\d{1,3}(?:,\d{3})+\.\d+)")
 _COMMA_DECIMAL_RE = re.compile(r"[-+]?(?:\d+,(?:\d{1,2}|\d{4,})|0,\d+|\d{1,3}(?:\.\d{3})+,\d+)")
 
@@ -975,7 +1093,7 @@ def csv_separator(sample: str) -> str:
         except csv.Error:
             return False
         if len(rows) < 21 and len(sample) >= CSV_SAMPLE_CHARS:
-            rows = rows[:-1]  # the sample ends partway through this one
+            rows = rows[:-1]
         rows = rows[:20]
         return len(rows) > 1 and len(rows[0]) > 1 and all(len(r) == len(rows[0]) for r in rows)
 
@@ -992,7 +1110,6 @@ def _csv_options(path: str, kwargs: dict[str, Any]) -> None:
     if csv_separator(sample) != ";":
         return
     kwargs["sep"] = ";"
-    # Such files nearly always write 1.250 for 1250, which must not be read as 1.25.
     cells = [c.strip().strip('"') for c in re.split(r"[;\r\n]", sample)]
     dots = any(map(_DOT_DECIMAL_RE.fullmatch, cells)) and not any(map(_COMMA_DECIMAL_RE.fullmatch, cells))
     if not dots and kwargs.get("thousands") != ",":
@@ -1024,8 +1141,9 @@ def load_table(path: str, sheet: int | str | None = 0, **kwargs: Any) -> Any:
         if isinstance(raw, list):
             df = pd.DataFrame(raw)
         elif isinstance(raw, dict):
-            # Prefer first list-of-dicts field if top-level is a wrapper object.
-            list_val = next((v for v in raw.values() if isinstance(v, list) and v and isinstance(v[0], dict)), None)
+            list_val = next(
+                (v for v in raw.values() if isinstance(v, list) and v and isinstance(v[0], dict)), None
+            )
             df = pd.DataFrame(list_val if list_val is not None else [raw])
         else:
             df = pd.DataFrame({"value": [raw]})
@@ -1100,20 +1218,19 @@ def inspect_files(paths: str | list[str] | None = None, *, max_rows: int = 2) ->
                 print(f"=== {p} ({size_kb} KB, JSON {kind}) ===")
             else:
                 print(f"=== {p} ({size_kb} KB) ===")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             info["error"] = str(exc)
             print(f"=== {p} ({size_kb} KB) — inspect error: {exc} ===")
         summary[p] = info
     return summary
 
 
-# ---------------------------------------------------------------- Excel Report Builder
-
-
 class ExcelReport:
     """High-level styled Excel workbook builder over ``openpyxl`` with formulas, formats, KPIs, and autofit."""
 
-    def __init__(self, title: str = "", subtitle: str = "", *, palette: str = "navy", font: str = "Calibri") -> None:
+    def __init__(
+        self, title: str = "", subtitle: str = "", *, palette: str = "navy", font: str = "Calibri"
+    ) -> None:
         from openpyxl import Workbook
 
         self.wb = Workbook()
@@ -1201,20 +1318,16 @@ class ExcelReport:
         if isinstance(sheet, str):
             raw = str(sheet)
             raw_low = raw.lower()
-            # 1. Exact / case-insensitive requested-name alias map (M-2: prevents colliding >31-char names
-            # from writing onto an earlier truncated sheet!).
             alias_target = self._sheet_aliases.get(raw) or self._sheet_aliases.get(raw_low)
             if alias_target and alias_target in self.wb.sheetnames:
                 if self._has_default and alias_target == self.wb.active.title:
                     self._has_default = False
                 return self.wb[alias_target]
-            # 2. Exact / case-insensitive match against existing workbook sheet titles.
             for existing in self.wb.sheetnames:
                 if existing.lower() == raw_low:
                     if self._has_default and existing == self.wb.active.title:
                         self._has_default = False
                     return self.wb[existing]
-            # 3. Cleaned-name match ONLY for non-truncated names (<= 31 chars), e.g. "P/L" -> "P L".
             if len(raw.strip()) <= 31:
                 clean_low = _clean_sheet_name(raw).lower()
                 for existing in self.wb.sheetnames:
@@ -1252,7 +1365,9 @@ class ExcelReport:
             lc.alignment = st["align_center"]
             lc.border = st["kpi_border"]
 
-            vc = _assign_cell(ws, r + 1, col, val, allow_formula=isinstance(val, Formula), da_cells=self._da_cells)
+            vc = _assign_cell(
+                ws, r + 1, col, val, allow_formula=isinstance(val, Formula), da_cells=self._da_cells
+            )
             vc.font = st["kpi_val_font"]
             vc.fill = st["kpi_fill"]
             vc.alignment = st["align_center"]
@@ -1367,8 +1482,6 @@ class ExcelReport:
             explicit_sum = set(total_row) if isinstance(total_row, (list, tuple, set)) else None
             tot_formula_map = total_formulas or {}
 
-            # Pass 1: determine which columns get explicit overrides or =SUM totals so dependent ratio formulas
-            # know whether every column they reference actually has a populated total cell (M-C).
             planned_total_expr: dict[int, str] = {}
             totalled_letters: set[str] = set()
             for j, col_name in enumerate(cols):
@@ -1380,21 +1493,25 @@ class ExcelReport:
                 tot_override = _lookup(tot_formula_map, j, col_name)
                 is_ratio = _is_ratio_format(fmt_spec)
                 if tot_override is not None:
-                    expr = _render_row_formula(tmpl, tot_r) if (tot_override == "row" and tmpl) else _render_row_formula(tot_override, tot_r)
+                    expr = (
+                        _render_row_formula(tmpl, tot_r)
+                        if (tot_override == "row" and tmpl)
+                        else _render_row_formula(tot_override, tot_r)
+                    )
                     planned_total_expr[j] = Formula(expr).expr
                     totalled_letters.add(col_let)
                 elif explicit_sum is not None:
                     if col_name in explicit_sum or j in explicit_sum:
                         planned_total_expr[j] = f"=SUM({col_let}{data_start}:{col_let}{last_row})"
                         totalled_letters.add(col_let)
-                elif (j in numeric_cols) and not is_ratio and adds_up(
-                    col_name, col_numbers.get(j, []), money="$" in (fmt_spec or "")
+                elif (
+                    (j in numeric_cols)
+                    and not is_ratio
+                    and adds_up(col_name, col_numbers.get(j, []), money="$" in (fmt_spec or ""))
                 ):
                     planned_total_expr[j] = f"=SUM({col_let}{data_start}:{col_let}{last_row})"
                     totalled_letters.add(col_let)
 
-            # Pass 2: reuse ratio row formulas ONLY when total_row is not an explicit subset, the template has NO
-            # row offset ({r-1}/{r+1}), and every referenced column in {r} has a populated total cell.
             if explicit_sum is None:
                 for _ in range(len(cols)):
                     progressed = False
@@ -1431,7 +1548,12 @@ class ExcelReport:
                 else:
                     if j in planned_total_expr:
                         cell = _assign_cell(
-                            ws, tot_r, col_idx, planned_total_expr[j], allow_formula=True, da_cells=self._da_cells
+                            ws,
+                            tot_r,
+                            col_idx,
+                            planned_total_expr[j],
+                            allow_formula=True,
+                            da_cells=self._da_cells,
                         )
                         cell.font = st["total_font"]
                         cell.fill = st["total_fill"]
@@ -1492,13 +1614,17 @@ class ExcelReport:
                     if val is None:
                         continue
                     f_text = getattr(val, "text", None)
-                    if (isinstance(val, str) and val.startswith("=")) or (isinstance(f_text, str) and f_text.startswith("=")):
+                    if (isinstance(val, str) and val.startswith("=")) or (
+                        isinstance(f_text, str) and f_text.startswith("=")
+                    ):
                         length = 12
                     else:
                         s = str(val)
                         length = max((len(line) for line in s.splitlines()), default=0)
                     max_len = max(max_len, length)
-                ws.column_dimensions[get_column_letter(col_idx)].width = min(max_width, max(min_width, max_len + 3))
+                ws.column_dimensions[get_column_letter(col_idx)].width = min(
+                    max_width, max(min_width, max_len + 3)
+                )
             ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
             ws.page_setup.fitToWidth = 1
             ws.page_setup.fitToHeight = 0
@@ -1536,7 +1662,9 @@ def write_excel(
     rep = ExcelReport(title=title, subtitle=subtitle, palette=palette)
     for name, spec in sheets.items():
         if isinstance(spec, dict) and "data" in spec:
-            ws = rep.add_sheet(name, title=spec.get("sheet_title", title or name), subtitle=spec.get("subtitle", subtitle))
+            ws = rep.add_sheet(
+                name, title=spec.get("sheet_title", title or name), subtitle=spec.get("subtitle", subtitle)
+            )
             if spec.get("kpis"):
                 rep.add_kpis(ws, spec["kpis"])
             rep.add_table(
@@ -1556,9 +1684,6 @@ def write_excel(
             ws = rep.add_sheet(name, title=title or name, subtitle=subtitle)
             rep.add_table(ws, spec, formats=formats, total_row=total_row)
     return rep.save(path)
-
-
-# ---------------------------------------------------------------- Matplotlib Chart Helpers
 
 
 def _fmt_currency(val: float, decimals: int, suffix: str = "") -> str:
@@ -1609,7 +1734,7 @@ def _fmt_num(val: float, fmt: str | None, *, pct_fraction: bool = True) -> str:
         return f"{val:,.1f}"
     try:
         return format(val, fmt)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return f"{val:,.1f}"
 
 
@@ -1712,15 +1837,19 @@ def save_bar(
         color = PALETTE[idx % len(PALETTE)]
         if stacked:
             base = np.where(arr >= 0, bottom_pos, bottom_neg)
-            bars = ax.barh(pos, arr, height=width, left=base, label=name, color=color) if horizontal else ax.bar(
-                pos, arr, width=width, bottom=base, label=name, color=color
+            bars = (
+                ax.barh(pos, arr, height=width, left=base, label=name, color=color)
+                if horizontal
+                else ax.bar(pos, arr, width=width, bottom=base, label=name, color=color)
             )
             bottom_pos = np.where(arr >= 0, bottom_pos + arr, bottom_pos)
             bottom_neg = np.where(arr < 0, bottom_neg + arr, bottom_neg)
         else:
             offset = (idx - (k - 1) / 2.0) * width
-            bars = ax.barh(pos + offset, arr, height=width * 0.92, label=name, color=color) if horizontal else ax.bar(
-                pos + offset, arr, width=width * 0.92, label=name, color=color
+            bars = (
+                ax.barh(pos + offset, arr, height=width * 0.92, label=name, color=color)
+                if horizontal
+                else ax.bar(pos + offset, arr, width=width * 0.92, label=name, color=color)
             )
         if show_values and not stacked and k <= 3 and n <= 12:
             for bar, v in zip(bars, arr, strict=False):
@@ -1790,7 +1919,15 @@ def save_line(
     fig, ax = plt.subplots(figsize=figsize)
     for idx, (name, vals) in enumerate(pairs):
         color = PALETTE[idx % len(PALETTE)]
-        ax.plot(xs, vals, marker="o" if len(xs) <= 18 else None, linewidth=2.2, markersize=4.5, label=name, color=color)
+        ax.plot(
+            xs,
+            vals,
+            marker="o" if len(xs) <= 18 else None,
+            linewidth=2.2,
+            markersize=4.5,
+            label=name,
+            color=color,
+        )
         if area:
             ax.fill_between(xs, vals, alpha=0.12, color=color)
         if vals and len(pairs) <= 4:
@@ -1807,7 +1944,11 @@ def save_line(
 
     step = max(1, len(x_labels) // 10)
     ax.set_xticks(xs[::step])
-    ax.set_xticklabels(x_labels[::step], rotation=20 if len(x_labels) > 8 else 0, ha="right" if len(x_labels) > 8 else "center")
+    ax.set_xticklabels(
+        x_labels[::step],
+        rotation=20 if len(x_labels) > 8 else 0,
+        ha="right" if len(x_labels) > 8 else "center",
+    )
     if ylabel:
         ax.set_ylabel(ylabel)
     if title:
@@ -1845,7 +1986,9 @@ def _label_kind(label: str) -> str:
     return re.sub(r"\d+[aefpb]?\b|\b(opening|starting|start|beginning|initial)\b|[\W\d_]", "", text)
 
 
-def waterfall_totals(labels: list[str], values: list[float], marks: list[bool | None] | None = None) -> set[int]:
+def waterfall_totals(
+    labels: list[str], values: list[float], marks: list[bool | None] | None = None
+) -> set[int]:
     """Which bars of a waterfall are totals, drawn from zero, when nobody said: the first, which opens it, and any later
     one that comes last and is called a total, or that the bars before it add up to, but for rounding, and whose name fits.
 
@@ -1863,7 +2006,9 @@ def waterfall_totals(labels: list[str], values: list[float], marks: list[bool | 
         places = max(places, _decimals(value))
         named, is_end = bool(_TOTAL_LABEL.match(label)), bool(_END_LABEL.match(label))
         no_level = bool(_CHANGE_LABEL.search(label)) or (i > 0 and kinds[i] == kinds[i - 1])
-        is_level = not no_level and (bool(_LEVEL_LABEL.search(label)) or (last and kinds[i] != "" and kinds[i] == kinds[0]))
+        is_level = not no_level and (
+            bool(_LEVEL_LABEL.search(label)) or (last and kinds[i] != "" and kinds[i] == kinds[0])
+        )
         rounding = min(0.5 * 10**-places * (i + 1), (0.05 if is_end else 0.005) * abs(value))
         if last and (is_end or is_level):
             rounding = 0.05 * abs(running)

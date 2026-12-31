@@ -16,7 +16,7 @@ from typing import Any
 
 _GRID = 24_000
 _SCALE = 1_000.0
-_KAPPA = 0.552284749831  # 4*(sqrt(2)-1)/3 for cubic Bezier circle approximation
+_KAPPA = 0.552284749831
 _HEX_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
 _VALID_SCHEME_CLRS = frozenset(
     {
@@ -140,10 +140,8 @@ def _ic(name: str, category: str, *strokes: str, fills: tuple[str, ...] = ()) ->
     return name, IconDef(name=name, category=category, strokes=strokes, fills=fills)
 
 
-# Curated offline corporate vector icon catalog (24x24 Lucide-style proportions).
 ICON_CATALOG: dict[str, IconDef] = dict(
     [
-        # ---------------- Finance & Markets ----------------
         _ic(
             "dollar",
             "finance",
@@ -244,9 +242,17 @@ ICON_CATALOG: dict[str, IconDef] = dict(
             "coins",
             "finance",
             _ellipse(9.5, 7, 6.5, 3),
-            _move(3, 7) + _line_to(3, 13) + _cubic_to(3, 14.7, 5.9, 16, 9.5, 16) + _cubic_to(13.1, 16, 16, 14.7, 16, 13) + _line_to(16, 7),
+            _move(3, 7)
+            + _line_to(3, 13)
+            + _cubic_to(3, 14.7, 5.9, 16, 9.5, 16)
+            + _cubic_to(13.1, 16, 16, 14.7, 16, 13)
+            + _line_to(16, 7),
             _ellipse(15, 13.5, 6, 2.8),
-            _move(9, 16) + _line_to(9, 18.5) + _cubic_to(9, 20, 11.7, 21.2, 15, 21.2) + _cubic_to(18.3, 21.2, 21, 20, 21, 18.5) + _line_to(21, 13.5),
+            _move(9, 16)
+            + _line_to(9, 18.5)
+            + _cubic_to(9, 20, 11.7, 21.2, 15, 21.2)
+            + _cubic_to(18.3, 21.2, 21, 20, 21, 18.5)
+            + _line_to(21, 13.5),
         ),
         _ic(
             "scale",
@@ -289,12 +295,22 @@ ICON_CATALOG: dict[str, IconDef] = dict(
         _ic(
             "receipt",
             "finance",
-            _poly((5, 3), (19, 3), (19, 21), (16.5, 19), (14.25, 21), (12, 19), (9.75, 21), (7.5, 19), (5, 21), close=True),
+            _poly(
+                (5, 3),
+                (19, 3),
+                (19, 21),
+                (16.5, 19),
+                (14.25, 21),
+                (12, 19),
+                (9.75, 21),
+                (7.5, 19),
+                (5, 21),
+                close=True,
+            ),
             _seg(8.5, 8, 15.5, 8),
             _seg(8.5, 12, 15.5, 12),
             _seg(8.5, 15.5, 12.5, 15.5),
         ),
-        # ---------------- Strategy & Performance ----------------
         _ic(
             "target",
             "strategy",
@@ -363,10 +379,7 @@ ICON_CATALOG: dict[str, IconDef] = dict(
         _ic(
             "lightbulb",
             "strategy",
-            _move(9, 17)
-            + _line_to(15, 17)
-            + _move(9.5, 20.5)
-            + _line_to(14.5, 20.5),
+            _move(9, 17) + _line_to(15, 17) + _move(9.5, 20.5) + _line_to(14.5, 20.5),
             _move(9, 14.5)
             + _cubic_to(6.2, 12.8, 5.5, 9.5, 6.5, 6.8)
             + _cubic_to(7.5, 4.2, 9.6, 2.8, 12, 2.8)
@@ -424,7 +437,9 @@ ICON_CATALOG: dict[str, IconDef] = dict(
         _ic(
             "sparkles",
             "strategy",
-            _poly((12, 2.5), (14, 9), (20.5, 11), (14, 13), (12, 19.5), (10, 13), (3.5, 11), (10, 9), close=True),
+            _poly(
+                (12, 2.5), (14, 9), (20.5, 11), (14, 13), (12, 19.5), (10, 13), (3.5, 11), (10, 9), close=True
+            ),
             _seg(19, 3, 19, 6.5),
             _seg(17.25, 4.75, 20.75, 4.75),
             _seg(5, 17, 5, 20.5),
@@ -437,12 +452,13 @@ ICON_CATALOG: dict[str, IconDef] = dict(
             _seg(12, 14, 16.5, 9.5),
             _circle(12, 14, 1.5),
         ),
-        # ---------------- Organization & People ----------------
         _ic(
             "users",
             "people",
             _circle(9, 7.5, 3.2),
-            _move(2.5, 20) + _cubic_to(2.5, 15.8, 5.4, 13.5, 9, 13.5) + _cubic_to(12.6, 13.5, 15.5, 15.8, 15.5, 20),
+            _move(2.5, 20)
+            + _cubic_to(2.5, 15.8, 5.4, 13.5, 9, 13.5)
+            + _cubic_to(12.6, 13.5, 15.5, 15.8, 15.5, 20),
             _circle(16.5, 8.5, 2.6),
             _move(16.5, 13.8) + _cubic_to(19.5, 14.2, 21.5, 16.2, 21.5, 20),
         ),
@@ -534,7 +550,21 @@ ICON_CATALOG: dict[str, IconDef] = dict(
         _ic(
             "phone",
             "people",
-            _poly((5, 3.5), (9, 3.5), (10.5, 8), (8, 10), (14, 16), (16, 13.5), (20.5, 15), (20.5, 19), (17.5, 20.5), (10, 17.5), (6.5, 14), (3.5, 6.5), close=True),
+            _poly(
+                (5, 3.5),
+                (9, 3.5),
+                (10.5, 8),
+                (8, 10),
+                (14, 16),
+                (16, 13.5),
+                (20.5, 15),
+                (20.5, 19),
+                (17.5, 20.5),
+                (10, 17.5),
+                (6.5, 14),
+                (3.5, 6.5),
+                close=True,
+            ),
         ),
         _ic(
             "map_pin",
@@ -550,11 +580,19 @@ ICON_CATALOG: dict[str, IconDef] = dict(
         _ic(
             "message",
             "people",
-            _poly((3.5, 4.5), (20.5, 4.5), (20.5, 16.5), (9, 16.5), (4.5, 20.5), (4.5, 16.5), (3.5, 16.5), close=True),
+            _poly(
+                (3.5, 4.5),
+                (20.5, 4.5),
+                (20.5, 16.5),
+                (9, 16.5),
+                (4.5, 20.5),
+                (4.5, 16.5),
+                (3.5, 16.5),
+                close=True,
+            ),
             _seg(7.5, 9, 16.5, 9),
             _seg(7.5, 12.5, 13.5, 12.5),
         ),
-        # ---------------- Risk, Legal & Governance ----------------
         _ic(
             "shield",
             "governance",
@@ -595,14 +633,21 @@ ICON_CATALOG: dict[str, IconDef] = dict(
             "lock",
             "governance",
             _rrect(4.5, 10.5, 15, 10.5, 2.0),
-            _move(8, 10.5) + _line_to(8, 7.5) + _cubic_to(8, 4.8, 9.8, 3, 12, 3) + _cubic_to(14.2, 3, 16, 4.8, 16, 7.5) + _line_to(16, 10.5),
+            _move(8, 10.5)
+            + _line_to(8, 7.5)
+            + _cubic_to(8, 4.8, 9.8, 3, 12, 3)
+            + _cubic_to(14.2, 3, 16, 4.8, 16, 7.5)
+            + _line_to(16, 10.5),
             fills=(_circle(12, 15.5, 1.3),),
         ),
         _ic(
             "unlock",
             "governance",
             _rrect(4.5, 10.5, 15, 10.5, 2.0),
-            _move(8, 10.5) + _line_to(8, 7.5) + _cubic_to(8, 4.8, 9.8, 3, 12, 3) + _cubic_to(14, 3, 15.5, 4.2, 15.8, 6),
+            _move(8, 10.5)
+            + _line_to(8, 7.5)
+            + _cubic_to(8, 4.8, 9.8, 3, 12, 3)
+            + _cubic_to(14, 3, 15.5, 4.2, 15.8, 6),
             fills=(_circle(12, 15.5, 1.3),),
         ),
         _ic(
@@ -691,7 +736,6 @@ ICON_CATALOG: dict[str, IconDef] = dict(
             "governance",
             _poly((3, 4), (21, 4), (14, 12.5), (14, 19.5), (10, 17.5), (10, 12.5), close=True),
         ),
-        # ---------------- Tech, Ops & ESG ----------------
         _ic(
             "cpu",
             "tech",
@@ -710,7 +754,11 @@ ICON_CATALOG: dict[str, IconDef] = dict(
             "database",
             "tech",
             _ellipse(12, 5.5, 8, 2.8),
-            _move(4, 5.5) + _line_to(4, 18.5) + _cubic_to(4, 20.1, 7.6, 21.3, 12, 21.3) + _cubic_to(16.4, 21.3, 20, 20.1, 20, 18.5) + _line_to(20, 5.5),
+            _move(4, 5.5)
+            + _line_to(4, 18.5)
+            + _cubic_to(4, 20.1, 7.6, 21.3, 12, 21.3)
+            + _cubic_to(16.4, 21.3, 20, 20.1, 20, 18.5)
+            + _line_to(20, 5.5),
             _move(4, 12) + _cubic_to(4, 13.6, 7.6, 14.8, 12, 14.8) + _cubic_to(16.4, 14.8, 20, 13.6, 20, 12),
         ),
         _ic(
@@ -860,7 +908,6 @@ ICON_CATALOG: dict[str, IconDef] = dict(
 )
 
 ICON_ALIASES: dict[str, str] = {
-    # Finance
     "money": "dollar",
     "revenue": "dollar",
     "profit": "dollar",
@@ -915,7 +962,6 @@ ICON_ALIASES: dict[str, str] = {
     "payment": "credit_card",
     "invoice": "receipt",
     "expense": "receipt",
-    # Strategy
     "goal": "target",
     "objective": "target",
     "focus": "target",
@@ -943,7 +989,6 @@ ICON_ALIASES: dict[str, str] = {
     "value": "diamond",
     "ai": "sparkles",
     "magic": "sparkles",
-    # People & Org
     "team": "users",
     "people": "users",
     "headcount": "users",
@@ -980,7 +1025,6 @@ ICON_ALIASES: dict[str, str] = {
     "region": "map_pin",
     "chat": "message",
     "feedback": "message",
-    # Risk & Governance
     "security": "shield",
     "protection": "shield",
     "defense": "shield",
@@ -1016,7 +1060,6 @@ ICON_ALIASES: dict[str, str] = {
     "due_diligence": "search",
     "privacy": "lock",
     "access": "key",
-    # Tech & Ops & ESG
     "tech": "cpu",
     "technology": "cpu",
     "compute": "cpu",
@@ -1073,7 +1116,6 @@ def resolve_icon_name(name: str | None) -> str | None:
         return raw
     if raw in ICON_ALIASES:
         return ICON_ALIASES[raw]
-    # Try matching individual tokens (e.g. "revenue_growth" -> "growth" -> "trending_up")
     for tok in raw.split("_"):
         if tok in ICON_CATALOG:
             return tok
@@ -1139,7 +1181,7 @@ def render_icon_shapes(
         ln_xml = (
             f'<a:ln w="9525"><a:solidFill>{_clr_xml(badge_border)}</a:solidFill></a:ln>'
             if badge_border
-            else '<a:ln><a:noFill/></a:ln>'
+            else "<a:ln><a:noFill/></a:ln>"
         )
         shapes.append(
             "<p:sp>"
@@ -1157,13 +1199,11 @@ def render_icon_shapes(
         icon_sz = max(40_000, size - 2 * pad)
 
     clr = _clr_xml(color)
-    # Scale stroke width proportionally (~1.9px on a 24px grid), clamped for crisp rendering.
     stroke_w = max(12_700, min(38_100, int(icon_sz * 0.08)))
 
     if ic.strokes:
         path_elems = "".join(
-            f'<a:path w="{_GRID}" h="{_GRID}" fill="none" stroke="1">{p}</a:path>'
-            for p in ic.strokes
+            f'<a:path w="{_GRID}" h="{_GRID}" fill="none" stroke="1">{p}</a:path>' for p in ic.strokes
         )
         shapes.append(
             "<p:sp>"
@@ -1181,8 +1221,7 @@ def render_icon_shapes(
 
     if ic.fills:
         fill_elems = "".join(
-            f'<a:path w="{_GRID}" h="{_GRID}" fill="norm" stroke="0">{p}</a:path>'
-            for p in ic.fills
+            f'<a:path w="{_GRID}" h="{_GRID}" fill="norm" stroke="0">{p}</a:path>' for p in ic.fills
         )
         shapes.append(
             "<p:sp>"
@@ -1192,7 +1231,7 @@ def render_icon_shapes(
             '<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/>'
             f"<a:pathLst>{fill_elems}</a:pathLst></a:custGeom>"
             f"<a:solidFill>{clr}</a:solidFill>"
-            '<a:ln><a:noFill/></a:ln>'
+            "<a:ln><a:noFill/></a:ln>"
             "</p:spPr>"
             '<p:txBody><a:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0"/><a:lstStyle/><a:p/></p:txBody>'
             "</p:sp>"

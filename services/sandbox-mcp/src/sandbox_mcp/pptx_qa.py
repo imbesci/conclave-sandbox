@@ -53,13 +53,13 @@ def _safe_int(val: str | int | None, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return default
     if isinstance(val, int):
-        return val if -10**12 <= val <= 10**12 else default
+        return val if -(10**12) <= val <= 10**12 else default
     try:
         s = val.strip()
         if not s or len(s) > 18:
             return default
         v = int(s)
-        return v if -10**12 <= v <= 10**12 else default
+        return v if -(10**12) <= v <= 10**12 else default
     except (ValueError, TypeError, AttributeError):
         return default
 
@@ -88,12 +88,9 @@ def _ordered_slide_parts(parts: dict[str, bytes]) -> list[str]:
     try:
         pres = _parse_xml(parts["ppt/presentation.xml"])
         rels = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
-    except Exception:  # noqa: BLE001
+    except Exception:
         return []
-    rid_map = {
-        rel.get("Id", ""): rel.get("Target", "")
-        for rel in rels.findall(f"{{{_NS_REL}}}Relationship")
-    }
+    rid_map = {rel.get("Id", ""): rel.get("Target", "") for rel in rels.findall(f"{{{_NS_REL}}}Relationship")}
     out: list[str] = []
     for sld_id in pres.findall(f".//{{{_NS_P}}}sldIdLst/{{{_NS_P}}}sldId"):
         rid = sld_id.get(f"{{{_NS_OREL}}}id", "")
@@ -168,7 +165,6 @@ def _estimate_paragraph_height_pt(
     min_sz = 999_999
     max_sz = 0
 
-    # Collect (token_text, r_sz, r_bold) stream, preserving explicit <a:br/> line breaks
     segments: list[list[tuple[str, int, bool]]] = [[]]
     for ch in p_el:
         loc = _local_name(ch.tag)
@@ -205,7 +201,6 @@ def _estimate_paragraph_height_pt(
         cur_line_pt = 0.0
         for run_txt, rsz, rbold in seg:
             pt = max(6.0, rsz / 100.0)
-            # Tokenize preserving spaces so cross-run words and spacing wrap accurately
             tokens = re.findall(r"\S+|\s+", run_txt)
             for tok in tokens:
                 tw = _char_width_pt(tok, rsz, bold=rbold)
@@ -291,8 +286,6 @@ def _extract_placeholder_default_style(
                 if hx:
                     fg_found = hx
 
-    # Pass 1: exact (type, idx) match on layout then master;
-    # Pass 2: semantic type match ONLY on master — never bleed styles from a sibling placeholder on the layout!
     for exact_idx, roots in ((True, (layout_root, master_root)), (False, (master_root,))):
         if sz_found is not None and algn_found is not None and fg_found is not None:
             break
@@ -311,7 +304,6 @@ def _extract_placeholder_default_style(
                     continue
                 _read_sp_style(sp)
 
-    # Fallback to master txStyles (titleStyle / bodyStyle / otherStyle)
     if master_root is not None and (sz_found is None or algn_found is None or fg_found is None):
         tx_styles = master_root.find(f"{{{_NS_P}}}txStyles")
         if tx_styles is not None:
@@ -419,7 +411,7 @@ def audit_pptx_layout(
         if part_name not in parsed_cache:
             try:
                 parsed_cache[part_name] = _parse_xml(parts[part_name])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 parsed_cache[part_name] = None
         return parsed_cache[part_name]
 
@@ -441,7 +433,7 @@ def audit_pptx_layout(
             }
         )
 
-    tol = round(55_000 * scale)  # ~0.06 in tolerance
+    tol = round(55_000 * scale)
 
     for s_idx in wanted:
         spath = ordered[s_idx]
@@ -449,7 +441,6 @@ def audit_pptx_layout(
         if sroot is None:
             continue
 
-        # Locate layout & master for this slide
         layout_part: str | None = None
         sr_path = _rel_path_for(spath)
         if sr_path in parts:
@@ -476,7 +467,6 @@ def audit_pptx_layout(
             or "FFFFFF"
         )
 
-        # Build placeholder bounds lookup from layout
         ph_bounds: dict[tuple[str, str | None], tuple[int, int, int, int]] = {}
         if lay_spec:
             for ph in lay_spec.placeholders:
@@ -484,16 +474,17 @@ def audit_pptx_layout(
                     ph_bounds[(ph.ph_type, ph.idx)] = (ph.x, ph.y, ph.cx, ph.cy)
                     ph_bounds.setdefault((ph.ph_type, None), (ph.x, ph.y, ph.cx, ph.cy))
 
-        # Collect filled background shapes (order preserved: later shapes sit on top of earlier ones)
         bg_shapes: list[tuple[str, tuple[int, int, int, int], str, bool]] = []
         slide_occluders: list[tuple[int, int, int, int]] = []
         pic_rects: list[tuple[int, int, int, int]] = []
         text_boxes: list[dict[str, Any]] = []
         table_boxes: list[tuple[str, tuple[int, int, int, int]]] = []
 
-        # Respect showMasterSp on BOTH slide AND layout (H3d)
         slide_shows_master = (sroot.get("showMasterSp") or "1").strip().lower() not in ("0", "false")
-        layout_shows_master = lroot is None or (lroot.get("showMasterSp") or "1").strip().lower() not in ("0", "false")
+        layout_shows_master = lroot is None or (lroot.get("showMasterSp") or "1").strip().lower() not in (
+            "0",
+            "false",
+        )
         bg_sources: list[tuple[str, LET._Element | None]] = []
         if slide_shows_master and layout_shows_master:
             bg_sources.append(("master", mroot))
@@ -534,7 +525,6 @@ def audit_pptx_layout(
         if sp_tree is None:
             continue
 
-        # 1. Inspect direct shapes, pictures & tables on the slide (bounded for M3 DoS safety)
         for node in list(sp_tree)[:_MAX_SHAPES_PER_SLIDE]:
             tag = _local_name(node.tag)
             if tag == "pic":
@@ -570,16 +560,14 @@ def audit_pptx_layout(
                 txbody = node.find(f"{{{_NS_P}}}txBody")
                 p_els = txbody.findall(f"{{{_NS_A}}}p") if txbody is not None else []
                 full_txt = "\n".join(
-                    "".join(t.text or "" for t in p.findall(f".//{{{_NS_A}}}t")).strip()
-                    for p in p_els
+                    "".join(t.text or "" for t in p.findall(f".//{{{_NS_A}}}t")).strip() for p in p_els
                 ).strip()
 
                 if fill_hx and not full_txt:
                     area_frac = (cx * cy) / max(1, slide_w * slide_h)
-                    is_hairline_rule = (
-                        any(k in sname for k in ("Rule", "Track", "Divider"))
-                        or min(cx, cy) <= int(24_000 * scale)
-                    )
+                    is_hairline_rule = any(k in sname for k in ("Rule", "Track", "Divider")) or min(
+                        cx, cy
+                    ) <= int(24_000 * scale)
                     is_accent_bar = (
                         not is_hairline_rule
                         and area_frac < 0.06
@@ -680,7 +668,6 @@ def audit_pptx_layout(
                 est_h_emu = round(est_h_pt * 12_700.0)
                 avail_h_emu = max(80_000, cy - t_ins - b_ins)
 
-                # Overflow check
                 if est_h_emu > int(avail_h_emu * (1.45 if has_norm_autofit else 1.18)):
                     _add_issue(
                         s_idx,
@@ -698,15 +685,17 @@ def audit_pptx_layout(
                         f"Text '{full_txt[:42]}' tightly exceeds box height ({est_h_emu / 914400:.2f} in vs {avail_h_emu / 914400:.2f} in)",
                     )
 
-                # Out-of-bounds check (including estimated overflow bottom)
                 eff_h = max(cy, est_h_emu + t_ins + b_ins) if not has_norm_autofit else cy
                 if x < -tol or y < -tol or x + cx > slide_w + tol or y + eff_h > slide_h + tol:
-                    over_in = max(
-                        max(0, -x),
-                        max(0, -y),
-                        max(0, (x + cx) - slide_w),
-                        max(0, (y + eff_h) - slide_h),
-                    ) / 914_400.0
+                    over_in = (
+                        max(
+                            max(0, -x),
+                            max(0, -y),
+                            max(0, (x + cx) - slide_w),
+                            max(0, (y + eff_h) - slide_h),
+                        )
+                        / 914_400.0
+                    )
                     _add_issue(
                         s_idx,
                         "high" if over_in > 0.15 * scale else "medium",
@@ -715,7 +704,6 @@ def audit_pptx_layout(
                         f"Text shape '{full_txt[:36]}' extends {over_in:.2f} in past slide edge",
                     )
 
-                # Micro-font check (exclude intentional bottom footers/page numbers)
                 if min_eff_sz < 999_999 and y < int(slide_h * 0.88):
                     norm_pt = (min_eff_sz / 100.0) / scale
                     if norm_pt < 7.8:
@@ -727,7 +715,6 @@ def audit_pptx_layout(
                             f"Effective font size {min_eff_sz / 100.0:.1f}pt ({norm_pt:.1f}pt normalized at {scale:.2f}x canvas) is below 8pt floor",
                         )
 
-                # Contrast check (skip when text sits over a raster photo without its own solid fill)
                 if sample_fg:
                     mid_x, mid_y = x + cx // 2, y + cy // 2
                     over_pic = (not fill_hx) and any(_point_in_rect(mid_x, mid_y, pr) for pr in pic_rects)
@@ -801,26 +788,29 @@ def audit_pptx_layout(
                         rpr = tc.find(f".//{{{_NS_A}}}rPr")
                         csz = _safe_int(rpr.get("sz") if rpr is not None else None, 0) or int(1100 * scale)
                         cbold = rpr is not None and rpr.get("b") == "1"
-                        clines = _estimate_lines(ctxt, max(80_000, cw - int(160_000 * scale)), csz, bold=cbold)
+                        clines = _estimate_lines(
+                            ctxt, max(80_000, cw - int(160_000 * scale)), csz, bold=cbold
+                        )
                         need_h = round((clines * (csz / 100.0) * 1.18) * 12_700.0) + int(60_000 * scale)
                         row_eff_h = max(row_eff_h, need_h)
                         if tr_h > 0 and need_h > int(tr_h * 1.28):
                             row_over = True
-                    # M2: PowerPoint expands rows whose wrapped cell text exceeds declared <a:tr h>
                     rows_h_sum += max(tr_h, row_eff_h)
                     if row_over:
                         overflow_rows += 1
 
-                # M2: Measure actual rendered table height as max(frame cy, summed row heights)
                 eff_tbl_h = max(cy, rows_h_sum)
                 table_boxes.append((tname, (x, y, cx, eff_tbl_h)))
                 if x < -tol or y < -tol or x + cx > slide_w + tol or y + eff_tbl_h > slide_h + tol:
-                    over_in = max(
-                        max(0, -x),
-                        max(0, -y),
-                        max(0, (x + cx) - slide_w),
-                        max(0, (y + eff_tbl_h) - slide_h),
-                    ) / 914_400.0
+                    over_in = (
+                        max(
+                            max(0, -x),
+                            max(0, -y),
+                            max(0, (x + cx) - slide_w),
+                            max(0, (y + eff_tbl_h) - slide_h),
+                        )
+                        / 914_400.0
+                    )
                     _add_issue(
                         s_idx,
                         "high" if over_in > 0.12 * scale else "medium",
@@ -829,12 +819,22 @@ def audit_pptx_layout(
                         f"Table extends {over_in:.2f} in outside slide bounds",
                     )
                 if cramped_cols:
-                    _add_issue(s_idx, "medium", "table_cramped", tname, f"{cramped_cols} narrow column(s) below readable width")
+                    _add_issue(
+                        s_idx,
+                        "medium",
+                        "table_cramped",
+                        tname,
+                        f"{cramped_cols} narrow column(s) below readable width",
+                    )
                 if overflow_rows:
-                    _add_issue(s_idx, "medium", "table_overflow", tname, f"{overflow_rows} table row(s) have wrapped text taller than row height")
+                    _add_issue(
+                        s_idx,
+                        "medium",
+                        "table_overflow",
+                        tname,
+                        f"{overflow_rows} table row(s) have wrapped text taller than row height",
+                    )
 
-        # 2. Pairwise text-vs-text and text-vs-table collision detection (bounded for M3)
-        # Drop master/layout text shapes hidden underneath an opaque slide panel or photo (e.g. Canva cover)
         visible_boxes: list[dict[str, Any]] = []
         for tb in text_boxes:
             if tb["is_master"] and slide_occluders:
@@ -859,7 +859,6 @@ def audit_pptx_layout(
                     continue
                 min_area = min(area_a, max(1, br[2] * br[3]))
                 overlap_ratio = inter / min_area
-                # H3b: Skip duplicate master/layout text stamped directly onto slide at the same spot (e.g. Canva templates)
                 if a["is_master"] != b["is_master"]:
                     na, nb = a["norm_text"], b["norm_text"]
                     if na and nb and (na == nb or (overlap_ratio >= 0.45 and (na in nb or nb in na))):

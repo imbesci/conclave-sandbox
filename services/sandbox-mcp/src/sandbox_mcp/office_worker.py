@@ -114,8 +114,6 @@ def _apply_resource_limits() -> None:
             resource.setrlimit(rlimit_name, (cap, hard))
         except (ValueError, OSError):
             pass
-    # On Linux, enforce hard virtual address-space cap (with RAYON_NUM_THREADS=2 & MALLOC_ARENA_MAX=2 so
-    # many-core hosts do not reserve gigabytes of per-thread glibc/Rayon arenas!).
     if sys.platform.startswith("linux") and hasattr(resource, "RLIMIT_AS"):
         mem_bytes = max(128, DEFAULT_WORKER_MEM_MB) * 1024 * 1024
         try:
@@ -210,15 +208,18 @@ def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
             out_bytes, meta = create_pptx(provenance=prov, **params)
         else:
             raise ValueError("unsupported format")
-        return {"ok": True, "data_b64": base64.b64encode(out_bytes).decode("ascii"), "meta": meta, "format": fmt}
+        return {
+            "ok": True,
+            "data_b64": base64.b64encode(out_bytes).decode("ascii"),
+            "meta": meta,
+            "format": fmt,
+        }
 
     if action == "mutate":
         filename = params.pop("filename", None)
         raw_blobs = params.pop("asset_blobs_b64", None)
         blob_map: dict[str, bytes] = (
-            {str(k): base64.b64decode(v) for k, v in raw_blobs.items()}
-            if isinstance(raw_blobs, dict)
-            else {}
+            {str(k): base64.b64decode(v) for k, v in raw_blobs.items()} if isinstance(raw_blobs, dict) else {}
         )
         pack_tpl_key = params.pop("pack_template_key", None)
         if pack_tpl_key is not None and str(pack_tpl_key) in blob_map:
@@ -247,7 +248,12 @@ def _dispatch(req: dict[str, Any]) -> dict[str, Any]:
         else:
             out_bytes, meta = mutate_pptx(data, provenance=prov, **params)
             fmt = "pptx"
-        return {"ok": True, "data_b64": base64.b64encode(out_bytes).decode("ascii"), "meta": meta, "format": fmt}
+        return {
+            "ok": True,
+            "data_b64": base64.b64encode(out_bytes).decode("ascii"),
+            "meta": meta,
+            "format": fmt,
+        }
 
     raise ValueError("unknown worker action")
 
@@ -259,7 +265,7 @@ def _safe_error_message(exc: Exception) -> str:
     """What went wrong, on one short line and without a traceback (M1). The caller labels it like any other output, so it
     may quote the caller's own file and operations."""
     msg = " ".join(str(exc).split())
-    if not (isinstance(exc, ValueError) and msg):  # ours say it all; others mean little without their type
+    if not (isinstance(exc, ValueError) and msg):
         msg = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
     return msg if len(msg) <= MAX_ERROR_CHARS else f"{msg[: MAX_ERROR_CHARS - 1]}…"
 
@@ -272,7 +278,7 @@ def _died(exit_code: int | None, stderr: str) -> str:
 def _run_request_safe(req: dict[str, Any]) -> dict[str, Any]:
     try:
         return _dispatch(req)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return {"ok": False, "error": _safe_error_message(exc)}
 
 
@@ -483,10 +489,10 @@ async def run_office_in_executor(
         f"CONCLAVE_OFFICE_WORKER_CPU_S={eff_timeout} "
         f"CONCLAVE_OFFICE_WORKER_FSIZE_MB={DEFAULT_WORKER_FSIZE_MB}"
     )
-    # Issue 3: Run isolated (`-I`: implies -E, -P, -s) from read-only `/` so agent-writable `/work`
-    # and `HOME=/work` user site-packages can NEVER shadow stdlib/Extend-HQ modules!
-    py_exe = shlex.quote(backend.python()) if hasattr(backend, "python") else (
-        shlex.quote(sys.executable) if getattr(backend, "name", "") == "local" else "python3"
+    py_exe = (
+        shlex.quote(backend.python())
+        if hasattr(backend, "python")
+        else (shlex.quote(sys.executable) if getattr(backend, "name", "") == "local" else "python3")
     )
     prebaked_path = os.environ.get("CONCLAVE_SANDBOX_PREBAKED_DIR", "").strip()
     sbx_key = _office_latch_key(handle)
@@ -575,7 +581,7 @@ def main() -> None:
         raw = sys.stdin.buffer.read()
         req = json.loads(raw.decode("utf-8"))
         res = _run_request_safe(req)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         res = {"ok": False, "error": _safe_error_message(exc)}
     sys.stdout.buffer.write(json.dumps(res, default=str).encode("utf-8"))
     sys.stdout.buffer.flush()

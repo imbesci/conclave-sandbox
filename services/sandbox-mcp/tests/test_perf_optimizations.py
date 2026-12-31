@@ -18,9 +18,6 @@ from unittest.mock import MagicMock
 import pytest
 
 
-# ---------------------------------------------------------------------------
-# 1. S3 singleton client, batch delete_objects (up to 1,000 keys), & same-bucket copy_object
-# ---------------------------------------------------------------------------
 async def test_s3_singleton_client_batch_delete_and_same_bucket_copy(monkeypatch):
     import boto3
     from sandbox_mcp import snapshots as snap_mod
@@ -70,7 +67,7 @@ async def test_s3_singleton_client_batch_delete_and_same_bucket_copy(monkeypatch
             src_key = kwargs["CopySource"]["Key"]
             if src_key in self.missing_copy_keys:
                 err = RuntimeError("NoSuchKey")
-                err.response = {"Error": {"Code": "NoSuchKey"}}  # type: ignore[attr-defined]
+                err.response = {"Error": {"Code": "NoSuchKey"}}
                 raise err
             return {"CopyObjectResult": {"ETag": '"abc"'}}
 
@@ -91,7 +88,6 @@ async def test_s3_singleton_client_batch_delete_and_same_bucket_copy(monkeypatch
         store = SnapshotStore("s3://my-bucket/artifacts")
         assert store.base == "s3://my-bucket/sandbox-snapshots"
 
-        # Singleton S3 client is instantiated ONCE with max_pool_connections=64 across many calls.
         sha = hashlib.sha256(b"hello").hexdigest()
         u1 = store.blob_place("sp_1", 1, "ses_1", sha, nonce="000000000001")
         u2 = store.blob_place("sp_1", 1, "ses_2", sha, nonce="000000000002")
@@ -100,17 +96,11 @@ async def test_s3_singleton_client_batch_delete_and_same_bucket_copy(monkeypatch
         assert len(created_clients) == 1
         assert created_clients[0]["config"].max_pool_connections == 64
 
-        # Batch delete_many splits 2,350 keys into 3 delete_objects calls (1000, 1000, 350)
-        # and isolates per-key S3 Errors without dropping failed keys into `deleted`.
-        uris = [
-            f"{store.base}/sp_1/e1/ses_1/blobs/{sha}-{i:012x}"
-            for i in range(2350)
-        ]
+        uris = [f"{store.base}/sp_1/e1/ses_1/blobs/{sha}-{i:012x}" for i in range(2350)]
         fail_uri = uris[1500]
         fail_key = fail_uri.removeprefix("s3://my-bucket/")
         fake_client.fail_keys.add(fail_key)
 
-        # delete_many handles per-URI _ours() failures without aborting valid URIs in the batch!
         deleted, failed = await store.delete_many([*uris, "s3://evil-bucket/outside/blob"])
         assert len(fake_client.delete_batches) == 3
         assert sorted(len(b[1]) for b in fake_client.delete_batches) == [350, 1000, 1000]
@@ -119,7 +109,6 @@ async def test_s3_singleton_client_batch_delete_and_same_bucket_copy(monkeypatch
         assert len(failed) == 2
         assert {u for u, _ in failed} == {fail_uri, "s3://evil-bucket/outside/blob"}
 
-        # Same-bucket S3 copy uses server-side copy_object + HEAD verification (ContentLength + ChecksumSHA256).
         import base64
 
         sha_b64 = base64.b64encode(bytes.fromhex(sha)).decode("ascii")
@@ -134,18 +123,15 @@ async def test_s3_singleton_client_batch_delete_and_same_bucket_copy(monkeypatch
         assert cc["ServerSideEncryption"] == "aws:kms"
         assert cc["SSEKMSEncryptionContext"]
 
-        # ContentLength mismatch on HEAD falls back cleanly to verified streaming copy!
         fake_client.head_response = {"ContentLength": 999, "ChecksumSHA256": sha_b64}
         total_fb1 = await store.copy(u1, u2, "sp_1", sha, expected_bytes=5)
         assert total_fb1 == 5 and len(fake_client.get_calls) == 1 and len(fake_client.upload_calls) == 1
 
-        # ChecksumSHA256 mismatch on HEAD also falls back to verified streaming copy!
         bad_b64 = base64.b64encode(b"\x00" * 32).decode("ascii")
         fake_client.head_response = {"ContentLength": 5, "ChecksumSHA256": bad_b64}
         total_fb2 = await store.copy(u1, u2, "sp_1", sha, expected_bytes=5)
         assert total_fb2 == 5 and len(fake_client.get_calls) == 2 and len(fake_client.upload_calls) == 2
 
-        # Missing source raises SnapshotMissing on 404/NoSuchKey.
         fake_client.missing_copy_keys.add(u1.removeprefix("s3://my-bucket/"))
         with pytest.raises(SnapshotMissing):
             await store.copy(u1, u2, "sp_1", sha, expected_bytes=5)
@@ -153,9 +139,6 @@ async def test_s3_singleton_client_batch_delete_and_same_bucket_copy(monkeypatch
         snap_mod._s3_client.cache_clear()
 
 
-# ---------------------------------------------------------------------------
-# 2. Single-pass OOXML verify + DLP scan (opens ZipFile ONCE total)
-# ---------------------------------------------------------------------------
 def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
     from sandbox_mcp import office as office_mod
     from sandbox_mcp import server as srv_mod
@@ -196,7 +179,6 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
     assert blocked is None
     assert open_count == 1, f"expected single ZipFile open for verify + DLP, got {open_count}"
 
-    # Verify DLP still catches credentials embedded in XML parts when scanning preloaded parts!
     open_count = 0
     blocked_custom = srv_mod._verify_and_scan_office_output(
         out_bytes,
@@ -208,9 +190,11 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
     assert blocked_custom is not None and "blocked export policy" in blocked_custom
     assert open_count == 1
 
-    # Verify AWS key inside an XML part is caught via preloaded_parts with zero extra ZipFile opens.
     buf = io.BytesIO()
-    with orig_zipfile(io.BytesIO(out_bytes), "r") as zin, orig_zipfile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+    with (
+        orig_zipfile(io.BytesIO(out_bytes), "r") as zin,
+        orig_zipfile(buf, "w", zipfile.ZIP_DEFLATED) as zout,
+    ):
         for info in zin.infolist():
             raw = zin.read(info.filename)
             if info.filename == "xl/sharedStrings.xml":
@@ -227,7 +211,6 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
     assert blocked_cred is not None and "credential" in blocked_cred.lower()
     assert open_count == 1
 
-    # Regression (a): Forged file_size hiding an AWS key past declared size MUST be caught (M-2)!
     import codecs
     import struct
     import zlib
@@ -243,7 +226,6 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
                 full_data = raw_data + extra_tail
                 comp = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-zlib.MAX_WBITS)
                 cdata = comp.compress(full_data) + comp.flush()
-                # Forge declared file_size & CRC to match ONLY the clean prefix `raw_data`!
                 declared_size = len(raw_data)
                 declared_crc = zlib.crc32(raw_data) & 0xFFFFFFFF
             else:
@@ -254,13 +236,38 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
             fn_b = fname.encode("utf-8")
             lfh = struct.pack(
                 "<4sHHHHHIIIHH",
-                b"PK\x03\x04", 20, 0, 8, 0, 0, declared_crc, len(cdata), declared_size, len(fn_b), 0,
+                b"PK\x03\x04",
+                20,
+                0,
+                8,
+                0,
+                0,
+                declared_crc,
+                len(cdata),
+                declared_size,
+                len(fn_b),
+                0,
             )
             out_buf.write(lfh + fn_b + cdata)
             cdh = struct.pack(
                 "<4sHHHHHHIIIHHHHHII",
-                b"PK\x01\x02", 20, 20, 0, 8, 0, 0, declared_crc, len(cdata), declared_size,
-                len(fn_b), 0, 0, 0, 0, 0, offset,
+                b"PK\x01\x02",
+                20,
+                20,
+                0,
+                8,
+                0,
+                0,
+                declared_crc,
+                len(cdata),
+                declared_size,
+                len(fn_b),
+                0,
+                0,
+                0,
+                0,
+                0,
+                offset,
             )
             cd_records.append(cdh + fn_b)
         cd_offset = out_buf.tell()
@@ -268,12 +275,21 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
         out_buf.write(cd_blob)
         eocd = struct.pack(
             "<4sHHHHIIH",
-            b"PK\x05\x06", 0, 0, len(entries), len(entries), len(cd_blob), cd_offset, 0,
+            b"PK\x05\x06",
+            0,
+            0,
+            len(entries),
+            len(entries),
+            len(cd_blob),
+            cd_offset,
+            0,
         )
         out_buf.write(eocd)
         return out_buf.getvalue()
 
-    forged_bytes = _forge_truncated_file_size(out_bytes, "xl/sharedStrings.xml", b"<!-- AKIAIOSFODNN7EXAMPLE -->")
+    forged_bytes = _forge_truncated_file_size(
+        out_bytes, "xl/sharedStrings.xml", b"<!-- AKIAIOSFODNN7EXAMPLE -->"
+    )
     open_count = 0
     with pytest.raises(ValueError, match="declared file_size does not match decompressed stream"):
         srv_mod._verify_and_scan_office_output(
@@ -281,11 +297,13 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
         )
     assert open_count == 1
 
-    # Regression (b): UTF-32-BOM entry comment (and archive comment / extra field) holding a credential MUST be caught!
     utf32_secret = codecs.BOM_UTF32_LE + "AKIAIOSFODNN7EXAMPLE".encode("utf-32-le")
 
     buf_ic = io.BytesIO()
-    with orig_zipfile(io.BytesIO(out_bytes), "r") as zin, orig_zipfile(buf_ic, "w", zipfile.ZIP_DEFLATED) as zout:
+    with (
+        orig_zipfile(io.BytesIO(out_bytes), "r") as zin,
+        orig_zipfile(buf_ic, "w", zipfile.ZIP_DEFLATED) as zout,
+    ):
         for i, info in enumerate(zin.infolist()):
             raw = zin.read(info.filename)
             new_info = zipfile.ZipInfo(info.filename)
@@ -301,7 +319,10 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
     assert open_count == 1
 
     buf_ac = io.BytesIO()
-    with orig_zipfile(io.BytesIO(out_bytes), "r") as zin, orig_zipfile(buf_ac, "w", zipfile.ZIP_DEFLATED) as zout:
+    with (
+        orig_zipfile(io.BytesIO(out_bytes), "r") as zin,
+        orig_zipfile(buf_ac, "w", zipfile.ZIP_DEFLATED) as zout,
+    ):
         for info in zin.infolist():
             zout.writestr(info.filename, zin.read(info.filename))
         zout.comment = utf32_secret
@@ -312,14 +333,16 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
     assert blocked_ac is not None and "credential" in blocked_ac.lower()
     assert open_count == 1
 
-    # Regression (c): Stored entry containing `junk + inner.zip + trailing bytes` MUST be caught!
     inner_buf = io.BytesIO()
     with orig_zipfile(inner_buf, "w", zipfile.ZIP_DEFLATED) as inner_z:
         inner_z.writestr("secret.txt", b"AKIAIOSFODNN7EXAMPLE")
     poly_entry = b"JUNK_PREFIX_BYTES" + inner_buf.getvalue() + b"TRAILING_NON_NUL_BYTES"
 
     buf_nested = io.BytesIO()
-    with orig_zipfile(io.BytesIO(out_bytes), "r") as zin, orig_zipfile(buf_nested, "w", zipfile.ZIP_DEFLATED) as zout:
+    with (
+        orig_zipfile(io.BytesIO(out_bytes), "r") as zin,
+        orig_zipfile(buf_nested, "w", zipfile.ZIP_DEFLATED) as zout,
+    ):
         for info in zin.infolist():
             zout.writestr(info.filename, zin.read(info.filename))
         stored_info = zipfile.ZipInfo("xl/media/blob.png")
@@ -330,13 +353,9 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
         buf_nested.getvalue(), original_bytes=None, fmt="xlsx", expected_provenance=prov, extra_regex=""
     )
     assert blocked_nested is not None and "export refused" in blocked_nested.lower()
-    # Outer ZIP opens once via verify_office_output_invariants; nested archive triggers _scan_payload!
     assert open_count <= 2
 
 
-# ---------------------------------------------------------------------------
-# 3. Kubernetes thread-local ApiClient reuse & fast exponential backoff
-# ---------------------------------------------------------------------------
 def test_kubernetes_exec_reuses_thread_local_api_client_and_fast_backoff(monkeypatch):
     from kubernetes import client
     from sandbox_mcp.backends.kubernetes import KubernetesBackend
@@ -345,9 +364,10 @@ def test_kubernetes_exec_reuses_thread_local_api_client_and_fast_backoff(monkeyp
     cfg.host = "https://k8s.test"
     shared_api = client.ApiClient(configuration=cfg)
     shared_core = client.CoreV1Api(api_client=shared_api)
-    kb = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(MagicMock(), shared_core))
+    kb = KubernetesBackend(
+        namespace="sandboxes", pools={"python": "conclave-python"}, api=(MagicMock(), shared_core)
+    )
 
-    # Same thread gets the exact same CoreV1Api + ApiClient wrapper sharing the parent's REST pool.
     c1, rel1 = kb._exec_core()
     c2, rel2 = kb._exec_core()
     rel1()
@@ -356,7 +376,6 @@ def test_kubernetes_exec_reuses_thread_local_api_client_and_fast_backoff(monkeyp
     assert c1.api_client is not shared_api
     assert c1.api_client.rest_client is shared_api.rest_client
 
-    # A different thread gets its own isolated ApiClient wrapper (still sharing the same REST pool).
     other: list[object] = []
 
     def _other_thread():
@@ -369,10 +388,9 @@ def test_kubernetes_exec_reuses_thread_local_api_client_and_fast_backoff(monkeyp
     t.join(timeout=5)
     assert len(other) == 1
     assert other[0] is not c1
-    assert other[0].api_client is not c1.api_client  # type: ignore[attr-defined]
-    assert other[0].api_client.rest_client is shared_api.rest_client  # type: ignore[attr-defined]
+    assert other[0].api_client is not c1.api_client
+    assert other[0].api_client.rest_client is shared_api.rest_client
 
-    # _create_sync uses fast exponential backoff (50ms -> 100ms -> 200ms) instead of fixed 500ms sleeps.
     sleeps: list[float] = []
     monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s))
 
@@ -397,15 +415,14 @@ def test_kubernetes_exec_reuses_thread_local_api_client_and_fast_backoff(monkeyp
             )
             return SimpleNamespace(items=[pod])
 
-    kb2 = KubernetesBackend(namespace="sandboxes", pools={"python": "conclave-python"}, api=(PollCustom(), ReadyCore()))
+    kb2 = KubernetesBackend(
+        namespace="sandboxes", pools={"python": "conclave-python"}, api=(PollCustom(), ReadyCore())
+    )
     h = kb2._create_sync("sbx_fast", "conclave-python")
     assert h["pod"] == "pod-1"
     assert sleeps == [pytest.approx(0.05), pytest.approx(0.1), pytest.approx(0.2)]
 
 
-# ---------------------------------------------------------------------------
-# 4. _run_in_fresh_thread uses asyncio.Event completion (no asyncio.sleep(0.001) polling)
-# ---------------------------------------------------------------------------
 async def test_run_in_fresh_thread_event_completion_no_busy_poll(monkeypatch):
     from sandbox_mcp import server as srv_mod
 
@@ -432,7 +449,6 @@ async def test_run_in_fresh_thread_event_completion_no_busy_poll(monkeypatch):
     assert sleep_calls == [], f"expected zero asyncio.sleep polls in _run_in_fresh_thread, got {sleep_calls}"
     assert len({id(t) for t in seen_threads}) == 5
 
-    # Verify _run_in_fresh_thread does NOT call blocking thread.join() on the event loop!
     orig_join = threading.Thread.join
     loop_joins: list[str] = []
 
@@ -444,16 +460,12 @@ async def test_run_in_fresh_thread_event_completion_no_busy_poll(monkeypatch):
     assert await srv_mod._run_in_fresh_thread(lambda: 99) == 99
     assert loop_joins == [], f"expected zero blocking thread.join calls on event loop, got {loop_joins}"
 
-    # Exception and StopIteration handling remain intact.
     with pytest.raises(ValueError, match="bad"):
         await srv_mod._run_in_fresh_thread(lambda: (_ for _ in ()).throw(ValueError("bad")))
     with pytest.raises(RuntimeError, match="StopIteration"):
         await srv_mod._run_in_fresh_thread(lambda: (_ for _ in ()).throw(StopIteration()))
 
 
-# ---------------------------------------------------------------------------
-# 5. Pre-baked fs_ops & office_worker opt-in, st_uid==0, byte-hash verification & per-sandbox latch
-# ---------------------------------------------------------------------------
 async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path: Path, monkeypatch):
     from sandbox_mcp import office_worker as ow_mod
     from sandbox_mcp.backends import base as base_mod
@@ -481,29 +493,28 @@ async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path
 
         async def recording_run(handle, script, timeout, stdin=None, *, trusted=False, cpu_seconds=None):
             recorded_stdins.append(stdin or "")
-            return await orig_run(handle, script, timeout, stdin=stdin, trusted=trusted, cpu_seconds=cpu_seconds)
+            return await orig_run(
+                handle, script, timeout, stdin=stdin, trusted=trusted, cpu_seconds=cpu_seconds
+            )
 
-        local.run = recording_run  # type: ignore[method-assign]
+        local.run = recording_run
 
-        # 1. Opt-in only: when CONCLAVE_SANDBOX_PREBAKED_DIR is unset, prebaked is NEVER attempted (zero wasted execs).
         monkeypatch.delenv("CONCLAVE_SANDBOX_PREBAKED_DIR", raising=False)
         recorded_stdins.clear()
         await local.put_file(h1, "optin.txt", b"opt-in check")
         assert len(recorded_stdins) == 1 and len(recorded_stdins[0]) > 10_000
         assert await local.get_file(h1, "optin.txt") == b"opt-in check"
 
-        # 2. When CONCLAVE_SANDBOX_PREBAKED_DIR points to a non-root-owned dir (st_uid != 0), bootstrap rejects
-        #    with exit 77, falls back cleanly to stdin, and latches False ONLY for that sandbox ID!
         monkeypatch.setenv("CONCLAVE_SANDBOX_PREBAKED_DIR", str(prebaked))
         if os.geteuid() != 0:
             recorded_stdins.clear()
             await local.put_file(h1, "nonroot.txt", b"fallback nonroot")
-            assert len(recorded_stdins) == 2  # prebaked attempt rejected (exit 77) + stdin fallback
+            assert len(recorded_stdins) == 2
             assert len(recorded_stdins[-1]) > 10_000
             k1 = base_mod._sandbox_latch_key(h1)
             k2 = base_mod._sandbox_latch_key(h2)
             assert local._prebaked_fs_latch[k1] is False
-            assert k2 not in local._prebaked_fs_latch  # per-sandbox latch: h2 is unaffected!
+            assert k2 not in local._prebaked_fs_latch
 
             recorded_stdins.clear()
             res_nr = await ow_mod.run_office_in_executor(
@@ -520,8 +531,6 @@ async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path
             assert local._prebaked_office_latch[k1] is False
             assert k2 not in local._prebaked_office_latch
 
-        # 3. With st_uid == 0 (simulated via test-only stat shim in script wrapper), actual module bytes are hashed
-        #    and exec'd directly without shipping 31 KB fs_ops or 324 KB office code_b64; tampering 1 byte fails!
         shim = (
             "import os as _o\n"
             "_ol,_of=_o.lstat,_o.fstat\n"
@@ -535,9 +544,11 @@ async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path
         async def root_sim_run(handle, script, timeout, stdin=None, *, trusted=False, cpu_seconds=None):
             recorded_stdins.append(stdin or "")
             patched = script.replace("import hashlib,", shim + "import hashlib,", 1)
-            return await orig_run(handle, patched, timeout, stdin=stdin, trusted=trusted, cpu_seconds=cpu_seconds)
+            return await orig_run(
+                handle, patched, timeout, stdin=stdin, trusted=trusted, cpu_seconds=cpu_seconds
+            )
 
-        local.run = root_sim_run  # type: ignore[method-assign]
+        local.run = root_sim_run
         recorded_stdins.clear()
         await local.put_file(h2, "hi.txt", b"hello prebaked")
         assert len(recorded_stdins) == 1 and len(recorded_stdins[0]) < 500
@@ -555,10 +566,13 @@ async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path
             ),
         )
         assert res_ok["ok"] is True and res_ok["data"][:4] == b"PK\x03\x04"
-        assert len(recorded_stdins) == 1 and "code_b64" not in recorded_stdins[0] and len(recorded_stdins[0]) < 2_000
+        assert (
+            len(recorded_stdins) == 1
+            and "code_b64" not in recorded_stdins[0]
+            and len(recorded_stdins[0]) < 2_000
+        )
         assert local._prebaked_office_latch[base_mod._sandbox_latch_key(h2)] is True
 
-        # Tampering 1 byte of fs_ops.py or office.py fails actual-bytes SHA-256 verification and falls back!
         os.chmod(prebaked, 0o755)
         os.chmod(pkg_dir, 0o755)
         (prebaked / "fs_ops.py").write_bytes((prebaked / "fs_ops.py").read_bytes() + b"\n# tampered\n")
@@ -593,21 +607,16 @@ async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path
         await local.destroy(h2)
 
 
-# ---------------------------------------------------------------------------
-# 6. pptx_render fast bounded preview encoding
-# ---------------------------------------------------------------------------
 def test_pptx_render_fast_bounded_preview_image():
     from PIL import Image, ImageDraw
     from sandbox_mcp.pptx_render import _MAX_OUTPUT_IMAGE_BYTES, _encode_bounded_preview_image
 
-    # Clean corporate slide -> crisp PNG via fast compress_level=1.
     clean = Image.new("RGB", (1200, 675), (255, 255, 255))
     draw = ImageDraw.Draw(clean)
     draw.rectangle((40, 40, 1160, 120), fill=(30, 63, 158))
     data_c, mime_c, wc, hc = _encode_bounded_preview_image(clean, Image)
     assert mime_c == "image/png" and len(data_c) <= 190_000 and (wc, hc) == (1200, 675)
 
-    # High-entropy noisy slide -> bounded JPEG strictly under _MAX_OUTPUT_IMAGE_BYTES (monotonic downscale!).
     noisy = Image.frombytes("RGB", (1200, 675), os.urandom(1200 * 675 * 3))
     data_n, mime_n, wn, hn = _encode_bounded_preview_image(noisy, Image)
     assert mime_n == "image/jpeg" and len(data_n) <= _MAX_OUTPUT_IMAGE_BYTES and wn > 0 and hn > 0
@@ -617,9 +626,6 @@ def test_pptx_render_fast_bounded_preview_image():
     assert mime_h == "image/jpeg" and len(data_h) <= _MAX_OUTPUT_IMAGE_BYTES and wh > 0 and hh > 0
 
 
-# ---------------------------------------------------------------------------
-# 7. Store RDS IAM token cache & DB pool toggle
-# ---------------------------------------------------------------------------
 def test_store_iam_token_cache_and_pool_toggle(monkeypatch):
     import boto3
     from sandbox_mcp import store as store_mod
@@ -663,9 +669,6 @@ def test_store_iam_token_cache_and_pool_toggle(monkeypatch):
             store_mod._IAM_TOKEN_CACHE.clear()
 
 
-# ---------------------------------------------------------------------------
-# 8. Sessions: single sandbox_scope RPC, 15s health cache + recovery, upkeep dedup, & out() read dedup
-# ---------------------------------------------------------------------------
 async def test_sessions_scope_dedup_health_cache_recovery_and_upkeep_dedup():
     from sandbox_mcp.config import Limits
     from sandbox_mcp.sessions import SessionManager
@@ -809,7 +812,12 @@ async def test_sessions_scope_dedup_health_cache_recovery_and_upkeep_dedup():
             return dict(self.workers[sbid]) if sbid in self.workers else None
 
         async def set_worker(self, sbid: str, gen: int, key: str, *, workspace_mark: str = ""):
-            self.workers[sbid] = {"sandbox_id": sbid, "generation": gen, "control_key": key, "workspace_mark": workspace_mark}
+            self.workers[sbid] = {
+                "sandbox_id": sbid,
+                "generation": gen,
+                "control_key": key,
+                "workspace_mark": workspace_mark,
+            }
 
         async def clear_unreachable(self, sbid: str):
             self.clear_unreachable_calls += 1
@@ -827,7 +835,14 @@ async def test_sessions_scope_dedup_health_cache_recovery_and_upkeep_dedup():
         async def begin_start(self, sid, holder, backend, limits, patience):
             sbid = f"sbx_{self.next_box}"
             self.next_box += 1
-            box = {"sandbox_id": sbid, "status": "starting", "handle": {}, "template": "python", "backend": backend, "unreachable_since": None}
+            box = {
+                "sandbox_id": sbid,
+                "status": "starting",
+                "handle": {},
+                "template": "python",
+                "backend": backend,
+                "unreachable_since": None,
+            }
             self.sbs[sbid] = box
             self.sess.update(state="starting", sandbox_id=sbid)
             return "start", dict(box)
@@ -842,7 +857,9 @@ async def test_sessions_scope_dedup_health_cache_recovery_and_upkeep_dedup():
             return True
 
         async def lose_sandbox(self, sid, notice, *, sandbox_id=None):
-            self.sess.update(state="stopped", sandbox_id=None, notice=notice, notice_seq=self.sess["notice_seq"] + 1)
+            self.sess.update(
+                state="stopped", sandbox_id=None, notice=notice, notice_seq=self.sess["notice_seq"] + 1
+            )
             return True
 
         async def stopping(self, sbid):
@@ -907,7 +924,13 @@ async def test_sessions_scope_dedup_health_cache_recovery_and_upkeep_dedup():
 
         async def running_unleased(self):
             sbid = self.sess["sandbox_id"]
-            return [{**self.sess, "handle": self.sbs[sbid]["handle"], "workspace_mark": self.workers[sbid]["workspace_mark"]}]
+            return [
+                {
+                    **self.sess,
+                    "handle": self.sbs[sbid]["handle"],
+                    "workspace_mark": self.workers[sbid]["workspace_mark"],
+                }
+            ]
 
         async def unused(self, limits):
             return []
@@ -939,10 +962,10 @@ async def test_sessions_scope_dedup_health_cache_recovery_and_upkeep_dedup():
     backend = FakeBackend()
     store = FakeStore()
     mgr = SessionManager(
-        FakeCore(),  # type: ignore[arg-type]
-        backend,  # type: ignore[arg-type]
-        store,  # type: ignore[arg-type]
-        object(),  # type: ignore[arg-type]
+        FakeCore(),
+        backend,
+        store,
+        object(),
         limits=Limits(pool_size=0, health_cache_seconds=15.0),
     )
 
@@ -958,54 +981,58 @@ async def test_sessions_scope_dedup_health_cache_recovery_and_upkeep_dedup():
         run_calls.append(pod)
         if not backend.alive_map.get(pod, False):
             raise WorkerGone("pod evicted")
-        return {"ok": True, "exit_code": 0, "stdout": f"ran on {pod}", "stderr": "", "result": pod, "names": [], "cells": 1, "seconds": 0.01}
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": f"ran on {pod}",
+            "stderr": "",
+            "result": pod,
+            "names": [],
+            "cells": 1,
+            "seconds": 0.01,
+        }
 
-    mgr.worker.start = fake_start  # type: ignore[method-assign]
-    mgr.worker.ping = fake_ping  # type: ignore[method-assign]
-    mgr.worker.run = fake_run  # type: ignore[method-assign]
+    mgr.worker.start = fake_start
+    mgr.worker.ping = fake_ping
+    mgr.worker.run = fake_run
 
     async def fake_save(held_or_sess, **kw):
         from sandbox_mcp.sessions import SaveReport
 
         return SaveReport(state="saved", manifest_paths=("a.csv",))
 
-    mgr.save_workspace = fake_save  # type: ignore[method-assign]
+    mgr.save_workspace = fake_save
 
     call = SimpleNamespace(claims=SimpleNamespace(task_id="t1", root_task="t1", space="sp1", epoch=1))
 
-    # 1. Single sandbox_scope RPC with pre-hinted labels [10, 20]!
-    async with mgr.use(call, "python", kind="run") as held1:  # type: ignore[arg-type]
+    async with mgr.use(call, "python", kind="run") as held1:
         assert len(scope_calls) == 1 and scope_calls[0] == ("t1", [10, 20])
         assert held1.health_cached is False
         assert alive_calls == ["sbx_1"] and ping_calls == ["sbx_1"]
-        # clear_unreachable was skipped because unreachable_since was already None!
         assert store.clear_unreachable_calls == 0
 
-    # 2. Second call within 15s skips BOTH alive() AND worker.ping()!
     alive_calls.clear()
     ping_calls.clear()
     scope_calls.clear()
-    async with mgr.use(call, "python", kind="run") as held2:  # type: ignore[arg-type]
+    async with mgr.use(call, "python", kind="run") as held2:
         assert len(scope_calls) == 1 and scope_calls[0] == ("t1", [10, 20])
         assert held2.health_cached is True
         assert alive_calls == [] and ping_calls == []
-        res = await mgr.run_python(call, held2, "c1", "cell-1", "1+1", 30)  # type: ignore[arg-type]
+        res = await mgr.run_python(call, held2, "c1", "cell-1", "1+1", 30)
         assert res["result"] == "sbx_1"
 
-    # 3. Cached sandbox dies right before call 3 -> run_python detects WorkerGone and transparently recreates sbx_2!
     backend.alive_map["sbx_1"] = False
     alive_calls.clear()
     ping_calls.clear()
     run_calls.clear()
-    async with mgr.use(call, "python", kind="run") as held3:  # type: ignore[arg-type]
+    async with mgr.use(call, "python", kind="run") as held3:
         assert held3.health_cached is True
-        res = await mgr.run_python(call, held3, "c2", "cell-2", "2+2", 30)  # type: ignore[arg-type]
+        res = await mgr.run_python(call, held3, "c2", "cell-2", "2+2", 30)
         assert res["result"] == "sbx_2"
         assert held3.sandbox_id == "sbx_2"
         assert "sbx_1" in backend.destroyed
         assert run_calls == ["sbx_1", "sbx_2"]
 
-    # 4. upkeep_once probes sbx_2 ONCE (in heartbeat_once), NOT again in running_unleased!
     alive_calls.clear()
     ping_calls.clear()
     up = await mgr.upkeep_once()
@@ -1048,11 +1075,11 @@ async def test_server_out_skips_duplicate_record_reads_and_python_uses_manifest_
             return None
 
     mcp_server = srv_mod.create(
-        core=FakeCore(),  # type: ignore[arg-type]
-        backend=FakeBackend(),  # type: ignore[arg-type]
-        store=FakeStore(),  # type: ignore[arg-type]
-        artifacts=object(),  # type: ignore[arg-type]
-        snapshots=object(),  # type: ignore[arg-type]
+        core=FakeCore(),
+        backend=FakeBackend(),
+        store=FakeStore(),
+        artifacts=object(),
+        snapshots=object(),
     )
     claims = SimpleNamespace(space="sp1", epoch=1, task_id="t1", root_task="t1", sub="ana")
     held = SessionLease(
@@ -1093,11 +1120,11 @@ async def test_server_out_skips_duplicate_record_reads_and_python_uses_manifest_
             "save": SaveReport(state="saved", manifest_paths=("data/model.csv", "out/chart.png")),
         }
 
-    mcp_server._sessions.use = fake_use  # type: ignore[method-assign]
-    mcp_server._sessions.sync_reads = fake_sync  # type: ignore[method-assign]
-    mcp_server._sessions.taint = fake_taint  # type: ignore[method-assign]
-    mcp_server._sessions.session_inputs = fake_inputs  # type: ignore[method-assign]
-    mcp_server._sessions.run_python = fake_run_python  # type: ignore[method-assign]
+    mcp_server._sessions.use = fake_use
+    mcp_server._sessions.sync_reads = fake_sync
+    mcp_server._sessions.taint = fake_taint
+    mcp_server._sessions.session_inputs = fake_inputs
+    mcp_server._sessions.run_python = fake_run_python
 
     async def fake_check(_tool):
         return SimpleNamespace(claims=claims, permitted=[10])
@@ -1108,24 +1135,22 @@ async def test_server_out_skips_duplicate_record_reads_and_python_uses_manifest_
             if cell.cell_contents.__class__.__name__ == "Guard":
                 cell.cell_contents.check = fake_check
 
-    # read_file calls out() with default object_ref="derived" and no evidence -> skips duplicate record_reads!
     r_read = await tools["read_file"](path="hello.txt")
     assert not r_read.is_error
-    assert record_reads_calls == [], f"expected zero duplicate record_reads for read_file, got {record_reads_calls}"
+    assert record_reads_calls == [], (
+        f"expected zero duplicate record_reads for read_file, got {record_reads_calls}"
+    )
     assert r_read.meta["conclave"]["label_ids"] == [10]
 
-    # python calls out() WITH cell_ref + evidence -> DOES call record_reads AND skips backend.list_files()!
     r_py = await tools["python"](code="x = 42\nx")
     assert not r_py.is_error
-    assert list_files_calls == 0, "expected sandbox.python to derive inputs from manifest_paths without list_files()"
+    assert list_files_calls == 0, (
+        "expected sandbox.python to derive inputs from manifest_paths without list_files()"
+    )
     assert len(record_reads_calls) == 1
     assert record_reads_calls[0][0]["evidence"]["inputs"] == ["data/model.csv", "out/chart.png"]
 
 
-# ---------------------------------------------------------------------------
-# 9. Audit regression tests: ExecHandshakeError, WorkerCut re-run, lease renewer,
-#    non-python health probing, pool check+timeout, 0006 indexes, GC isolation, seed cancel
-# ---------------------------------------------------------------------------
 async def test_k8s_exec_handshake_error_vs_midstream_and_store_pool_config(monkeypatch):
     from importlib import resources
 
@@ -1135,9 +1160,10 @@ async def test_k8s_exec_handshake_error_vs_midstream_and_store_pool_config(monke
     from sandbox_mcp.backends.kubernetes import KubernetesBackend
 
     kb = KubernetesBackend(namespace="sandboxes", pools={}, api=(None, None))
-    monkeypatch.setattr(kb, "_exec_core", lambda: (SimpleNamespace(connect_get_namespaced_pod_exec=None), lambda: None))
+    monkeypatch.setattr(
+        kb, "_exec_core", lambda: (SimpleNamespace(connect_get_namespaced_pod_exec=None), lambda: None)
+    )
 
-    # Pre-WebSocket failure in stream() raises ExecHandshakeError.
     def _fail_handshake(*_a, **_kw):
         raise RuntimeError("pod not found 404")
 
@@ -1145,7 +1171,6 @@ async def test_k8s_exec_handshake_error_vs_midstream_and_store_pool_config(monke
     with pytest.raises(ExecHandshakeError):
         await kb.run({"pod": "dead-pod", "namespace": "sandboxes"}, "echo hi", 10)
 
-    # Mid-stream failure AFTER stream() succeeded MUST NOT be wrapped as ExecHandshakeError!
     class _MidStreamFail:
         sock = SimpleNamespace(ping=lambda: None)
         returncode = None
@@ -1169,7 +1194,6 @@ async def test_k8s_exec_handshake_error_vs_midstream_and_store_pool_config(monke
     with pytest.raises(OSError, match="connection reset mid-cell"):
         await kb.run({"pod": "live-pod", "namespace": "sandboxes"}, "echo hi", 10)
 
-    # store._pool_for passes check=AsyncConnectionPool.check_connection and timeout=5.0.
     captured_pools: list[dict] = []
 
     class _FakeAsyncPool:
@@ -1198,7 +1222,6 @@ async def test_k8s_exec_handshake_error_vs_midstream_and_store_pool_config(monke
     finally:
         await store_mod.close_pools()
 
-    # 0006_perf_indexes.sql covers find_by_last_task (last_task_id + owner_task_id)!
     mig_sql = resources.files("sandbox_mcp").joinpath("migrations/0006_perf_indexes.sql").read_text()
     assert "sandbox_session_open_last_task" in mig_sql
     assert "sandbox_session_open_owner_task" in mig_sql
@@ -1299,10 +1322,22 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
                 "has_jobs": False,
             }
             self.sbs = {
-                "sbx_1": {"sandbox_id": "sbx_1", "status": "active", "handle": {"pod": "sbx_1"}, "template": "python", "backend": "kubernetes", "unreachable_since": None},
+                "sbx_1": {
+                    "sandbox_id": "sbx_1",
+                    "status": "active",
+                    "handle": {"pod": "sbx_1"},
+                    "template": "python",
+                    "backend": "kubernetes",
+                    "unreachable_since": None,
+                },
             }
             self.workers = {
-                "sbx_1": {"sandbox_id": "sbx_1", "generation": 1, "control_key": "aa" * 32, "workspace_mark": "m1"},
+                "sbx_1": {
+                    "sandbox_id": "sbx_1",
+                    "generation": 1,
+                    "control_key": "aa" * 32,
+                    "workspace_mark": "m1",
+                },
             }
             self.next_box = 2
             self.valid_leases = {"lse_sbx_1"}
@@ -1331,7 +1366,12 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
             return dict(self.workers[sbid]) if sbid in self.workers else None
 
         async def set_worker(self, sbid: str, gen: int, key: str, *, workspace_mark: str = ""):
-            self.workers[sbid] = {"sandbox_id": sbid, "generation": gen, "control_key": key, "workspace_mark": workspace_mark}
+            self.workers[sbid] = {
+                "sandbox_id": sbid,
+                "generation": gen,
+                "control_key": key,
+                "workspace_mark": workspace_mark,
+            }
 
         async def renew(self, lease_id: str, seconds: float) -> bool:
             renew_calls.append(lease_id)
@@ -1343,7 +1383,13 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
             sbid = self.sess["sandbox_id"]
             lid = f"lse_{sbid}"
             self.valid_leases.add(lid)
-            return "ok", {"lease_id": lid, "session_id": sid, "kind": kind}, dict(self.sess), dict(self.sbs[sbid]), dict(self.workers[sbid])
+            return (
+                "ok",
+                {"lease_id": lid, "session_id": sid, "kind": kind},
+                dict(self.sess),
+                dict(self.sbs[sbid]),
+                dict(self.workers[sbid]),
+            )
 
         async def give_back(self, lease):
             return None
@@ -1351,7 +1397,14 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
         async def begin_start(self, sid, holder, backend, limits, patience):
             sbid = f"sbx_{self.next_box}"
             self.next_box += 1
-            box = {"sandbox_id": sbid, "status": "starting", "handle": {}, "template": "python", "backend": backend, "unreachable_since": None}
+            box = {
+                "sandbox_id": sbid,
+                "status": "starting",
+                "handle": {},
+                "template": "python",
+                "backend": backend,
+                "unreachable_since": None,
+            }
             self.sbs[sbid] = box
             self.sess.update(state="starting", sandbox_id=sbid)
             return "start", dict(box)
@@ -1368,7 +1421,9 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
         async def lose_sandbox(self, sid, notice, *, sandbox_id=None):
             if sandbox_id:
                 self.valid_leases.discard(f"lse_{sandbox_id}")
-            self.sess.update(state="stopped", sandbox_id=None, notice=notice, notice_seq=self.sess["notice_seq"] + 1)
+            self.sess.update(
+                state="stopped", sandbox_id=None, notice=notice, notice_seq=self.sess["notice_seq"] + 1
+            )
             return True
 
         async def stopping(self, sbid):
@@ -1443,10 +1498,10 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
     backend = _Backend()
     store = _Store()
     mgr = SessionManager(
-        _Core(),  # type: ignore[arg-type]
-        backend,  # type: ignore[arg-type]
-        store,  # type: ignore[arg-type]
-        object(),  # type: ignore[arg-type]
+        _Core(),
+        backend,
+        store,
+        object(),
         limits=Limits(pool_size=0, health_cache_seconds=15.0, lease_seconds=3.0),
     )
 
@@ -1459,21 +1514,19 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
     async def fake_save(*a, **kw):
         return SaveReport(state="saved")
 
-    mgr.worker.start = fake_start  # type: ignore[method-assign]
-    mgr.worker.ping = fake_ping  # type: ignore[method-assign]
-    mgr.save_workspace = fake_save  # type: ignore[method-assign]
+    mgr.worker.start = fake_start
+    mgr.worker.ping = fake_ping
+    mgr.save_workspace = fake_save
     call = SimpleNamespace(claims=SimpleNamespace(task_id="t1", root_task="t1", space="sp1", epoch=1))
 
-    # 1. Non-python tools (`kind="use"`, e.g. read_file) NEVER skip remote health probing and recover cleanly!
     mgr._note_healthy("sbx_1")
     backend.alive_map["sbx_1"] = False
     alive_calls.clear()
-    async with mgr.use(call, "read_file") as held_rf:  # type: ignore[arg-type]
+    async with mgr.use(call, "read_file") as held_rf:
         assert held_rf.health_cached is False
         assert held_rf.sandbox_id == "sbx_2"
         assert "sbx_1" in alive_calls
 
-    # 2. Mid-stream OSError on a health_cached run_python MUST NOT auto-recover or re-run the cell!
     mgr._note_healthy("sbx_2")
     run_attempts: list[str] = []
 
@@ -1481,14 +1534,13 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
         run_attempts.append(handle["pod"])
         raise OSError("mid-stream socket drop")
 
-    mgr.worker.run = _midstream_oserror  # type: ignore[method-assign]
-    async with mgr.use(call, "python", kind="run") as held_os:  # type: ignore[arg-type]
+    mgr.worker.run = _midstream_oserror
+    async with mgr.use(call, "python", kind="run") as held_os:
         assert held_os.health_cached is True
         with pytest.raises(OSError, match="mid-stream socket drop"):
-            await mgr.run_python(call, held_os, "c_os", "cell-os", "x=1", 30)  # type: ignore[arg-type]
+            await mgr.run_python(call, held_os, "c_os", "cell-os", "x=1", 30)
     assert run_attempts == ["sbx_2"]
 
-    # 3. Pre-handoff ExecHandshakeError recovers to sbx_3, AND WorkerCut during re-run routes through _after_cut!
     mgr._note_healthy("sbx_2")
     backend.alive_map["sbx_2"] = False
     run_attempts.clear()
@@ -1502,19 +1554,27 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
 
     async def _fake_after_cut(handle, w, cell):
         after_cut_calls.append((handle["pod"], cell))
-        return {"ok": True, "exit_code": 0, "stdout": "recovered via after_cut", "stderr": "", "result": "ok", "names": [], "cells": 1, "seconds": 0.01}
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": "recovered via after_cut",
+            "stderr": "",
+            "result": "ok",
+            "names": [],
+            "cells": 1,
+            "seconds": 0.01,
+        }
 
-    mgr.worker.run = _handshake_then_cut  # type: ignore[method-assign]
-    mgr._after_cut = _fake_after_cut  # type: ignore[method-assign]
-    async with mgr.use(call, "python", kind="run") as held_cut:  # type: ignore[arg-type]
+    mgr.worker.run = _handshake_then_cut
+    mgr._after_cut = _fake_after_cut
+    async with mgr.use(call, "python", kind="run") as held_cut:
         assert held_cut.health_cached is True
-        res_cut = await mgr.run_python(call, held_cut, "c_cut", "cell-cut", "x=2", 30)  # type: ignore[arg-type]
+        res_cut = await mgr.run_python(call, held_cut, "c_cut", "cell-cut", "x=2", 30)
         assert res_cut["stdout"] == "recovered via after_cut"
         assert held_cut.sandbox_id == "sbx_3"
     assert run_attempts == ["sbx_2", "sbx_3"]
     assert after_cut_calls == [("sbx_3", "c_cut")]
 
-    # 4. _renew_loop keeps renewing the replacement lease after held.lease swaps during cached recovery!
     held_ren = SessionLease(
         session=dict(store.sess),
         sandbox={"sandbox_id": "sbx_old", "handle": {"pod": "sbx_old"}},
@@ -1533,10 +1593,9 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
             return False
         return True
 
-    store.renew = _swap_on_old_renew  # type: ignore[method-assign]
+    store.renew = _swap_on_old_renew
     orig_sleep = asyncio.sleep
     mgr.limits = Limits(pool_size=0, lease_seconds=3.0, supervisor_quiet_seconds=10.0)
-    # Drive _renew_loop directly with fast monkeypatched sleep to deterministically assert lse_old -> lse_new!
     renew_calls.clear()
     held_ren.lease = {"lease_id": "lse_old"}
     held_ren.sandbox = {"sandbox_id": "sbx_old", "handle": {"pod": "sbx_old"}}
@@ -1550,15 +1609,14 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
         await orig_sleep(0)
 
     orig_sessions_sleep = asyncio.sleep
-    asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+    asyncio.sleep = _fast_sleep
     try:
         with pytest.raises(asyncio.CancelledError):
             await mgr._renew_loop(held_ren)
     finally:
-        asyncio.sleep = orig_sessions_sleep  # type: ignore[assignment]
+        asyncio.sleep = orig_sessions_sleep
     assert "lse_old" in renew_calls and "lse_new" in renew_calls
 
-    # 5. GC Step 9 exception is caught in summary["errors"] and does NOT stall Step 10 warm-pool refill!
     refill_called = False
 
     async def _track_refill():
@@ -1566,7 +1624,7 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
         refill_called = True
         return [], []
 
-    mgr._refill_warm_pool = _track_refill  # type: ignore[method-assign]
+    mgr._refill_warm_pool = _track_refill
     up = await mgr.upkeep_once()
     assert refill_called is True
     assert any("gc_blobs:" in e for e in up["errors"])
@@ -1599,7 +1657,14 @@ async def test_seed_copy_cancels_sibling_tasks_before_releasing_parent_hold():
             )
 
         async def session(self, sid):
-            return {"session_id": sid, "state": "idle", "space_id": "sp1", "epoch": 1, "label_ids": [1], "reset_marker": 0}
+            return {
+                "session_id": sid,
+                "state": "idle",
+                "space_id": "sp1",
+                "epoch": 1,
+                "label_ids": [1],
+                "reset_marker": 0,
+            }
 
         async def copy_inputs(self, src, dst):
             return None
@@ -1625,7 +1690,7 @@ async def test_seed_copy_cancels_sibling_tasks_before_releasing_parent_hold():
                 raise
             return 10
 
-    mgr = SessionManager(_Core(), object(), _Store(), _Snaps(), limits=Limits(pool_size=0))  # type: ignore[arg-type]
+    mgr = SessionManager(_Core(), object(), _Store(), _Snaps(), limits=Limits(pool_size=0))
 
     @contextlib.asynccontextmanager
     async def _fake_hold(*_a, **_kw):
@@ -1638,8 +1703,8 @@ async def test_seed_copy_cancels_sibling_tasks_before_releasing_parent_hold():
     async def _fake_taint(*_a, **_kw):
         return [1]
 
-    mgr._hold_saved = _fake_hold  # type: ignore[method-assign]
-    mgr.taint = _fake_taint  # type: ignore[method-assign]
+    mgr._hold_saved = _fake_hold
+    mgr.taint = _fake_taint
 
     call = SimpleNamespace(claims=SimpleNamespace(task_id="t2", root_task="t1", space="sp1", epoch=1))
     held = SessionLease(
@@ -1657,7 +1722,7 @@ async def test_seed_copy_cancels_sibling_tasks_before_releasing_parent_hold():
         "root_task_id": "t1",
     }
     with pytest.raises(FileNotFoundError, match="a.txt is no longer in storage"):
-        await mgr._copy_saved(call, held, parent, ["a.txt", "b.txt"], "seed_from_parent", "your lead")  # type: ignore[arg-type]
+        await mgr._copy_saved(call, held, parent, ["a.txt", "b.txt"], "seed_from_parent", "your lead")
     assert sibling_cancelled is True
     assert hold_released is True
 
@@ -1673,15 +1738,12 @@ async def test_512mi_memory_bound_defaults_and_asset_prefetch_budget(monkeypatch
     monkeypatch.delenv("CONCLAVE_OFFICE_MAX_CONCURRENT", raising=False)
     monkeypatch.delenv("CONCLAVE_OFFICE_MAX_CONCURRENT_WORKERS", raising=False)
     monkeypatch.delenv("CONCLAVE_EXPORT_AUDIT_CONCURRENCY", raising=False)
-    # A second copy, read as it is at start-up. Reloading the real one would leave the server catching an error class that
-    # is no longer the one raised, for every test after this.
     spec = importlib.util.spec_from_file_location("sandbox_mcp.office_worker_fresh", ow_mod.__file__)
     fresh = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, fresh)
     spec.loader.exec_module(fresh)
     assert fresh.MAX_CONCURRENT_WORKERS == 2
 
-    # Pre-fetch aggregate budget check rejects oversized artifact sets BEFORE downloading ANY blob bytes!
     get_calls: list[str] = []
 
     class _FakeCore:
@@ -1710,11 +1772,11 @@ async def test_512mi_memory_bound_defaults_and_asset_prefetch_budget(monkeypatch
         url = "postgresql://unused"
 
     mcp_server = srv_mod.create(
-        core=_FakeCore(),  # type: ignore[arg-type]
-        backend=SimpleNamespace(name="kubernetes"),  # type: ignore[arg-type]
-        store=_FakeStore(),  # type: ignore[arg-type]
-        artifacts=_FakeArtifacts(),  # type: ignore[arg-type]
-        snapshots=object(),  # type: ignore[arg-type]
+        core=_FakeCore(),
+        backend=SimpleNamespace(name="kubernetes"),
+        store=_FakeStore(),
+        artifacts=_FakeArtifacts(),
+        snapshots=object(),
     )
     oc_fn = mcp_server._tool_manager._tools["office_create"].fn
     resolve_fn = None
@@ -1740,7 +1802,6 @@ async def test_512mi_memory_bound_defaults_and_asset_prefetch_budget(monkeypatch
         scope={},
         lease={"lease_id": "lse_1"},
     )
-    # 3 distinct 4 MB artifacts = 12 MB > MAX_PPTX_AUX_ASSETS_BYTES (9.5 MB) -> rejected with ZERO downloads!
     with pytest.raises(ValueError, match="maximum aggregate size"):
         await resolve_fn(
             call,
@@ -1754,7 +1815,9 @@ async def test_512mi_memory_bound_defaults_and_asset_prefetch_budget(monkeypatch
                 {"title": "S3", "image": {"artifact_id": "art_3"}},
             ],
         )
-    assert get_calls == [], f"expected zero blob downloads when aggregate declared size exceeds budget, got {get_calls}"
+    assert get_calls == [], (
+        f"expected zero blob downloads when aggregate declared size exceeds budget, got {get_calls}"
+    )
 
 
 @pytest.mark.asyncio
@@ -1780,9 +1843,8 @@ async def test_recover_dead_cached_sandbox_refuses_session_reset_and_cleans_up_l
         async def destroy(self, _h):
             return None
 
-    mgr = SessionManager(object(), _FakeBackend(), _FakeStore(), object())  # type: ignore[arg-type]
+    mgr = SessionManager(object(), _FakeBackend(), _FakeStore(), object())
 
-    # H-A: _acquire_lease returns a brand-new session_id (e.g. concurrent Reset closed ses_old)
     async def _acquire_new_session(*_a, **_kw):
         return (
             {"session_id": "ses_brand_new", "state": "ready", "label_ids": []},
@@ -1792,7 +1854,7 @@ async def test_recover_dead_cached_sandbox_refuses_session_reset_and_cleans_up_l
             False,
         )
 
-    mgr._acquire_lease = _acquire_new_session  # type: ignore[method-assign]
+    mgr._acquire_lease = _acquire_new_session
     call = SimpleNamespace(claims=SimpleNamespace(root_task="t1"))
     held = SessionLease(
         session={"session_id": "ses_old", "state": "idle", "label_ids": [7]},
@@ -1805,7 +1867,6 @@ async def test_recover_dead_cached_sandbox_refuses_session_reset_and_cleans_up_l
     assert given_back == [{"lease_id": "lse_new"}], "new lease must be given back when session was reset"
     assert held.session_id == "ses_old"
 
-    # LOW 1: if _take_notice fails on same session, new_lease is still given back cleanly
     given_back.clear()
 
     async def _acquire_same_session(*_a, **_kw):
@@ -1820,8 +1881,8 @@ async def test_recover_dead_cached_sandbox_refuses_session_reset_and_cleans_up_l
     async def _boom_notice(*_a, **_kw):
         raise RuntimeError("db blip")
 
-    mgr._acquire_lease = _acquire_same_session  # type: ignore[method-assign]
-    mgr._take_notice = _boom_notice  # type: ignore[method-assign]
+    mgr._acquire_lease = _acquire_same_session
+    mgr._take_notice = _boom_notice
     with pytest.raises(RuntimeError, match="db blip"):
         await mgr._recover_dead_cached_sandbox(call, held, [])
     assert given_back == [{"lease_id": "lse_new2"}], "new lease must not leak when _take_notice fails"
@@ -1840,14 +1901,12 @@ def test_zip_entry_data_slice_rejects_name_mismatch_encrypted_patched_and_corrup
         zf.writestr("xl/media/a.bin", b"hello world " * 20)
     base = bytearray(buf.getvalue())
 
-    # 1. Local/central filename mismatch (e.g. local says xl/vbaProj.bin, CD says xl/media/a.bin)
     mismatched = bytearray(base)
     idx = mismatched.index(b"xl/media/a.bin")
     mismatched[idx : idx + len(b"xl/media/a.bin")] = b"xl/vbaProj.bin"
     with pytest.raises(ValueError, match="filename mismatch"):
         office._read_zip_parts(bytes(mismatched))
 
-    # 2. Encrypted / patched flag bits (0x01, 0x20, 0x40) rejected
     for flag in (0x01, 0x20, 0x40):
         flagged = bytearray(base)
         old_f = struct.unpack_from("<H", flagged, 6)[0]
@@ -1855,7 +1914,6 @@ def test_zip_entry_data_slice_rejects_name_mismatch_encrypted_patched_and_corrup
         with pytest.raises(ValueError, match="unsupported or encrypted"):
             office._read_zip_parts(bytes(flagged))
 
-    # 3. LOW 5: corrupt deflate stream raises ValueError, not raw zlib.error
     corrupt = bytearray(base)
     with zipfile.ZipFile(io.BytesIO(bytes(corrupt)), "r") as zf:
         info = zf.infolist()[0]
@@ -1882,8 +1940,8 @@ async def test_after_cut_keeps_polling_on_exec_handshake_error():
                 raise ExecHandshakeError("transient 503 handshake")
             return {"last_cell": "cell_1", "reply": {"ok": True, "stdout": "done"}}
 
-    mgr = SessionManager(object(), object(), object(), object())  # type: ignore[arg-type]
-    mgr.worker = _FakeWorker()  # type: ignore[assignment]
+    mgr = SessionManager(object(), object(), object(), object())
+    mgr.worker = _FakeWorker()
     res = await mgr._after_cut({}, {"control_key": "00" * 32, "generation": 1}, "cell_1")
     assert attempts == 2
     assert isinstance(res, dict) and res["stdout"] == "done"
@@ -1897,7 +1955,9 @@ def test_scan_zip_xml_detects_utf32_secret_in_zip_extra_field():
     from sandbox_mcp import office, server
 
     secret = "AKIAIOSFODNN7EXAMPLE"
-    utf32_extra = b"\xef\xbe" + len(secret.encode("utf-32-le")).to_bytes(2, "little") + secret.encode("utf-32-le")
+    utf32_extra = (
+        b"\xef\xbe" + len(secret.encode("utf-32-le")).to_bytes(2, "little") + secret.encode("utf-32-le")
+    )
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zi = zipfile.ZipInfo("doc.txt")
@@ -1907,7 +1967,10 @@ def test_scan_zip_xml_detects_utf32_secret_in_zip_extra_field():
 
     assert server._scan_zip_xml(raw_zip) is not None
     parts, infos, comment = office._read_zip_parts_with_meta(raw_zip)
-    assert server._scan_zip_xml(raw_zip, preloaded_parts=parts, preloaded_infos=infos, preloaded_comment=comment) is not None
+    assert (
+        server._scan_zip_xml(raw_zip, preloaded_parts=parts, preloaded_infos=infos, preloaded_comment=comment)
+        is not None
+    )
 
 
 @pytest.mark.asyncio
@@ -1929,7 +1992,6 @@ async def test_docker_backend_does_not_misclassify_user_stderr_as_handshake_erro
     res = await db.run({"container": "cid_live"}, "echo 'No such container' >&2; exit 1", timeout=5)
     assert res.exit_code == 1
 
-    # When inspect confirms the container is NOT running, ExecHandshakeError IS raised
     async def _fake_docker_dead(*args, **_kw):
         if args[0] == "exec":
             return ExecResult(1, "", "Error response from daemon: Container cid_dead is not running")
@@ -1982,10 +2044,8 @@ def test_bomless_utf32_secret_blocked_across_all_dlp_paths():
 
     secret_utf32 = b"x" + "AKIAIOSFODNN7EXAMPLE".encode("utf-32-le")
 
-    # 1. Top-level _scan_export_normalized
     assert server._scan_export_normalized(secret_utf32) is not None
 
-    # 2. Plain _scan_zip_xml entry loop AND preloaded path even when entry tail contains PK\x05\x06
     payload_with_eocd = secret_utf32 + b"PK\x05\x06"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -1994,7 +2054,10 @@ def test_bomless_utf32_secret_blocked_across_all_dlp_paths():
 
     assert server._scan_zip_xml(raw_zip) is not None
     parts, infos, comment = office._read_zip_parts_with_meta(raw_zip)
-    assert server._scan_zip_xml(raw_zip, preloaded_parts=parts, preloaded_infos=infos, preloaded_comment=comment) is not None
+    assert (
+        server._scan_zip_xml(raw_zip, preloaded_parts=parts, preloaded_infos=infos, preloaded_comment=comment)
+        is not None
+    )
 
 
 @pytest.mark.asyncio
@@ -2009,8 +2072,8 @@ async def test_healthy_exec_handshake_error_hides_internal_details_and_maps_to_s
         async def run(self, *_a, **_kw):
             raise ExecHandshakeError("sandbox exec handshake failed")
 
-    mgr = SessionManager(object(), object(), object(), object())  # type: ignore[arg-type]
-    mgr.worker = _FakeWorker()  # type: ignore[assignment]
+    mgr = SessionManager(object(), object(), object(), object())
+    mgr.worker = _FakeWorker()
 
     async def _probe_healthy(*_a, **_kw):
         return "healthy", ""
@@ -2018,8 +2081,8 @@ async def test_healthy_exec_handshake_error_hides_internal_details_and_maps_to_s
     async def _fake_periodic(_held, coro, **_kw):
         return await coro, None
 
-    mgr._probe_alive_and_mark = _probe_healthy  # type: ignore[method-assign]
-    mgr.run_with_periodic_save = _fake_periodic  # type: ignore[method-assign]
+    mgr._probe_alive_and_mark = _probe_healthy
+    mgr.run_with_periodic_save = _fake_periodic
 
     call = SimpleNamespace(claims=SimpleNamespace(root_task="t1"))
     held = SessionLease(

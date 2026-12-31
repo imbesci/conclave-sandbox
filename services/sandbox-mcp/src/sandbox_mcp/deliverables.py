@@ -110,9 +110,6 @@ def build_ic_memo_pptx(
     return data
 
 
-# ---------------------------------------------------------------- .pdf IC Memo (Multi-Page + WinAnsiEncoding)
-
-
 _PDF_ASCII_MAP = str.maketrans(
     {
         "≥": ">=",
@@ -147,7 +144,11 @@ def _pdf_escape(s: str) -> str:
 def _pdf_info(s: str) -> str:
     """A value for the document's properties, in Unicode where cp1252 can't write it."""
     s = unicodedata.normalize("NFC", s).translate(_PDF_ASCII_MAP)
-    return f"({_pdf_escape(s)})" if _fits_helvetica(s) else f"<FEFF{s.encode('utf-16-be', errors='replace').hex().upper()}>"
+    return (
+        f"({_pdf_escape(s)})"
+        if _fits_helvetica(s)
+        else f"<FEFF{s.encode('utf-16-be', errors='replace').hex().upper()}>"
+    )
 
 
 def _fits_helvetica(s: str) -> bool:
@@ -167,7 +168,7 @@ class _WideFont:
         self.path = Path(__file__).with_name("fonts") / filename
         self.font = TTFont(self.path, recalcTimestamp=False)
         self.cmap = self.font.getBestCmap()
-        self.used: dict[int, str] = {}  # glyph id -> letter
+        self.used: dict[int, str] = {}
 
     def encode(self, s: str) -> str:
         out = []
@@ -184,7 +185,9 @@ class _WideFont:
 
         scale = 1000 / self.font["head"].unitsPerEm
         metrics = self.font["hmtx"]
-        widths = " ".join(f"{g} [{round(metrics[self.font.getGlyphName(g)][0] * scale)}]" for g in sorted(self.used))
+        widths = " ".join(
+            f"{g} [{round(metrics[self.font.getGlyphName(g)][0] * scale)}]" for g in sorted(self.used)
+        )
         pairs = [f"<{g:04X}> <{ch.encode('utf-16-be').hex().upper()}>" for g, ch in sorted(self.used.items())]
         blocks = [pairs[i : i + 100] for i in range(0, len(pairs), 100)]
         to_unicode = (
@@ -206,17 +209,23 @@ class _WideFont:
         packed = zlib.compress(raw, 9)
 
         name = "CNCLVE+" + self.path.stem
-        box = " ".join(str(round(getattr(self.font["head"], k) * scale)) for k in ("xMin", "yMin", "xMax", "yMax"))
+        box = " ".join(
+            str(round(getattr(self.font["head"], k) * scale)) for k in ("xMin", "yMin", "xMax", "yMax")
+        )
         up, down = round(self.font["hhea"].ascent * scale), round(self.font["hhea"].descent * scale)
         n = first_id
         return [
             f"<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H /DescendantFonts [{n + 1} 0 R] "
             f"/ToUnicode {n + 4} 0 R >>".encode("ascii"),
             f"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) "
-            f"/Supplement 0 >> /FontDescriptor {n + 2} 0 R /CIDToGIDMap /Identity /W [{widths}] >>".encode("ascii"),
+            f"/Supplement 0 >> /FontDescriptor {n + 2} 0 R /CIDToGIDMap /Identity /W [{widths}] >>".encode(
+                "ascii"
+            ),
             f"<< /Type /FontDescriptor /FontName /{name} /Flags 4 /FontBBox [{box}] /ItalicAngle 0 /Ascent {up} /Descent {down} "
             f"/CapHeight 729 /StemV 80 /FontFile2 {n + 3} 0 R >>".encode("ascii"),
-            f"<< /Length {len(packed)} /Length1 {len(raw)} /Filter /FlateDecode >>\nstream\n".encode("ascii") + packed + b"\nendstream",
+            f"<< /Length {len(packed)} /Length1 {len(raw)} /Filter /FlateDecode >>\nstream\n".encode("ascii")
+            + packed
+            + b"\nendstream",
             f"<< /Length {len(to_unicode)} >>\nstream\n".encode("ascii") + to_unicode + b"\nendstream",
         ]
 
@@ -247,13 +256,11 @@ class _PdfText:
                 kept.append("?")
             elif unicodedata.category(ch)[0] == "P":
                 kept.append("?")
-            # An emoji or an invisible mark is left out.
         if missing and must_show:
             raise ValueError(
                 f"a PDF memo can't show {''.join(dict.fromkeys(missing))[:20]!r}: it has no letters for this script. "
                 "Make a Word document (docx) instead"
             )
-        # A little smaller, as its letters are wider and the lines are broken for Helvetica.
         return f"BT /{wide} {round(size * 0.86, 2)} Tf {x} {y} Td <{face.encode(''.join(kept))}> Tj ET"
 
 
@@ -262,7 +269,11 @@ def _table_cells(rows: list[Any]) -> list[list[str]]:
     table = [list(r) if isinstance(r, (list, tuple)) else [r] for r in rows]
 
     def missing(v: Any) -> bool:
-        return v is None or (isinstance(v, float) and not math.isfinite(v)) or (isinstance(v, str) and not v.strip())
+        return (
+            v is None
+            or (isinstance(v, float) and not math.isfinite(v))
+            or (isinstance(v, str) and not v.strip())
+        )
 
     places: dict[int, int] = {}
     for ci in range(max((len(r) for r in table), default=0)):
@@ -276,7 +287,7 @@ def _table_cells(rows: list[Any]) -> list[list[str]]:
         if isinstance(v, float):
             if ci in places:
                 return f"{v:,.{places[ci]}f}"
-            return f"{v:.0f}" if 1900 <= v <= 2100 else f"{v:,.0f}"  # 2024 is most likely a year
+            return f"{v:.0f}" if 1900 <= v <= 2100 else f"{v:,.0f}"
         if isinstance(v, int) and not isinstance(v, bool) and ci in places:
             return f"{v:,}"
         return str(v)
@@ -320,7 +331,9 @@ def build_ic_memo_pdf(
             cmds.append(
                 f"0.82 0.88 0.98 rg {pdf.show('F1', 10, 40, 732, (subtitle or 'Investment Committee Memo · Conclave Verified')[:100])}"
             )
-            cmds.append(f"0.42 0.45 0.50 rg {pdf.show('F1', 8, 40, 694, provenance.watermark[:120], must_show=False)}")
+            cmds.append(
+                f"0.42 0.45 0.50 rg {pdf.show('F1', 8, 40, 694, provenance.watermark[:120], must_show=False)}"
+            )
             return cmds, 668
         cmds.append("0.118 0.247 0.620 rg 0 756 612 36 re f")
         cmds.append(f"1 1 1 rg {pdf.show('F2', 11, 40, 770, title[:80] + ' (continued)')}")
@@ -345,7 +358,9 @@ def build_ic_memo_pdf(
             pages_cmds.append(cur_cmds)
             cur_cmds, y = _start_page(first=False)
 
-    for sec in sections or [{"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}]:
+    for sec in sections or [
+        {"heading": "Executive Summary", "bullets": ["Prepared inside Conclave compliance envelope."]}
+    ]:
         ensure_space(32)
         heading = str(sec.get("heading") or "Section")
         cur_cmds.append(f"0.118 0.247 0.620 rg {pdf.show('F2', 12, 40, y, heading[:90])}")
@@ -379,9 +394,7 @@ def build_ic_memo_pdf(
             for idx, ln in enumerate(_wrap_text(row_str, 92)):
                 ensure_space(13)
                 prefix = "  " if idx > 0 else ""
-                cur_cmds.append(
-                    f"0.15 0.16 0.18 rg {pdf.show('F1', 9, 44, y, prefix + ln)}"
-                )
+                cur_cmds.append(f"0.15 0.16 0.18 rg {pdf.show('F1', 9, 44, y, prefix + ln)}")
                 y -= 12
         y -= 10
 
@@ -410,7 +423,9 @@ def build_ic_memo_pdf(
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
             f"/Resources << /Font << {fonts} >> >> /Contents {content_id} 0 R >>".encode("ascii")
         )
-        objs.append(b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream")
+        objs.append(
+            b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream"
+        )
 
     objs += wide_objs
 
@@ -439,6 +454,8 @@ def build_ic_memo_pdf(
     for off in offsets[1:]:
         out.write(f"{off:010d} 00000 n \n".encode("ascii"))
     out.write(
-        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
     )
     return out.getvalue()
