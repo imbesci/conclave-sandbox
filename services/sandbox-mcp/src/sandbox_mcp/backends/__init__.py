@@ -2,14 +2,9 @@ from __future__ import annotations
 
 import os
 
-from sandbox_mcp.backends.base import (
-    Backend,
-    ExecHandshakeError,
-    ExecResult,
-    SandboxPathError,
-    safe_path,
-    safe_user_path,
-)
+from sandbox_mcp.backends.base.backend import Backend
+from sandbox_mcp.backends.base.paths import ExecHandshakeError, SandboxPathError, safe_path, safe_user_path
+from sandbox_mcp.backends.base.results import ExecResult
 
 
 def backend_from_env() -> Backend:
@@ -22,7 +17,7 @@ def backend_from_env() -> Backend:
         from sandbox_mcp.backends.docker import DockerBackend
 
         return DockerBackend()
-    from sandbox_mcp.backends.local import LocalBackend
+    from sandbox_mcp.backends.local.backend import LocalBackend
 
     return LocalBackend()
 

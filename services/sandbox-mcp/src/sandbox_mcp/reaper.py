@@ -14,9 +14,9 @@ from conclave_mcp_kit import CoreClient
 
 from sandbox_mcp.backends import backend_from_env
 from sandbox_mcp.config import Limits
-from sandbox_mcp.sessions import SessionManager
-from sandbox_mcp.snapshots import SnapshotStore
-from sandbox_mcp.store import SandboxStore
+from sandbox_mcp.sessions.manager import SessionManager
+from sandbox_mcp.snapshots.store import SnapshotStore
+from sandbox_mcp.store.store import SandboxStore
 
 
 async def reap(idle_minutes: float | None = None) -> dict:

@@ -10,20 +10,22 @@ import zipfile
 import pytest
 from lxml import etree as LET
 from PIL import Image
-from sandbox_mcp.office import (
-    DeliverableProvenance,
-    create_pptx,
-    inspect_pptx,
-    mutate_pptx,
-    verify_office_output_invariants,
-)
-from sandbox_mcp.office_worker import _runtime_bundle_b64, run_office_worker
-from sandbox_mcp.pptx_builder import THEMES, resolve_theme
-from sandbox_mcp.pptx_icons import ICON_CATALOG, list_icons, render_icon_shapes, resolve_icon_name
-from sandbox_mcp.pptx_templates import (
+from sandbox_mcp.office.audit.output_checks import verify_office_output_invariants
+from sandbox_mcp.office.pptx.creating import create_pptx
+from sandbox_mcp.office.pptx.editing import mutate_pptx
+from sandbox_mcp.office.pptx.inspecting import inspect_pptx
+from sandbox_mcp.office.provenance import DeliverableProvenance
+from sandbox_mcp.office_worker.bundle import _runtime_bundle_b64
+from sandbox_mcp.office_worker.in_process import run_office_worker
+from sandbox_mcp.pptx_builder.theme_choice import resolve_theme
+from sandbox_mcp.pptx_builder.themes import THEMES
+from sandbox_mcp.pptx_icons.catalog import ICON_CATALOG
+from sandbox_mcp.pptx_icons.names import list_icons, resolve_icon_name
+from sandbox_mcp.pptx_icons.rendering import render_icon_shapes
+from sandbox_mcp.pptx_templates.colors import contrast_ratio
+from sandbox_mcp.pptx_templates.images import (
     _parse_jpeg_dims_pure,
     _parse_png_dims_pure,
-    contrast_ratio,
     validate_and_measure_image,
 )
 
@@ -1012,7 +1014,10 @@ def test_audit_m3_replace_image_purges_old_media_svgblip_link_and_crop():
 
 def test_audit_m4_dotm_and_xltm_sanitizer_content_types():
     """M4: Word .dotm and Excel .xltm macro templates must downgrade to Word/Excel main ContentTypes, never PPTX."""
-    from sandbox_mcp.office import create_docx, create_xlsx, mutate_docx, mutate_xlsx
+    from sandbox_mcp.office.docx.creating import create_docx
+    from sandbox_mcp.office.docx.editing import mutate_docx
+    from sandbox_mcp.office.xlsx.creating import create_xlsx
+    from sandbox_mcp.office.xlsx.editing import mutate_xlsx
 
     prov = _prov()
     docx_b, _ = create_docx(title="Word Tpl", sections=[{"heading": "H", "text": "Body"}], provenance=prov)
@@ -1052,8 +1057,10 @@ def test_audit_m5_m6_m7_m8_m9_and_low_fixes():
     clone edit warnings (M9), MPO JPEG, long layout truncation, slidenum field, and geometry clamping."""
     import json
 
-    from sandbox_mcp.pptx_builder import _render_chart_png, resolve_theme
-    from sandbox_mcp.pptx_templates import inspect_pptx_template, validate_font_bytes
+    from sandbox_mcp.pptx_builder.charts import _render_chart_png
+    from sandbox_mcp.pptx_builder.theme_choice import resolve_theme
+    from sandbox_mcp.pptx_templates.fonts import validate_font_bytes
+    from sandbox_mcp.pptx_templates.inspecting import inspect_pptx_template
 
     prov = _prov()
 
@@ -1271,9 +1278,11 @@ def test_audit_v2_n1_n2_n3_n4_n5_n6_and_l1_to_l6():
     """Comprehensive regressions for v2 re-audit findings N1-N6 and L1-L6."""
     from pathlib import Path
 
-    from sandbox_mcp.office import create_docx, mutate_docx
-    from sandbox_mcp.pptx_builder import _render_chart_png, resolve_theme
-    from sandbox_mcp.pptx_templates import inspect_pptx_template
+    from sandbox_mcp.office.docx.creating import create_docx
+    from sandbox_mcp.office.docx.editing import mutate_docx
+    from sandbox_mcp.pptx_builder.charts import _render_chart_png
+    from sandbox_mcp.pptx_builder.theme_choice import resolve_theme
+    from sandbox_mcp.pptx_templates.inspecting import inspect_pptx_template
 
     prov = _prov()
 
@@ -1664,8 +1673,8 @@ def _build_pack_with_accessible_icon_sheet() -> bytes:
 
 
 def test_accessible_corporate_icon_harvesting_and_cloning():
-    from sandbox_mcp.office import inspect_pptx_template_bytes
-    from sandbox_mcp.pptx_templates import search_harvested_icons
+    from sandbox_mcp.office.pptx.previewing import inspect_pptx_template_bytes
+    from sandbox_mcp.pptx_templates.icon_search import search_harvested_icons
 
     prov = _prov()
     pack_bytes = _build_pack_with_accessible_icon_sheet()
@@ -1722,7 +1731,7 @@ def test_accessible_corporate_icon_harvesting_and_cloning():
     assert 'Extension="svg" ContentType="image/svg+xml"' in out_parts["[Content_Types].xml"].decode()
     svg_files = [k for k in out_parts if k.startswith("ppt/media/") and k.endswith(".svg")]
     assert len(svg_files) == 1
-    from sandbox_mcp.office import _pptx_ordered_slide_parts
+    from sandbox_mcp.office.pptx.text_edits import _pptx_ordered_slide_parts
 
     out_slides = [sp for _, _, sp in _pptx_ordered_slide_parts(out_parts)]
     s2_xml = out_parts[out_slides[1]].decode()
@@ -1762,8 +1771,8 @@ def test_phase2_audit_m5_m6_m7_icon_safety_and_invariants():
     """M5 (duplicate shape IDs, custDataLst/imgLayer/AlternateContent scrubbing & invariant checks),
     M6 (EMF picture rejected at harvest time + warning on missed pack: icon), and
     M7 (mutate_pptx add_icon('target') on ordinary deck does not hijack 'Target Market')."""
-    from sandbox_mcp.office import _pptx_ordered_slide_parts
-    from sandbox_mcp.pptx_templates import inspect_pptx_template
+    from sandbox_mcp.office.pptx.text_edits import _pptx_ordered_slide_parts
+    from sandbox_mcp.pptx_templates.inspecting import inspect_pptx_template
 
     prov = _prov()
     base_bytes = _build_corporate_template(is_potx=False)
@@ -2023,9 +2032,10 @@ def test_canva_widescreen_scaling_palette_autofit_wide_table_and_master_replace(
     5. `replace_text(..., include_masters=True)` updates and auto-fits static master brand text.
     6. Negative chart currency formats as `-$30M` (not `$-30M`).
     """
-    from sandbox_mcp.office import _pptx_ordered_slide_parts
-    from sandbox_mcp.pptx_builder import _fmt_val
-    from sandbox_mcp.pptx_templates import contrast_ratio, inspect_pptx_template
+    from sandbox_mcp.office.pptx.text_edits import _pptx_ordered_slide_parts
+    from sandbox_mcp.pptx_builder.number_format import _fmt_val
+    from sandbox_mcp.pptx_templates.colors import contrast_ratio
+    from sandbox_mcp.pptx_templates.inspecting import inspect_pptx_template
 
     assert _fmt_val(-30, "$", "M") == "-$30M"
     assert _fmt_val(48, "$", "M") == "$48M"
@@ -2135,8 +2145,8 @@ def test_pptx_qa_engine_detects_defects_and_preview_renders_images():
     and `preview_pptx_slides` renders valid PNG/JPEG images + QA report offline."""
     import base64
 
-    from sandbox_mcp.office import preview_pptx_slides
-    from sandbox_mcp.pptx_qa import audit_pptx_layout
+    from sandbox_mcp.office.pptx.previewing import preview_pptx_slides
+    from sandbox_mcp.pptx_qa.layout_audit import audit_pptx_layout
 
     prov = _prov()
     clean_bytes, clean_meta = create_pptx(
@@ -2212,10 +2222,12 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
 
     from lxml import etree as LET
     from PIL import Image
-    from sandbox_mcp.pptx_builder import THEMES, theme_from_template_catalog
-    from sandbox_mcp.pptx_qa import audit_pptx_layout
-    from sandbox_mcp.pptx_render import render_pptx_slides
-    from sandbox_mcp.pptx_templates import _NS_A, _NS_P, inspect_pptx_template
+    from sandbox_mcp.pptx_builder.theme_choice import theme_from_template_catalog
+    from sandbox_mcp.pptx_builder.themes import THEMES
+    from sandbox_mcp.pptx_qa.layout_audit import audit_pptx_layout
+    from sandbox_mcp.pptx_render.slides import render_pptx_slides
+    from sandbox_mcp.pptx_templates.inspecting import inspect_pptx_template
+    from sandbox_mcp.pptx_templates.xml_names import _NS_A, _NS_P
 
     prov = _prov()
 
@@ -2511,8 +2523,8 @@ def test_v1_audit_fixes_bodypr_order_qa_accuracy_render_bounds_and_theme_detecti
     thm_m4 = theme_from_template_catalog(cat_m4)
     assert thm_m4.bg == "DFC7AB" and thm_m4.surface != "2563EB"
 
-    from sandbox_mcp.pptx_qa import _extract_placeholder_default_style
-    from sandbox_mcp.server import _sanitize_qa_report
+    from sandbox_mcp.pptx_qa.text_size import _extract_placeholder_default_style
+    from sandbox_mcp.tools.worker_results import _sanitize_qa_report
 
     lay_sib = LET.fromstring(
         f'<p:sldLayout xmlns:p="{_NS_P}" xmlns:a="{_NS_A}"><p:cSld><p:spTree>'

@@ -20,10 +20,11 @@ import pytest
 
 async def test_s3_singleton_client_batch_delete_and_same_bucket_copy(monkeypatch):
     import boto3
-    from sandbox_mcp import snapshots as snap_mod
-    from sandbox_mcp.snapshots import SnapshotMissing, SnapshotStore
+    from sandbox_mcp.snapshots import digests
+    from sandbox_mcp.snapshots.digests import SnapshotMissing
+    from sandbox_mcp.snapshots.store import SnapshotStore
 
-    snap_mod._s3_client.cache_clear()
+    digests._s3_client.cache_clear()
     created_clients: list[dict] = []
 
     class FakeS3Client:
@@ -136,13 +137,15 @@ async def test_s3_singleton_client_batch_delete_and_same_bucket_copy(monkeypatch
         with pytest.raises(SnapshotMissing):
             await store.copy(u1, u2, "sp_1", sha, expected_bytes=5)
     finally:
-        snap_mod._s3_client.cache_clear()
+        digests._s3_client.cache_clear()
 
 
 def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
-    from sandbox_mcp import office as office_mod
-    from sandbox_mcp import server as srv_mod
-    from sandbox_mcp.office import DeliverableProvenance, create_xlsx
+    from sandbox_mcp.export_checks import file_kinds
+    from sandbox_mcp.office.provenance import DeliverableProvenance
+    from sandbox_mcp.office.xlsx.creating import create_xlsx
+    from sandbox_mcp.office.zip_files import checking
+    from sandbox_mcp.tools import worker_results
 
     prov = DeliverableProvenance(
         space_id="sp_perf",
@@ -166,10 +169,10 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
             open_count += 1
             super().__init__(*args, **kwargs)
 
-    monkeypatch.setattr(office_mod.zipfile, "ZipFile", CountingZipFile)
-    monkeypatch.setattr(srv_mod.zipfile, "ZipFile", CountingZipFile)
+    monkeypatch.setattr(checking.zipfile, "ZipFile", CountingZipFile)
+    monkeypatch.setattr(file_kinds.zipfile, "ZipFile", CountingZipFile)
 
-    blocked = srv_mod._verify_and_scan_office_output(
+    blocked = worker_results._verify_and_scan_office_output(
         out_bytes,
         original_bytes=None,
         fmt="xlsx",
@@ -180,7 +183,7 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
     assert open_count == 1, f"expected single ZipFile open for verify + DLP, got {open_count}"
 
     open_count = 0
-    blocked_custom = srv_mod._verify_and_scan_office_output(
+    blocked_custom = worker_results._verify_and_scan_office_output(
         out_bytes,
         original_bytes=None,
         fmt="xlsx",
@@ -201,7 +204,7 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
                 raw = raw.replace(b"Revenue", b"AKIAIOSFODNN7EXAMPLE")
             zout.writestr(info, raw)
     open_count = 0
-    blocked_cred = srv_mod._verify_and_scan_office_output(
+    blocked_cred = worker_results._verify_and_scan_office_output(
         buf.getvalue(),
         original_bytes=None,
         fmt="xlsx",
@@ -292,7 +295,7 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
     )
     open_count = 0
     with pytest.raises(ValueError, match="declared file_size does not match decompressed stream"):
-        srv_mod._verify_and_scan_office_output(
+        worker_results._verify_and_scan_office_output(
             forged_bytes, original_bytes=None, fmt="xlsx", expected_provenance=prov, extra_regex=""
         )
     assert open_count == 1
@@ -312,7 +315,7 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
                 new_info.comment = utf32_secret
             zout.writestr(new_info, raw)
     open_count = 0
-    blocked_ic = srv_mod._verify_and_scan_office_output(
+    blocked_ic = worker_results._verify_and_scan_office_output(
         buf_ic.getvalue(), original_bytes=None, fmt="xlsx", expected_provenance=prov, extra_regex=""
     )
     assert blocked_ic is not None and "credential" in blocked_ic.lower()
@@ -327,7 +330,7 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
             zout.writestr(info.filename, zin.read(info.filename))
         zout.comment = utf32_secret
     open_count = 0
-    blocked_ac = srv_mod._verify_and_scan_office_output(
+    blocked_ac = worker_results._verify_and_scan_office_output(
         buf_ac.getvalue(), original_bytes=None, fmt="xlsx", expected_provenance=prov, extra_regex=""
     )
     assert blocked_ac is not None and "credential" in blocked_ac.lower()
@@ -349,7 +352,7 @@ def test_single_pass_office_verify_and_dlp_opens_zip_once(monkeypatch):
         stored_info.compress_type = zipfile.ZIP_STORED
         zout.writestr(stored_info, poly_entry)
     open_count = 0
-    blocked_nested = srv_mod._verify_and_scan_office_output(
+    blocked_nested = worker_results._verify_and_scan_office_output(
         buf_nested.getvalue(), original_bytes=None, fmt="xlsx", expected_provenance=prov, extra_regex=""
     )
     assert blocked_nested is not None and "export refused" in blocked_nested.lower()
@@ -424,7 +427,7 @@ def test_kubernetes_exec_reuses_thread_local_api_client_and_fast_backoff(monkeyp
 
 
 async def test_run_in_fresh_thread_event_completion_no_busy_poll(monkeypatch):
-    from sandbox_mcp import server as srv_mod
+    from sandbox_mcp.export_checks import cancelling
 
     sleep_calls: list[float] = []
     orig_sleep = asyncio.sleep
@@ -442,7 +445,7 @@ async def test_run_in_fresh_thread_event_completion_no_busy_poll(monkeypatch):
         return x * 3
 
     for i in range(5):
-        assert await srv_mod._run_in_fresh_thread(work, i) == i * 3
+        assert await cancelling._run_in_fresh_thread(work, i) == i * 3
         seen_threads[-1].join(timeout=1.0)
         assert not seen_threads[-1].is_alive()
 
@@ -457,19 +460,20 @@ async def test_run_in_fresh_thread_event_completion_no_busy_poll(monkeypatch):
         return orig_join(self, timeout=timeout)
 
     monkeypatch.setattr(threading.Thread, "join", _forbid_loop_join)
-    assert await srv_mod._run_in_fresh_thread(lambda: 99) == 99
+    assert await cancelling._run_in_fresh_thread(lambda: 99) == 99
     assert loop_joins == [], f"expected zero blocking thread.join calls on event loop, got {loop_joins}"
 
     with pytest.raises(ValueError, match="bad"):
-        await srv_mod._run_in_fresh_thread(lambda: (_ for _ in ()).throw(ValueError("bad")))
+        await cancelling._run_in_fresh_thread(lambda: (_ for _ in ()).throw(ValueError("bad")))
     with pytest.raises(RuntimeError, match="StopIteration"):
-        await srv_mod._run_in_fresh_thread(lambda: (_ for _ in ()).throw(StopIteration()))
+        await cancelling._run_in_fresh_thread(lambda: (_ for _ in ()).throw(StopIteration()))
 
 
 async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path: Path, monkeypatch):
-    from sandbox_mcp import office_worker as ow_mod
-    from sandbox_mcp.backends import base as base_mod
-    from sandbox_mcp.backends.local import LocalBackend
+    from sandbox_mcp.backends.base import prebaked as base_prebaked
+    from sandbox_mcp.backends.local.backend import LocalBackend
+    from sandbox_mcp.office_worker import actions, in_sandbox
+    from sandbox_mcp.office_worker import limits as office_worker_limits
     from sandbox_mcp.shipped_source import shipped_source
 
     prebaked = tmp_path / "prebaked"
@@ -478,7 +482,7 @@ async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path
 
     (prebaked / "fs_ops.py").write_text(shipped_source("sandbox_mcp.backends.fs_ops"))
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
-    for fname in ow_mod._OFFICE_MODULES:
+    for fname in office_worker_limits._OFFICE_MODULES:
         (pkg_dir / fname).write_text(shipped_source(f"sandbox_mcp.{Path(fname).stem}"))
     os.chmod(pkg_dir, 0o555)
     os.chmod(prebaked, 0o555)
@@ -511,18 +515,18 @@ async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path
             await local.put_file(h1, "nonroot.txt", b"fallback nonroot")
             assert len(recorded_stdins) == 2
             assert len(recorded_stdins[-1]) > 10_000
-            k1 = base_mod._sandbox_latch_key(h1)
-            k2 = base_mod._sandbox_latch_key(h2)
+            k1 = base_prebaked._sandbox_latch_key(h1)
+            k2 = base_prebaked._sandbox_latch_key(h2)
             assert local._prebaked_fs_latch[k1] is False
             assert k2 not in local._prebaked_fs_latch
 
             recorded_stdins.clear()
-            res_nr = await ow_mod.run_office_in_executor(
+            res_nr = await in_sandbox.run_office_in_executor(
                 local,
                 h1,
                 "create",
                 params={"format": "xlsx", "title": "NonRoot", "tables": [{"columns": ["A"], "rows": [[1]]}]},
-                provenance=ow_mod.DeliverableProvenance(
+                provenance=actions.DeliverableProvenance(
                     space_id="sp", epoch=1, task_id="t", root_task_id="t", sources=[]
                 ),
             )
@@ -552,16 +556,16 @@ async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path
         recorded_stdins.clear()
         await local.put_file(h2, "hi.txt", b"hello prebaked")
         assert len(recorded_stdins) == 1 and len(recorded_stdins[0]) < 500
-        assert local._prebaked_fs_latch[base_mod._sandbox_latch_key(h2)] is True
+        assert local._prebaked_fs_latch[base_prebaked._sandbox_latch_key(h2)] is True
         assert await local.get_file(h2, "hi.txt") == b"hello prebaked"
 
         recorded_stdins.clear()
-        res_ok = await ow_mod.run_office_in_executor(
+        res_ok = await in_sandbox.run_office_in_executor(
             local,
             h2,
             "create",
             params={"format": "xlsx", "title": "Prebaked", "tables": [{"columns": ["A"], "rows": [[1]]}]},
-            provenance=ow_mod.DeliverableProvenance(
+            provenance=actions.DeliverableProvenance(
                 space_id="sp", epoch=1, task_id="t", root_task_id="t", sources=[]
             ),
         )
@@ -571,7 +575,7 @@ async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path
             and "code_b64" not in recorded_stdins[0]
             and len(recorded_stdins[0]) < 2_000
         )
-        assert local._prebaked_office_latch[base_mod._sandbox_latch_key(h2)] is True
+        assert local._prebaked_office_latch[base_prebaked._sandbox_latch_key(h2)] is True
 
         os.chmod(prebaked, 0o755)
         os.chmod(pkg_dir, 0o755)
@@ -585,20 +589,20 @@ async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path
         recorded_stdins.clear()
         await local.put_file(h2, "fb.txt", b"fallback works")
         assert any(len(s) > 10_000 for s in recorded_stdins)
-        assert local._prebaked_fs_latch[base_mod._sandbox_latch_key(h2)] is False
+        assert local._prebaked_fs_latch[base_prebaked._sandbox_latch_key(h2)] is False
 
         recorded_stdins.clear()
-        res_fb = await ow_mod.run_office_in_executor(
+        res_fb = await in_sandbox.run_office_in_executor(
             local,
             h2,
             "create",
             params={"format": "xlsx", "title": "Fallback", "tables": [{"columns": ["A"], "rows": [[2]]}]},
-            provenance=ow_mod.DeliverableProvenance(
+            provenance=actions.DeliverableProvenance(
                 space_id="sp", epoch=1, task_id="t", root_task_id="t", sources=[]
             ),
         )
         assert res_fb["ok"] is True and any("code_b64" in s for s in recorded_stdins)
-        assert local._prebaked_office_latch[base_mod._sandbox_latch_key(h2)] is False
+        assert local._prebaked_office_latch[base_prebaked._sandbox_latch_key(h2)] is False
     finally:
         with contextlib.suppress(OSError):
             os.chmod(prebaked, 0o755)
@@ -609,7 +613,8 @@ async def test_prebaked_fs_ops_and_office_worker_fast_path_and_fallback(tmp_path
 
 def test_pptx_render_fast_bounded_preview_image():
     from PIL import Image, ImageDraw
-    from sandbox_mcp.pptx_render import _MAX_OUTPUT_IMAGE_BYTES, _encode_bounded_preview_image
+    from sandbox_mcp.pptx_render.encoding import _encode_bounded_preview_image
+    from sandbox_mcp.pptx_render.limits import _MAX_OUTPUT_IMAGE_BYTES
 
     clean = Image.new("RGB", (1200, 675), (255, 255, 255))
     draw = ImageDraw.Draw(clean)
@@ -628,11 +633,11 @@ def test_pptx_render_fast_bounded_preview_image():
 
 def test_store_iam_token_cache_and_pool_toggle(monkeypatch):
     import boto3
-    from sandbox_mcp import store as store_mod
+    from sandbox_mcp.store import connections
 
-    store_mod._rds_client.cache_clear()
-    with store_mod._IAM_TOKEN_LOCK:
-        store_mod._IAM_TOKEN_CACHE.clear()
+    connections._rds_client.cache_clear()
+    with connections._IAM_TOKEN_LOCK:
+        connections._IAM_TOKEN_CACHE.clear()
 
     rds_clients = 0
     token_calls = 0
@@ -654,25 +659,25 @@ def test_store_iam_token_cache_and_pool_toggle(monkeypatch):
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     try:
         url = "postgresql://conclave_sandbox_mcp@db.internal:5432/conclave_sandbox"
-        kw1 = store_mod._iam_kwargs_sync(url)
-        kw2 = store_mod._iam_kwargs_sync(url)
+        kw1 = connections._iam_kwargs_sync(url)
+        kw2 = connections._iam_kwargs_sync(url)
         assert kw1 == kw2 == {"password": "tok-1-db.internal", "sslmode": "require"}
         assert rds_clients == 1 and token_calls == 1
 
         monkeypatch.setenv("CONCLAVE_SANDBOX_DB_POOL", "0")
-        assert store_mod._pooling_enabled() is False
+        assert connections._pooling_enabled() is False
         monkeypatch.setenv("CONCLAVE_SANDBOX_DB_POOL", "1")
-        assert store_mod._pooling_enabled() is True
+        assert connections._pooling_enabled() is True
     finally:
-        store_mod._rds_client.cache_clear()
-        with store_mod._IAM_TOKEN_LOCK:
-            store_mod._IAM_TOKEN_CACHE.clear()
+        connections._rds_client.cache_clear()
+        with connections._IAM_TOKEN_LOCK:
+            connections._IAM_TOKEN_CACHE.clear()
 
 
 async def test_sessions_scope_dedup_health_cache_recovery_and_upkeep_dedup():
     from sandbox_mcp.config import Limits
-    from sandbox_mcp.sessions import SessionManager
-    from sandbox_mcp.store import LiveWorker
+    from sandbox_mcp.sessions.manager import SessionManager
+    from sandbox_mcp.store.models import LiveWorker
     from sandbox_mcp.worker import WorkerGone
 
     scope_calls: list[tuple[str, list[int]]] = []
@@ -997,7 +1002,7 @@ async def test_sessions_scope_dedup_health_cache_recovery_and_upkeep_dedup():
     mgr.worker.run = fake_run
 
     async def fake_save(held_or_sess, **kw):
-        from sandbox_mcp.sessions import SaveReport
+        from sandbox_mcp.sessions.models import SaveReport
 
         return SaveReport(state="saved", manifest_paths=("a.csv",))
 
@@ -1044,7 +1049,7 @@ async def test_sessions_scope_dedup_health_cache_recovery_and_upkeep_dedup():
 
 async def test_server_out_skips_duplicate_record_reads_and_python_uses_manifest_paths():
     from sandbox_mcp import server as srv_mod
-    from sandbox_mcp.sessions import SaveReport, SessionLease
+    from sandbox_mcp.sessions.models import SaveReport, SessionLease
 
     record_reads_calls: list[list[dict]] = []
     list_files_calls = 0
@@ -1155,9 +1160,9 @@ async def test_k8s_exec_handshake_error_vs_midstream_and_store_pool_config(monke
     from importlib import resources
 
     from kubernetes import stream as kubernetes_stream
-    from sandbox_mcp import store as store_mod
     from sandbox_mcp.backends import ExecHandshakeError
     from sandbox_mcp.backends.kubernetes import KubernetesBackend
+    from sandbox_mcp.store import connections
 
     kb = KubernetesBackend(namespace="sandboxes", pools={}, api=(None, None))
     monkeypatch.setattr(
@@ -1211,16 +1216,16 @@ async def test_k8s_exec_handshake_error_vs_midstream_and_store_pool_config(monke
         async def close(self):
             self.closed = True
 
-    monkeypatch.setattr(store_mod, "AsyncConnectionPool", _FakeAsyncPool)
+    monkeypatch.setattr(connections, "AsyncConnectionPool", _FakeAsyncPool)
     monkeypatch.setenv("CONCLAVE_SANDBOX_DB_POOL", "1")
     monkeypatch.delenv("CONCLAVE_STORE_IAM", raising=False)
     try:
-        pool = await store_mod._pool_for("postgresql://u@host:5432/sandbox_test_check")
+        pool = await connections._pool_for("postgresql://u@host:5432/sandbox_test_check")
         assert pool is not None
         assert captured_pools[-1]["timeout"] == 5.0
         assert captured_pools[-1]["check"] is _FakeAsyncPool.check_connection
     finally:
-        await store_mod.close_pools()
+        await connections.close_pools()
 
     mig_sql = resources.files("sandbox_mcp").joinpath("migrations/0006_perf_indexes.sql").read_text()
     assert "sandbox_session_open_last_task" in mig_sql
@@ -1230,7 +1235,8 @@ async def test_k8s_exec_handshake_error_vs_midstream_and_store_pool_config(monke
 async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc():
     from sandbox_mcp.backends import ExecHandshakeError
     from sandbox_mcp.config import Limits
-    from sandbox_mcp.sessions import SaveReport, SessionLease, SessionManager
+    from sandbox_mcp.sessions.manager import SessionManager
+    from sandbox_mcp.sessions.models import SaveReport, SessionLease
     from sandbox_mcp.worker import WorkerCut
 
     alive_calls: list[str] = []
@@ -1632,8 +1638,9 @@ async def test_sessions_audit_hardening_non_python_probe_worker_cut_renew_and_gc
 
 async def test_seed_copy_cancels_sibling_tasks_before_releasing_parent_hold():
     from sandbox_mcp.config import Limits
-    from sandbox_mcp.sessions import SessionLease, SessionManager
-    from sandbox_mcp.snapshots import SnapshotMissing
+    from sandbox_mcp.sessions.manager import SessionManager
+    from sandbox_mcp.sessions.models import SessionLease
+    from sandbox_mcp.snapshots.digests import SnapshotMissing
 
     hold_released = False
     sibling_cancelled = False
@@ -1731,14 +1738,17 @@ async def test_512mi_memory_bound_defaults_and_asset_prefetch_budget(monkeypatch
     import importlib.util
     import sys
 
-    from sandbox_mcp import office_worker as ow_mod
     from sandbox_mcp import server as srv_mod
-    from sandbox_mcp.sessions import SessionLease
+    from sandbox_mcp.office_worker import limits as ow_limits
+    from sandbox_mcp.sessions.models import SessionLease
+    from sandbox_mcp.tools.brand_assets import _resolve_pptx_brand_assets
 
     monkeypatch.delenv("CONCLAVE_OFFICE_MAX_CONCURRENT", raising=False)
     monkeypatch.delenv("CONCLAVE_OFFICE_MAX_CONCURRENT_WORKERS", raising=False)
     monkeypatch.delenv("CONCLAVE_EXPORT_AUDIT_CONCURRENCY", raising=False)
-    spec = importlib.util.spec_from_file_location("sandbox_mcp.office_worker_fresh", ow_mod.__file__)
+    spec = importlib.util.spec_from_file_location(
+        "sandbox_mcp.office_worker.limits_fresh", ow_limits.__file__
+    )
     fresh = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, fresh)
     spec.loader.exec_module(fresh)
@@ -1778,19 +1788,12 @@ async def test_512mi_memory_bound_defaults_and_asset_prefetch_budget(monkeypatch
         artifacts=_FakeArtifacts(),
         snapshots=object(),
     )
-    oc_fn = mcp_server._tool_manager._tools["office_create"].fn
-    resolve_fn = None
     audit_sem = None
-    for cell in oc_fn.__closure__ or ():
-        val = cell.cell_contents
-        if callable(val) and getattr(val, "__name__", "") == "_resolve_pptx_brand_assets":
-            resolve_fn = val
     for cell in mcp_server._tool_manager._tools["export"].fn.__closure__ or ():
         val = cell.cell_contents
         if isinstance(val, asyncio.Semaphore):
             audit_sem = val
     assert audit_sem is not None and audit_sem._value == 1
-    assert resolve_fn is not None
 
     call = SimpleNamespace(
         claims=SimpleNamespace(space="sp1", epoch=1, task_id="t1", root_task="t1"),
@@ -1803,7 +1806,10 @@ async def test_512mi_memory_bound_defaults_and_asset_prefetch_budget(monkeypatch
         lease={"lease_id": "lse_1"},
     )
     with pytest.raises(ValueError, match="maximum aggregate size"):
-        await resolve_fn(
+        await _resolve_pptx_brand_assets(
+            _FakeCore(),
+            SimpleNamespace(name="kubernetes"),
+            _FakeArtifacts(),
             call,
             held,
             template_path=None,
@@ -1825,7 +1831,8 @@ async def test_recover_dead_cached_sandbox_refuses_session_reset_and_cleans_up_l
     """H-A + LOW 1: recovery must fail closed if session_id changed (Reset/Release) and never leak new_lease."""
     from types import SimpleNamespace
 
-    from sandbox_mcp.sessions import SessionLease, SessionManager
+    from sandbox_mcp.sessions.manager import SessionManager
+    from sandbox_mcp.sessions.models import SessionLease
 
     given_back: list[dict] = []
 
@@ -1894,7 +1901,7 @@ def test_zip_entry_data_slice_rejects_name_mismatch_encrypted_patched_and_corrup
     import struct
     import zipfile
 
-    from sandbox_mcp import office
+    from sandbox_mcp.office.zip_files import parts as office_parts
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -1905,14 +1912,14 @@ def test_zip_entry_data_slice_rejects_name_mismatch_encrypted_patched_and_corrup
     idx = mismatched.index(b"xl/media/a.bin")
     mismatched[idx : idx + len(b"xl/media/a.bin")] = b"xl/vbaProj.bin"
     with pytest.raises(ValueError, match="filename mismatch"):
-        office._read_zip_parts(bytes(mismatched))
+        office_parts._read_zip_parts(bytes(mismatched))
 
     for flag in (0x01, 0x20, 0x40):
         flagged = bytearray(base)
         old_f = struct.unpack_from("<H", flagged, 6)[0]
         struct.pack_into("<H", flagged, 6, old_f | flag)
         with pytest.raises(ValueError, match="unsupported or encrypted"):
-            office._read_zip_parts(bytes(flagged))
+            office_parts._read_zip_parts(bytes(flagged))
 
     corrupt = bytearray(base)
     with zipfile.ZipFile(io.BytesIO(bytes(corrupt)), "r") as zf:
@@ -1921,14 +1928,14 @@ def test_zip_entry_data_slice_rejects_name_mismatch_encrypted_patched_and_corrup
         payload_start = info.header_offset + 30 + fn_len + ex_len
     corrupt[payload_start : payload_start + 4] = b"\xff\xff\xff\xff"
     with pytest.raises(ValueError, match="corrupt ZIP deflate"):
-        office._read_zip_parts(bytes(corrupt))
+        office_parts._read_zip_parts(bytes(corrupt))
 
 
 @pytest.mark.asyncio
 async def test_after_cut_keeps_polling_on_exec_handshake_error():
     """M-C: _after_cut treats ExecHandshakeError like WorkerUnreachable and keeps polling instead of hiding execution."""
-    from sandbox_mcp.backends.base import ExecHandshakeError
-    from sandbox_mcp.sessions import SessionManager
+    from sandbox_mcp.backends.base.paths import ExecHandshakeError
+    from sandbox_mcp.sessions.manager import SessionManager
 
     attempts = 0
 
@@ -1952,7 +1959,8 @@ def test_scan_zip_xml_detects_utf32_secret_in_zip_extra_field():
     import io
     import zipfile
 
-    from sandbox_mcp import office, server
+    from sandbox_mcp.export_checks import zip_xml
+    from sandbox_mcp.office.zip_files import parts as office_parts
 
     secret = "AKIAIOSFODNN7EXAMPLE"
     utf32_extra = (
@@ -1965,10 +1973,12 @@ def test_scan_zip_xml_detects_utf32_secret_in_zip_extra_field():
         zf.writestr(zi, b"benign text")
     raw_zip = buf.getvalue()
 
-    assert server._scan_zip_xml(raw_zip) is not None
-    parts, infos, comment = office._read_zip_parts_with_meta(raw_zip)
+    assert zip_xml._scan_zip_xml(raw_zip) is not None
+    parts, infos, comment = office_parts._read_zip_parts_with_meta(raw_zip)
     assert (
-        server._scan_zip_xml(raw_zip, preloaded_parts=parts, preloaded_infos=infos, preloaded_comment=comment)
+        zip_xml._scan_zip_xml(
+            raw_zip, preloaded_parts=parts, preloaded_infos=infos, preloaded_comment=comment
+        )
         is not None
     )
 
@@ -1976,7 +1986,8 @@ def test_scan_zip_xml_detects_utf32_secret_in_zip_extra_field():
 @pytest.mark.asyncio
 async def test_docker_backend_does_not_misclassify_user_stderr_as_handshake_error(monkeypatch):
     """LOW 8: user command printing 'no such container' while container is running must not raise ExecHandshakeError."""
-    from sandbox_mcp.backends.base import ExecHandshakeError, ExecResult
+    from sandbox_mcp.backends.base.paths import ExecHandshakeError
+    from sandbox_mcp.backends.base.results import ExecResult
     from sandbox_mcp.backends.docker import DockerBackend
 
     db = DockerBackend()
@@ -2008,18 +2019,18 @@ async def test_docker_backend_does_not_misclassify_user_stderr_as_handshake_erro
 async def test_sandbox_iam_connection_evicts_cached_token_and_retries(monkeypatch):
     """LOW 9: _IamAsyncConnection evicts a stale cached IAM token on OperationalError and retries once."""
     import psycopg
-    from sandbox_mcp import store as store_mod
+    from sandbox_mcp.store import connections
 
     monkeypatch.setenv("CONCLAVE_STORE_IAM", "1")
     url = "postgresql://sbx@db.example:5432/conclave_sandbox"
-    store_mod._evict_iam_token(url)
+    connections._evict_iam_token(url)
     minted = iter(["tok_stale", "tok_fresh"])
 
     class _FakeRds:
         def generate_db_auth_token(self, *_a):
             return next(minted)
 
-    monkeypatch.setattr(store_mod, "_rds_client", lambda _r: _FakeRds())
+    monkeypatch.setattr(connections, "_rds_client", lambda _r: _FakeRds())
     seen_passwords: list[str] = []
 
     async def _fake_super_connect(cls, conninfo="", **kwargs):
@@ -2029,10 +2040,10 @@ async def test_sandbox_iam_connection_evicts_cached_token_and_retries(monkeypatc
         return "ok_conn"
 
     monkeypatch.setattr(psycopg.AsyncConnection, "connect", classmethod(_fake_super_connect))
-    conn = await store_mod._IamAsyncConnection.connect(url)
+    conn = await connections._IamAsyncConnection.connect(url)
     assert conn == "ok_conn"
     assert seen_passwords == ["tok_stale", "tok_fresh"]
-    store_mod._evict_iam_token(url)
+    connections._evict_iam_token(url)
 
 
 def test_bomless_utf32_secret_blocked_across_all_dlp_paths():
@@ -2040,11 +2051,12 @@ def test_bomless_utf32_secret_blocked_across_all_dlp_paths():
     import io
     import zipfile
 
-    from sandbox_mcp import office, server
+    from sandbox_mcp.export_checks import xml_text, zip_xml
+    from sandbox_mcp.office.zip_files import parts as office_parts
 
     secret_utf32 = b"x" + "AKIAIOSFODNN7EXAMPLE".encode("utf-32-le")
 
-    assert server._scan_export_normalized(secret_utf32) is not None
+    assert xml_text._scan_export_normalized(secret_utf32) is not None
 
     payload_with_eocd = secret_utf32 + b"PK\x05\x06"
     buf = io.BytesIO()
@@ -2052,10 +2064,12 @@ def test_bomless_utf32_secret_blocked_across_all_dlp_paths():
         zf.writestr("notes.bin", payload_with_eocd)
     raw_zip = buf.getvalue()
 
-    assert server._scan_zip_xml(raw_zip) is not None
-    parts, infos, comment = office._read_zip_parts_with_meta(raw_zip)
+    assert zip_xml._scan_zip_xml(raw_zip) is not None
+    parts, infos, comment = office_parts._read_zip_parts_with_meta(raw_zip)
     assert (
-        server._scan_zip_xml(raw_zip, preloaded_parts=parts, preloaded_infos=infos, preloaded_comment=comment)
+        zip_xml._scan_zip_xml(
+            raw_zip, preloaded_parts=parts, preloaded_infos=infos, preloaded_comment=comment
+        )
         is not None
     )
 
@@ -2065,8 +2079,10 @@ async def test_healthy_exec_handshake_error_hides_internal_details_and_maps_to_s
     """Pass 3 L-1: transient ExecHandshakeError on a healthy sandbox never leaks pod/IP details and raises SessionBusy."""
     from types import SimpleNamespace
 
-    from sandbox_mcp.backends.base import ExecHandshakeError
-    from sandbox_mcp.sessions import SessionBusy, SessionLease, SessionManager
+    from sandbox_mcp.backends.base.paths import ExecHandshakeError
+    from sandbox_mcp.sessions.errors import SessionBusy
+    from sandbox_mcp.sessions.manager import SessionManager
+    from sandbox_mcp.sessions.models import SessionLease
 
     class _FakeWorker:
         async def run(self, *_a, **_kw):

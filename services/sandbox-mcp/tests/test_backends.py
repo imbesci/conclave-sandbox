@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from sandbox_mcp.backends import SandboxPathError, safe_path
 from sandbox_mcp.backends.kubernetes import KubernetesBackend, claim_manifest, parse_pools
-from sandbox_mcp.backends.local import LocalBackend
+from sandbox_mcp.backends.local.backend import LocalBackend
 
 
 @pytest.mark.parametrize("bad", ["/etc/passwd", "..", "../x", "a/../../b", "", "a\x00b"])
@@ -156,7 +156,7 @@ async def test_kubernetes_eviction_detection_and_incremental_save_restore(tmp_pa
     import os
 
     from kubernetes.client.exceptions import ApiException
-    from sandbox_mcp.snapshots import SnapshotStore
+    from sandbox_mcp.snapshots.store import SnapshotStore
 
     class StatefulCore:
         def __init__(self):
@@ -277,7 +277,7 @@ async def test_kubernetes_eviction_detection_and_incremental_save_restore(tmp_pa
 
 
 async def test_docker_and_kubernetes_list_sandboxes_and_cleanup_work_config(tmp_path):
-    from sandbox_mcp.backends.base import ExecResult
+    from sandbox_mcp.backends.base.results import ExecResult
     from sandbox_mcp.backends.docker import DockerBackend
 
     db = DockerBackend()
@@ -516,7 +516,7 @@ def test_kubernetes_concurrent_exec_and_rest_do_not_clobber_api_client(monkeypat
 
 async def test_a26_docker_alive_and_check_mark_distinguish_definite_from_unknown():
     """A26: only definite answers (not found, exited, wrong marker) return False; timeouts and API errors must raise."""
-    from sandbox_mcp.backends.base import ExecResult
+    from sandbox_mcp.backends.base.results import ExecResult
     from sandbox_mcp.backends.docker import DockerBackend
 
     db = DockerBackend()
@@ -585,9 +585,9 @@ async def test_a29_batched_transfer_chunked_k8s_put_and_security(tmp_path, monke
 
     from kubernetes import client
     from kubernetes.stream import ws_client
-    from sandbox_mcp.backends import base as base_mod
-    from sandbox_mcp.backends.base import ExecResult
-    from sandbox_mcp.snapshots import SnapshotStore
+    from sandbox_mcp.backends.base import file_transfers, snapshot_transfers
+    from sandbox_mcp.backends.base.results import ExecResult
+    from sandbox_mcp.snapshots.store import SnapshotStore
 
     ws_writes: list[str] = []
 
@@ -662,7 +662,8 @@ async def test_a29_batched_transfer_chunked_k8s_put_and_security(tmp_path, monke
         kb.run = _run
 
     try:
-        monkeypatch.setattr(base_mod, "PART_BYTES", 32_000)
+        monkeypatch.setattr(file_transfers, "PART_BYTES", 32_000)
+        monkeypatch.setattr(snapshot_transfers, "PART_BYTES", 32_000)
         bind_target(h1)
         exec_count = 0
         big_data = os.urandom(90_000)
@@ -672,7 +673,8 @@ async def test_a29_batched_transfer_chunked_k8s_put_and_security(tmp_path, monke
         conclave_entries = list((tmp_path / "boxes" / "a29-src" / "work" / ".conclave").iterdir())
         assert not any(p.name.startswith(".put-") for p in conclave_entries)
 
-        monkeypatch.setattr(base_mod, "PART_BYTES", 4_000_000)
+        monkeypatch.setattr(file_transfers, "PART_BYTES", 4_000_000)
+        monkeypatch.setattr(snapshot_transfers, "PART_BYTES", 4_000_000)
         src_work = tmp_path / "boxes" / "a29-src" / "work"
         expected_small: dict[str, bytes] = {}
         for i in range(350):
@@ -829,7 +831,7 @@ async def test_a29_batched_transfer_chunked_k8s_put_and_security(tmp_path, monke
 
 def test_a80_snapshot_store_s3_default_avoids_artifacts_prefix(monkeypatch):
     """A80: default S3 SnapshotStore base sits under top-level sandbox-snapshots/, never nested under artifacts/."""
-    from sandbox_mcp.snapshots import SnapshotStore
+    from sandbox_mcp.snapshots.store import SnapshotStore
 
     monkeypatch.delenv("CONCLAVE_SNAPSHOT_BASE", raising=False)
     s = SnapshotStore("s3://my-bucket/artifacts")
@@ -844,7 +846,7 @@ def test_a80_snapshot_store_s3_default_avoids_artifacts_prefix(monkeypatch):
 
 
 async def test_a_command_that_prints_a_lot_sends_only_its_start_and_end(tmp_path):
-    from sandbox_mcp.backends.base import KEEP_BYTES, MAX_OUTPUT
+    from sandbox_mcp.backends.base.limits import KEEP_BYTES, MAX_OUTPUT
 
     b = LocalBackend(str(tmp_path))
     h = await b.create("loud", "python")
@@ -879,20 +881,23 @@ async def test_a_flooded_channel_is_cut_off_instead_of_filling_the_server(tmp_pa
     import time
 
     from kubernetes import stream as kubernetes_stream
-    from sandbox_mcp.backends import base, kubernetes
+    from sandbox_mcp.backends import kubernetes
+    from sandbox_mcp.backends.base import limits as base_limits
+    from sandbox_mcp.backends.base import results as base_results
     from sandbox_mcp.backends.docker import DockerBackend
 
-    assert base.MAX_STREAM_BYTES > base.MAX_EXPORT_BYTES * 4 / 3
-    monkeypatch.setattr(base, "MAX_STREAM_BYTES", 1_000_000)
+    assert base_limits.MAX_STREAM_BYTES > base_limits.MAX_EXPORT_BYTES * 4 / 3
+    monkeypatch.setattr(base_limits, "MAX_STREAM_BYTES", 1_000_000)
+    monkeypatch.setattr(base_results, "MAX_STREAM_BYTES", 1_000_000)
     monkeypatch.setattr(kubernetes, "MAX_STREAM_BYTES", 1_000_000)
     local = LocalBackend(str(tmp_path))
     h = await local.create("flood", "python")
     t0 = time.monotonic()
     try:
         r = await local.run(h, "yes", 60)
-        assert (r.exit_code, r.stdout, r.stderr, r.timed_out) == (1, "", base.TOO_MUCH, False)
+        assert (r.exit_code, r.stdout, r.stderr, r.timed_out) == (1, "", base_limits.TOO_MUCH, False)
         r = await local.run(h, "yes >&2", 60)
-        assert (r.exit_code, r.stderr) == (1, base.TOO_MUCH)
+        assert (r.exit_code, r.stderr) == (1, base_limits.TOO_MUCH)
         fine = await local.run(h, "head -c 900000 /dev/zero | tr '\\0' z", 60)
         assert fine.exit_code == 0 and len(fine.stdout) == 900_000
     finally:
@@ -902,7 +907,7 @@ async def test_a_flooded_channel_is_cut_off_instead_of_filling_the_server(tmp_pa
     docker.write_text("#!/bin/sh\nexec yes\n")
     docker.chmod(0o755)
     r = await DockerBackend("image", str(docker)).run({"container": "c"}, "yes", 60)
-    assert (r.exit_code, r.stderr) == (1, base.TOO_MUCH)
+    assert (r.exit_code, r.stderr) == (1, base_limits.TOO_MUCH)
 
     class Flood:
         sock = SimpleNamespace(ping=lambda: None)
@@ -935,7 +940,7 @@ async def test_a_flooded_channel_is_cut_off_instead_of_filling_the_server(tmp_pa
         kb, "_exec_core", lambda: (SimpleNamespace(connect_get_namespaced_pod_exec=None), lambda: None)
     )
     r = await asyncio.wait_for(kb.run({"pod": "p", "namespace": "n"}, "yes", 60), 30)
-    assert (r.exit_code, r.stderr, flood.frames, flood.closed) == (1, base.TOO_MUCH, 11, True)
+    assert (r.exit_code, r.stderr, flood.frames, flood.closed) == (1, base_limits.TOO_MUCH, 11, True)
     assert time.monotonic() - t0 < 30
 
 
@@ -944,8 +949,9 @@ async def test_fs_ops_error_messages_non_symlink_enotdir_and_non_ascii_mark(tmp_
     import os
     from pathlib import Path
 
-    from sandbox_mcp.backends import base
-    from sandbox_mcp.backends.base import Backend
+    from sandbox_mcp.backends.base import file_transfers, snapshot_transfers
+    from sandbox_mcp.backends.base import limits as base_limits
+    from sandbox_mcp.backends.base.backend import Backend
 
     local = LocalBackend(str(tmp_path))
     h = await local.create("errcheck", "python")
@@ -955,8 +961,9 @@ async def test_fs_ops_error_messages_non_symlink_enotdir_and_non_ascii_mark(tmp_
         with pytest.raises(RuntimeError, match="FileExistsError|NotADirectoryError"):
             await local.put_file(h, "blocker/child.txt", b"small")
 
-        orig_part = base.PART_BYTES
-        base.PART_BYTES = 16
+        orig_part = base_limits.PART_BYTES
+        file_transfers.PART_BYTES = 16
+        snapshot_transfers.PART_BYTES = 16
         try:
             with pytest.raises(RuntimeError, match="NotADirectoryError|FileExistsError"):
                 await local.put_file(h, "blocker/big.txt", b"x" * 64)
@@ -964,7 +971,8 @@ async def test_fs_ops_error_messages_non_symlink_enotdir_and_non_ascii_mark(tmp_
             with pytest.raises(SandboxPathError):
                 await local.put_file(h, "symdir/big.txt", b"x" * 64)
         finally:
-            base.PART_BYTES = orig_part
+            file_transfers.PART_BYTES = orig_part
+            snapshot_transfers.PART_BYTES = orig_part
 
         mark_file = work / ".conclave" / "workspace_mark"
         mark_file.parent.mkdir(parents=True, exist_ok=True)

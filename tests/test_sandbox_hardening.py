@@ -29,12 +29,12 @@ from conclave_mcp_kit import ArtifactStore, CoreClient
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from sandbox_mcp.backends.kubernetes import KubernetesBackend
-from sandbox_mcp.backends.local import LocalBackend
+from sandbox_mcp.backends.local.backend import LocalBackend
 from sandbox_mcp.config import Limits
-from sandbox_mcp.office_worker import run_office_in_executor
+from sandbox_mcp.office_worker.in_sandbox import run_office_in_executor
 from sandbox_mcp.server import create
-from sandbox_mcp.snapshots import SnapshotStore
-from sandbox_mcp.store import SandboxStore
+from sandbox_mcp.snapshots.store import SnapshotStore
+from sandbox_mcp.store.store import SandboxStore
 from sandbox_mcp.worker import Worker
 
 from tests.conftest import (
@@ -900,7 +900,7 @@ async def test_orphaned_supervisor_exits_and_removes_folder_after_hard_server_ki
     import signal
 
     from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
-    from sandbox_mcp.py_worker import _children
+    from sandbox_mcp.py_worker.processes import _children
 
     tag = uuid.uuid4().hex[:8]
     db_name = f"conclave_sandbox_kill_{tag}"
@@ -1081,7 +1081,7 @@ async def test_background_job_open_write_is_not_committed_by_concurrent_tool(
 ):
     """SaveInfo must include has_jobs (typed record) so an unrelated write_file during a background job
     keeps check_open_write enabled and never overwrites a clean committed file with partial bytes."""
-    from sandbox_mcp.store import SaveInfo
+    from sandbox_mcp.store.models import SaveInfo
 
     limits = Limits().with_(save_settle_seconds=0.5, pool_size=0)
     served, sessions, _backend, _snaps, _url = isolated_env(limits=limits)
@@ -1132,7 +1132,7 @@ async def test_close_session_keeps_failed_delete_records_retries_after_restart_a
 ):
     """On transient storage delete failure, _finalize_closed keeps failed URI records intact, calls retire(),
     leaves the session 'closing', retries cleanly after a server restart, and drains 'revoked' sessions first."""
-    from sandbox_mcp.sessions import SessionManager
+    from sandbox_mcp.sessions.manager import SessionManager
 
     limits = Limits().with_(pool_size=0)
     served, sessions, backend, snaps, state_url = isolated_env(limits=limits)
@@ -1417,15 +1417,19 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
             r_idle2 = _payload(await _call(core, b, sb, t_idle, "python", {"code": "idle_var + 1"}))
             assert r_idle2["result"] == "4243" and r_idle2["sandbox_id"] == idle_box
 
-            import sandbox_mcp.server as srv_mod
+            from sandbox_mcp.tools import creating, deliverables, editing, inspecting, slide_packs
 
-            orig_office = srv_mod.run_office_in_executor
+            orig_office = slide_packs.run_office_in_executor
 
             async def _slow_office(*args, **kwargs):
                 await asyncio.sleep(1.8)
                 return await orig_office(*args, **kwargs)
 
-            monkeypatch.setattr(srv_mod, "run_office_in_executor", _slow_office)
+            monkeypatch.setattr(creating, "run_office_in_executor", _slow_office)
+            monkeypatch.setattr(deliverables, "run_office_in_executor", _slow_office)
+            monkeypatch.setattr(editing, "run_office_in_executor", _slow_office)
+            monkeypatch.setattr(inspecting, "run_office_in_executor", _slow_office)
+            monkeypatch.setattr(slide_packs, "run_office_in_executor", _slow_office)
             r_off = await _call(
                 core,
                 b,
@@ -1440,7 +1444,11 @@ async def test_heartbeat_keeps_all_sandboxes_alive_when_upkeep_is_stuck_and_duri
                     "tables": [{"name": "Data", "columns": ["K", "V"], "rows": [["Rev", 123]]}],
                 },
             )
-            monkeypatch.setattr(srv_mod, "run_office_in_executor", orig_office)
+            monkeypatch.setattr(creating, "run_office_in_executor", orig_office)
+            monkeypatch.setattr(deliverables, "run_office_in_executor", orig_office)
+            monkeypatch.setattr(editing, "run_office_in_executor", orig_office)
+            monkeypatch.setattr(inspecting, "run_office_in_executor", orig_office)
+            monkeypatch.setattr(slide_packs, "run_office_in_executor", orig_office)
             assert not r_off.is_error, _text(r_off)
             assert _payload(r_off)["sandbox_id"] == work_box
 
@@ -1593,7 +1601,7 @@ async def test_server_stop_past_quiet_limit_never_reuses_ended_sandbox_and_resto
     import signal
 
     from conclave_mcp_kit.migrate import apply_migrations as apply_store_migrations
-    from sandbox_mcp.py_worker import _children
+    from sandbox_mcp.py_worker.processes import _children
 
     tag = uuid.uuid4().hex[:8]
     db_name = f"conclave_sbx_stopq_{tag}"

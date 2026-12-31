@@ -19,14 +19,10 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 
-from sandbox_mcp.backends.base import (
-    MAX_STREAM_BYTES,
-    TOO_MUCH,
-    WORKDIR,
-    Backend,
-    ExecHandshakeError,
-    ExecResult,
-)
+from sandbox_mcp.backends.base.backend import Backend
+from sandbox_mcp.backends.base.limits import MAX_STREAM_BYTES, TOO_MUCH, WORKDIR
+from sandbox_mcp.backends.base.paths import ExecHandshakeError
+from sandbox_mcp.backends.base.results import ExecResult
 
 log = logging.getLogger("conclave.sandbox.k8s")
 

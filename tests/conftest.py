@@ -51,7 +51,7 @@ def cleanup_sandbox_root(root: str) -> None:
     _REGISTERED_DIRS.discard(root)
     if not root or not os.path.exists(root):
         return
-    from sandbox_mcp.backends.local import LocalBackend
+    from sandbox_mcp.backends.local.backend import LocalBackend
 
     backend = LocalBackend(root)
     root_path = Path(root)

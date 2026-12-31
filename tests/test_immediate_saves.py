@@ -17,11 +17,11 @@ import pytest
 from conclave_mcp_kit import ArtifactStore, CoreClient
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
-from sandbox_mcp.backends.local import LocalBackend
+from sandbox_mcp.backends.local.backend import LocalBackend
 from sandbox_mcp.config import Limits
 from sandbox_mcp.server import create
-from sandbox_mcp.snapshots import SnapshotStore
-from sandbox_mcp.store import SandboxStore
+from sandbox_mcp.snapshots.store import SnapshotStore
+from sandbox_mcp.store.store import SandboxStore
 
 from tests.conftest import (
     BASE,

@@ -13,11 +13,11 @@ import pytest
 from conclave_mcp_kit import ArtifactStore, CoreClient
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
-from sandbox_mcp.backends.local import LocalBackend
+from sandbox_mcp.backends.local.backend import LocalBackend
 from sandbox_mcp.config import Limits
 from sandbox_mcp.server import create
-from sandbox_mcp.snapshots import SnapshotStore
-from sandbox_mcp.store import SandboxStore
+from sandbox_mcp.snapshots.store import SnapshotStore
+from sandbox_mcp.store.store import SandboxStore
 
 from tests.conftest import (
     BASE,
@@ -414,8 +414,8 @@ async def test_a30_a_name_that_is_not_text_is_named_and_a_broken_save_keeps_the_
     """A30: such a file is reported, the rest is saved, and no save error replaces what the step printed."""
     import os
 
-    from sandbox_mcp.backends.base import Backend
-    from sandbox_mcp.backends.fs_ops import readable_name
+    from sandbox_mcp.backends.base.backend import Backend
+    from sandbox_mcp.backends.fs_ops.paths import readable_name
 
     assert readable_name("Bericht_\udcfcber.txt") == "Bericht_\ufffdber.txt"
     assert readable_name("Bericht über.txt") is None

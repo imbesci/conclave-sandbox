@@ -6,8 +6,8 @@ import io
 
 import pypdf
 import pytest
-from sandbox_mcp.deliverables import build_ic_memo_pdf
-from sandbox_mcp.office import DeliverableProvenance
+from sandbox_mcp.deliverables.pdf_memo import build_ic_memo_pdf
+from sandbox_mcp.office.provenance import DeliverableProvenance
 
 
 def _memo(

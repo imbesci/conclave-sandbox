@@ -14,8 +14,9 @@ from urllib.parse import urlparse
 import httpx
 import psycopg
 import pytest
-from sandbox_mcp import sessions, store
+import sandbox_mcp
 from sandbox_mcp.config import Limits
+from sandbox_mcp.sessions import errors as sessions_errors
 
 from tests.conftest import _fresh_db
 from tests.test_sessions import (
@@ -833,8 +834,8 @@ def test_which_refusals_are_final(status, body, final):
     exc = httpx.HTTPStatusError(
         "no", request=request, response=httpx.Response(status, request=request, **content)
     )
-    assert sessions._refused_for_good(exc) is final
-    assert not sessions._refused_for_good(TimeoutError())
+    assert sessions_errors._refused_for_good(exc) is final
+    assert not sessions_errors._refused_for_good(TimeoutError())
 
 
 @pytest.mark.parametrize("status", [400, 404])
@@ -971,7 +972,7 @@ async def test_what_happens_between_calls_is_on_the_account_of_the_last_question
 
 
 def test_the_migration_says_what_existing_and_older_servers_sessions_are():
-    folder = Path(store.__file__).parent / "migrations"
+    folder = Path(sandbox_mcp.__file__).parent / "migrations"
     files = sorted(folder.glob("*.sql"))
     new = next(f for f in files if f.name.startswith("0004"))
     name = f"conclave_sandbox_custom_migrate_{os.getpid()}"

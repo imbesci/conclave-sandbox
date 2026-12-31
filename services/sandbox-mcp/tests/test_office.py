@@ -9,22 +9,19 @@ import duke_sheets
 import extend_pages
 import extend_slides
 import pytest
-from sandbox_mcp.office import (
-    DeliverableProvenance,
-    create_docx,
-    create_pptx,
-    create_xlsx,
-    detect_office_family,
-    export_office_content,
-    inspect_docx,
-    inspect_office,
-    inspect_pptx,
-    inspect_xlsx,
-    is_safe_excel_formula,
-    mutate_docx,
-    mutate_pptx,
-    mutate_xlsx,
-)
+from sandbox_mcp.office.any_format import export_office_content, inspect_office
+from sandbox_mcp.office.docx.creating import create_docx
+from sandbox_mcp.office.docx.editing import mutate_docx
+from sandbox_mcp.office.docx.inspecting import inspect_docx
+from sandbox_mcp.office.formulas.safety import is_safe_excel_formula
+from sandbox_mcp.office.pptx.creating import create_pptx
+from sandbox_mcp.office.pptx.editing import mutate_pptx
+from sandbox_mcp.office.pptx.inspecting import inspect_pptx
+from sandbox_mcp.office.provenance import DeliverableProvenance
+from sandbox_mcp.office.sanitizing.package import detect_office_family
+from sandbox_mcp.office.xlsx.creating import create_xlsx
+from sandbox_mcp.office.xlsx.editing import mutate_xlsx
+from sandbox_mcp.office.xlsx.inspecting import inspect_xlsx
 
 
 def _prov() -> DeliverableProvenance:
@@ -236,7 +233,7 @@ def test_excel_columns_show_the_digits_they_were_given(header, values, shown):
 
 
 def test_chart_labels_on_slides_show_the_digits_they_were_given():
-    from sandbox_mcp.pptx_builder import _fmt_val
+    from sandbox_mcp.pptx_builder.number_format import _fmt_val
 
     shown = {
         0.085: "0.085",
@@ -674,7 +671,7 @@ def test_c3_word_block_id_bookmarks_sdt_alternate_content_ins_and_no_index_shift
     """C3, N2 & Issue 4: block_id matches extend_pages with bookmarks, sdt, customXml, permStart,
     mc:AlternateContent, w:ins, w:moveFrom, block-level w:del, and w:smartTag, and enforces exact text match."""
     from lxml import etree as LET
-    from sandbox_mcp.office import _verify_docx_block_match
+    from sandbox_mcp.office.docx.inspecting import _verify_docx_block_match
 
     base_docx, _ = create_docx(title="T", sections=[{"heading": "H", "text": "x"}], provenance=_prov())
     buf = io.BytesIO()
@@ -824,12 +821,9 @@ def test_replace_text_leaves_the_replacement_alone_when_it_contains_the_search_t
 def test_replace_text_split_over_runs_is_replaced_once():
     """The same when Word or PowerPoint has cut the search text into runs."""
     from lxml import etree as LET
-    from sandbox_mcp.office import (
-        _NS_A,
-        _NS_W,
-        _splice_pptx_paragraph_replace,
-        _splice_word_paragraph_replace,
-    )
+    from sandbox_mcp.office.docx.paragraph_edits import _splice_word_paragraph_replace
+    from sandbox_mcp.office.pptx.text_edits import _splice_pptx_paragraph_replace
+    from sandbox_mcp.office.xml_names import _NS_A, _NS_W
 
     for ns, splice in ((_NS_W, _splice_word_paragraph_replace), (_NS_A, _splice_pptx_paragraph_replace)):
         runs = "".join(f"<x:r><x:t>{t}</x:t></x:r>" for t in ("FY", "25 and F", "Y", "25."))
@@ -1113,7 +1107,7 @@ def test_m7_bounded_total_inspect_output_for_large_pptx_and_xlsx():
     inspections strictly respect total JSON budget <= MAX_INSPECT_JSON_BYTES."""
     import json
 
-    from sandbox_mcp.office import MAX_INSPECT_JSON_BYTES
+    from sandbox_mcp.office.limits import MAX_INSPECT_JSON_BYTES
 
     big_sections = [
         {
@@ -1157,7 +1151,7 @@ def test_m7_bounded_total_inspect_output_for_large_pptx_and_xlsx():
 def test_issue2_verify_office_output_invariants_rejects_hostile_executor_outputs():
     """Issue 2: verify_office_output_invariants blocks Excel 4.0 macrosheets/Auto_Open, x14 xm:f,
     connections.xml, table calculatedColumnFormula, Word attachedTemplate/frame/UNC-image/aFChunk, and forged provenance."""
-    from sandbox_mcp.office import verify_office_output_invariants
+    from sandbox_mcp.office.audit.output_checks import verify_office_output_invariants
 
     prov = _prov()
     xl_ok, _ = create_xlsx(
@@ -1531,8 +1525,9 @@ def test_issue2_verify_office_output_invariants_rejects_hostile_executor_outputs
 
     import json
 
-    from sandbox_mcp.office import MAX_INSPECT_JSON_BYTES
-    from sandbox_mcp.server import _cap_server_inspect_payload, _scan_zip_xml
+    from sandbox_mcp.export_checks.zip_xml import _scan_zip_xml
+    from sandbox_mcp.office.limits import MAX_INSPECT_JSON_BYTES
+    from sandbox_mcp.tools.worker_results import _cap_server_inspect_payload
 
     props_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -1579,15 +1574,13 @@ def test_h1_n9_executor_sandbox_isolation_anti_hijack_timeout_and_determinism():
     import os
     import tempfile
 
-    from sandbox_mcp.backends.local import LocalBackend
-    from sandbox_mcp.office import verify_office_output_invariants
-    from sandbox_mcp.office_worker import (
-        OfficeWorkerError,
-        _sanitized_worker_env,
-        run_office_in_executor,
-        run_office_worker,
-    )
-    from sandbox_mcp.server import _whitelist_worker_meta
+    from sandbox_mcp.backends.local.backend import LocalBackend
+    from sandbox_mcp.office.audit.output_checks import verify_office_output_invariants
+    from sandbox_mcp.office_worker.in_process import run_office_worker
+    from sandbox_mcp.office_worker.in_sandbox import run_office_in_executor
+    from sandbox_mcp.office_worker.limits import OfficeWorkerError
+    from sandbox_mcp.office_worker.requests import _sanitized_worker_env
+    from sandbox_mcp.tools.worker_results import _whitelist_worker_meta
 
     os.environ["CONCLAVE_SERVICE_TOKEN"] = "super-secret-token"
     os.environ["AWS_SECRET_ACCESS_KEY"] = "aws-secret"
@@ -1639,7 +1632,7 @@ def test_h1_n9_executor_sandbox_isolation_anti_hijack_timeout_and_determinism():
 
 
 def test_escape_spreadsheet_text_handles_leading_whitespace_control_chars_and_negative_numbers():
-    from sandbox_mcp.office import escape_spreadsheet_text
+    from sandbox_mcp.office.xml_basics import escape_spreadsheet_text
 
     assert escape_spreadsheet_text("=1+1") == "'=1+1"
     assert escape_spreadsheet_text(" =1+1") == "' =1+1"
@@ -1699,7 +1692,7 @@ def _absolute_targets(deck: bytes) -> bytes:
 
 
 def test_a_deck_with_absolute_relationship_targets_can_be_mutated():
-    from sandbox_mcp.office import verify_office_output_invariants
+    from sandbox_mcp.office.audit.output_checks import verify_office_output_invariants
 
     made, _ = create_pptx(
         title="Deck",
@@ -1739,7 +1732,9 @@ def test_a_deck_with_absolute_relationship_targets_can_be_mutated():
 def test_office_errors_say_what_went_wrong():
     import asyncio
 
-    from sandbox_mcp.office_worker import OfficeWorkerError, _safe_error_message, run_office_worker
+    from sandbox_mcp.office_worker.errors import _safe_error_message
+    from sandbox_mcp.office_worker.in_process import run_office_worker
+    from sandbox_mcp.office_worker.limits import OfficeWorkerError
 
     deck, _ = create_pptx(title="Deck", provenance=_prov(), sections=[{"heading": "One", "text": "Alpha"}])
     book, _ = create_xlsx(

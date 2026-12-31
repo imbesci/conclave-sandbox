@@ -18,12 +18,12 @@ import pytest
 from conclave_mcp_kit import ArtifactStore, CoreClient
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
-from sandbox_mcp import py_worker
-from sandbox_mcp.backends.local import LocalBackend
+from sandbox_mcp.backends.local.backend import LocalBackend
 from sandbox_mcp.config import Limits
+from sandbox_mcp.py_worker import messages
 from sandbox_mcp.server import create
-from sandbox_mcp.snapshots import SnapshotStore
-from sandbox_mcp.store import SandboxStore
+from sandbox_mcp.snapshots.store import SnapshotStore
+from sandbox_mcp.store.store import SandboxStore
 
 from tests.conftest import (
     BASE,
@@ -634,11 +634,11 @@ async def test_security_confinement_control_channel_and_no_secrets(core, stack, 
 
     key = bytes.fromhex("ab" * 32)
     other_key = bytes.fromhex("cd" * 32)
-    sealed_req = py_worker.seal(key, "request", {"op": "ping", "gen": 1, "nonce": "a" * 32})
-    assert py_worker.unseal(key, "request", sealed_req) is not None
-    assert py_worker.unseal(key, "reply", sealed_req) is None, "direction separation must prevent reflection"
-    assert py_worker.unseal(other_key, "request", sealed_req) is None
-    assert py_worker.unseal(key, "reply", b'{"ok":true}\n') is None
+    sealed_req = messages.seal(key, "request", {"op": "ping", "gen": 1, "nonce": "a" * 32})
+    assert messages.unseal(key, "request", sealed_req) is not None
+    assert messages.unseal(key, "reply", sealed_req) is None, "direction separation must prevent reflection"
+    assert messages.unseal(other_key, "request", sealed_req) is None
+    assert messages.unseal(key, "reply", b'{"ok":true}\n') is None
 
     await _call(core, b, served.url, t1, "reset")
     await _call(core, b, served.url, t2, "reset")

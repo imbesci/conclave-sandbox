@@ -35,12 +35,13 @@ def _shipped_package(module: str) -> str | None:
     return next((name for name in SHIPPED_PACKAGES if _inside(module, name)), None)
 
 
-def _package_files(package: str) -> dict[str, str]:
+def _package_folder(package: str) -> Path:
     spec = importlib.util.find_spec(package)
     assert spec is not None and spec.origin is not None
-    if spec.submodule_search_locations is None:
-        return {package: Path(spec.origin).read_text()}
-    folder = Path(spec.origin).parent
+    return Path(spec.origin).parent
+
+
+def _package_files(folder: Path, package: str) -> dict[str, str]:
     found = {}
     for path in sorted(folder.rglob("*.py")):
         if path.name != "__init__.py":
@@ -93,7 +94,9 @@ def _without_inner_imports(package: str, source: str, tree: ast.Module) -> str:
 
 @functools.cache
 def shipped_source(package: str) -> str:
-    files = _package_files(package)
+    folder = _package_folder(package)
+    files = _package_files(folder, package)
+    about = (folder / "__init__.py").read_text().strip("\n")
     trees = {name: ast.parse(text) for name, text in files.items()}
     parts = [_without_inner_imports(package, files[name], trees[name]) for name in _in_import_order(trees)]
-    return "\n\n\n".join([_FUTURE, *parts]) + "\n"
+    return "\n\n\n".join([about, _FUTURE, *parts]) + "\n"

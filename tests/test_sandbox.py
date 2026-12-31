@@ -327,7 +327,7 @@ async def test_snapshot_zipbomb_symlink_tarslip_and_approval_gate(core, stack, t
     import io
     import tarfile
 
-    from sandbox_mcp.server import MAX_SNAPSHOT_FILE_BYTES, _scan_tar_gz
+    from sandbox_mcp.export_checks.workspace_archives import MAX_SNAPSHOT_FILE_BYTES, _scan_tar_gz
 
     s = stack["session"].url
 
@@ -847,7 +847,8 @@ async def test_corporate_pptx_template_branding_icons_and_ifc_propagation(core, 
     import zipfile
 
     from PIL import Image
-    from sandbox_mcp.office import DeliverableProvenance, create_pptx
+    from sandbox_mcp.office.pptx.creating import create_pptx
+    from sandbox_mcp.office.provenance import DeliverableProvenance
 
     t = task()
     ep = epoch_of(core, stack, "room")
@@ -1269,9 +1270,9 @@ def test_pass2_formula_linear_time_and_pdf_table_wrapping_symbols():
     without losing trailing columns and transliterate ≥ / Δ / − / → cleanly instead of '?'."""
     import time
 
-    from sandbox_mcp.deliverables import build_ic_memo_pdf
-    from sandbox_mcp.office import DeliverableProvenance
-    from sandbox_mcp.office import is_safe_excel_formula as _is_safe_excel_formula
+    from sandbox_mcp.deliverables.pdf_memo import build_ic_memo_pdf
+    from sandbox_mcp.office.formulas.safety import is_safe_excel_formula as _is_safe_excel_formula
+    from sandbox_mcp.office.provenance import DeliverableProvenance
 
     t0 = time.perf_counter()
     assert _is_safe_excel_formula("=" + "9" * 40 + "!") is False
@@ -1318,8 +1319,10 @@ async def test_port_audit_outer_dlp_scan_multipart_gzip_and_office_epoch_bounds(
     import lzma
     import tarfile
 
-    from sandbox_mcp.office import DeliverableProvenance, create_docx
-    from sandbox_mcp.server import _scan_payload, _scan_tar_gz
+    from sandbox_mcp.export_checks.workspace_archives import _scan_tar_gz
+    from sandbox_mcp.export_checks.zip_xml import _scan_payload
+    from sandbox_mcp.office.docx.creating import create_docx
+    from sandbox_mcp.office.provenance import DeliverableProvenance
 
     fake_key = b"AKIAIOSFODNN7EXAMPLE"
     benign = b"benign financial text\n"
@@ -1402,7 +1405,9 @@ async def test_port_audit_outer_dlp_scan_multipart_gzip_and_office_epoch_bounds(
 def test_excel_sort_rows_and_clear_fill_preserve_formulas_and_styles():
     """mutate_xlsx supports sort_rows (shifting same-row formulas & preserving styles + cross-sheet refs) and clear_fill."""
     import duke_sheets
-    from sandbox_mcp.office import _duke_save_bytes, _shift_formula_row_refs, mutate_xlsx
+    from sandbox_mcp.office.formulas.references import _shift_formula_row_refs
+    from sandbox_mcp.office.xlsx.cells import _duke_save_bytes
+    from sandbox_mcp.office.xlsx.editing import mutate_xlsx
 
     assert _shift_formula_row_refs("=H5*J5/100+$H$15+SUM(B5:D5)+'Sector Summary'!B5:C5", 5, 8) == (
         "=H8*J8/100+$H$15+SUM(B8:D8)+'Sector Summary'!B5:C5"
@@ -1471,7 +1476,9 @@ def test_modern_16x9_pptx_kpis_charts_tables_determinism_and_schema_validation()
     import io
     import zipfile
 
-    from sandbox_mcp.office import DeliverableProvenance, create_pptx, verify_office_output_invariants
+    from sandbox_mcp.office.audit.output_checks import verify_office_output_invariants
+    from sandbox_mcp.office.pptx.creating import create_pptx
+    from sandbox_mcp.office.provenance import DeliverableProvenance
 
     prov = DeliverableProvenance(
         space_id="sp_demo",
@@ -1901,8 +1908,9 @@ async def test_corporate_pptx_audit_h1_caps_dedup_m1_labeled_errors_and_potx_exp
     import io
 
     from PIL import Image
-    from sandbox_mcp.office import DeliverableProvenance, create_pptx
-    from sandbox_mcp.server import _whitelist_worker_meta
+    from sandbox_mcp.office.pptx.creating import create_pptx
+    from sandbox_mcp.office.provenance import DeliverableProvenance
+    from sandbox_mcp.tools.worker_results import _whitelist_worker_meta
 
     s = stack["session"].url
     t = task(space="personal_ana")
@@ -2095,7 +2103,7 @@ async def test_corporate_slide_pack_discovery_auto_default_and_icons(core, stack
     from pathlib import Path
 
     from PIL import Image
-    from sandbox_mcp.office import inspect_pptx_template_bytes
+    from sandbox_mcp.office.pptx.previewing import inspect_pptx_template_bytes
 
     s = stack["session"].url
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "services" / "sandbox-mcp" / "tests"))

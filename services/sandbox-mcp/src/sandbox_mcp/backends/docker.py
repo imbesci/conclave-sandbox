@@ -11,7 +11,10 @@ import contextlib
 import logging
 import os
 
-from sandbox_mcp.backends.base import TOO_MUCH, WORKDIR, Backend, ExecHandshakeError, ExecResult, collect
+from sandbox_mcp.backends.base.backend import Backend
+from sandbox_mcp.backends.base.limits import TOO_MUCH, WORKDIR
+from sandbox_mcp.backends.base.paths import ExecHandshakeError
+from sandbox_mcp.backends.base.results import ExecResult, collect
 
 log = logging.getLogger("conclave.sandbox.docker")
 

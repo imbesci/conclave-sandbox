@@ -8,8 +8,8 @@ import secrets
 import shlex
 from functools import lru_cache
 
-from sandbox_mcp import py_worker
 from sandbox_mcp.backends import Backend
+from sandbox_mcp.py_worker import messages
 from sandbox_mcp.shipped_source import shipped_source
 
 GRACE = 5
@@ -96,18 +96,18 @@ class Worker:
         b = self.backend
         nonce = secrets.token_hex(16)
         raw = bytes.fromhex(key)
-        line = py_worker.seal(raw, "request", {"op": op, "gen": gen, "nonce": nonce, **fields}).decode()
-        script = f"exec {shlex.quote(b.python())} -I -S -c {shlex.quote(py_worker.CLIENT)} {shlex.quote(b.control_dir(handle))} {len(line)}"
+        line = messages.seal(raw, "request", {"op": op, "gen": gen, "nonce": nonce, **fields}).decode()
+        script = f"exec {shlex.quote(b.python())} -I -S -c {shlex.quote(messages.CLIENT)} {shlex.quote(b.control_dir(handle))} {len(line)}"
         r = await b.run(handle, script, timeout=wait, stdin=line, trusted=True)
-        if r.exit_code == py_worker.EXIT_ENDED:
+        if r.exit_code == messages.EXIT_ENDED:
             raise WorkerEnded(op)
         if op in ("ping", "interrupt", "last") and (
-            r.timed_out or r.exit_code not in (0, py_worker.EXIT_NO_WORKER, py_worker.EXIT_CUT)
+            r.timed_out or r.exit_code not in (0, messages.EXIT_NO_WORKER, messages.EXIT_CUT)
         ):
             raise WorkerUnreachable(f"{op} failed transiently (exit={r.exit_code}, timed_out={r.timed_out})")
-        body = py_worker.unseal(raw, "reply", r.stdout.encode()) if r.exit_code == 0 else None
+        body = messages.unseal(raw, "reply", r.stdout.encode()) if r.exit_code == 0 else None
         if not body or body.get("nonce") != nonce or body.get("gen") != gen:
-            if op == "run" and r.exit_code != py_worker.EXIT_NO_WORKER:
+            if op == "run" and r.exit_code != messages.EXIT_NO_WORKER:
                 raise WorkerCut(op)
             raise WorkerGone(op)
         return body

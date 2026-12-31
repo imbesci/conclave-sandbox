@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from conclave_mcp_kit.server import build_server, http_app
 from conclave_telemetry import setup_telemetry, start_span
-from sandbox_mcp.backends.local import LocalBackend
-from sandbox_mcp.office_worker import _sanitized_worker_env
-from sandbox_mcp.py_worker import KEEP_ENV
+from sandbox_mcp.backends.local.backend import LocalBackend
+from sandbox_mcp.office_worker.requests import _sanitized_worker_env
+from sandbox_mcp.py_worker.messages import KEEP_ENV
 from starlette.testclient import TestClient
 
 
