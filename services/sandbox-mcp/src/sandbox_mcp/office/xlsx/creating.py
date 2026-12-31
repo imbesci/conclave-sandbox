@@ -69,6 +69,99 @@ def _number_style(base: dict[str, Any], values: list[float]) -> dict[str, Any]:
     return _normalize_duke_style({**base, "number_format": code})
 
 
+def _write_sheet_content(wb, spec, ws) -> None:
+    r = 5
+    max_cols = 4
+    spec_tables = spec.get("tables")
+    if spec_tables is None and ("columns" in spec or "rows" in spec):
+        spec_tables = [
+            {
+                "name": spec.get("table_name") or "",
+                "columns": spec.get("columns") or [],
+                "rows": spec.get("rows") or [],
+                "total_row": spec.get("total_row", False),
+            }
+        ]
+    for tbl in spec_tables or []:
+        cols = list(tbl.get("columns") or [])
+        max_cols = max(max_cols, len(cols))
+        if tbl.get("name"):
+            ws.set_cell(f"A{r}", escape_spreadsheet_text(str(tbl["name"])))
+            ws.set_cell_style(f"A{r}", _STYLE_SUBHEADER)
+            r += 1
+        for ci, col in enumerate(cols, start=1):
+            ref = f"{col_letter(ci)}{r}"
+            ws.set_cell(ref, escape_spreadsheet_text(str(col)))
+            ws.set_cell_style(ref, _STYLE_HEADER)
+        r += 1
+        data_start = r
+        numeric_cells: dict[int, list[str]] = {}
+        has_formula = False
+        for data_row in tbl.get("rows") or []:
+            for ci, val in enumerate(data_row, start=1):
+                ref = f"{col_letter(ci)}{r}"
+                can_formula = ci >= 2
+                wrote_formula = _set_guarded_cell(ws, ref, val, allow_formula=can_formula)
+                has_formula = has_formula or wrote_formula
+                if is_number(val) or wrote_formula:
+                    numeric_cells.setdefault(ci, []).append(ref)
+            r += 1
+        if has_formula:
+            wb.calculate()
+        rate_cols: dict[int, tuple[bool, bool]] = {}
+        col_values: dict[int, list[float]] = {}
+        for ci, refs in numeric_cells.items():
+            results = [ws.get_calculated_value(ref) for ref in refs]
+            values = [v.as_number() for v in results if v.is_number]
+            col_values[ci] = values
+            rate_cols[ci] = _rate_column(str(cols[ci - 1]) if ci - 1 < len(cols) else "", values)
+            style = _number_style(_STYLE_PCT if rate_cols[ci][1] else _STYLE_NUM, values)
+            for ref in refs:
+                ws.set_cell_style(ref, style)
+        data_end = r - 1
+        if tbl.get("total_row", False) and data_end >= data_start:
+            ws.set_cell(f"A{r}", "Total")
+            ws.set_cell_style(f"A{r}", _STYLE_SUBHEADER)
+            for ci in range(2, len(cols) + 1):
+                col_l = col_letter(ci)
+                ref = f"{col_l}{r}"
+                header = str(cols[ci - 1])
+                if ci in rate_cols and (rate_cols[ci][0] or adds_up(header, col_values[ci])):
+                    is_rate, is_pct = rate_cols[ci]
+                    func = "AVERAGE" if is_rate else "SUM"
+                    ws.set_formula(ref, f"={func}({col_l}{data_start}:{col_l}{data_end})")
+                    ws.set_cell_style(
+                        ref,
+                        _number_style(_STYLE_TOTAL_PCT if is_pct else _STYLE_TOTAL_NUM, col_values[ci]),
+                    )
+                else:
+                    ws.set_cell(ref, "")
+                    ws.set_cell_style(ref, _STYLE_SUBHEADER)
+            r += 2
+        else:
+            r += 1
+
+    for a_idx, a in enumerate(spec.get("assumptions") or []):
+        if a_idx == 0:
+            for ci, hdr in enumerate(("Model Assumptions", "Value", "Notes"), start=1):
+                ws.set_cell(f"{col_letter(ci)}{r}", hdr)
+                ws.set_cell_style(f"{col_letter(ci)}{r}", _STYLE_HEADER)
+            r += 1
+        ws.set_cell(f"A{r}", escape_spreadsheet_text(str(a.get("name", ""))))
+        val = a.get("value")
+        _set_guarded_cell(ws, f"B{r}", val, allow_formula=False)
+        if is_number(val):
+            is_pct = _rate_column(str(a.get("name", "")), [val])[1]
+            ws.set_cell_style(f"B{r}", _number_style(_STYLE_PCT if is_pct else _STYLE_NUM, [val]))
+        ws.set_cell(f"C{r}", escape_spreadsheet_text(str(a.get("note", ""))))
+        ws.set_cell_style(f"C{r}", _STYLE_MUTED)
+        r += 1
+
+    ws.set_column_width(0, 28.0)
+    for ci in range(1, max(4, max_cols)):
+        ws.set_column_width(ci, 18.0)
+
+
 def create_xlsx(
     *,
     title: str,
@@ -118,96 +211,7 @@ def create_xlsx(
         ws.set_cell("A3", escape_spreadsheet_text(provenance.watermark))
         ws.set_cell_style("A3", _STYLE_MUTED)
 
-        r = 5
-        max_cols = 4
-        spec_tables = spec.get("tables")
-        if spec_tables is None and ("columns" in spec or "rows" in spec):
-            spec_tables = [
-                {
-                    "name": spec.get("table_name") or "",
-                    "columns": spec.get("columns") or [],
-                    "rows": spec.get("rows") or [],
-                    "total_row": spec.get("total_row", False),
-                }
-            ]
-        for tbl in spec_tables or []:
-            cols = list(tbl.get("columns") or [])
-            max_cols = max(max_cols, len(cols))
-            if tbl.get("name"):
-                ws.set_cell(f"A{r}", escape_spreadsheet_text(str(tbl["name"])))
-                ws.set_cell_style(f"A{r}", _STYLE_SUBHEADER)
-                r += 1
-            for ci, col in enumerate(cols, start=1):
-                ref = f"{col_letter(ci)}{r}"
-                ws.set_cell(ref, escape_spreadsheet_text(str(col)))
-                ws.set_cell_style(ref, _STYLE_HEADER)
-            r += 1
-            data_start = r
-            numeric_cells: dict[int, list[str]] = {}
-            has_formula = False
-            for data_row in tbl.get("rows") or []:
-                for ci, val in enumerate(data_row, start=1):
-                    ref = f"{col_letter(ci)}{r}"
-                    can_formula = ci >= 2
-                    wrote_formula = _set_guarded_cell(ws, ref, val, allow_formula=can_formula)
-                    has_formula = has_formula or wrote_formula
-                    if is_number(val) or wrote_formula:
-                        numeric_cells.setdefault(ci, []).append(ref)
-                r += 1
-            if has_formula:
-                wb.calculate()
-            rate_cols: dict[int, tuple[bool, bool]] = {}
-            col_values: dict[int, list[float]] = {}
-            for ci, refs in numeric_cells.items():
-                results = [ws.get_calculated_value(ref) for ref in refs]
-                values = [v.as_number() for v in results if v.is_number]
-                col_values[ci] = values
-                rate_cols[ci] = _rate_column(str(cols[ci - 1]) if ci - 1 < len(cols) else "", values)
-                style = _number_style(_STYLE_PCT if rate_cols[ci][1] else _STYLE_NUM, values)
-                for ref in refs:
-                    ws.set_cell_style(ref, style)
-            data_end = r - 1
-            if tbl.get("total_row", False) and data_end >= data_start:
-                ws.set_cell(f"A{r}", "Total")
-                ws.set_cell_style(f"A{r}", _STYLE_SUBHEADER)
-                for ci in range(2, len(cols) + 1):
-                    col_l = col_letter(ci)
-                    ref = f"{col_l}{r}"
-                    header = str(cols[ci - 1])
-                    if ci in rate_cols and (rate_cols[ci][0] or adds_up(header, col_values[ci])):
-                        is_rate, is_pct = rate_cols[ci]
-                        func = "AVERAGE" if is_rate else "SUM"
-                        ws.set_formula(ref, f"={func}({col_l}{data_start}:{col_l}{data_end})")
-                        ws.set_cell_style(
-                            ref,
-                            _number_style(_STYLE_TOTAL_PCT if is_pct else _STYLE_TOTAL_NUM, col_values[ci]),
-                        )
-                    else:
-                        ws.set_cell(ref, "")
-                        ws.set_cell_style(ref, _STYLE_SUBHEADER)
-                r += 2
-            else:
-                r += 1
-
-        for a_idx, a in enumerate(spec.get("assumptions") or []):
-            if a_idx == 0:
-                for ci, hdr in enumerate(("Model Assumptions", "Value", "Notes"), start=1):
-                    ws.set_cell(f"{col_letter(ci)}{r}", hdr)
-                    ws.set_cell_style(f"{col_letter(ci)}{r}", _STYLE_HEADER)
-                r += 1
-            ws.set_cell(f"A{r}", escape_spreadsheet_text(str(a.get("name", ""))))
-            val = a.get("value")
-            _set_guarded_cell(ws, f"B{r}", val, allow_formula=False)
-            if is_number(val):
-                is_pct = _rate_column(str(a.get("name", "")), [val])[1]
-                ws.set_cell_style(f"B{r}", _number_style(_STYLE_PCT if is_pct else _STYLE_NUM, [val]))
-            ws.set_cell(f"C{r}", escape_spreadsheet_text(str(a.get("note", ""))))
-            ws.set_cell_style(f"C{r}", _STYLE_MUTED)
-            r += 1
-
-        ws.set_column_width(0, 28.0)
-        for ci in range(1, max(4, max_cols)):
-            ws.set_column_width(ci, 18.0)
+        _write_sheet_content(wb, spec, ws)
 
     if wb.sheet_names and wb.sheet_names[0] == "Sheet1" and len(wb.sheet_names) > 1:
         wb.remove_sheet(0)

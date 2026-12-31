@@ -10,19 +10,9 @@ from sandbox_mcp.pptx_builder.themes import DeckTheme
 from sandbox_mcp.pptx_templates.colors import contrast_ratio, ensure_contrast
 
 
-def build_section_divider_slide(
-    *,
-    section_num: int,
-    heading: str,
-    subtitle: str,
-    watermark: str,
-    theme: DeckTheme,
-    logo: BrandLogoAsset | None = None,
-    master_footer_boxes: tuple[tuple[int, int, int, int], ...] = (),
-) -> tuple[str, list[tuple[str, str]]]:
-    seq = _ShapeSeq()
-    s = _canvas_scale(theme)
-    sw, sh = theme.slide_w, theme.slide_h
+def _divider_shapes(
+    section_num: int, heading: str, theme: DeckTheme, logo: BrandLogoAsset | None, seq, s, sw, sh
+):
     mx = max(_sc(457_200, s), int(sw * 0.052))
     extra_rels: list[tuple[str, str]] = []
     title_clr = (
@@ -119,6 +109,23 @@ def build_section_divider_slide(
     )
     if logo_xml:
         shapes.append(logo_xml)
+    return mx, extra_rels, shapes
+
+
+def build_section_divider_slide(
+    *,
+    section_num: int,
+    heading: str,
+    subtitle: str,
+    watermark: str,
+    theme: DeckTheme,
+    logo: BrandLogoAsset | None = None,
+    master_footer_boxes: tuple[tuple[int, int, int, int], ...] = (),
+) -> tuple[str, list[tuple[str, str]]]:
+    seq = _ShapeSeq()
+    s = _canvas_scale(theme)
+    sw, sh = theme.slide_w, theme.slide_h
+    mx, extra_rels, shapes = _divider_shapes(section_num, heading, theme, logo, seq, s, sw, sh)
     if subtitle:
         shapes.append(
             _text_shape(

@@ -89,29 +89,13 @@ def _clone_part_tree(
     return dst_part
 
 
-def clone_pptx_slide(
+def _copy_slide_relationships(
     parts: dict[str, bytes],
     source_slide_part: str,
-    *,
-    insert_at: int | None = None,
-    copy_notes: bool = True,
-    preserve_slide_links: bool = False,
-) -> tuple[str, str]:
-    """Deeply clone `source_slide_part` into a new slide part registered in `presentation.xml`.
-
-    - Shares immutable slideLayout, media, and safe external hyperlinks cleanly.
-    - Clones `notesSlide` (if `copy_notes=True`) and `chart` parts into unique targets so slides never collide.
-    - Drops internal `.../slide` links during template-backed creation (`preserve_slide_links=False`, H2) where
-      sample slides are pruned, and preserves valid targets during in-place `duplicate_slide` (L4).
-    - Never duplicates `comments` relationships across slides.
-    Returns `(new_slide_part, new_presentation_rid)`.
-    """
-    if source_slide_part not in parts:
-        raise ValueError(f"source slide part not found: {source_slide_part}")
-    new_slide_part = next_numbered_part(parts, "ppt/slides/slide", ".xml")
-    parts[new_slide_part] = parts[source_slide_part]
-    ensure_override_content_type(parts, new_slide_part, _CT_SLIDE)
-
+    copy_notes: bool,
+    preserve_slide_links: bool,
+    new_slide_part,
+) -> None:
     src_rels_path = _rel_path_for(source_slide_part)
     new_rels_root = LET.Element(f"{{{_NS_REL}}}Relationships", nsmap={None: _NS_REL})
     dropped_rids: set[str] = set()
@@ -209,6 +193,32 @@ def clone_pptx_slide(
                     s_changed = True
         if s_changed:
             parts[new_slide_part] = _to_xml_bytes(s_root)
+
+
+def clone_pptx_slide(
+    parts: dict[str, bytes],
+    source_slide_part: str,
+    *,
+    insert_at: int | None = None,
+    copy_notes: bool = True,
+    preserve_slide_links: bool = False,
+) -> tuple[str, str]:
+    """Deeply clone `source_slide_part` into a new slide part registered in `presentation.xml`.
+
+    - Shares immutable slideLayout, media, and safe external hyperlinks cleanly.
+    - Clones `notesSlide` (if `copy_notes=True`) and `chart` parts into unique targets so slides never collide.
+    - Drops internal `.../slide` links during template-backed creation (`preserve_slide_links=False`, H2) where
+      sample slides are pruned, and preserves valid targets during in-place `duplicate_slide` (L4).
+    - Never duplicates `comments` relationships across slides.
+    Returns `(new_slide_part, new_presentation_rid)`.
+    """
+    if source_slide_part not in parts:
+        raise ValueError(f"source slide part not found: {source_slide_part}")
+    new_slide_part = next_numbered_part(parts, "ppt/slides/slide", ".xml")
+    parts[new_slide_part] = parts[source_slide_part]
+    ensure_override_content_type(parts, new_slide_part, _CT_SLIDE)
+
+    _copy_slide_relationships(parts, source_slide_part, copy_notes, preserve_slide_links, new_slide_part)
 
     pres_rels_root = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
     new_rid = next_rel_id(pres_rels_root)

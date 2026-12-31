@@ -33,6 +33,57 @@ from sandbox_mcp.pptx_templates.theme_reading import _apply_clr_map_override
 from sandbox_mcp.pptx_templates.xml_names import _NS_A, _NS_OREL, _NS_P, _NS_REL, _REL_SLIDE_LAYOUT
 
 
+def _draw_shape_box(
+    draw: Any,
+    node: LET._Element,
+    clr_scheme: dict[str, str],
+    clr_map: dict[str, str],
+    emu_to_px_y,
+    px0,
+    py0,
+    pw,
+    ph,
+) -> None:
+    px1, py1 = px0 + pw, py0 + ph
+
+    sp_pr = node.find(f"{{{_NS_P}}}spPr")
+    fill_res = _resolve_fill(sp_pr, clr_scheme, clr_map)
+    fill_rgba = _hex_to_rgba(fill_res[0], fill_res[1]) if fill_res else None
+    ln_el = sp_pr.find(f"{{{_NS_A}}}ln") if sp_pr is not None else None
+    ln_res = _resolve_fill(ln_el, clr_scheme, clr_map) if ln_el is not None else None
+    ln_rgba = _hex_to_rgba(ln_res[0], ln_res[1]) if ln_res else None
+    ln_w_emu = _safe_int(ln_el.get("w") if ln_el is not None else None, 12_700)
+    ln_w_px = max(1, min(32, round(ln_w_emu * emu_to_px_y))) if ln_rgba else 0
+
+    cust_geom = sp_pr.find(f"{{{_NS_A}}}custGeom") if sp_pr is not None else None
+    if cust_geom is not None:
+        _draw_cust_geom(draw, cust_geom, px0, py0, pw, ph, fill_rgba, ln_rgba, ln_w_px)
+    elif fill_rgba or ln_rgba:
+        prst_el = sp_pr.find(f"{{{_NS_A}}}prstGeom") if sp_pr is not None else None
+        prst = (prst_el.get("prst") or "rect") if prst_el is not None else "rect"
+        if prst == "ellipse":
+            draw.ellipse([px0, py0, px1, py1], fill=fill_rgba, outline=ln_rgba, width=ln_w_px)
+        elif prst == "roundRect":
+            adj = 12_000
+            if prst_el is not None:
+                gd = prst_el.find(f"{{{_NS_A}}}avLst/{{{_NS_A}}}gd")
+                if gd is not None and (gd.get("fmla") or "").startswith("val "):
+                    parts_f = (gd.get("fmla") or "").split()
+                    if len(parts_f) >= 2:
+                        adj = _safe_int(parts_f[1], 12_000)
+            rad = max(
+                2,
+                min(int(min(pw, ph) * 0.45), int(min(pw, ph) * (max(0, min(50_000, adj)) / 100_000.0))),
+            )
+            draw.rounded_rectangle(
+                [px0, py0, px1, py1], radius=rad, fill=fill_rgba, outline=ln_rgba, width=ln_w_px
+            )
+        elif prst == "line":
+            draw.line([(px0, py0), (px1, py1)], fill=ln_rgba or fill_rgba, width=max(1, ln_w_px))
+        else:
+            draw.rectangle([px0, py0, px1, py1], fill=fill_rgba, outline=ln_rgba, width=ln_w_px)
+
+
 def render_pptx_slides(
     data: bytes,
     *,
@@ -433,46 +484,7 @@ def render_pptx_slides(
             py0 = (oy + y * sy) * emu_to_px_y
             pw = max(1.0, (cx * sx) * emu_to_px_x)
             ph = max(1.0, (cy * sy) * emu_to_px_y)
-            px1, py1 = px0 + pw, py0 + ph
-
-            sp_pr = node.find(f"{{{_NS_P}}}spPr")
-            fill_res = _resolve_fill(sp_pr, clr_scheme, clr_map)
-            fill_rgba = _hex_to_rgba(fill_res[0], fill_res[1]) if fill_res else None
-            ln_el = sp_pr.find(f"{{{_NS_A}}}ln") if sp_pr is not None else None
-            ln_res = _resolve_fill(ln_el, clr_scheme, clr_map) if ln_el is not None else None
-            ln_rgba = _hex_to_rgba(ln_res[0], ln_res[1]) if ln_res else None
-            ln_w_emu = _safe_int(ln_el.get("w") if ln_el is not None else None, 12_700)
-            ln_w_px = max(1, min(32, round(ln_w_emu * emu_to_px_y))) if ln_rgba else 0
-
-            cust_geom = sp_pr.find(f"{{{_NS_A}}}custGeom") if sp_pr is not None else None
-            if cust_geom is not None:
-                _draw_cust_geom(draw, cust_geom, px0, py0, pw, ph, fill_rgba, ln_rgba, ln_w_px)
-            elif fill_rgba or ln_rgba:
-                prst_el = sp_pr.find(f"{{{_NS_A}}}prstGeom") if sp_pr is not None else None
-                prst = (prst_el.get("prst") or "rect") if prst_el is not None else "rect"
-                if prst == "ellipse":
-                    draw.ellipse([px0, py0, px1, py1], fill=fill_rgba, outline=ln_rgba, width=ln_w_px)
-                elif prst == "roundRect":
-                    adj = 12_000
-                    if prst_el is not None:
-                        gd = prst_el.find(f"{{{_NS_A}}}avLst/{{{_NS_A}}}gd")
-                        if gd is not None and (gd.get("fmla") or "").startswith("val "):
-                            parts_f = (gd.get("fmla") or "").split()
-                            if len(parts_f) >= 2:
-                                adj = _safe_int(parts_f[1], 12_000)
-                    rad = max(
-                        2,
-                        min(
-                            int(min(pw, ph) * 0.45), int(min(pw, ph) * (max(0, min(50_000, adj)) / 100_000.0))
-                        ),
-                    )
-                    draw.rounded_rectangle(
-                        [px0, py0, px1, py1], radius=rad, fill=fill_rgba, outline=ln_rgba, width=ln_w_px
-                    )
-                elif prst == "line":
-                    draw.line([(px0, py0), (px1, py1)], fill=ln_rgba or fill_rgba, width=max(1, ln_w_px))
-                else:
-                    draw.rectangle([px0, py0, px1, py1], fill=fill_rgba, outline=ln_rgba, width=ln_w_px)
+            _draw_shape_box(draw, node, clr_scheme, clr_map, emu_to_px_y, px0, py0, pw, ph)
 
             txbody = node.find(f"{{{_NS_P}}}txBody")
             if txbody is not None:

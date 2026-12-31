@@ -66,6 +66,212 @@ class WorkspaceSaving:
                 )
             return SaveReport(state="failed", error=err, warning=self._format_save_warning("failed", [], err))
 
+    async def _report_failed_listing(
+        self, session_id, sandbox_id, exc, info, t0, box_handle, expected_seq
+    ) -> SaveReport:
+        err = str(exc)[:300]
+        probe_state, _ = await self._probe_alive_and_mark(box_handle, info.workspace_mark)
+        if probe_state == "dead":
+            notice = self._lost_sandbox_notice(
+                {
+                    "snapshot_uri": info.snapshot_uri,
+                    "snapshot_sha": info.snapshot_sha,
+                    "snapshot_files": info.snapshot_files,
+                }
+            )
+            await self.store.lose_sandbox(session_id, notice, sandbox_id=sandbox_id)
+            with contextlib.suppress(Exception):
+                await self._destroy_box(sandbox_id, box_handle)
+        else:
+            if probe_state == "unknown":
+                await self._handle_unknown_health(sandbox_id)
+            await self.store.record_save_failure(session_id, sandbox_id, err, list(info.unsaved_files))
+        return SaveReport(
+            state="failed",
+            error=err,
+            warning=self._format_save_warning("failed", [], err),
+            elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+            save_seq=expected_seq,
+        )
+
+    async def _report_lost_workspace(
+        self, session_id, sandbox_id, info, t0, box_handle, expected_seq
+    ) -> SaveReport:
+        self._clear_healthy(sandbox_id)
+        log.warning(
+            "workspace marker missing or supervisor ended for session %s sandbox %s; preserving saved manifest",
+            session_id,
+            sandbox_id,
+        )
+        notice = self._lost_sandbox_notice(
+            {
+                "snapshot_uri": info.snapshot_uri,
+                "snapshot_sha": info.snapshot_sha,
+                "snapshot_files": info.snapshot_files,
+            }
+        )
+        await self.store.lose_sandbox(session_id, notice, sandbox_id=sandbox_id)
+        with contextlib.suppress(Exception):
+            await self._destroy_box(sandbox_id, box_handle)
+        return SaveReport(
+            state="failed",
+            error="workspace was lost; saved files preserved for restore",
+            warning=(
+                "Warning: the sandbox workspace was lost; previously saved files were preserved "
+                "and will be restored on the next step."
+            ),
+            elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+            save_seq=expected_seq,
+        )
+
+    async def _report_missing_sandbox(
+        self, session_id, sandbox_id, info, t0, box_handle, expected_seq
+    ) -> SaveReport:
+        notice = self._lost_sandbox_notice(
+            {
+                "snapshot_uri": info.snapshot_uri,
+                "snapshot_sha": info.snapshot_sha,
+                "snapshot_files": info.snapshot_files,
+            }
+        )
+        await self.store.lose_sandbox(session_id, notice, sandbox_id=sandbox_id)
+        with contextlib.suppress(Exception):
+            await self._destroy_box(sandbox_id, box_handle)
+        return SaveReport(
+            state="failed",
+            error="workspace was lost; saved files preserved for restore",
+            warning=(
+                "Warning: the sandbox workspace was lost; previously saved files were preserved "
+                "and will be restored on the next step."
+            ),
+            elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+            save_seq=expected_seq,
+        )
+
+    async def _upload_new_blobs(
+        self,
+        on_progress: Callable[[], Awaitable[None]] | None,
+        session_id,
+        box_handle,
+        space_id,
+        epoch,
+        known: dict[str, dict],
+        unstable_set: set[str],
+        new_files: dict[str, dict],
+        to_include: dict[str, dict],
+    ):
+        shas_needed = sorted({e["sha256"] for e in to_include.values()})
+        already = await self.store.existing_blobs(session_id, shas_needed)
+        if already:
+            head_sem = asyncio.Semaphore(_S3_CONCURRENCY)
+
+            async def _check_exists(
+                sha_k: str, uri_k: str, sem: asyncio.Semaphore = head_sem
+            ) -> tuple[str, str, bool]:
+                async with sem:
+                    try:
+                        return sha_k, uri_k, bool(await self.snapshots.exists(uri_k))
+                    except Exception:
+                        return sha_k, uri_k, False
+
+            vanished_uris: list[str] = []
+            for sha_k, uri_k, present in await asyncio.gather(
+                *(_check_exists(sha, existing_uri) for sha, existing_uri in list(already.items()))
+            ):
+                if not present:
+                    vanished_uris.append(uri_k)
+                    already.pop(sha_k, None)
+            if vanished_uris:
+                await self.store.invalidate_blobs(session_id, vanished_uris)
+
+        by_sha: dict[str, list[dict]] = {}
+        for entry in to_include.values():
+            if entry["sha256"] not in already:
+                by_sha.setdefault(entry["sha256"], []).append(entry)
+
+        uploaded_blobs = 0
+        storage_errors: dict[str, str] = {}
+        small_specs: list[dict] = []
+        large_specs: list[tuple[str, list[dict], dict, str]] = []
+        sha_uris: dict[str, str] = {}
+        blobs_to_register: list[tuple[str, str, int]] = []
+        for sha, entries in by_sha.items():
+            rep = entries[0]
+            nonce = new_blob_nonce()
+            blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha, nonce=nonce)
+            blobs_to_register.append((sha, blob_uri, int(rep["bytes"])))
+            sha_uris[sha] = blob_uri
+            if int(rep["bytes"]) <= SMALL_FILE_BYTES:
+                small_specs.append({**rep, "sha256": sha, "uri": blob_uri})
+            else:
+                large_specs.append((sha, entries, rep, blob_uri))
+        if blobs_to_register:
+            await self.store.register_blobs(session_id, blobs_to_register)
+
+        if small_specs:
+            batch_outcomes = await self.backend.upload_work_files_batch(
+                box_handle,
+                small_specs,
+                max_bytes=self.limits.snapshot_max_file_bytes,
+                snapshots=self.snapshots,
+                space=space_id,
+                on_progress=on_progress,
+                retry=self._retry,
+            )
+            uploaded_small_uris: list[str] = []
+            for spec in small_specs:
+                sha = spec["sha256"]
+                entries = by_sha[sha]
+                blob_uri = sha_uris[sha]
+                outcome, detail = batch_outcomes.get(sha, ("unstable", "missing from batch"))
+                if outcome == "ok":
+                    uploaded_small_uris.append(blob_uri)
+                    already[sha] = blob_uri
+                    uploaded_blobs += 1
+                elif outcome == "unstable":
+                    for e in entries:
+                        unstable_set.add(e["path"])
+                        if e["path"] in known:
+                            new_files[e["path"]] = known[e["path"]]
+                else:
+                    err_s = detail or "storage error"
+                    for e in entries:
+                        storage_errors[e["path"]] = err_s
+            if uploaded_small_uris:
+                await self.store.mark_blobs_uploaded(session_id, uploaded_small_uris)
+
+        for sha, entries, rep, blob_uri in large_specs:
+            try:
+                ok = await self._retry(
+                    lambda r=rep, u=blob_uri, s=sha, sp=space_id: self.backend.upload_work_file(
+                        box_handle,
+                        r["path"],
+                        expected_sha=s,
+                        expected_size=int(r["bytes"]),
+                        expected_mtime_ns=int(r["mtime_ns"]),
+                        max_bytes=self.limits.snapshot_max_file_bytes,
+                        snapshots=self.snapshots,
+                        uri=u,
+                        space=sp,
+                        on_progress=on_progress,
+                    )
+                )
+            except Exception as exc:
+                err_s = str(exc)[:200] or type(exc).__name__
+                for e in entries:
+                    storage_errors[e["path"]] = err_s
+                continue
+            if not ok:
+                for e in entries:
+                    unstable_set.add(e["path"])
+                    if e["path"] in known:
+                        new_files[e["path"]] = known[e["path"]]
+                continue
+            await self.store.mark_blob_uploaded(session_id, blob_uri)
+            already[sha] = blob_uri
+            uploaded_blobs += 1
+        return already, uploaded_blobs, storage_errors
+
     async def _save_workspace(
         self,
         held_or_sess: SessionLease | dict,
@@ -134,59 +340,13 @@ class WorkspaceSaving:
                     expected_mark=info.workspace_mark,
                 )
             except Exception as exc:
-                err = str(exc)[:300]
-                probe_state, _ = await self._probe_alive_and_mark(box_handle, info.workspace_mark)
-                if probe_state == "dead":
-                    notice = self._lost_sandbox_notice(
-                        {
-                            "snapshot_uri": info.snapshot_uri,
-                            "snapshot_sha": info.snapshot_sha,
-                            "snapshot_files": info.snapshot_files,
-                        }
-                    )
-                    await self.store.lose_sandbox(session_id, notice, sandbox_id=sandbox_id)
-                    with contextlib.suppress(Exception):
-                        await self._destroy_box(sandbox_id, box_handle)
-                else:
-                    if probe_state == "unknown":
-                        await self._handle_unknown_health(sandbox_id)
-                    await self.store.record_save_failure(
-                        session_id, sandbox_id, err, list(info.unsaved_files)
-                    )
-                return SaveReport(
-                    state="failed",
-                    error=err,
-                    warning=self._format_save_warning("failed", [], err),
-                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
-                    save_seq=expected_seq,
+                return await self._report_failed_listing(
+                    session_id, sandbox_id, exc, info, t0, box_handle, expected_seq
                 )
 
             if scan.get("workspace_lost"):
-                self._clear_healthy(sandbox_id)
-                log.warning(
-                    "workspace marker missing or supervisor ended for session %s sandbox %s; preserving saved manifest",
-                    session_id,
-                    sandbox_id,
-                )
-                notice = self._lost_sandbox_notice(
-                    {
-                        "snapshot_uri": info.snapshot_uri,
-                        "snapshot_sha": info.snapshot_sha,
-                        "snapshot_files": info.snapshot_files,
-                    }
-                )
-                await self.store.lose_sandbox(session_id, notice, sandbox_id=sandbox_id)
-                with contextlib.suppress(Exception):
-                    await self._destroy_box(sandbox_id, box_handle)
-                return SaveReport(
-                    state="failed",
-                    error="workspace was lost; saved files preserved for restore",
-                    warning=(
-                        "Warning: the sandbox workspace was lost; previously saved files were preserved "
-                        "and will be restored on the next step."
-                    ),
-                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
-                    save_seq=expected_seq,
+                return await self._report_lost_workspace(
+                    session_id, sandbox_id, info, t0, box_handle, expected_seq
                 )
 
             self._note_healthy(sandbox_id)
@@ -230,25 +390,8 @@ class WorkspaceSaving:
                         expected_mark=info.workspace_mark,
                     )
                     if rescan.get("workspace_lost"):
-                        notice = self._lost_sandbox_notice(
-                            {
-                                "snapshot_uri": info.snapshot_uri,
-                                "snapshot_sha": info.snapshot_sha,
-                                "snapshot_files": info.snapshot_files,
-                            }
-                        )
-                        await self.store.lose_sandbox(session_id, notice, sandbox_id=sandbox_id)
-                        with contextlib.suppress(Exception):
-                            await self._destroy_box(sandbox_id, box_handle)
-                        return SaveReport(
-                            state="failed",
-                            error="workspace was lost; saved files preserved for restore",
-                            warning=(
-                                "Warning: the sandbox workspace was lost; previously saved files were preserved "
-                                "and will be restored on the next step."
-                            ),
-                            elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
-                            save_seq=expected_seq,
+                        return await self._report_missing_sandbox(
+                            session_id, sandbox_id, info, t0, box_handle, expected_seq
                         )
                     match = next((c for c in rescan["changed"] if c["path"] == entry["path"]), None)
                     if match:
@@ -292,116 +435,17 @@ class WorkspaceSaving:
                     save_seq=expected_seq,
                 )
 
-            shas_needed = sorted({e["sha256"] for e in to_include.values()})
-            already = await self.store.existing_blobs(session_id, shas_needed)
-            if already:
-                head_sem = asyncio.Semaphore(_S3_CONCURRENCY)
-
-                async def _check_exists(
-                    sha_k: str, uri_k: str, sem: asyncio.Semaphore = head_sem
-                ) -> tuple[str, str, bool]:
-                    async with sem:
-                        try:
-                            return sha_k, uri_k, bool(await self.snapshots.exists(uri_k))
-                        except Exception:
-                            return sha_k, uri_k, False
-
-                vanished_uris: list[str] = []
-                for sha_k, uri_k, present in await asyncio.gather(
-                    *(_check_exists(sha, existing_uri) for sha, existing_uri in list(already.items()))
-                ):
-                    if not present:
-                        vanished_uris.append(uri_k)
-                        already.pop(sha_k, None)
-                if vanished_uris:
-                    await self.store.invalidate_blobs(session_id, vanished_uris)
-
-            by_sha: dict[str, list[dict]] = {}
-            for entry in to_include.values():
-                if entry["sha256"] not in already:
-                    by_sha.setdefault(entry["sha256"], []).append(entry)
-
-            uploaded_blobs = 0
-            storage_errors: dict[str, str] = {}
-            small_specs: list[dict] = []
-            large_specs: list[tuple[str, list[dict], dict, str]] = []
-            sha_uris: dict[str, str] = {}
-            blobs_to_register: list[tuple[str, str, int]] = []
-            for sha, entries in by_sha.items():
-                rep = entries[0]
-                nonce = new_blob_nonce()
-                blob_uri = self.snapshots.blob_place(space_id, epoch, session_id, sha, nonce=nonce)
-                blobs_to_register.append((sha, blob_uri, int(rep["bytes"])))
-                sha_uris[sha] = blob_uri
-                if int(rep["bytes"]) <= SMALL_FILE_BYTES:
-                    small_specs.append({**rep, "sha256": sha, "uri": blob_uri})
-                else:
-                    large_specs.append((sha, entries, rep, blob_uri))
-            if blobs_to_register:
-                await self.store.register_blobs(session_id, blobs_to_register)
-
-            if small_specs:
-                batch_outcomes = await self.backend.upload_work_files_batch(
-                    box_handle,
-                    small_specs,
-                    max_bytes=self.limits.snapshot_max_file_bytes,
-                    snapshots=self.snapshots,
-                    space=space_id,
-                    on_progress=on_progress,
-                    retry=self._retry,
-                )
-                uploaded_small_uris: list[str] = []
-                for spec in small_specs:
-                    sha = spec["sha256"]
-                    entries = by_sha[sha]
-                    blob_uri = sha_uris[sha]
-                    outcome, detail = batch_outcomes.get(sha, ("unstable", "missing from batch"))
-                    if outcome == "ok":
-                        uploaded_small_uris.append(blob_uri)
-                        already[sha] = blob_uri
-                        uploaded_blobs += 1
-                    elif outcome == "unstable":
-                        for e in entries:
-                            unstable_set.add(e["path"])
-                            if e["path"] in known:
-                                new_files[e["path"]] = known[e["path"]]
-                    else:
-                        err_s = detail or "storage error"
-                        for e in entries:
-                            storage_errors[e["path"]] = err_s
-                if uploaded_small_uris:
-                    await self.store.mark_blobs_uploaded(session_id, uploaded_small_uris)
-
-            for sha, entries, rep, blob_uri in large_specs:
-                try:
-                    ok = await self._retry(
-                        lambda r=rep, u=blob_uri, s=sha, sp=space_id: self.backend.upload_work_file(
-                            box_handle,
-                            r["path"],
-                            expected_sha=s,
-                            expected_size=int(r["bytes"]),
-                            expected_mtime_ns=int(r["mtime_ns"]),
-                            max_bytes=self.limits.snapshot_max_file_bytes,
-                            snapshots=self.snapshots,
-                            uri=u,
-                            space=sp,
-                            on_progress=on_progress,
-                        )
-                    )
-                except Exception as exc:
-                    err_s = str(exc)[:200] or type(exc).__name__
-                    for e in entries:
-                        storage_errors[e["path"]] = err_s
-                    continue
-                if not ok:
-                    for e in entries:
-                        unstable_set.add(e["path"])
-                        if e["path"] in known:
-                            new_files[e["path"]] = known[e["path"]]
-                    continue
-                await self.store.mark_blob_uploaded(session_id, blob_uri)
-                already[sha] = blob_uri
-                uploaded_blobs += 1
+            already, uploaded_blobs, storage_errors = await self._upload_new_blobs(
+                on_progress,
+                session_id,
+                box_handle,
+                space_id,
+                epoch,
+                known,
+                unstable_set,
+                new_files,
+                to_include,
+            )
 
             for p, entry in to_include.items():
                 if p in storage_errors or p in unstable_set:

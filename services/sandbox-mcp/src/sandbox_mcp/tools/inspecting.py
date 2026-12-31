@@ -24,6 +24,108 @@ from sandbox_mcp.tools.worker_results import _cap_server_inspect_payload, _sanit
 log = logging.getLogger("conclave.sandbox.server")
 
 
+async def _preview_answer(
+    core: CoreClient | None, store: SandboxStore | None, call, held, src_name, labels, res_obj
+) -> CallToolResult:
+    img_blocks: list[ImageContent] = []
+    rendered_meta: list[dict[str, Any]] = []
+    dropped_slides: list[dict[str, Any]] = []
+    preview_warnings: list[str] = []
+    total_img_bytes = 0
+    for raw_im in (res_obj.get("images") or [])[:6]:
+        if not isinstance(raw_im, dict):
+            continue
+        s_idx = int(raw_im.get("slide_index", 0)) if isinstance(raw_im.get("slide_index"), int) else 0
+        mime = str(raw_im.get("mime_type") or "")
+        b64_s = raw_im.get("data_b64")
+        if mime not in ("image/png", "image/jpeg") or not isinstance(b64_s, str) or not b64_s:
+            dropped_slides.append({"slide_index": s_idx, "reason": "invalid_image_payload"})
+            continue
+        if len(b64_s) > 450_000:
+            dropped_slides.append({"slide_index": s_idx, "reason": "image_exceeds_size_cap"})
+            continue
+        try:
+            raw_bytes = base64.b64decode(b64_s, validate=True)
+        except ValueError:
+            log.debug("dropping invalid base64 preview image")
+            dropped_slides.append({"slide_index": s_idx, "reason": "invalid_base64"})
+            continue
+        if mime == "image/png" and not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            dropped_slides.append({"slide_index": s_idx, "reason": "invalid_png_magic"})
+            continue
+        if mime == "image/jpeg" and not raw_bytes.startswith(b"\xff\xd8\xff"):
+            dropped_slides.append({"slide_index": s_idx, "reason": "invalid_jpeg_magic"})
+            continue
+        if total_img_bytes + len(raw_bytes) > 1_800_000:
+            dropped_slides.append({"slide_index": s_idx, "reason": "aggregate_preview_cap"})
+            continue
+        total_img_bytes += len(raw_bytes)
+        img_blocks.append(ImageContent(type="image", data=b64_s, mimeType=mime))
+        rendered_meta.append(
+            {
+                "slide_index": s_idx,
+                "slide_number": s_idx + 1,
+                "width_px": int(raw_im.get("width_px", 0)) if isinstance(raw_im.get("width_px"), int) else 0,
+                "height_px": int(raw_im.get("height_px", 0))
+                if isinstance(raw_im.get("height_px"), int)
+                else 0,
+                "mime_type": mime,
+                "bytes": len(raw_bytes),
+            }
+        )
+    if dropped_slides:
+        preview_warnings.append(
+            f"{len(dropped_slides)} slide preview image(s) omitted due to size or validation limits; inspect `qa` or request individual slide indices."
+        )
+
+    raw_sz = res_obj.get("slide_size") if isinstance(res_obj.get("slide_size"), dict) else {}
+    summary_payload: dict[str, Any] = {
+        "source": src_name,
+        "slide_count": int(res_obj.get("slide_count", 0))
+        if isinstance(res_obj.get("slide_count"), int)
+        else len(rendered_meta),
+        "rendered_slides": rendered_meta,
+        **({"dropped_slides": dropped_slides} if dropped_slides else {}),
+        **({"warnings": preview_warnings} if preview_warnings else {}),
+        "slide_size": {
+            "width_emu": int(raw_sz.get("width_emu", 0)) if isinstance(raw_sz.get("width_emu"), int) else 0,
+            "height_emu": int(raw_sz.get("height_emu", 0))
+            if isinstance(raw_sz.get("height_emu"), int)
+            else 0,
+            "aspect": str(raw_sz.get("aspect") or "")[:32],
+        },
+    }
+    qa_clean = _sanitize_qa_report(res_obj.get("qa"))
+    if qa_clean is not None:
+        summary_payload["qa"] = qa_clean
+
+    await store.event(
+        held.sandbox_id,
+        held.session_id,
+        call.claims.task_id,
+        "office_preview_slides",
+        {
+            "source": src_name,
+            "rendered": len(img_blocks),
+            "qa_score": qa_clean["score"] if qa_clean else None,
+        },
+        root_task_id=call.claims.root_task,
+    )
+    base_res = await out(
+        core,
+        call,
+        held,
+        labels,
+        summary_payload,
+        object_ref=f"office:preview:{_name(src_name, None)}",
+    )
+    return CallToolResult(
+        content=[*base_res.content, *img_blocks],
+        isError=base_res.is_error,
+        _meta=base_res.meta,
+    )
+
+
 def add_inspecting_tools(
     server,
     core: CoreClient | None,
@@ -242,109 +344,7 @@ def add_inspecting_tools(
                         "office preview slides failed: preview worker returned invalid payload",
                     )
 
-                img_blocks: list[ImageContent] = []
-                rendered_meta: list[dict[str, Any]] = []
-                dropped_slides: list[dict[str, Any]] = []
-                preview_warnings: list[str] = []
-                total_img_bytes = 0
-                for raw_im in (res_obj.get("images") or [])[:6]:
-                    if not isinstance(raw_im, dict):
-                        continue
-                    s_idx = (
-                        int(raw_im.get("slide_index", 0)) if isinstance(raw_im.get("slide_index"), int) else 0
-                    )
-                    mime = str(raw_im.get("mime_type") or "")
-                    b64_s = raw_im.get("data_b64")
-                    if mime not in ("image/png", "image/jpeg") or not isinstance(b64_s, str) or not b64_s:
-                        dropped_slides.append({"slide_index": s_idx, "reason": "invalid_image_payload"})
-                        continue
-                    if len(b64_s) > 450_000:
-                        dropped_slides.append({"slide_index": s_idx, "reason": "image_exceeds_size_cap"})
-                        continue
-                    try:
-                        raw_bytes = base64.b64decode(b64_s, validate=True)
-                    except ValueError:
-                        log.debug("dropping invalid base64 preview image")
-                        dropped_slides.append({"slide_index": s_idx, "reason": "invalid_base64"})
-                        continue
-                    if mime == "image/png" and not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-                        dropped_slides.append({"slide_index": s_idx, "reason": "invalid_png_magic"})
-                        continue
-                    if mime == "image/jpeg" and not raw_bytes.startswith(b"\xff\xd8\xff"):
-                        dropped_slides.append({"slide_index": s_idx, "reason": "invalid_jpeg_magic"})
-                        continue
-                    if total_img_bytes + len(raw_bytes) > 1_800_000:
-                        dropped_slides.append({"slide_index": s_idx, "reason": "aggregate_preview_cap"})
-                        continue
-                    total_img_bytes += len(raw_bytes)
-                    img_blocks.append(ImageContent(type="image", data=b64_s, mimeType=mime))
-                    rendered_meta.append(
-                        {
-                            "slide_index": s_idx,
-                            "slide_number": s_idx + 1,
-                            "width_px": int(raw_im.get("width_px", 0))
-                            if isinstance(raw_im.get("width_px"), int)
-                            else 0,
-                            "height_px": int(raw_im.get("height_px", 0))
-                            if isinstance(raw_im.get("height_px"), int)
-                            else 0,
-                            "mime_type": mime,
-                            "bytes": len(raw_bytes),
-                        }
-                    )
-                if dropped_slides:
-                    preview_warnings.append(
-                        f"{len(dropped_slides)} slide preview image(s) omitted due to size or validation limits; inspect `qa` or request individual slide indices."
-                    )
-
-                raw_sz = res_obj.get("slide_size") if isinstance(res_obj.get("slide_size"), dict) else {}
-                summary_payload: dict[str, Any] = {
-                    "source": src_name,
-                    "slide_count": int(res_obj.get("slide_count", 0))
-                    if isinstance(res_obj.get("slide_count"), int)
-                    else len(rendered_meta),
-                    "rendered_slides": rendered_meta,
-                    **({"dropped_slides": dropped_slides} if dropped_slides else {}),
-                    **({"warnings": preview_warnings} if preview_warnings else {}),
-                    "slide_size": {
-                        "width_emu": int(raw_sz.get("width_emu", 0))
-                        if isinstance(raw_sz.get("width_emu"), int)
-                        else 0,
-                        "height_emu": int(raw_sz.get("height_emu", 0))
-                        if isinstance(raw_sz.get("height_emu"), int)
-                        else 0,
-                        "aspect": str(raw_sz.get("aspect") or "")[:32],
-                    },
-                }
-                qa_clean = _sanitize_qa_report(res_obj.get("qa"))
-                if qa_clean is not None:
-                    summary_payload["qa"] = qa_clean
-
-                await store.event(
-                    held.sandbox_id,
-                    held.session_id,
-                    call.claims.task_id,
-                    "office_preview_slides",
-                    {
-                        "source": src_name,
-                        "rendered": len(img_blocks),
-                        "qa_score": qa_clean["score"] if qa_clean else None,
-                    },
-                    root_task_id=call.claims.root_task,
-                )
-                base_res = await out(
-                    core,
-                    call,
-                    held,
-                    labels,
-                    summary_payload,
-                    object_ref=f"office:preview:{_name(src_name, None)}",
-                )
-                return CallToolResult(
-                    content=[*base_res.content, *img_blocks],
-                    isError=base_res.is_error,
-                    _meta=base_res.meta,
-                )
+                return await _preview_answer(core, store, call, held, src_name, labels, res_obj)
         except (PermissionError, SandboxPathError) as exc:
             return refused(exc)
         except (SessionBusy, FileNotFoundError, ValueError) as exc:

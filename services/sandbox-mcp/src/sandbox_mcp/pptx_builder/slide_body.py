@@ -34,6 +34,420 @@ def _table_col_count(table: dict[str, Any]) -> int:
     return 1
 
 
+def _add_side_text_beside_chart(
+    seq: _ShapeSeq, theme: DeckTheme, s, shapes: list[str], bullets, text, txt_w, txt_x, txt_y, txt_h
+) -> None:
+    fit_sz = _estimate_fit_font_sz(
+        ([text] if text else []) + bullets,
+        txt_w - _sc(330_000, s),
+        txt_h - _sc(260_000, s),
+        base_sz=_fs(1200, s),
+        min_sz=_fs(950, s),
+        extra_para_pt=6.5 * s,
+    )
+    side_paras: list[str] = []
+    if text:
+        side_paras.append(
+            _para(
+                text,
+                sz=fit_sz,
+                color=theme.text,
+                bold_color=theme.title,
+                spc_aft=_fs(750, s),
+                ln_spc_pct=122_000,
+                font=theme.body_font,
+            )
+        )
+    for b in bullets:
+        side_paras.append(
+            _para(
+                b,
+                sz=fit_sz,
+                color=theme.text,
+                bold_color=theme.title,
+                spc_aft=_fs(650, s),
+                ln_spc_pct=118_000,
+                bullet_color=theme.accent,
+                bullet_scheme="accent1",
+                font=theme.body_font,
+                theme=theme,
+            )
+        )
+    shapes.append(
+        _rect_shape(
+            seq,
+            "ImgSideCard",
+            txt_x,
+            txt_y,
+            txt_w,
+            txt_h,
+            fill=theme.surface,
+            border=theme.border,
+            border_w=_sc(9525, s),
+            rounded=True,
+            radius_adj=4000,
+        )
+    )
+    shapes.append(
+        _text_shape(
+            seq,
+            "ImgSideBody",
+            txt_x,
+            txt_y,
+            txt_w,
+            txt_h,
+            side_paras,
+            l_ins=_sc(175_000, s),
+            r_ins=_sc(165_000, s),
+            t_ins=_sc(155_000, s),
+            b_ins=_sc(135_000, s),
+        )
+    )
+
+
+def _add_side_panel_beside_cards(
+    seq: _ShapeSeq, theme: DeckTheme, s, shapes: list[str], cur_y, bullets, text, avail_h, side_x, side_w
+) -> None:
+    fit_sz = _estimate_fit_font_sz(
+        ([text] if text else []) + bullets,
+        side_w - _sc(340_000, s),
+        avail_h - _sc(540_000, s),
+        base_sz=_fs(1200, s),
+        min_sz=_fs(900, s),
+        extra_para_pt=6.0 * s,
+    )
+    side_paras = [
+        _para(
+            "Key Takeaways",
+            sz=_fs(1350, s),
+            color=theme.title,
+            bold=True,
+            spc_aft=_fs(800, s),
+            parse_bold=False,
+            font=theme.heading_font,
+        )
+    ]
+    if text:
+        side_paras.append(
+            _para(
+                text,
+                sz=fit_sz,
+                color=theme.text,
+                bold_color=theme.title,
+                spc_aft=_fs(700, s),
+                ln_spc_pct=122_000,
+                font=theme.body_font,
+            )
+        )
+    for b in bullets:
+        side_paras.append(
+            _para(
+                b,
+                sz=fit_sz,
+                color=theme.text,
+                bold_color=theme.title,
+                spc_aft=_fs(600, s),
+                ln_spc_pct=118_000,
+                bullet_color=theme.accent,
+                bullet_scheme="accent1",
+                font=theme.body_font,
+                theme=theme,
+            )
+        )
+    bar_h = _sc(48_000, s)
+    shapes.append(
+        _rect_shape(
+            seq,
+            "SideCard",
+            side_x,
+            cur_y,
+            side_w,
+            avail_h,
+            fill=theme.surface,
+            border=theme.border,
+            border_w=_sc(9525, s),
+            rounded=True,
+            radius_adj=4000,
+        )
+    )
+    shapes.append(
+        _rect_shape(
+            seq,
+            "SideBar",
+            side_x + _sc(95_000, s),
+            cur_y,
+            max(100_000, side_w - _sc(190_000, s)),
+            bar_h,
+            fill=theme.accent,
+            fill_scheme="accent1",
+            theme=theme,
+        )
+    )
+    shapes.append(
+        _text_shape(
+            seq,
+            "SideBody",
+            side_x,
+            cur_y + bar_h,
+            side_w,
+            avail_h - bar_h,
+            side_paras,
+            l_ins=_sc(165_000, s),
+            r_ins=_sc(155_000, s),
+            t_ins=_sc(145_000, s),
+            b_ins=_sc(125_000, s),
+        )
+    )
+
+
+def _side_text_paragraphs(theme: DeckTheme, s, bullets, text, fit_sz) -> list[str]:
+    s_paras: list[str] = []
+    if text:
+        s_paras.append(
+            _para(
+                text,
+                sz=fit_sz,
+                color=theme.text,
+                bold_color=theme.title,
+                spc_aft=_fs(600, s),
+                ln_spc_pct=120_000,
+                font=theme.body_font,
+            )
+        )
+    for b in bullets:
+        s_paras.append(
+            _para(
+                b,
+                sz=fit_sz,
+                color=theme.text,
+                bold_color=theme.title,
+                spc_aft=_fs(500, s),
+                ln_spc_pct=118_000,
+                bullet_color=theme.accent,
+                bullet_scheme="accent1",
+                font=theme.body_font,
+                theme=theme,
+            )
+        )
+    return s_paras
+
+
+def _add_side_panel_beside_image(
+    seq: _ShapeSeq,
+    theme: DeckTheme,
+    s,
+    shapes: list[str],
+    bullets,
+    text,
+    fit_sz,
+    side_x,
+    side_w,
+    bar_h,
+    pair_h,
+    pair_y,
+) -> None:
+    side_paras = [
+        _para(
+            "Highlights",
+            sz=_fs(1350, s),
+            color=theme.title,
+            bold=True,
+            spc_aft=_fs(800, s),
+            parse_bold=False,
+            font=theme.heading_font,
+        )
+    ]
+    if text:
+        side_paras.append(
+            _para(
+                text,
+                sz=fit_sz,
+                color=theme.text,
+                bold_color=theme.title,
+                spc_aft=_fs(700, s),
+                ln_spc_pct=122_000,
+                font=theme.body_font,
+            )
+        )
+    for b in bullets:
+        side_paras.append(
+            _para(
+                b,
+                sz=fit_sz,
+                color=theme.text,
+                bold_color=theme.title,
+                spc_aft=_fs(600, s),
+                ln_spc_pct=118_000,
+                bullet_color=theme.accent,
+                bullet_scheme="accent1",
+                font=theme.body_font,
+                theme=theme,
+            )
+        )
+    shapes.append(
+        _rect_shape(
+            seq,
+            "TblSideCard",
+            side_x,
+            pair_y,
+            side_w,
+            pair_h,
+            fill=theme.surface,
+            border=theme.border,
+            border_w=_sc(9525, s),
+            rounded=True,
+            radius_adj=4000,
+        )
+    )
+    shapes.append(
+        _rect_shape(
+            seq,
+            "TblSideBar",
+            side_x + _sc(95_000, s),
+            pair_y,
+            max(100_000, side_w - _sc(190_000, s)),
+            bar_h,
+            fill=theme.accent,
+            fill_scheme="accent1",
+            theme=theme,
+        )
+    )
+    shapes.append(
+        _text_shape(
+            seq,
+            "TblSideText",
+            side_x,
+            pair_y + bar_h,
+            side_w,
+            max(_sc(300_000, s), pair_h - bar_h),
+            side_paras,
+            l_ins=_sc(165_000, s),
+            r_ins=_sc(155_000, s),
+            t_ins=_sc(145_000, s),
+            b_ins=_sc(125_000, s),
+        )
+    )
+
+
+def _add_table_with_footnote(
+    seq: _ShapeSeq, box_x: int, box_w: int, theme: DeckTheme, s, shapes: list[str], cur_y, table, avail_h
+) -> None:
+    fn = str(table.get("footnote") or "").strip()
+    fn_h = _sc(280_000, s) if fn else 0
+    t_max_h = avail_h - fn_h
+    tbl_xml, actual_t_h = _table_shape_sized(seq, "DataTable", box_x, cur_y, box_w, t_max_h, table, theme)
+    y_shift = max(0, (t_max_h - actual_t_h) // 3) if actual_t_h < int(t_max_h * 0.80) else 0
+    if y_shift > 0:
+        tbl_xml, actual_t_h = _table_shape_sized(
+            seq, "DataTable", box_x, cur_y + y_shift, box_w, t_max_h - y_shift, table, theme
+        )
+    shapes.append(tbl_xml)
+    if fn:
+        shapes.append(
+            _text_shape(
+                seq,
+                "TableFootnote",
+                box_x,
+                cur_y + y_shift + actual_t_h + _sc(55_000, s),
+                box_w,
+                _sc(240_000, s),
+                [_para(fn, sz=_fs(900, s), color=theme.muted, parse_bold=False, font=theme.body_font)],
+            )
+        )
+
+
+def _add_plain_text_body(
+    seq: _ShapeSeq,
+    box_x: int,
+    box_w: int,
+    theme: DeckTheme,
+    s,
+    shapes: list[str],
+    cur_y,
+    bullets,
+    text,
+    avail_h,
+) -> None:
+    if bullets or text:
+        all_lines = ([text] if text else []) + bullets
+        fit_sz = _estimate_fit_font_sz(
+            all_lines,
+            box_w - _sc(560_000, s),
+            avail_h - _sc(400_000, s),
+            base_sz=_fs(1400 if len(bullets) <= 4 else 1300, s),
+            min_sz=_fs(950, s),
+            extra_para_pt=8.0 * s,
+        )
+        need_h = _estimate_text_block_h_emu(
+            all_lines, box_w - _sc(560_000, s), sz_hundredths=fit_sz, spc_aft_hundredths=_fs(800, s)
+        ) + _sc(480_000, s)
+        card_h = (
+            avail_h
+            if need_h >= int(avail_h * 0.76)
+            else max(int(avail_h * 0.56), min(avail_h, need_h + _sc(220_000, s)))
+        )
+        card_y = cur_y + max(0, (avail_h - card_h) // 2)
+        paras = []
+        if text:
+            paras.append(
+                _para(
+                    text,
+                    sz=fit_sz,
+                    color=theme.text,
+                    bold_color=theme.title,
+                    spc_aft=_fs(1000, s),
+                    ln_spc_pct=128_000,
+                    font=theme.body_font,
+                )
+            )
+        for b in bullets:
+            paras.append(
+                _para(
+                    b,
+                    sz=fit_sz,
+                    color=theme.text,
+                    bold_color=theme.title,
+                    spc_aft=_fs(800, s),
+                    ln_spc_pct=122_000,
+                    bullet_color=theme.accent,
+                    bullet_scheme="accent1",
+                    font=theme.body_font,
+                    theme=theme,
+                )
+            )
+        shapes.append(
+            _rect_shape(
+                seq,
+                "ContentCard",
+                box_x,
+                card_y,
+                box_w,
+                card_h,
+                fill=theme.surface,
+                border=theme.border,
+                border_w=_sc(9525, s),
+                rounded=True,
+                radius_adj=3200,
+            )
+        )
+        shapes.append(
+            _text_shape(
+                seq,
+                "ContentBody",
+                box_x,
+                card_y,
+                box_w,
+                card_h,
+                paras,
+                l_ins=_sc(240_000, s),
+                r_ins=_sc(240_000, s),
+                t_ins=_sc(200_000, s),
+                b_ins=_sc(180_000, s),
+                anchor="t",
+            )
+        )
+
+
 def _render_slide_body_components(
     seq: _ShapeSeq,
     sec: dict[str, Any],
@@ -188,72 +602,7 @@ def _render_slide_body_components(
             if table:
                 shapes.append(_table_shape(seq, "ImgSideTable", txt_x, txt_y, txt_w, txt_h, table, theme))
             else:
-                fit_sz = _estimate_fit_font_sz(
-                    ([text] if text else []) + bullets,
-                    txt_w - _sc(330_000, s),
-                    txt_h - _sc(260_000, s),
-                    base_sz=_fs(1200, s),
-                    min_sz=_fs(950, s),
-                    extra_para_pt=6.5 * s,
-                )
-                side_paras: list[str] = []
-                if text:
-                    side_paras.append(
-                        _para(
-                            text,
-                            sz=fit_sz,
-                            color=theme.text,
-                            bold_color=theme.title,
-                            spc_aft=_fs(750, s),
-                            ln_spc_pct=122_000,
-                            font=theme.body_font,
-                        )
-                    )
-                for b in bullets:
-                    side_paras.append(
-                        _para(
-                            b,
-                            sz=fit_sz,
-                            color=theme.text,
-                            bold_color=theme.title,
-                            spc_aft=_fs(650, s),
-                            ln_spc_pct=118_000,
-                            bullet_color=theme.accent,
-                            bullet_scheme="accent1",
-                            font=theme.body_font,
-                            theme=theme,
-                        )
-                    )
-                shapes.append(
-                    _rect_shape(
-                        seq,
-                        "ImgSideCard",
-                        txt_x,
-                        txt_y,
-                        txt_w,
-                        txt_h,
-                        fill=theme.surface,
-                        border=theme.border,
-                        border_w=_sc(9525, s),
-                        rounded=True,
-                        radius_adj=4000,
-                    )
-                )
-                shapes.append(
-                    _text_shape(
-                        seq,
-                        "ImgSideBody",
-                        txt_x,
-                        txt_y,
-                        txt_w,
-                        txt_h,
-                        side_paras,
-                        l_ins=_sc(175_000, s),
-                        r_ins=_sc(165_000, s),
-                        t_ins=_sc(155_000, s),
-                        b_ins=_sc(135_000, s),
-                    )
-                )
+                _add_side_text_beside_chart(seq, theme, s, shapes, bullets, text, txt_w, txt_x, txt_y, txt_h)
     elif chart:
         has_side_text = bool(bullets or text or table)
         if has_side_text:
@@ -307,95 +656,8 @@ def _render_slide_body_components(
             if table:
                 shapes.append(_table_shape(seq, "SideTable", side_x, cur_y, side_w, avail_h, table, theme))
             else:
-                fit_sz = _estimate_fit_font_sz(
-                    ([text] if text else []) + bullets,
-                    side_w - _sc(340_000, s),
-                    avail_h - _sc(540_000, s),
-                    base_sz=_fs(1200, s),
-                    min_sz=_fs(900, s),
-                    extra_para_pt=6.0 * s,
-                )
-                side_paras = [
-                    _para(
-                        "Key Takeaways",
-                        sz=_fs(1350, s),
-                        color=theme.title,
-                        bold=True,
-                        spc_aft=_fs(800, s),
-                        parse_bold=False,
-                        font=theme.heading_font,
-                    )
-                ]
-                if text:
-                    side_paras.append(
-                        _para(
-                            text,
-                            sz=fit_sz,
-                            color=theme.text,
-                            bold_color=theme.title,
-                            spc_aft=_fs(700, s),
-                            ln_spc_pct=122_000,
-                            font=theme.body_font,
-                        )
-                    )
-                for b in bullets:
-                    side_paras.append(
-                        _para(
-                            b,
-                            sz=fit_sz,
-                            color=theme.text,
-                            bold_color=theme.title,
-                            spc_aft=_fs(600, s),
-                            ln_spc_pct=118_000,
-                            bullet_color=theme.accent,
-                            bullet_scheme="accent1",
-                            font=theme.body_font,
-                            theme=theme,
-                        )
-                    )
-                bar_h = _sc(48_000, s)
-                shapes.append(
-                    _rect_shape(
-                        seq,
-                        "SideCard",
-                        side_x,
-                        cur_y,
-                        side_w,
-                        avail_h,
-                        fill=theme.surface,
-                        border=theme.border,
-                        border_w=_sc(9525, s),
-                        rounded=True,
-                        radius_adj=4000,
-                    )
-                )
-                shapes.append(
-                    _rect_shape(
-                        seq,
-                        "SideBar",
-                        side_x + _sc(95_000, s),
-                        cur_y,
-                        max(100_000, side_w - _sc(190_000, s)),
-                        bar_h,
-                        fill=theme.accent,
-                        fill_scheme="accent1",
-                        theme=theme,
-                    )
-                )
-                shapes.append(
-                    _text_shape(
-                        seq,
-                        "SideBody",
-                        side_x,
-                        cur_y + bar_h,
-                        side_w,
-                        avail_h - bar_h,
-                        side_paras,
-                        l_ins=_sc(165_000, s),
-                        r_ins=_sc(155_000, s),
-                        t_ins=_sc(145_000, s),
-                        b_ins=_sc(125_000, s),
-                    )
+                _add_side_panel_beside_cards(
+                    seq, theme, s, shapes, cur_y, bullets, text, avail_h, side_x, side_w
                 )
     elif steps:
         shapes.extend(_render_process_steps(seq, steps, box_x, cur_y, box_w, avail_h, theme, **ic_kw))
@@ -582,34 +844,7 @@ def _render_slide_body_components(
                         )
                     )
                 else:
-                    s_paras: list[str] = []
-                    if text:
-                        s_paras.append(
-                            _para(
-                                text,
-                                sz=fit_sz,
-                                color=theme.text,
-                                bold_color=theme.title,
-                                spc_aft=_fs(600, s),
-                                ln_spc_pct=120_000,
-                                font=theme.body_font,
-                            )
-                        )
-                    for b in bullets:
-                        s_paras.append(
-                            _para(
-                                b,
-                                sz=fit_sz,
-                                color=theme.text,
-                                bold_color=theme.title,
-                                spc_aft=_fs(500, s),
-                                ln_spc_pct=118_000,
-                                bullet_color=theme.accent,
-                                bullet_scheme="accent1",
-                                font=theme.body_font,
-                                theme=theme,
-                            )
-                        )
+                    s_paras = _side_text_paragraphs(theme, s, bullets, text, fit_sz)
                     shapes.append(
                         _text_shape(
                             seq,
@@ -669,116 +904,11 @@ def _render_slide_body_components(
                     )
                 pair_y = cur_y + y_shift
                 shapes.append(tbl_xml)
-                side_paras = [
-                    _para(
-                        "Highlights",
-                        sz=_fs(1350, s),
-                        color=theme.title,
-                        bold=True,
-                        spc_aft=_fs(800, s),
-                        parse_bold=False,
-                        font=theme.heading_font,
-                    )
-                ]
-                if text:
-                    side_paras.append(
-                        _para(
-                            text,
-                            sz=fit_sz,
-                            color=theme.text,
-                            bold_color=theme.title,
-                            spc_aft=_fs(700, s),
-                            ln_spc_pct=122_000,
-                            font=theme.body_font,
-                        )
-                    )
-                for b in bullets:
-                    side_paras.append(
-                        _para(
-                            b,
-                            sz=fit_sz,
-                            color=theme.text,
-                            bold_color=theme.title,
-                            spc_aft=_fs(600, s),
-                            ln_spc_pct=118_000,
-                            bullet_color=theme.accent,
-                            bullet_scheme="accent1",
-                            font=theme.body_font,
-                            theme=theme,
-                        )
-                    )
-                shapes.append(
-                    _rect_shape(
-                        seq,
-                        "TblSideCard",
-                        side_x,
-                        pair_y,
-                        side_w,
-                        pair_h,
-                        fill=theme.surface,
-                        border=theme.border,
-                        border_w=_sc(9525, s),
-                        rounded=True,
-                        radius_adj=4000,
-                    )
-                )
-                shapes.append(
-                    _rect_shape(
-                        seq,
-                        "TblSideBar",
-                        side_x + _sc(95_000, s),
-                        pair_y,
-                        max(100_000, side_w - _sc(190_000, s)),
-                        bar_h,
-                        fill=theme.accent,
-                        fill_scheme="accent1",
-                        theme=theme,
-                    )
-                )
-                shapes.append(
-                    _text_shape(
-                        seq,
-                        "TblSideText",
-                        side_x,
-                        pair_y + bar_h,
-                        side_w,
-                        max(_sc(300_000, s), pair_h - bar_h),
-                        side_paras,
-                        l_ins=_sc(165_000, s),
-                        r_ins=_sc(155_000, s),
-                        t_ins=_sc(145_000, s),
-                        b_ins=_sc(125_000, s),
-                    )
+                _add_side_panel_beside_image(
+                    seq, theme, s, shapes, bullets, text, fit_sz, side_x, side_w, bar_h, pair_h, pair_y
                 )
         else:
-            fn = str(table.get("footnote") or "").strip()
-            fn_h = _sc(280_000, s) if fn else 0
-            t_max_h = avail_h - fn_h
-            tbl_xml, actual_t_h = _table_shape_sized(
-                seq, "DataTable", box_x, cur_y, box_w, t_max_h, table, theme
-            )
-            y_shift = max(0, (t_max_h - actual_t_h) // 3) if actual_t_h < int(t_max_h * 0.80) else 0
-            if y_shift > 0:
-                tbl_xml, actual_t_h = _table_shape_sized(
-                    seq, "DataTable", box_x, cur_y + y_shift, box_w, t_max_h - y_shift, table, theme
-                )
-            shapes.append(tbl_xml)
-            if fn:
-                shapes.append(
-                    _text_shape(
-                        seq,
-                        "TableFootnote",
-                        box_x,
-                        cur_y + y_shift + actual_t_h + _sc(55_000, s),
-                        box_w,
-                        _sc(240_000, s),
-                        [
-                            _para(
-                                fn, sz=_fs(900, s), color=theme.muted, parse_bold=False, font=theme.body_font
-                            )
-                        ],
-                    )
-                )
+            _add_table_with_footnote(seq, box_x, box_w, theme, s, shapes, cur_y, table, avail_h)
     elif columns:
         shapes.extend(_render_column_cards(seq, columns, box_x, cur_y, box_w, avail_h, theme, **ic_kw))
     elif len(bullets) >= 6 and not text:
@@ -788,84 +918,8 @@ def _render_slide_body_components(
             {"heading": "Additional Detail", "bullets": bullets[mid:]},
         ]
         shapes.extend(_render_column_cards(seq, auto_cols, box_x, cur_y, box_w, avail_h, theme, **ic_kw))
-    elif bullets or text:
-        all_lines = ([text] if text else []) + bullets
-        fit_sz = _estimate_fit_font_sz(
-            all_lines,
-            box_w - _sc(560_000, s),
-            avail_h - _sc(400_000, s),
-            base_sz=_fs(1400 if len(bullets) <= 4 else 1300, s),
-            min_sz=_fs(950, s),
-            extra_para_pt=8.0 * s,
-        )
-        need_h = _estimate_text_block_h_emu(
-            all_lines, box_w - _sc(560_000, s), sz_hundredths=fit_sz, spc_aft_hundredths=_fs(800, s)
-        ) + _sc(480_000, s)
-        card_h = (
-            avail_h
-            if need_h >= int(avail_h * 0.76)
-            else max(int(avail_h * 0.56), min(avail_h, need_h + _sc(220_000, s)))
-        )
-        card_y = cur_y + max(0, (avail_h - card_h) // 2)
-        paras = []
-        if text:
-            paras.append(
-                _para(
-                    text,
-                    sz=fit_sz,
-                    color=theme.text,
-                    bold_color=theme.title,
-                    spc_aft=_fs(1000, s),
-                    ln_spc_pct=128_000,
-                    font=theme.body_font,
-                )
-            )
-        for b in bullets:
-            paras.append(
-                _para(
-                    b,
-                    sz=fit_sz,
-                    color=theme.text,
-                    bold_color=theme.title,
-                    spc_aft=_fs(800, s),
-                    ln_spc_pct=122_000,
-                    bullet_color=theme.accent,
-                    bullet_scheme="accent1",
-                    font=theme.body_font,
-                    theme=theme,
-                )
-            )
-        shapes.append(
-            _rect_shape(
-                seq,
-                "ContentCard",
-                box_x,
-                card_y,
-                box_w,
-                card_h,
-                fill=theme.surface,
-                border=theme.border,
-                border_w=_sc(9525, s),
-                rounded=True,
-                radius_adj=3200,
-            )
-        )
-        shapes.append(
-            _text_shape(
-                seq,
-                "ContentBody",
-                box_x,
-                card_y,
-                box_w,
-                card_h,
-                paras,
-                l_ins=_sc(240_000, s),
-                r_ins=_sc(240_000, s),
-                t_ins=_sc(200_000, s),
-                b_ins=_sc(180_000, s),
-                anchor="t",
-            )
-        )
+    else:
+        _add_plain_text_body(seq, box_x, box_w, theme, s, shapes, cur_y, bullets, text, avail_h)
 
     if sec["callout"] and callout_h > 0:
         shapes.extend(

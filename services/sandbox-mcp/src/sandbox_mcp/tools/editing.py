@@ -28,6 +28,103 @@ from sandbox_mcp.tools.slide_pack_files import _fetch_slide_pack_blob_raw, _reso
 from sandbox_mcp.tools.worker_results import _verify_and_scan_office_output, _whitelist_worker_meta
 
 
+async def _load_pack_for_edit(
+    operations: list[dict[str, Any]],
+    core: CoreClient | None,
+    call,
+    mut_pack_rec: dict[str, Any] | None,
+    mut_pack_is_auto,
+):
+    if any(
+        isinstance(ro, dict)
+        and str(ro.get("op") or "").strip().lower() in ("add_icon", "add_slide")
+        and (
+            str(ro.get("icon") or "").strip().lower().startswith(("pack:", "corp:", "brand:", "template:"))
+            or (
+                isinstance(ro.get("callout"), dict)
+                and str(ro["callout"].get("icon") or "")
+                .strip()
+                .lower()
+                .startswith(("pack:", "corp:", "brand:", "template:"))
+            )
+            or any(
+                isinstance(it, dict)
+                and str(it.get("icon") or "")
+                .strip()
+                .lower()
+                .startswith(("pack:", "corp:", "brand:", "template:"))
+                for key in ("metrics", "columns", "icon_items", "steps")
+                for it in (ro.get(key) or [] if isinstance(ro.get(key), list) else [])
+            )
+        )
+        for ro in operations
+    ):
+        try:
+            mut_pack_rec = await _resolve_slide_pack_for_call(core, call, ref=None)
+            mut_pack_is_auto = mut_pack_rec is not None
+        except ValueError:
+            mut_pack_rec = None
+    return mut_pack_rec, mut_pack_is_auto
+
+
+async def _check_operation_assets(
+    core: CoreClient | None,
+    backend: Backend | None,
+    call,
+    held,
+    unique_op_fetches: dict[tuple[str, str], dict[str, Any]],
+    op_fetched: dict[tuple[str, str], Any],
+):
+    op_art_meta: dict[tuple[str, str], dict | None] = {}
+    op_art_fkeys = [k for k, v in unique_op_fetches.items() if v["art_id"]]
+    if op_art_fkeys:
+        msem = asyncio.Semaphore(4)
+
+        async def _lookup_op_art(fkey: tuple[str, str], aid: str) -> tuple[tuple[str, str], Any]:
+            async with msem:
+                try:
+                    return fkey, await loadable(core, call, aid)
+                except Exception as exc:
+                    return fkey, exc
+
+        for fkey, mres in await asyncio.gather(
+            *(_lookup_op_art(k, str(unique_op_fetches[k]["art_id"])) for k in op_art_fkeys)
+        ):
+            if isinstance(mres, Exception):
+                op_fetched[fkey] = mres
+            elif not mres:
+                op_fetched[fkey] = FileNotFoundError(
+                    f"{unique_op_fetches[fkey]['kind_label']} artifact isn't available here"
+                )
+            else:
+                op_art_meta[fkey] = mres
+
+    pre_op_bytes = 0
+    for fkey, spec in unique_op_fetches.items():
+        if fkey in op_fetched:
+            continue
+        if spec["art_id"]:
+            art_m = op_art_meta.get(fkey)
+            decl = art_m.get("size_bytes") if isinstance(art_m, dict) else None
+            if isinstance(decl, int) and decl >= 0:
+                if decl > 5_000_000:
+                    op_fetched[fkey] = ValueError(
+                        f"{spec['kind_label']} exceeds maximum size (5000000 bytes)"
+                    )
+                    continue
+                pre_op_bytes += decl
+        elif spec["path"]:
+            st_sz = _stat_local_sandbox_file(backend, held, spec["path"])
+            if st_sz is not None:
+                if st_sz > 5_000_000:
+                    op_fetched[fkey] = ValueError(
+                        f"{spec['kind_label']} exceeds maximum size (5000000 bytes)"
+                    )
+                    continue
+                pre_op_bytes += st_sz
+    return op_art_meta, pre_op_bytes
+
+
 def add_editing_tools(
     server,
     core: CoreClient | None,
@@ -223,92 +320,18 @@ def add_editing_tools(
                             sorted(prospective_set),
                             "office mutate failed: that corporate slide pack isn't available here",
                         )
-                elif any(
-                    isinstance(ro, dict)
-                    and str(ro.get("op") or "").strip().lower() in ("add_icon", "add_slide")
-                    and (
-                        str(ro.get("icon") or "")
-                        .strip()
-                        .lower()
-                        .startswith(("pack:", "corp:", "brand:", "template:"))
-                        or (
-                            isinstance(ro.get("callout"), dict)
-                            and str(ro["callout"].get("icon") or "")
-                            .strip()
-                            .lower()
-                            .startswith(("pack:", "corp:", "brand:", "template:"))
-                        )
-                        or any(
-                            isinstance(it, dict)
-                            and str(it.get("icon") or "")
-                            .strip()
-                            .lower()
-                            .startswith(("pack:", "corp:", "brand:", "template:"))
-                            for key in ("metrics", "columns", "icon_items", "steps")
-                            for it in (ro.get(key) or [] if isinstance(ro.get(key), list) else [])
-                        )
+                else:
+                    mut_pack_rec, mut_pack_is_auto = await _load_pack_for_edit(
+                        operations, core, call, mut_pack_rec, mut_pack_is_auto
                     )
-                    for ro in operations
-                ):
-                    try:
-                        mut_pack_rec = await _resolve_slide_pack_for_call(core, call, ref=None)
-                        mut_pack_is_auto = mut_pack_rec is not None
-                    except ValueError:
-                        mut_pack_rec = None
 
                 op_fetched: dict[tuple[str, str], Any] = {}
                 mp_result: Any = None
                 has_mp_fetch = mut_pack_rec is not None and bool(mut_pack_rec.get("template_uri"))
                 if unique_op_fetches or has_mp_fetch:
-                    op_art_meta: dict[tuple[str, str], dict | None] = {}
-                    op_art_fkeys = [k for k, v in unique_op_fetches.items() if v["art_id"]]
-                    if op_art_fkeys:
-                        msem = asyncio.Semaphore(4)
-
-                        async def _lookup_op_art(
-                            fkey: tuple[str, str], aid: str
-                        ) -> tuple[tuple[str, str], Any]:
-                            async with msem:
-                                try:
-                                    return fkey, await loadable(core, call, aid)
-                                except Exception as exc:
-                                    return fkey, exc
-
-                        for fkey, mres in await asyncio.gather(
-                            *(_lookup_op_art(k, str(unique_op_fetches[k]["art_id"])) for k in op_art_fkeys)
-                        ):
-                            if isinstance(mres, Exception):
-                                op_fetched[fkey] = mres
-                            elif not mres:
-                                op_fetched[fkey] = FileNotFoundError(
-                                    f"{unique_op_fetches[fkey]['kind_label']} artifact isn't available here"
-                                )
-                            else:
-                                op_art_meta[fkey] = mres
-
-                    pre_op_bytes = 0
-                    for fkey, spec in unique_op_fetches.items():
-                        if fkey in op_fetched:
-                            continue
-                        if spec["art_id"]:
-                            art_m = op_art_meta.get(fkey)
-                            decl = art_m.get("size_bytes") if isinstance(art_m, dict) else None
-                            if isinstance(decl, int) and decl >= 0:
-                                if decl > 5_000_000:
-                                    op_fetched[fkey] = ValueError(
-                                        f"{spec['kind_label']} exceeds maximum size (5000000 bytes)"
-                                    )
-                                    continue
-                                pre_op_bytes += decl
-                        elif spec["path"]:
-                            st_sz = _stat_local_sandbox_file(backend, held, spec["path"])
-                            if st_sz is not None:
-                                if st_sz > 5_000_000:
-                                    op_fetched[fkey] = ValueError(
-                                        f"{spec['kind_label']} exceeds maximum size (5000000 bytes)"
-                                    )
-                                    continue
-                                pre_op_bytes += st_sz
+                    op_art_meta, pre_op_bytes = await _check_operation_assets(
+                        core, backend, call, held, unique_op_fetches, op_fetched
+                    )
 
                     if pre_op_bytes > op_img_budget["max_total_bytes"]:
                         return await labeled_error(

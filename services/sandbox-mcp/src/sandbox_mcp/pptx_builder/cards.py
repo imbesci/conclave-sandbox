@@ -10,6 +10,34 @@ from sandbox_mcp.pptx_builder.theme_colors import _canvas_scale, _fs, _sc
 from sandbox_mcp.pptx_builder.themes import DeckTheme
 
 
+def _measure_card_heights(cols, s, col_w, l_ins, r_ins, bar_h, needed_heights: list[int]) -> None:
+    for col in cols:
+        hdr = str(col.get("heading") or col.get("title") or col.get("name") or "Column").strip()
+        body_txt = str(col.get("text") or col.get("body") or col.get("summary") or "").strip()
+        raw_b = col.get("bullets") or col.get("items") or col.get("points") or []
+        bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
+        all_lines = ([body_txt] if body_txt else []) + bullets
+        base_b_sz = _fs(1250 if len(bullets) <= 5 else 1150, s)
+        hdr_h_est = (
+            _sc(640_000, s)
+            if col.get("icon")
+            else (
+                _estimate_text_block_h_emu(
+                    [hdr], col_w - l_ins - r_ins, sz_hundredths=_fs(1450, s), bold=True
+                )
+                + _sc(240_000, s)
+            )
+        )
+        body_h_est = _estimate_text_block_h_emu(
+            all_lines,
+            max(300_000, col_w - l_ins - r_ins - _sc(220_000, s)),
+            sz_hundredths=base_b_sz,
+            line_mult=1.24,
+            spc_aft_hundredths=_fs(650, s),
+        )
+        needed_heights.append(bar_h + hdr_h_est + body_h_est + _sc(420_000, s))
+
+
 def _render_column_cards(
     seq: _ShapeSeq,
     columns: list[dict[str, Any]],
@@ -38,31 +66,7 @@ def _render_column_cards(
     ic_sz = _sc(400_000, s)
 
     needed_heights: list[int] = []
-    for col in cols:
-        hdr = str(col.get("heading") or col.get("title") or col.get("name") or "Column").strip()
-        body_txt = str(col.get("text") or col.get("body") or col.get("summary") or "").strip()
-        raw_b = col.get("bullets") or col.get("items") or col.get("points") or []
-        bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
-        all_lines = ([body_txt] if body_txt else []) + bullets
-        base_b_sz = _fs(1250 if len(bullets) <= 5 else 1150, s)
-        hdr_h_est = (
-            _sc(640_000, s)
-            if col.get("icon")
-            else (
-                _estimate_text_block_h_emu(
-                    [hdr], col_w - l_ins - r_ins, sz_hundredths=_fs(1450, s), bold=True
-                )
-                + _sc(240_000, s)
-            )
-        )
-        body_h_est = _estimate_text_block_h_emu(
-            all_lines,
-            max(300_000, col_w - l_ins - r_ins - _sc(220_000, s)),
-            sz_hundredths=base_b_sz,
-            line_mult=1.24,
-            spc_aft_hundredths=_fs(650, s),
-        )
-        needed_heights.append(bar_h + hdr_h_est + body_h_est + _sc(420_000, s))
+    _measure_card_heights(cols, s, col_w, l_ins, r_ins, bar_h, needed_heights)
 
     tallest_need = max(needed_heights, default=h)
     eff_h = h if tallest_need >= int(h * 0.78) else max(int(h * 0.56), min(h, tallest_need + _sc(240_000, s)))

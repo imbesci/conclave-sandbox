@@ -64,35 +64,9 @@ def _remove_section_lst(pres_root: LET._Element) -> None:
             ext_el.remove(sec_lst)
 
 
-def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
-    """Inspect a `.pptx`/`.potx` archive's parts to extract all Slide Masters, Themes, Layouts, and styling signals."""
-    slide_w, slide_h = 12_192_000, 6_858_000
-    is_template = False
-
-    if "[Content_Types].xml" in parts:
-        try:
-            ct_root = _parse_xml(parts["[Content_Types].xml"])
-            for ov in ct_root.findall(f"{{{_NS_CT}}}Override"):
-                if (ov.get("ContentType") or "").lower() in _TEMPLATE_MAIN_CTS:
-                    is_template = True
-                    break
-        except Exception:
-            pass
-
-    pres_root: LET._Element | None = None
-    pres_rels: dict[str, tuple[str, str]] = {}
-    if "ppt/presentation.xml" in parts:
-        try:
-            pres_root = _parse_xml(parts["ppt/presentation.xml"])
-            sld_sz = pres_root.find(f"{{{_NS_P}}}sldSz")
-            if sld_sz is not None:
-                cw = int(sld_sz.get("cx", str(slide_w)))
-                ch = int(sld_sz.get("cy", str(slide_h)))
-                if 1_000_000 <= cw <= 50_000_000 and 1_000_000 <= ch <= 50_000_000:
-                    slide_w, slide_h = cw, ch
-        except Exception:
-            pass
-
+def _read_masters(
+    parts: dict[str, bytes], slide_h, pres_root: LET._Element | None, pres_rels: dict[str, tuple[str, str]]
+):
     if "ppt/_rels/presentation.xml.rels" in parts:
         try:
             rroot = _parse_xml(parts["ppt/_rels/presentation.xml.rels"])
@@ -189,38 +163,22 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
             "footer_boxes": m_footer_boxes,
             "mroot": mroot,
         }
+    return ordered_masters, default_theme_part, master_info, ordered_layout_parts, seen_layouts
 
-    master_part = ordered_masters[0] if ordered_masters else None
-    primary_m = master_info.get(master_part or "", {})
-    theme_part = primary_m.get("theme_part") or default_theme_part
-    if primary_m:
-        theme_name = primary_m["theme_name"]
-        clr_scheme = primary_m["clr_scheme"]
-        clr_map = primary_m["clr_map"]
-        major_font = primary_m["major_font"]
-        minor_font = primary_m["minor_font"]
-        master_bg_hex = primary_m["bg_hex"]
-    elif theme_part and theme_part in parts:
-        theme_name, clr_scheme, major_font, minor_font = _parse_theme_xml(parts[theme_part])
-        clr_map = _default_clr_map()
-        master_bg_hex = None
-    else:
-        theme_name, clr_scheme, major_font, minor_font = "Office", {}, "Calibri", "Calibri"
-        clr_map = _default_clr_map()
-        master_bg_hex = None
 
-    extra_layouts = sorted(
-        (
-            k
-            for k in parts
-            if re.fullmatch(r"ppt/slideLayouts/slideLayout\d+\.xml", k) and k not in seen_layouts
-        ),
-        key=lambda p: int(re.search(r"(\d+)\.xml$", p).group(1)),
-    )
-    for k in extra_layouts:
-        seen_layouts.add(k)
-        ordered_layout_parts.append((k, master_part or ""))
-
+def _read_layouts(
+    parts: dict[str, bytes],
+    slide_w,
+    slide_h,
+    master_info: dict[str, dict[str, Any]],
+    ordered_layout_parts: list[tuple[str, str]],
+    primary_m,
+    clr_scheme,
+    clr_map,
+    major_font,
+    minor_font,
+    master_bg_hex,
+):
     layouts: list[LayoutSpec] = []
     layout_by_part: dict[str, LayoutSpec] = {}
     for idx, (lpart, hint_master) in enumerate(ordered_layout_parts):
@@ -286,6 +244,186 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
             layout_by_part[lpart] = spec
         except Exception:
             continue
+    return layouts, layout_by_part
+
+
+def _add_sample_slide(sample_slides: list[dict[str, Any]], si, sroot, slayout: LayoutSpec | None) -> None:
+    sp_tree = sroot.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
+    shapes_n = len(sp_tree.findall(f".//{{{_NS_P}}}sp")) if sp_tree is not None else 0
+    tables_n = len(sroot.findall(f".//{{{_NS_A}}}tbl"))
+    pics_n = len(sroot.findall(f".//{{{_NS_P}}}pic"))
+
+    title_preview = ""
+    for t_el in sroot.findall(f".//{{{_NS_A}}}t"):
+        txt = (t_el.text or "").strip()
+        if txt:
+            title_preview = txt[:80]
+            break
+
+    sample_slides.append(
+        {
+            "slide_index": si,
+            "layout_name": (slayout.name if slayout else "Unknown")[:80],
+            "layout_role": slayout.role if slayout else "blank",
+            "title": title_preview,
+            "shape_count": shapes_n,
+            "table_count": tables_n,
+            "image_count": pics_n,
+        }
+    )
+
+
+def _detect_text_and_surface_colors(
+    clr_scheme,
+    clr_map,
+    master_bg_hex,
+    shape_fill_counter: Counter[str],
+    text_color_counter: Counter[str],
+    detected_bg,
+):
+    eff_det_bg = detected_bg or master_bg_hex or clr_scheme.get(clr_map.get("bg1", "lt1")) or "FFFFFF"
+    detected_text_hex: str | None = None
+    for tc, _ in text_color_counter.most_common(8):
+        if contrast_ratio(tc, eff_det_bg) >= 3.5:
+            detected_text_hex = tc
+            break
+    detected_surface_hex: str | None = None
+    eff_bg_dark = is_dark_color(eff_det_bg)
+    eff_bg_lum = relative_luminance(eff_det_bg)
+    bg_h, _, _ = _hex_to_hsl(eff_det_bg)
+    for sc, _ in shape_fill_counter.most_common(12):
+        if sc == eff_det_bg or is_dark_color(sc) != eff_bg_dark:
+            continue
+        sr, sg, sb = int(sc[0:2], 16) / 255.0, int(sc[2:4], 16) / 255.0, int(sc[4:6], 16) / 255.0
+        chroma = max(sr, sg, sb) - min(sr, sg, sb)
+        sc_h, _, _ = _hex_to_hsl(sc)
+        hue_diff = min(abs(sc_h - bg_h), 360.0 - abs(sc_h - bg_h))
+        if chroma > 0.22 and not (chroma <= 0.30 and hue_diff <= 42.0):
+            continue
+        sc_lum = relative_luminance(sc)
+        if not eff_bg_dark:
+            if sc_lum >= 0.82 and sc_lum > eff_bg_lum + 0.06:
+                detected_surface_hex = sc
+                break
+        else:
+            if sc_lum <= 0.25 and abs(sc_lum - eff_bg_lum) >= 0.015:
+                detected_surface_hex = sc
+                break
+    return detected_text_hex, detected_surface_hex
+
+
+def _mark_icon_sheets(
+    parts: dict[str, bytes],
+    ordered_slides: list[str],
+    sample_slides: list[dict[str, Any]],
+    icon_sheet_counts,
+    sample_by_idx,
+) -> None:
+    for s_idx, cnt in sorted(icon_sheet_counts.items()):
+        if s_idx in sample_by_idx:
+            sample_by_idx[s_idx]["is_icon_sheet"] = True
+            sample_by_idx[s_idx]["icon_count"] = cnt
+        elif len(sample_slides) < 30:
+            spath = ordered_slides[s_idx]
+            title_preview = ""
+            try:
+                sroot = _parse_xml(parts[spath])
+                for t_el in sroot.findall(f".//{{{_NS_A}}}t"):
+                    txt = (t_el.text or "").strip()
+                    if txt:
+                        title_preview = txt[:80]
+                        break
+            except Exception:
+                pass
+            sample_slides.append(
+                {
+                    "slide_index": s_idx,
+                    "layout_name": "Icon Library",
+                    "layout_role": "blank",
+                    "title": title_preview or "Corporate Icons",
+                    "is_icon_sheet": True,
+                    "icon_count": cnt,
+                }
+            )
+
+
+def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
+    """Inspect a `.pptx`/`.potx` archive's parts to extract all Slide Masters, Themes, Layouts, and styling signals."""
+    slide_w, slide_h = 12_192_000, 6_858_000
+    is_template = False
+
+    if "[Content_Types].xml" in parts:
+        try:
+            ct_root = _parse_xml(parts["[Content_Types].xml"])
+            for ov in ct_root.findall(f"{{{_NS_CT}}}Override"):
+                if (ov.get("ContentType") or "").lower() in _TEMPLATE_MAIN_CTS:
+                    is_template = True
+                    break
+        except Exception:
+            pass
+
+    pres_root: LET._Element | None = None
+    pres_rels: dict[str, tuple[str, str]] = {}
+    if "ppt/presentation.xml" in parts:
+        try:
+            pres_root = _parse_xml(parts["ppt/presentation.xml"])
+            sld_sz = pres_root.find(f"{{{_NS_P}}}sldSz")
+            if sld_sz is not None:
+                cw = int(sld_sz.get("cx", str(slide_w)))
+                ch = int(sld_sz.get("cy", str(slide_h)))
+                if 1_000_000 <= cw <= 50_000_000 and 1_000_000 <= ch <= 50_000_000:
+                    slide_w, slide_h = cw, ch
+        except Exception:
+            pass
+
+    ordered_masters, default_theme_part, master_info, ordered_layout_parts, seen_layouts = _read_masters(
+        parts, slide_h, pres_root, pres_rels
+    )
+
+    master_part = ordered_masters[0] if ordered_masters else None
+    primary_m = master_info.get(master_part or "", {})
+    theme_part = primary_m.get("theme_part") or default_theme_part
+    if primary_m:
+        theme_name = primary_m["theme_name"]
+        clr_scheme = primary_m["clr_scheme"]
+        clr_map = primary_m["clr_map"]
+        major_font = primary_m["major_font"]
+        minor_font = primary_m["minor_font"]
+        master_bg_hex = primary_m["bg_hex"]
+    elif theme_part and theme_part in parts:
+        theme_name, clr_scheme, major_font, minor_font = _parse_theme_xml(parts[theme_part])
+        clr_map = _default_clr_map()
+        master_bg_hex = None
+    else:
+        theme_name, clr_scheme, major_font, minor_font = "Office", {}, "Calibri", "Calibri"
+        clr_map = _default_clr_map()
+        master_bg_hex = None
+
+    extra_layouts = sorted(
+        (
+            k
+            for k in parts
+            if re.fullmatch(r"ppt/slideLayouts/slideLayout\d+\.xml", k) and k not in seen_layouts
+        ),
+        key=lambda p: int(re.search(r"(\d+)\.xml$", p).group(1)),
+    )
+    for k in extra_layouts:
+        seen_layouts.add(k)
+        ordered_layout_parts.append((k, master_part or ""))
+
+    layouts, layout_by_part = _read_layouts(
+        parts,
+        slide_w,
+        slide_h,
+        master_info,
+        ordered_layout_parts,
+        primary_m,
+        clr_scheme,
+        clr_map,
+        major_font,
+        minor_font,
+        master_bg_hex,
+    )
 
     ordered_slides: list[str] = []
     if pres_root is not None:
@@ -322,29 +460,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         if slayout is None or slayout.role == "blank":
             blank_slide_count += 1
 
-        sp_tree = sroot.find(f"{{{_NS_P}}}cSld/{{{_NS_P}}}spTree")
-        shapes_n = len(sp_tree.findall(f".//{{{_NS_P}}}sp")) if sp_tree is not None else 0
-        tables_n = len(sroot.findall(f".//{{{_NS_A}}}tbl"))
-        pics_n = len(sroot.findall(f".//{{{_NS_P}}}pic"))
-
-        title_preview = ""
-        for t_el in sroot.findall(f".//{{{_NS_A}}}t"):
-            txt = (t_el.text or "").strip()
-            if txt:
-                title_preview = txt[:80]
-                break
-
-        sample_slides.append(
-            {
-                "slide_index": si,
-                "layout_name": (slayout.name if slayout else "Unknown")[:80],
-                "layout_role": slayout.role if slayout else "blank",
-                "title": title_preview,
-                "shape_count": shapes_n,
-                "table_count": tables_n,
-                "image_count": pics_n,
-            }
-        )
+        _add_sample_slide(sample_slides, si, sroot, slayout)
 
         if si < 10:
             sbg = _extract_bg_hex(sroot, clr_scheme, clr_map)
@@ -378,34 +494,9 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
     )
     detected_fonts = [f for f, _ in font_counter.most_common(8)]
 
-    eff_det_bg = detected_bg or master_bg_hex or clr_scheme.get(clr_map.get("bg1", "lt1")) or "FFFFFF"
-    detected_text_hex: str | None = None
-    for tc, _ in text_color_counter.most_common(8):
-        if contrast_ratio(tc, eff_det_bg) >= 3.5:
-            detected_text_hex = tc
-            break
-    detected_surface_hex: str | None = None
-    eff_bg_dark = is_dark_color(eff_det_bg)
-    eff_bg_lum = relative_luminance(eff_det_bg)
-    bg_h, _, _ = _hex_to_hsl(eff_det_bg)
-    for sc, _ in shape_fill_counter.most_common(12):
-        if sc == eff_det_bg or is_dark_color(sc) != eff_bg_dark:
-            continue
-        sr, sg, sb = int(sc[0:2], 16) / 255.0, int(sc[2:4], 16) / 255.0, int(sc[4:6], 16) / 255.0
-        chroma = max(sr, sg, sb) - min(sr, sg, sb)
-        sc_h, _, _ = _hex_to_hsl(sc)
-        hue_diff = min(abs(sc_h - bg_h), 360.0 - abs(sc_h - bg_h))
-        if chroma > 0.22 and not (chroma <= 0.30 and hue_diff <= 42.0):
-            continue
-        sc_lum = relative_luminance(sc)
-        if not eff_bg_dark:
-            if sc_lum >= 0.82 and sc_lum > eff_bg_lum + 0.06:
-                detected_surface_hex = sc
-                break
-        else:
-            if sc_lum <= 0.25 and abs(sc_lum - eff_bg_lum) >= 0.015:
-                detected_surface_hex = sc
-                break
+    detected_text_hex, detected_surface_hex = _detect_text_and_surface_colors(
+        clr_scheme, clr_map, master_bg_hex, shape_fill_counter, text_color_counter, detected_bg
+    )
 
     has_typed_layouts = any(
         l.role in ("cover", "content", "section", "two_column", "title_only") and l.placeholders
@@ -435,32 +526,7 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
 
     icons, icon_sheet_counts = harvest_pptx_icons(parts, ordered_slides, slide_w, slide_h)
     sample_by_idx = {int(s["slide_index"]): s for s in sample_slides}
-    for s_idx, cnt in sorted(icon_sheet_counts.items()):
-        if s_idx in sample_by_idx:
-            sample_by_idx[s_idx]["is_icon_sheet"] = True
-            sample_by_idx[s_idx]["icon_count"] = cnt
-        elif len(sample_slides) < 30:
-            spath = ordered_slides[s_idx]
-            title_preview = ""
-            try:
-                sroot = _parse_xml(parts[spath])
-                for t_el in sroot.findall(f".//{{{_NS_A}}}t"):
-                    txt = (t_el.text or "").strip()
-                    if txt:
-                        title_preview = txt[:80]
-                        break
-            except Exception:
-                pass
-            sample_slides.append(
-                {
-                    "slide_index": s_idx,
-                    "layout_name": "Icon Library",
-                    "layout_role": "blank",
-                    "title": title_preview or "Corporate Icons",
-                    "is_icon_sheet": True,
-                    "icon_count": cnt,
-                }
-            )
+    _mark_icon_sheets(parts, ordered_slides, sample_slides, icon_sheet_counts, sample_by_idx)
 
     return TemplateCatalog(
         slide_w=slide_w,

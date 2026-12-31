@@ -194,33 +194,23 @@ class Supervisor:
         if sig == signal.SIGKILL:
             self._kill_stray_children()
 
-    def run_cell(self, conn: socket.socket, req: dict) -> dict:
-        started = time.monotonic()
-        self.last_cell, self.last_reply = req["cell"], None
-        lost, self.lost = self.lost, ""
-        why = self.runner_gone()
-        if why:
-            lost = lost or (why if self.cells else "")
-            self.start_runner()
-        elif self.runner_stopped:
-            with contextlib.suppress(OSError):
-                os.kill(self.runner, signal.SIGCONT)
-            self.runner_stopped = False
-        pipes = [os.pipe(), os.pipe()]
-        streams = []
-        for r, _w in pipes:
-            os.set_blocking(r, False)
-            streams.append(_Stream(r, self.limit))
-        begin_nonce = os.urandom(8).hex()
-        begin_marker = f"begin:{begin_nonce}".encode()
-        head = json.dumps({"cell": req["cell"], "code": req["code"], "begin": begin_nonce}).encode()
-        pending_done: dict | None = None
-        quiesce_nonce: str | None = None
-        outcome: dict | None = None
-        stop = ""
-        killed_at = asked_at = 0.0
-        limit = float(req["timeout"])
-        deadline = started + (min(max(limit, 5.0), 15.0) if self.cells else 120.0)
+    def _wait_for_cell(
+        self,
+        conn: socket.socket,
+        req: dict,
+        pipes,
+        streams,
+        begin_marker,
+        head,
+        pending_done: dict | None,
+        quiesce_nonce: str | None,
+        outcome: dict | None,
+        stop,
+        killed_at,
+        asked_at,
+        limit,
+        deadline,
+    ):
         begun = 0.0
         buf = b""
         with selectors.DefaultSelector() as sel:
@@ -331,7 +321,9 @@ class Supervisor:
                         pending_done = None
                         quiesce_nonce = None
                         self.signal_runner(signal.SIGKILL)
+        return outcome, stop, begun
 
+    def _finish_cell_reply(self, started, lost, streams, outcome: dict | None, stop, begun) -> dict:
         if "died" not in outcome and self.runner and not self.runner_stopped:
             with contextlib.suppress(OSError):
                 os.kill(self.runner, signal.SIGSTOP)
@@ -360,6 +352,52 @@ class Supervisor:
         else:
             self.last_reply = {**reply, **outcome}
         return self.last_reply
+
+    def run_cell(self, conn: socket.socket, req: dict) -> dict:
+        started = time.monotonic()
+        self.last_cell, self.last_reply = req["cell"], None
+        lost, self.lost = self.lost, ""
+        why = self.runner_gone()
+        if why:
+            lost = lost or (why if self.cells else "")
+            self.start_runner()
+        elif self.runner_stopped:
+            with contextlib.suppress(OSError):
+                os.kill(self.runner, signal.SIGCONT)
+            self.runner_stopped = False
+        pipes = [os.pipe(), os.pipe()]
+        streams = []
+        for r, _w in pipes:
+            os.set_blocking(r, False)
+            streams.append(_Stream(r, self.limit))
+        begin_nonce = os.urandom(8).hex()
+        begin_marker = f"begin:{begin_nonce}".encode()
+        head = json.dumps({"cell": req["cell"], "code": req["code"], "begin": begin_nonce}).encode()
+        pending_done: dict | None = None
+        quiesce_nonce: str | None = None
+        outcome: dict | None = None
+        stop = ""
+        killed_at = asked_at = 0.0
+        limit = float(req["timeout"])
+        deadline = started + (min(max(limit, 5.0), 15.0) if self.cells else 120.0)
+        outcome, stop, begun = self._wait_for_cell(
+            conn,
+            req,
+            pipes,
+            streams,
+            begin_marker,
+            head,
+            pending_done,
+            quiesce_nonce,
+            outcome,
+            stop,
+            killed_at,
+            asked_at,
+            limit,
+            deadline,
+        )
+
+        return self._finish_cell_reply(started, lost, streams, outcome, stop, begun)
 
     @staticmethod
     def _keep(s: _Stream) -> bool:

@@ -9,31 +9,17 @@ from sandbox_mcp.pptx_builder.themes import DeckTheme
 from sandbox_mcp.pptx_templates.colors import contrast_ratio, ensure_contrast
 
 
-def build_cover_slide(
-    *,
-    title: str,
-    subtitle: str,
-    date_label: str,
-    watermark: str,
+def _cover_background(
     theme: DeckTheme,
-    kicker: str = "EXECUTIVE PRESENTATION",
-    logo: BrandLogoAsset | None = None,
-    master_footer_boxes: tuple[tuple[int, int, int, int], ...] = (),
-) -> tuple[str, list[tuple[str, str]]]:
-    seq = _ShapeSeq()
-    s = _canvas_scale(theme)
-    sw, sh = theme.slide_w, theme.slide_h
-    mx = max(_sc(457_200, s), int(sw * 0.052))
-    right_w = int(sw * 0.28)
-    right_x = sw - right_w
-    left_w = max(_sc(3_500_000, s), right_x - mx - _sc(300_000, s))
-    extra_rels: list[tuple[str, str]] = []
-    title_clr = (
-        "FFFFFF"
-        if contrast_ratio("FFFFFF", theme.cover_bg) >= contrast_ratio("0F172A", theme.cover_bg)
-        else "0F172A"
-    )
-    kicker_clr = ensure_contrast(theme.accent, theme.cover_bg, 4.5)
+    logo: BrandLogoAsset | None,
+    seq,
+    s,
+    sw,
+    sh,
+    right_w,
+    right_x,
+    extra_rels: list[tuple[str, str]],
+):
     stripe_clr = ensure_contrast(theme.accent, theme.cover_panel, 2.2)
     stripe_sch = "accent1" if stripe_clr == theme.accent else None
     rule_clr = ensure_contrast(theme.accent, theme.cover_bg, 2.2)
@@ -85,6 +71,35 @@ def build_cover_slide(
     )
     if logo_xml:
         shapes.append(logo_xml)
+    return rule_clr, rule_sch, shapes
+
+
+def build_cover_slide(
+    *,
+    title: str,
+    subtitle: str,
+    date_label: str,
+    watermark: str,
+    theme: DeckTheme,
+    kicker: str = "EXECUTIVE PRESENTATION",
+    logo: BrandLogoAsset | None = None,
+    master_footer_boxes: tuple[tuple[int, int, int, int], ...] = (),
+) -> tuple[str, list[tuple[str, str]]]:
+    seq = _ShapeSeq()
+    s = _canvas_scale(theme)
+    sw, sh = theme.slide_w, theme.slide_h
+    mx = max(_sc(457_200, s), int(sw * 0.052))
+    right_w = int(sw * 0.28)
+    right_x = sw - right_w
+    left_w = max(_sc(3_500_000, s), right_x - mx - _sc(300_000, s))
+    extra_rels: list[tuple[str, str]] = []
+    title_clr = (
+        "FFFFFF"
+        if contrast_ratio("FFFFFF", theme.cover_bg) >= contrast_ratio("0F172A", theme.cover_bg)
+        else "0F172A"
+    )
+    kicker_clr = ensure_contrast(theme.accent, theme.cover_bg, 4.5)
+    rule_clr, rule_sch, shapes = _cover_background(theme, logo, seq, s, sw, sh, right_w, right_x, extra_rels)
 
     kicker_txt = (theme.brand_name or kicker).upper()
     cov_title_h = int(sh * 0.28)

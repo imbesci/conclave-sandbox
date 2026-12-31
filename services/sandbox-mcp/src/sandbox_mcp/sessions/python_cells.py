@@ -27,6 +27,102 @@ class PythonCells:
             "select * from sandbox_input where session_id = %s order by at", session_id
         )
 
+    async def _confirm_worker_lost(
+        self, held: SessionLease, expected_mark, exc, probed_state: str | None
+    ) -> None:
+        if isinstance(exc, (WorkerEnded, WorkerWorkspaceLost)):
+            fresh = await self.store.session(held.session_id) or held.session
+            await self.store.lose_sandbox(
+                held.session_id,
+                self._lost_sandbox_notice(fresh),
+                sandbox_id=held.sandbox_id,
+            )
+            with contextlib.suppress(Exception):
+                await self._destroy_box(held.sandbox_id, held.handle)
+            raise RuntimeError(
+                "Sandbox was lost during execution; retry to restore saved files in a clean sandbox"
+            ) from None
+
+        if probed_state is None:
+            probed_state, _ = await self._probe_alive_and_mark(held.handle, expected_mark)
+            if probed_state == "unknown":
+                if not await self._handle_unknown_health(held.sandbox_id):
+                    raise SessionBusy(
+                        "This Python session is temporarily unreachable; please try again in a moment."
+                    ) from None
+                probed_state = "dead"
+        if probed_state != "healthy":
+            fresh = await self.store.session(held.session_id) or held.session
+            await self.store.lose_sandbox(
+                held.session_id,
+                self._lost_sandbox_notice(fresh),
+                sandbox_id=held.sandbox_id,
+            )
+            with contextlib.suppress(Exception):
+                await self._destroy_box(held.sandbox_id, held.handle)
+            raise RuntimeError(
+                "Sandbox was lost during execution; retry to restore saved files in a clean sandbox"
+            ) from None
+
+        if isinstance(exc, ExecHandshakeError):
+            raise SessionBusy(
+                "This Python session is temporarily unreachable; please try again in a moment."
+            ) from None
+
+    async def _rerun_in_new_worker(
+        self,
+        call: Call,
+        held: SessionLease,
+        cell: str,
+        cell_ref: str,
+        code: str,
+        timeout: int,
+        notices: list[str],
+        w,
+        after,
+    ) -> dict:
+        notices.append("Python restarted; variables were lost, files are still there.")
+        if after == "started":
+            got = {
+                "exit_code": 1,
+                "died": "connection",
+                "stopped": "connection",
+                "stderr": "Python stopped in the middle of this step, so there is no output. The step may have run in part and was "
+                "not run again. Check the files it writes before you repeat it.",
+            }
+            save_report = await self.save_workspace(held, interim=False)
+            return await self._finish_cell(call, held, cell_ref, code, got, save_report, notices)
+        try:
+            got, save_report = await self.run_with_periodic_save(
+                held,
+                self.worker.run(held.handle, w["control_key"], int(w["generation"]), cell, code, timeout),
+                on_cancel=lambda _w=w: self.worker.interrupt(
+                    held.handle, _w["control_key"], int(_w["generation"]), cell
+                ),
+            )
+            self._note_healthy(held.sandbox_id)
+        except WorkerCut:
+            after2 = await self._after_cut(held.handle, w, cell)
+            if isinstance(after2, dict):
+                got, save_report = after2, await self.save_workspace(held, interim=False)
+                return await self._finish_cell(call, held, cell_ref, code, got, save_report, notices)
+            fresh = await self.store.session(held.session_id) or held.session
+            await self.store.lose_sandbox(
+                held.session_id,
+                self._lost_sandbox_notice(fresh),
+                sandbox_id=held.sandbox_id,
+            )
+            raise RuntimeError("Python stopped responding; retry to start a clean sandbox") from None
+        except (WorkerGone, ExecHandshakeError, OSError) as exc2:
+            fresh = await self.store.session(held.session_id) or held.session
+            await self.store.lose_sandbox(
+                held.session_id,
+                self._lost_sandbox_notice(fresh),
+                sandbox_id=held.sandbox_id,
+            )
+            raise RuntimeError("Python stopped responding; retry to start a clean sandbox") from exc2
+        return await self._finish_cell(call, held, cell_ref, code, got, save_report, notices)
+
     async def run_python(
         self, call: Call, held: SessionLease, cell: str, cell_ref: str, code: str, timeout: int
     ) -> dict:
@@ -82,44 +178,7 @@ class PythonCells:
                         expected_mark = str((w or {}).get("workspace_mark") or "")
                         continue
 
-                if isinstance(exc, (WorkerEnded, WorkerWorkspaceLost)):
-                    fresh = await self.store.session(held.session_id) or held.session
-                    await self.store.lose_sandbox(
-                        held.session_id,
-                        self._lost_sandbox_notice(fresh),
-                        sandbox_id=held.sandbox_id,
-                    )
-                    with contextlib.suppress(Exception):
-                        await self._destroy_box(held.sandbox_id, held.handle)
-                    raise RuntimeError(
-                        "Sandbox was lost during execution; retry to restore saved files in a clean sandbox"
-                    ) from None
-
-                if probed_state is None:
-                    probed_state, _ = await self._probe_alive_and_mark(held.handle, expected_mark)
-                    if probed_state == "unknown":
-                        if not await self._handle_unknown_health(held.sandbox_id):
-                            raise SessionBusy(
-                                "This Python session is temporarily unreachable; please try again in a moment."
-                            ) from None
-                        probed_state = "dead"
-                if probed_state != "healthy":
-                    fresh = await self.store.session(held.session_id) or held.session
-                    await self.store.lose_sandbox(
-                        held.session_id,
-                        self._lost_sandbox_notice(fresh),
-                        sandbox_id=held.sandbox_id,
-                    )
-                    with contextlib.suppress(Exception):
-                        await self._destroy_box(held.sandbox_id, held.handle)
-                    raise RuntimeError(
-                        "Sandbox was lost during execution; retry to restore saved files in a clean sandbox"
-                    ) from None
-
-                if isinstance(exc, ExecHandshakeError):
-                    raise SessionBusy(
-                        "This Python session is temporarily unreachable; please try again in a moment."
-                    ) from None
+                await self._confirm_worker_lost(held, expected_mark, exc, probed_state)
 
                 gone = exc
                 after = (
@@ -147,49 +206,9 @@ class PythonCells:
                     raise RuntimeError(
                         "Sandbox was lost during execution; retry to restore saved files in a clean sandbox"
                     ) from exc2
-                notices.append("Python restarted; variables were lost, files are still there.")
-                if after == "started":
-                    got = {
-                        "exit_code": 1,
-                        "died": "connection",
-                        "stopped": "connection",
-                        "stderr": "Python stopped in the middle of this step, so there is no output. The step may have run in part and was "
-                        "not run again. Check the files it writes before you repeat it.",
-                    }
-                    save_report = await self.save_workspace(held, interim=False)
-                    return await self._finish_cell(call, held, cell_ref, code, got, save_report, notices)
-                try:
-                    got, save_report = await self.run_with_periodic_save(
-                        held,
-                        self.worker.run(
-                            held.handle, w["control_key"], int(w["generation"]), cell, code, timeout
-                        ),
-                        on_cancel=lambda _w=w: self.worker.interrupt(
-                            held.handle, _w["control_key"], int(_w["generation"]), cell
-                        ),
-                    )
-                    self._note_healthy(held.sandbox_id)
-                except WorkerCut:
-                    after2 = await self._after_cut(held.handle, w, cell)
-                    if isinstance(after2, dict):
-                        got, save_report = after2, await self.save_workspace(held, interim=False)
-                        return await self._finish_cell(call, held, cell_ref, code, got, save_report, notices)
-                    fresh = await self.store.session(held.session_id) or held.session
-                    await self.store.lose_sandbox(
-                        held.session_id,
-                        self._lost_sandbox_notice(fresh),
-                        sandbox_id=held.sandbox_id,
-                    )
-                    raise RuntimeError("Python stopped responding; retry to start a clean sandbox") from None
-                except (WorkerGone, ExecHandshakeError, OSError) as exc2:
-                    fresh = await self.store.session(held.session_id) or held.session
-                    await self.store.lose_sandbox(
-                        held.session_id,
-                        self._lost_sandbox_notice(fresh),
-                        sandbox_id=held.sandbox_id,
-                    )
-                    raise RuntimeError("Python stopped responding; retry to start a clean sandbox") from exc2
-                return await self._finish_cell(call, held, cell_ref, code, got, save_report, notices)
+                return await self._rerun_in_new_worker(
+                    call, held, cell, cell_ref, code, timeout, notices, w, after
+                )
         raise RuntimeError("Python stopped responding; retry to start a clean sandbox")
 
     async def _after_cut(self, handle: dict, w: dict, cell: str) -> dict | str:

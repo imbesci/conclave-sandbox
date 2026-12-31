@@ -79,6 +79,241 @@ def _effective_layout_theme(layout: LayoutSpec, theme: DeckTheme) -> DeckTheme:
     )
 
 
+def _synthesize_header(sec, seq, s, sh, shapes: list[str], eff_theme, mx, cw):
+    has_kicker = bool(sec["kicker"])
+    has_sub = bool(sec["subtitle"])
+    hdr_cur_y = int(sh * 0.036)
+    if has_kicker:
+        k_h = _sc(220_000, s)
+        shapes.append(
+            _text_shape(
+                seq,
+                "Kicker",
+                mx,
+                hdr_cur_y,
+                cw,
+                k_h,
+                [
+                    _para(
+                        sec["kicker"].upper(),
+                        sz=_fs(950, s),
+                        color=eff_theme.accent,
+                        bold=True,
+                        parse_bold=False,
+                        font=eff_theme.heading_font,
+                        scheme_slot="accent1",
+                        theme=eff_theme,
+                    )
+                ],
+            )
+        )
+        hdr_cur_y += k_h + _sc(35_000, s)
+    max_title_h = int(sh * (0.088 if has_sub else 0.105))
+    title_sz = _estimate_fit_font_sz(
+        [sec["heading"]],
+        cw,
+        max_title_h,
+        base_sz=_fs(2350 if len(sec["heading"]) <= 58 else 2050, s),
+        min_sz=_fs(1550, s),
+        line_mult=1.14,
+        extra_para_pt=0.0,
+        bold=True,
+    )
+    t_lines = _estimate_wrapped_lines(sec["heading"], cw, sz_hundredths=title_sz, bold=True)
+    actual_title_h = min(
+        max_title_h,
+        max(_sc(420_000, s), round(t_lines * (title_sz / 100.0) * 1.18 * 12_700.0) + _sc(60_000, s)),
+    )
+    synth_title_box = (mx, hdr_cur_y, cw, actual_title_h)
+    shapes.append(
+        _text_shape(
+            seq,
+            "SlideTitle",
+            mx,
+            hdr_cur_y,
+            cw,
+            actual_title_h,
+            [
+                _para(
+                    sec["heading"],
+                    sz=title_sz,
+                    color=eff_theme.title,
+                    bold=True,
+                    ln_spc_pct=112_000,
+                    parse_bold=False,
+                    font=eff_theme.heading_font,
+                )
+            ],
+            anchor="t",
+        )
+    )
+    hdr_cur_y += actual_title_h + _sc(35_000, s)
+    if has_sub:
+        sub_max_h = _sc(340_000, s)
+        sub_sz = _estimate_fit_font_sz(
+            [sec["subtitle"]],
+            cw,
+            sub_max_h,
+            base_sz=_fs(1200, s),
+            min_sz=_fs(950, s),
+            line_mult=1.18,
+            extra_para_pt=0.0,
+        )
+        s_lines = _estimate_wrapped_lines(sec["subtitle"], cw, sz_hundredths=sub_sz)
+        actual_sub_h = min(
+            sub_max_h,
+            max(_sc(240_000, s), round(s_lines * (sub_sz / 100.0) * 1.22 * 12_700.0) + _sc(40_000, s)),
+        )
+        shapes.append(
+            _text_shape(
+                seq,
+                "SlideSubtitle",
+                mx,
+                hdr_cur_y,
+                cw,
+                actual_sub_h,
+                [
+                    _para(
+                        sec["subtitle"],
+                        sz=sub_sz,
+                        color=eff_theme.muted,
+                        parse_bold=False,
+                        font=eff_theme.body_font,
+                    )
+                ],
+                anchor="t",
+            )
+        )
+        hdr_cur_y += actual_sub_h + _sc(65_000, s)
+    else:
+        hdr_cur_y += _sc(55_000, s)
+    return synth_title_box, hdr_cur_y
+
+
+def _fill_two_columns(sec, seq, shapes: list[str], col_pairs) -> None:
+    for ci in range(2):
+        col = sec["columns"][ci]
+        hdr_ph, bdy_ph = col_pairs[ci]
+        chdr = str(col.get("heading") or col.get("title") or "").strip()
+        ctxt = str(col.get("text") or col.get("body") or "").strip()
+        c_paras: list[str] = []
+        if hdr_ph is not None:
+            if chdr:
+                shapes.append(_placeholder_shape(seq, hdr_ph, [_inherited_para(chdr)], norm_autofit=True))
+            if ctxt:
+                c_paras.append(_inherited_para(ctxt, bold_lead=True))
+            for b in col.get("bullets") or col.get("items") or []:
+                bs = str(b).strip()
+                if bs:
+                    c_paras.append(_inherited_para(bs, bold_lead=True))
+        else:
+            if chdr:
+                c_paras.append(_inherited_para(f"**{chdr}**", bold_lead=True))
+            if ctxt:
+                c_paras.append(_inherited_para(ctxt, bold_lead=True))
+            for b in col.get("bullets") or col.get("items") or []:
+                bs = str(b).strip()
+                if bs:
+                    c_paras.append(_inherited_para(bs, bold_lead=True, level=1 if chdr else 0))
+        shapes.append(_placeholder_shape(seq, bdy_ph, c_paras, norm_autofit=True))
+
+
+def _add_template_footer(
+    layout: LayoutSpec,
+    slide_num: int,
+    total_slides: int,
+    seq,
+    s,
+    sw,
+    sh,
+    shapes: list[str],
+    sld_num_ph,
+    eff_theme,
+    mx,
+    body_bottom_used,
+    footer_lbl,
+) -> None:
+    ftr_h = _sc(240_000, s)
+    fy = max(body_bottom_used + _sc(65_000, s), sh - _sc(420_000, s))
+    has_right_master_ftr = False
+    for mfx, mfy, mfw, mfh in layout.master_footer_boxes:
+        if mfx + mfw // 2 >= sw // 2:
+            has_right_master_ftr = True
+        if mfy >= body_bottom_used + _sc(40_000, s) and mfy + ftr_h <= sh - _sc(40_000, s):
+            fy = mfy
+    if fy + ftr_h <= sh - _sc(40_000, s):
+        pref_right = (
+            sw
+            - mx
+            - (
+                _sc(1_400_000, s)
+                if (total_slides > 0 and sld_num_ph is None and not has_right_master_ftr)
+                else 0
+            )
+        )
+        span = _choose_non_colliding_footer_span(
+            mx,
+            pref_right,
+            fy,
+            ftr_h,
+            sw=sw,
+            mx=mx,
+            master_footer_boxes=layout.master_footer_boxes,
+            scale=s,
+        )
+        if span is not None:
+            fx, fw, falgn = span
+            shapes.append(
+                _text_shape(
+                    seq,
+                    "BrandFooter",
+                    fx,
+                    fy,
+                    fw,
+                    ftr_h,
+                    [
+                        _para(
+                            footer_lbl[:130],
+                            sz=_fs(850, s),
+                            color=eff_theme.footer,
+                            align=falgn,
+                            parse_bold=False,
+                            font=eff_theme.body_font,
+                        )
+                    ],
+                    anchor="ctr",
+                )
+            )
+        if total_slides > 0 and sld_num_ph is None and not has_right_master_ftr:
+            pg_x = sw - mx - _sc(1_300_000, s)
+            pg_w = _sc(1_300_000, s)
+            if not _footer_rect_overlaps_any(
+                pg_x, fy, pg_w, ftr_h, layout.master_footer_boxes, _sc(120_000, s)
+            ) and (span is None or span[0] + span[1] <= pg_x - _sc(100_000, s)):
+                shapes.append(
+                    _text_shape(
+                        seq,
+                        "FooterPage",
+                        pg_x,
+                        fy,
+                        pg_w,
+                        ftr_h,
+                        [
+                            _para(
+                                f"{slide_num} / {total_slides}",
+                                sz=_fs(850, s),
+                                color=eff_theme.muted,
+                                bold=True,
+                                align="r",
+                                parse_bold=False,
+                                font=eff_theme.heading_font,
+                            )
+                        ],
+                        anchor="ctr",
+                    )
+                )
+
+
 def build_template_content_slide(
     *,
     layout: LayoutSpec,
@@ -135,113 +370,7 @@ def build_template_content_slide(
             _placeholder_shape(seq, title_ph, [_inherited_para(heading_text, sz=t_sz)], norm_autofit=True)
         )
     else:
-        has_kicker = bool(sec["kicker"])
-        has_sub = bool(sec["subtitle"])
-        hdr_cur_y = int(sh * 0.036)
-        if has_kicker:
-            k_h = _sc(220_000, s)
-            shapes.append(
-                _text_shape(
-                    seq,
-                    "Kicker",
-                    mx,
-                    hdr_cur_y,
-                    cw,
-                    k_h,
-                    [
-                        _para(
-                            sec["kicker"].upper(),
-                            sz=_fs(950, s),
-                            color=eff_theme.accent,
-                            bold=True,
-                            parse_bold=False,
-                            font=eff_theme.heading_font,
-                            scheme_slot="accent1",
-                            theme=eff_theme,
-                        )
-                    ],
-                )
-            )
-            hdr_cur_y += k_h + _sc(35_000, s)
-        max_title_h = int(sh * (0.088 if has_sub else 0.105))
-        title_sz = _estimate_fit_font_sz(
-            [sec["heading"]],
-            cw,
-            max_title_h,
-            base_sz=_fs(2350 if len(sec["heading"]) <= 58 else 2050, s),
-            min_sz=_fs(1550, s),
-            line_mult=1.14,
-            extra_para_pt=0.0,
-            bold=True,
-        )
-        t_lines = _estimate_wrapped_lines(sec["heading"], cw, sz_hundredths=title_sz, bold=True)
-        actual_title_h = min(
-            max_title_h,
-            max(_sc(420_000, s), round(t_lines * (title_sz / 100.0) * 1.18 * 12_700.0) + _sc(60_000, s)),
-        )
-        synth_title_box = (mx, hdr_cur_y, cw, actual_title_h)
-        shapes.append(
-            _text_shape(
-                seq,
-                "SlideTitle",
-                mx,
-                hdr_cur_y,
-                cw,
-                actual_title_h,
-                [
-                    _para(
-                        sec["heading"],
-                        sz=title_sz,
-                        color=eff_theme.title,
-                        bold=True,
-                        ln_spc_pct=112_000,
-                        parse_bold=False,
-                        font=eff_theme.heading_font,
-                    )
-                ],
-                anchor="t",
-            )
-        )
-        hdr_cur_y += actual_title_h + _sc(35_000, s)
-        if has_sub:
-            sub_max_h = _sc(340_000, s)
-            sub_sz = _estimate_fit_font_sz(
-                [sec["subtitle"]],
-                cw,
-                sub_max_h,
-                base_sz=_fs(1200, s),
-                min_sz=_fs(950, s),
-                line_mult=1.18,
-                extra_para_pt=0.0,
-            )
-            s_lines = _estimate_wrapped_lines(sec["subtitle"], cw, sz_hundredths=sub_sz)
-            actual_sub_h = min(
-                sub_max_h,
-                max(_sc(240_000, s), round(s_lines * (sub_sz / 100.0) * 1.22 * 12_700.0) + _sc(40_000, s)),
-            )
-            shapes.append(
-                _text_shape(
-                    seq,
-                    "SlideSubtitle",
-                    mx,
-                    hdr_cur_y,
-                    cw,
-                    actual_sub_h,
-                    [
-                        _para(
-                            sec["subtitle"],
-                            sz=sub_sz,
-                            color=eff_theme.muted,
-                            parse_bold=False,
-                            font=eff_theme.body_font,
-                        )
-                    ],
-                    anchor="t",
-                )
-            )
-            hdr_cur_y += actual_sub_h + _sc(65_000, s)
-        else:
-            hdr_cur_y += _sc(55_000, s)
+        synth_title_box, hdr_cur_y = _synthesize_header(sec, seq, s, sh, shapes, eff_theme, mx, cw)
         rule_h = _sc(14_000, s)
         pill_h = _sc(36_000, s)
         shapes.append(
@@ -313,31 +442,7 @@ def build_template_content_slide(
             paras.append(_inherited_para(b, bold_lead=True))
         shapes.append(_placeholder_shape(seq, body_phs[0], paras, norm_autofit=True))
     elif pure_two_col and not sec["subtitle"]:
-        for ci in range(2):
-            col = sec["columns"][ci]
-            hdr_ph, bdy_ph = col_pairs[ci]
-            chdr = str(col.get("heading") or col.get("title") or "").strip()
-            ctxt = str(col.get("text") or col.get("body") or "").strip()
-            c_paras: list[str] = []
-            if hdr_ph is not None:
-                if chdr:
-                    shapes.append(_placeholder_shape(seq, hdr_ph, [_inherited_para(chdr)], norm_autofit=True))
-                if ctxt:
-                    c_paras.append(_inherited_para(ctxt, bold_lead=True))
-                for b in col.get("bullets") or col.get("items") or []:
-                    bs = str(b).strip()
-                    if bs:
-                        c_paras.append(_inherited_para(bs, bold_lead=True))
-            else:
-                if chdr:
-                    c_paras.append(_inherited_para(f"**{chdr}**", bold_lead=True))
-                if ctxt:
-                    c_paras.append(_inherited_para(ctxt, bold_lead=True))
-                for b in col.get("bullets") or col.get("items") or []:
-                    bs = str(b).strip()
-                    if bs:
-                        c_paras.append(_inherited_para(bs, bold_lead=True, level=1 if chdr else 0))
-            shapes.append(_placeholder_shape(seq, bdy_ph, c_paras, norm_autofit=True))
+        _fill_two_columns(sec, seq, shapes, col_pairs)
     else:
         bx, by, bw, bh = layout.content_box
         bot_limit = by + bh
@@ -418,85 +523,21 @@ def build_template_content_slide(
             _placeholder_shape(seq, ftr_ph, [_inherited_para(ftr_txt, sz=ftr_sz)], norm_autofit=True)
         )
     elif footer_lbl and (theme.footer_text or title_ph is None or not layout.placeholders):
-        ftr_h = _sc(240_000, s)
-        fy = max(body_bottom_used + _sc(65_000, s), sh - _sc(420_000, s))
-        has_right_master_ftr = False
-        for mfx, mfy, mfw, mfh in layout.master_footer_boxes:
-            if mfx + mfw // 2 >= sw // 2:
-                has_right_master_ftr = True
-            if mfy >= body_bottom_used + _sc(40_000, s) and mfy + ftr_h <= sh - _sc(40_000, s):
-                fy = mfy
-        if fy + ftr_h <= sh - _sc(40_000, s):
-            pref_right = (
-                sw
-                - mx
-                - (
-                    _sc(1_400_000, s)
-                    if (total_slides > 0 and sld_num_ph is None and not has_right_master_ftr)
-                    else 0
-                )
-            )
-            span = _choose_non_colliding_footer_span(
-                mx,
-                pref_right,
-                fy,
-                ftr_h,
-                sw=sw,
-                mx=mx,
-                master_footer_boxes=layout.master_footer_boxes,
-                scale=s,
-            )
-            if span is not None:
-                fx, fw, falgn = span
-                shapes.append(
-                    _text_shape(
-                        seq,
-                        "BrandFooter",
-                        fx,
-                        fy,
-                        fw,
-                        ftr_h,
-                        [
-                            _para(
-                                footer_lbl[:130],
-                                sz=_fs(850, s),
-                                color=eff_theme.footer,
-                                align=falgn,
-                                parse_bold=False,
-                                font=eff_theme.body_font,
-                            )
-                        ],
-                        anchor="ctr",
-                    )
-                )
-            if total_slides > 0 and sld_num_ph is None and not has_right_master_ftr:
-                pg_x = sw - mx - _sc(1_300_000, s)
-                pg_w = _sc(1_300_000, s)
-                if not _footer_rect_overlaps_any(
-                    pg_x, fy, pg_w, ftr_h, layout.master_footer_boxes, _sc(120_000, s)
-                ) and (span is None or span[0] + span[1] <= pg_x - _sc(100_000, s)):
-                    shapes.append(
-                        _text_shape(
-                            seq,
-                            "FooterPage",
-                            pg_x,
-                            fy,
-                            pg_w,
-                            ftr_h,
-                            [
-                                _para(
-                                    f"{slide_num} / {total_slides}",
-                                    sz=_fs(850, s),
-                                    color=eff_theme.muted,
-                                    bold=True,
-                                    align="r",
-                                    parse_bold=False,
-                                    font=eff_theme.heading_font,
-                                )
-                            ],
-                            anchor="ctr",
-                        )
-                    )
+        _add_template_footer(
+            layout,
+            slide_num,
+            total_slides,
+            seq,
+            s,
+            sw,
+            sh,
+            shapes,
+            sld_num_ph,
+            eff_theme,
+            mx,
+            body_bottom_used,
+            footer_lbl,
+        )
     if sld_num_ph is not None and total_slides > 0:
         fld_para = (
             '<a:p><a:fld id="{B6F15528-F159-4107-2D04-8519D502C07D}" type="slidenum">'

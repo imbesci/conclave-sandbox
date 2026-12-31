@@ -203,6 +203,39 @@ class Leasing:
             except Exception as exc:
                 log.debug("lease heartbeat ping for %s failed transiently: %s", sandbox_id, exc)
 
+    async def _reuse_healthy_sandbox(self, allow_cached_health: bool, sb, lease, worker, fresh):
+        health = "dead"
+        if fresh and sb and sb.get("handle"):
+            sbid = sb.get("sandbox_id")
+            if self._recently_healthy(sbid) and not sb.get("unreachable_since"):
+                if self.backend.name == "local":
+                    expected_mark = str((worker or {}).get("workspace_mark") or "")
+                    mark_ok = await self._probe_bool(
+                        lambda h=sb["handle"], m=expected_mark: self.backend.check_workspace_mark(h, m)
+                    )
+                    if mark_ok is True:
+                        return fresh, sb, lease, worker, False
+                    health = "unknown" if mark_ok is None else "dead"
+                    self._clear_healthy(sbid)
+                elif allow_cached_health:
+                    return fresh, sb, lease, worker, True
+                else:
+                    health, _ = await self._sandbox_healthy(sb, worker=worker)
+                    if health == "healthy":
+                        return fresh, sb, lease, worker, False
+            else:
+                health, _ = await self._sandbox_healthy(sb, worker=worker)
+                if health == "healthy":
+                    return fresh, sb, lease, worker, False
+        await self.store.give_back(lease)
+        if (
+            health == "unknown"
+            and sb
+            and sb.get("sandbox_id")
+            and not await self._handle_unknown_health(sb["sandbox_id"])
+        ):
+            raise SessionBusy("This Python session is temporarily unreachable; please try again in a moment.")
+
     async def _acquire_lease(
         self,
         call: Call,
@@ -225,41 +258,9 @@ class Leasing:
                 sess["session_id"], kind, call.claims.task_id, tool, self.limits.lease_seconds
             )
             if status == "ok" and lease is not None:
-                health = "dead"
-                if fresh and sb and sb.get("handle"):
-                    sbid = sb.get("sandbox_id")
-                    if self._recently_healthy(sbid) and not sb.get("unreachable_since"):
-                        if self.backend.name == "local":
-                            expected_mark = str((worker or {}).get("workspace_mark") or "")
-                            mark_ok = await self._probe_bool(
-                                lambda h=sb["handle"], m=expected_mark: self.backend.check_workspace_mark(
-                                    h, m
-                                )
-                            )
-                            if mark_ok is True:
-                                return fresh, sb, lease, worker, False
-                            health = "unknown" if mark_ok is None else "dead"
-                            self._clear_healthy(sbid)
-                        elif allow_cached_health:
-                            return fresh, sb, lease, worker, True
-                        else:
-                            health, _ = await self._sandbox_healthy(sb, worker=worker)
-                            if health == "healthy":
-                                return fresh, sb, lease, worker, False
-                    else:
-                        health, _ = await self._sandbox_healthy(sb, worker=worker)
-                        if health == "healthy":
-                            return fresh, sb, lease, worker, False
-                await self.store.give_back(lease)
-                if (
-                    health == "unknown"
-                    and sb
-                    and sb.get("sandbox_id")
-                    and not await self._handle_unknown_health(sb["sandbox_id"])
-                ):
-                    raise SessionBusy(
-                        "This Python session is temporarily unreachable; please try again in a moment."
-                    )
+                decided = await self._reuse_healthy_sandbox(allow_cached_health, sb, lease, worker, fresh)
+                if decided is not None:
+                    return decided
                 if fresh:
                     self._clear_healthy(fresh.get("sandbox_id"))
                     await self.store.lose_sandbox(

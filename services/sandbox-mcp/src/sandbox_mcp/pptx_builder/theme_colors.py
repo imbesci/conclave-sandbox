@@ -42,6 +42,46 @@ def _safe_logo_width(val: Any, fallback: float = 1.35) -> float:
     return max(0.5, min(3.2, n))
 
 
+def _chart_palette(
+    chart_palette: tuple[str, ...] | None, ov, eff_bg, eff_primary, eff_accent, surface
+) -> list[str]:
+    explicit_pal = ov.get("chart_palette")
+    if isinstance(explicit_pal, (list, tuple)) and explicit_pal:
+        pal: list[str] = []
+        for c in explicit_pal:
+            hx = normalize_hex(c)
+            if hx and hx not in pal and contrast_ratio(hx, eff_bg) >= 1.6:
+                pal.append(hx)
+        if len(pal) < 6:
+            extra = harmonious_palette_colors(eff_accent, eff_primary, eff_bg, surface, seed=pal, count=6)
+            for c in extra:
+                if c not in pal:
+                    pal.append(c)
+    else:
+        seed_pal: list[str] = []
+        if isinstance(chart_palette, (list, tuple)):
+            for c in chart_palette:
+                hx = normalize_hex(c)
+                if (
+                    hx
+                    and hx not in seed_pal
+                    and contrast_ratio(hx, eff_bg) >= 2.1
+                    and contrast_ratio(hx, surface) >= 2.1
+                ):
+                    seed_pal.append(hx)
+        pal = list(
+            harmonious_palette_colors(
+                eff_accent,
+                eff_primary,
+                eff_bg,
+                surface,
+                seed=seed_pal,
+                count=6,
+            )
+        )
+    return pal
+
+
 def _synthesize_theme_from_colors(
     *,
     name: str,
@@ -143,40 +183,7 @@ def _synthesize_theme_from_colors(
         blend_hex("FFFFFF", cover_bg, 0.35), cover_bg, 3.5
     )
 
-    explicit_pal = ov.get("chart_palette")
-    if isinstance(explicit_pal, (list, tuple)) and explicit_pal:
-        pal: list[str] = []
-        for c in explicit_pal:
-            hx = normalize_hex(c)
-            if hx and hx not in pal and contrast_ratio(hx, eff_bg) >= 1.6:
-                pal.append(hx)
-        if len(pal) < 6:
-            extra = harmonious_palette_colors(eff_accent, eff_primary, eff_bg, surface, seed=pal, count=6)
-            for c in extra:
-                if c not in pal:
-                    pal.append(c)
-    else:
-        seed_pal: list[str] = []
-        if isinstance(chart_palette, (list, tuple)):
-            for c in chart_palette:
-                hx = normalize_hex(c)
-                if (
-                    hx
-                    and hx not in seed_pal
-                    and contrast_ratio(hx, eff_bg) >= 2.1
-                    and contrast_ratio(hx, surface) >= 2.1
-                ):
-                    seed_pal.append(hx)
-        pal = list(
-            harmonious_palette_colors(
-                eff_accent,
-                eff_primary,
-                eff_bg,
-                surface,
-                seed=seed_pal,
-                count=6,
-            )
-        )
+    pal = _chart_palette(chart_palette, ov, eff_bg, eff_primary, eff_accent, surface)
 
     return DeckTheme(
         name=name,

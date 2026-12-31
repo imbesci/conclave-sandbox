@@ -161,6 +161,193 @@ class Upkeep:
 
         self._refill_task = asyncio.create_task(_run())
 
+    async def _settle_stuck_sessions(self, summary: dict):
+        await self.store.drop_dead_leases()
+
+        hb = await self.heartbeat_once()
+        hb_healthy: set[str] = set(hb.get("healthy_ids") or ())
+        hb_unknown: set[str] = set(hb.get("unknown_ids") or ())
+        summary["lost"].extend(hb["lost"])
+        summary["destroyed"].extend(hb["destroyed"])
+        summary["errors"].extend(hb["errors"])
+
+        for sess in await self.store.stuck_switches():
+            try:
+                pending_uri = sess.get("snapshot_pending")
+                if pending_uri:
+                    try:
+                        await self.snapshots.delete(pending_uri)
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            await self.snapshots.retire(pending_uri)
+                        await self.store.register_manifest(sess["session_id"], pending_uri, 0)
+                if sess["state"] == "saving" and sess.get("sandbox_id"):
+                    sbid_stuck = str(sess["sandbox_id"])
+                    if sbid_stuck in hb_healthy:
+                        health = "healthy"
+                    elif sbid_stuck in hb_unknown:
+                        health = "unknown"
+                    else:
+                        sb = await self.store.sandbox(sbid_stuck)
+                        health = (await self._sandbox_healthy(sb))[0] if (sb and sb.get("handle")) else "dead"
+                    if health == "healthy" or (
+                        health == "unknown"
+                        and (sbid_stuck in hb_unknown or not await self._handle_unknown_health(sbid_stuck))
+                    ):
+                        await self.store.save_failed(
+                            sess["session_id"],
+                            str(sess.get("switch_by") or ""),
+                            error="previous save timed out",
+                            state=str(sess.get("save_state") or "failed"),
+                        )
+                        continue
+                await self.store.lose_sandbox(
+                    sess["session_id"],
+                    self._lost_sandbox_notice(sess),
+                    sandbox_id=sess.get("sandbox_id"),
+                )
+            except Exception as exc:
+                summary["errors"].append(f"stuck:{sess['session_id']}:{exc}")
+
+        for row in await self.store.half_closed():
+            try:
+                await self._finalize_closed(row)
+            except Exception as exc:
+                summary["errors"].append(f"closing:{row['session_id']}:{exc}")
+
+        try:
+            summary["reported"] = await self._report_waiting()
+        except Exception as exc:
+            summary["errors"].append(f"audit:{exc!r}")
+
+        open_rows = await self.store.open_sessions()
+        for i in range(0, len(open_rows), 200):
+            batch = open_rows[i : i + 200]
+            try:
+                checked = await self.core.check_sandbox_scopes([self._scope_ref(r) for r in batch])
+            except Exception as exc:
+                summary["errors"].append(f"scopes:{exc}")
+                break
+            for sess, status in zip(batch, checked, strict=False):
+                if not status.get("alive"):
+                    await self.close_session(sess["session_id"], "ended")
+                    summary["closed_scopes"].append(sess["session_id"])
+                elif int(status.get("reset_marker") or 0) > int(sess.get("reset_marker") or 0):
+                    await self.close_session(sess["session_id"], "reset")
+                    summary["closed_scopes"].append(sess["session_id"])
+                elif status.get("running") is False and sess["state"] != "stopped":
+                    try:
+                        if await self._put_away(sess):
+                            summary["stopped_idle"].append(sess["session_id"])
+                    except Exception as exc:
+                        summary["errors"].append(f"ended:{sess['session_id']}:{exc}")
+        return hb_healthy, hb_unknown
+
+    async def _clean_up_storage(self, summary: dict, hb_healthy: set[str]) -> None:
+        for sess in await self.store.unused(self.limits):
+            sid = sess["session_id"]
+            sbid = str(sess.get("sandbox_id") or "")
+            try:
+                if sess["session_kind"] == "run":
+                    await self.close_session(sid, "idle")
+                    summary["stopped_idle"].append(sid)
+                    continue
+                sb = await self.store.sandbox(sbid) if sbid else None
+                if sb and sb.get("handle") and not sess.get("too_old") and not sess.get("job_over"):
+                    running = await self.backend.jobs_running(sb["handle"])
+                    if running != bool(sess.get("has_jobs")):
+                        await self.store.set_jobs(sid, running)
+                    if running:
+                        continue
+                claimed = await self.store.begin_stop(sid, self.holder, self.limits.switch_seconds)
+                if claimed and await self._finish_stop(
+                    claimed, force_age=bool(sess.get("too_old")), already_healthy=(sbid in hb_healthy)
+                ):
+                    summary["stopped_idle"].append(sid)
+            except Exception as exc:
+                summary["errors"].append(f"idle:{sid}:{exc}")
+
+        for sess in await self.store.expired(self.limits):
+            try:
+                await self.close_session(sess["session_id"], "expired")
+                summary["expired"].append(sess["session_id"])
+            except Exception as exc:
+                summary["errors"].append(f"expired:{sess['session_id']}:{exc}")
+
+        for sb in await self.store.without_session():
+            try:
+                if sb.get("space_id") is not None and sb.get("epoch") is not None:
+                    ep = await self.core.epoch(sb["space_id"], sb["epoch"], max_age=0)
+                    if ep.ended:
+                        await self._destroy_box(
+                            sb["sandbox_id"],
+                            sb.get("handle") or self.backend.handle_for(sb["sandbox_id"]),
+                        )
+                        summary["destroyed"].append(sb["sandbox_id"])
+            except Exception as exc:
+                summary["errors"].append(f"legacy:{sb['sandbox_id']}:{exc}")
+
+        seen_destroy: set[str] = set()
+        for sb in [
+            *(await self.store.surplus_clean(self.limits)),
+            *(await self.store.to_destroy(self.limits)),
+        ]:
+            sbid = sb["sandbox_id"]
+            if sbid in seen_destroy:
+                continue
+            seen_destroy.add(sbid)
+            try:
+                handle = sb.get("handle") or self.backend.handle_for(sbid)
+                if await self._destroy_box(sbid, handle):
+                    summary["destroyed"].append(sbid)
+            except Exception as exc:
+                summary["errors"].append(f"destroy:{sbid}:{exc}")
+
+        try:
+            gc_blobs = await self.store.claim_gc_blobs(self.limits.blob_gc_seconds)
+            if gc_blobs:
+                blob_by_uri = {b.uri: b for b in gc_blobs}
+                del_uris, fail_blobs = await self.snapshots.delete_many([b.uri for b in gc_blobs])
+                if del_uris:
+                    await self.store.delete_blob_records([(blob_by_uri[u].session_id, u) for u in del_uris])
+                    summary["gc_blobs"].extend(blob_by_uri[u].sha256 for u in del_uris)
+                if fail_blobs:
+                    retire_sem = asyncio.Semaphore(_S3_CONCURRENCY)
+
+                    async def _retire_blob(u: str, exc: Exception) -> None:
+                        async with retire_sem:
+                            with contextlib.suppress(Exception):
+                                await self.snapshots.retire(u)
+                        b_rec = blob_by_uri[u]
+                        summary["errors"].append(f"gc_blob:{b_rec.sha256[:12]}:{exc}")
+
+                    await asyncio.gather(*(_retire_blob(u, exc) for u, exc in fail_blobs))
+        except Exception as exc:
+            summary["errors"].append(f"gc_blobs:{exc}")
+
+        try:
+            gc_mans = await self.store.gc_manifests(self.limits.blob_gc_seconds)
+            if gc_mans:
+                man_by_uri = {m.uri: m for m in gc_mans}
+                del_m_uris, fail_mans = await self.snapshots.delete_many([m.uri for m in gc_mans])
+                if del_m_uris:
+                    await self.store.delete_manifest_records(
+                        [(man_by_uri[u].session_id, u) for u in del_m_uris]
+                    )
+                    summary["gc_manifests"].extend(del_m_uris)
+                if fail_mans:
+                    retire_sem = asyncio.Semaphore(_S3_CONCURRENCY)
+
+                    async def _retire_man(u: str, exc: Exception) -> None:
+                        async with retire_sem:
+                            with contextlib.suppress(Exception):
+                                await self.snapshots.retire(u)
+                        summary["errors"].append(f"gc_manifest:{exc}")
+
+                    await asyncio.gather(*(_retire_man(u, exc) for u, exc in fail_mans))
+        except Exception as exc:
+            summary["errors"].append(f"gc_manifests:{exc}")
+
     async def upkeep_once(self) -> dict:
         """One clean-up, blob/manifest GC, liveness check, and warm-pool pass (one replica at a time)."""
         summary: dict = {
@@ -181,92 +368,7 @@ class Upkeep:
                 summary["skipped"] = True
                 return summary
             async with self.store.one_connection():
-                await self.store.drop_dead_leases()
-
-                hb = await self.heartbeat_once()
-                hb_healthy: set[str] = set(hb.get("healthy_ids") or ())
-                hb_unknown: set[str] = set(hb.get("unknown_ids") or ())
-                summary["lost"].extend(hb["lost"])
-                summary["destroyed"].extend(hb["destroyed"])
-                summary["errors"].extend(hb["errors"])
-
-                for sess in await self.store.stuck_switches():
-                    try:
-                        pending_uri = sess.get("snapshot_pending")
-                        if pending_uri:
-                            try:
-                                await self.snapshots.delete(pending_uri)
-                            except Exception:
-                                with contextlib.suppress(Exception):
-                                    await self.snapshots.retire(pending_uri)
-                                await self.store.register_manifest(sess["session_id"], pending_uri, 0)
-                        if sess["state"] == "saving" and sess.get("sandbox_id"):
-                            sbid_stuck = str(sess["sandbox_id"])
-                            if sbid_stuck in hb_healthy:
-                                health = "healthy"
-                            elif sbid_stuck in hb_unknown:
-                                health = "unknown"
-                            else:
-                                sb = await self.store.sandbox(sbid_stuck)
-                                health = (
-                                    (await self._sandbox_healthy(sb))[0]
-                                    if (sb and sb.get("handle"))
-                                    else "dead"
-                                )
-                            if health == "healthy" or (
-                                health == "unknown"
-                                and (
-                                    sbid_stuck in hb_unknown
-                                    or not await self._handle_unknown_health(sbid_stuck)
-                                )
-                            ):
-                                await self.store.save_failed(
-                                    sess["session_id"],
-                                    str(sess.get("switch_by") or ""),
-                                    error="previous save timed out",
-                                    state=str(sess.get("save_state") or "failed"),
-                                )
-                                continue
-                        await self.store.lose_sandbox(
-                            sess["session_id"],
-                            self._lost_sandbox_notice(sess),
-                            sandbox_id=sess.get("sandbox_id"),
-                        )
-                    except Exception as exc:
-                        summary["errors"].append(f"stuck:{sess['session_id']}:{exc}")
-
-                for row in await self.store.half_closed():
-                    try:
-                        await self._finalize_closed(row)
-                    except Exception as exc:
-                        summary["errors"].append(f"closing:{row['session_id']}:{exc}")
-
-                try:
-                    summary["reported"] = await self._report_waiting()
-                except Exception as exc:
-                    summary["errors"].append(f"audit:{exc!r}")
-
-                open_rows = await self.store.open_sessions()
-                for i in range(0, len(open_rows), 200):
-                    batch = open_rows[i : i + 200]
-                    try:
-                        checked = await self.core.check_sandbox_scopes([self._scope_ref(r) for r in batch])
-                    except Exception as exc:
-                        summary["errors"].append(f"scopes:{exc}")
-                        break
-                    for sess, status in zip(batch, checked, strict=False):
-                        if not status.get("alive"):
-                            await self.close_session(sess["session_id"], "ended")
-                            summary["closed_scopes"].append(sess["session_id"])
-                        elif int(status.get("reset_marker") or 0) > int(sess.get("reset_marker") or 0):
-                            await self.close_session(sess["session_id"], "reset")
-                            summary["closed_scopes"].append(sess["session_id"])
-                        elif status.get("running") is False and sess["state"] != "stopped":
-                            try:
-                                if await self._put_away(sess):
-                                    summary["stopped_idle"].append(sess["session_id"])
-                            except Exception as exc:
-                                summary["errors"].append(f"ended:{sess['session_id']}:{exc}")
+                hb_healthy, hb_unknown = await self._settle_stuck_sessions(summary)
 
                 for sess in await self.store.running_unleased():
                     sid = sess["session_id"]
@@ -309,111 +411,7 @@ class Upkeep:
                     except Exception as exc:
                         summary["errors"].append(f"liveness:{sid}:{exc}")
 
-                for sess in await self.store.unused(self.limits):
-                    sid = sess["session_id"]
-                    sbid = str(sess.get("sandbox_id") or "")
-                    try:
-                        if sess["session_kind"] == "run":
-                            await self.close_session(sid, "idle")
-                            summary["stopped_idle"].append(sid)
-                            continue
-                        sb = await self.store.sandbox(sbid) if sbid else None
-                        if sb and sb.get("handle") and not sess.get("too_old") and not sess.get("job_over"):
-                            running = await self.backend.jobs_running(sb["handle"])
-                            if running != bool(sess.get("has_jobs")):
-                                await self.store.set_jobs(sid, running)
-                            if running:
-                                continue
-                        claimed = await self.store.begin_stop(sid, self.holder, self.limits.switch_seconds)
-                        if claimed and await self._finish_stop(
-                            claimed, force_age=bool(sess.get("too_old")), already_healthy=(sbid in hb_healthy)
-                        ):
-                            summary["stopped_idle"].append(sid)
-                    except Exception as exc:
-                        summary["errors"].append(f"idle:{sid}:{exc}")
-
-                for sess in await self.store.expired(self.limits):
-                    try:
-                        await self.close_session(sess["session_id"], "expired")
-                        summary["expired"].append(sess["session_id"])
-                    except Exception as exc:
-                        summary["errors"].append(f"expired:{sess['session_id']}:{exc}")
-
-                for sb in await self.store.without_session():
-                    try:
-                        if sb.get("space_id") is not None and sb.get("epoch") is not None:
-                            ep = await self.core.epoch(sb["space_id"], sb["epoch"], max_age=0)
-                            if ep.ended:
-                                await self._destroy_box(
-                                    sb["sandbox_id"],
-                                    sb.get("handle") or self.backend.handle_for(sb["sandbox_id"]),
-                                )
-                                summary["destroyed"].append(sb["sandbox_id"])
-                    except Exception as exc:
-                        summary["errors"].append(f"legacy:{sb['sandbox_id']}:{exc}")
-
-                seen_destroy: set[str] = set()
-                for sb in [
-                    *(await self.store.surplus_clean(self.limits)),
-                    *(await self.store.to_destroy(self.limits)),
-                ]:
-                    sbid = sb["sandbox_id"]
-                    if sbid in seen_destroy:
-                        continue
-                    seen_destroy.add(sbid)
-                    try:
-                        handle = sb.get("handle") or self.backend.handle_for(sbid)
-                        if await self._destroy_box(sbid, handle):
-                            summary["destroyed"].append(sbid)
-                    except Exception as exc:
-                        summary["errors"].append(f"destroy:{sbid}:{exc}")
-
-                try:
-                    gc_blobs = await self.store.claim_gc_blobs(self.limits.blob_gc_seconds)
-                    if gc_blobs:
-                        blob_by_uri = {b.uri: b for b in gc_blobs}
-                        del_uris, fail_blobs = await self.snapshots.delete_many([b.uri for b in gc_blobs])
-                        if del_uris:
-                            await self.store.delete_blob_records(
-                                [(blob_by_uri[u].session_id, u) for u in del_uris]
-                            )
-                            summary["gc_blobs"].extend(blob_by_uri[u].sha256 for u in del_uris)
-                        if fail_blobs:
-                            retire_sem = asyncio.Semaphore(_S3_CONCURRENCY)
-
-                            async def _retire_blob(u: str, exc: Exception) -> None:
-                                async with retire_sem:
-                                    with contextlib.suppress(Exception):
-                                        await self.snapshots.retire(u)
-                                b_rec = blob_by_uri[u]
-                                summary["errors"].append(f"gc_blob:{b_rec.sha256[:12]}:{exc}")
-
-                            await asyncio.gather(*(_retire_blob(u, exc) for u, exc in fail_blobs))
-                except Exception as exc:
-                    summary["errors"].append(f"gc_blobs:{exc}")
-
-                try:
-                    gc_mans = await self.store.gc_manifests(self.limits.blob_gc_seconds)
-                    if gc_mans:
-                        man_by_uri = {m.uri: m for m in gc_mans}
-                        del_m_uris, fail_mans = await self.snapshots.delete_many([m.uri for m in gc_mans])
-                        if del_m_uris:
-                            await self.store.delete_manifest_records(
-                                [(man_by_uri[u].session_id, u) for u in del_m_uris]
-                            )
-                            summary["gc_manifests"].extend(del_m_uris)
-                        if fail_mans:
-                            retire_sem = asyncio.Semaphore(_S3_CONCURRENCY)
-
-                            async def _retire_man(u: str, exc: Exception) -> None:
-                                async with retire_sem:
-                                    with contextlib.suppress(Exception):
-                                        await self.snapshots.retire(u)
-                                summary["errors"].append(f"gc_manifest:{exc}")
-
-                            await asyncio.gather(*(_retire_man(u, exc) for u, exc in fail_mans))
-                except Exception as exc:
-                    summary["errors"].append(f"gc_manifests:{exc}")
+                await self._clean_up_storage(summary, hb_healthy)
 
                 warmed, warm_errs = await self._refill_warm_pool()
                 summary["warmed"].extend(warmed)

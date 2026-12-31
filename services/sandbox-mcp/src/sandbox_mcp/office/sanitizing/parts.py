@@ -153,29 +153,9 @@ def _neutralize_dangerous_word_fields(xml_bytes: bytes) -> tuple[bytes | None, i
     return (_to_xml_bytes(root) if removed_count else None), removed_count
 
 
-def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embeddings: bool = False) -> list[str]:
-    """Strip VBA macros, Excel 4.0 macrosheets/dialogsheets, external connections/queryTables, customUI,
-    altChunk (`aFChunk`), ActiveX controls, unsafe OLE/external-template/external-media/non-HTTP-hyperlink
-    relationships, dangling r:id elements, and DDE/INCLUDE Word fields across ALL XML parts regardless of
-    folder names or Transitional/Strict namespaces (M6, N5, Issue 2, B1, B2).
-
-    When ``allow_chart_xlsx_embeddings`` is True on a PowerPoint deck, native chart backing workbooks
-    (``ppt/embeddings/*.xlsx`` referenced solely by ``ppt/charts/_rels/*.rels`` ``package`` relationships,
-    never ``oleObject``) are kept so callers can recursively sanitize and formula-audit them (M-6).
-    """
-    from urllib.parse import unquote
-
-    removed: list[str] = []
-
-    def _resolve_rel_target(owner_part: str | None, raw_target: str) -> str | None:
-        tgt = unquote(raw_target.split("#", 1)[0].strip())
-        if not tgt or "://" in tgt or tgt.startswith("mailto:"):
-            return None
-        if tgt.startswith("/"):
-            return posixpath.normpath(tgt.lstrip("/"))
-        base = posixpath.dirname(owner_part) if owner_part else ""
-        return posixpath.normpath(posixpath.join(base, tgt))
-
+def _remove_dangerous_parts(
+    parts: dict[str, bytes], allow_chart_xlsx_embeddings: bool, removed: list[str], _resolve_rel_target
+) -> set[str]:
     allowed_chart_xlsx: set[str] = set()
     has_ppt_main = any(k.lower() == "ppt/presentation.xml" for k in parts)
     has_word_main = any(k.lower() == "word/document.xml" for k in parts)
@@ -268,7 +248,12 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embedding
                 parts["[Content_Types].xml"] = _remove_content_type_override(
                     parts["[Content_Types].xml"], f"/{pname}"
                 )
+    return allowed_chart_xlsx
 
+
+def _remove_dangerous_relationships(
+    parts: dict[str, bytes], removed: list[str], allowed_chart_xlsx: set[str], _resolve_rel_target
+) -> None:
     removed_rids_by_owner: dict[str, set[str]] = {}
     stripped_rel_targets: set[str] = set()
     remaining_rel_targets: set[str] = set()
@@ -367,6 +352,36 @@ def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embedding
             cleaned_xml = _strip_dangling_rid_elements(parts[owner_part], bad_rids)
             if cleaned_xml is not None:
                 parts[owner_part] = cleaned_xml
+
+
+def _sanitize_ooxml_parts(parts: dict[str, bytes], *, allow_chart_xlsx_embeddings: bool = False) -> list[str]:
+    """Strip VBA macros, Excel 4.0 macrosheets/dialogsheets, external connections/queryTables, customUI,
+    altChunk (`aFChunk`), ActiveX controls, unsafe OLE/external-template/external-media/non-HTTP-hyperlink
+    relationships, dangling r:id elements, and DDE/INCLUDE Word fields across ALL XML parts regardless of
+    folder names or Transitional/Strict namespaces (M6, N5, Issue 2, B1, B2).
+
+    When ``allow_chart_xlsx_embeddings`` is True on a PowerPoint deck, native chart backing workbooks
+    (``ppt/embeddings/*.xlsx`` referenced solely by ``ppt/charts/_rels/*.rels`` ``package`` relationships,
+    never ``oleObject``) are kept so callers can recursively sanitize and formula-audit them (M-6).
+    """
+    from urllib.parse import unquote
+
+    removed: list[str] = []
+
+    def _resolve_rel_target(owner_part: str | None, raw_target: str) -> str | None:
+        tgt = unquote(raw_target.split("#", 1)[0].strip())
+        if not tgt or "://" in tgt or tgt.startswith("mailto:"):
+            return None
+        if tgt.startswith("/"):
+            return posixpath.normpath(tgt.lstrip("/"))
+        base = posixpath.dirname(owner_part) if owner_part else ""
+        return posixpath.normpath(posixpath.join(base, tgt))
+
+    allowed_chart_xlsx = _remove_dangerous_parts(
+        parts, allow_chart_xlsx_embeddings, removed, _resolve_rel_target
+    )
+
+    _remove_dangerous_relationships(parts, removed, allowed_chart_xlsx, _resolve_rel_target)
 
     for pname in list(parts.keys()):
         if not pname.lower().endswith(".xml") or pname.lower() == "[content_types].xml":

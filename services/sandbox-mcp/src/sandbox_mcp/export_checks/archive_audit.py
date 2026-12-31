@@ -210,6 +210,115 @@ def _audit_tar_stream(
     return None, meta_cursor
 
 
+def _audit_decompressed_archive(
+    raw: bytes,
+    expect_ooxml: bool,
+    expect_tar: bool,
+    depth: int,
+    deadline: float | None,
+    cancel_event: threading.Event | None,
+    comp_kind,
+) -> str | None:
+    try:
+        dstream = _BoundedDecompressStream(
+            raw,
+            comp_kind,
+            max_bytes=_EXPORT_MAX_ENTRY_BYTES,
+            max_ratio=_EXPORT_MAX_RATIO,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+        head = dstream.read(512)
+        if _is_tar_bytes(head):
+            if expect_ooxml:
+                return "workbook export blocked: file is not a valid OOXML package"
+            pstream = _PrefixStream(
+                head,
+                dstream,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                tar_guard_max_entries=_EXPORT_MAX_ENTRIES,
+                tar_guard_max_entry_bytes=_EXPORT_MAX_ENTRY_BYTES,
+            )
+            try:
+                with tarfile.open(fileobj=pstream, mode="r|") as tf:
+                    err, end_cursor = _audit_tar_stream(
+                        tf, depth=depth, pstream=pstream, deadline=deadline, cancel_event=cancel_event
+                    )
+                    if err:
+                        return err
+                    tar_end_offset = tf.offset
+            except _TarHeaderGuardAbort as exc:
+                return f"workbook export blocked: {exc}"
+            except TimeoutError:
+                raise
+            except (tarfile.TarError, EOFError, OSError):
+                return "workbook export blocked: unreadable tar archive"
+            pad_tail = pstream.tail_from(end_cursor)
+            if b"PK\x05\x06" in pad_tail or b"PK\x03\x04" in pad_tail:
+                return "workbook export blocked: archive contains hidden ZIP payload in tar metadata"
+            if pstream.tail_from(tar_end_offset).lstrip(b"\x00"):
+                return "workbook export blocked: trailing data after tar archive"
+            while True:
+                rem = pstream.read(262_144)
+                if not rem:
+                    break
+                if rem.lstrip(b"\x00"):
+                    return "workbook export blocked: trailing data after tar archive"
+            return None
+        if expect_tar:
+            return "workbook export blocked: unreadable tar archive"
+        tail = ZipTailBuffer(head)
+        is_fodf = not expect_ooxml and stream_looks_like_flat_odf(
+            head, dstream, on_chunk=tail.push, deadline=deadline, cancel_event=cancel_event
+        )
+        if is_fodf:
+            head = b""
+            dstream = _BoundedDecompressStream(
+                raw,
+                comp_kind,
+                max_bytes=_EXPORT_MAX_ENTRY_BYTES,
+                max_ratio=_EXPORT_MAX_RATIO,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+        if (
+            expect_ooxml
+            or is_fodf
+            or head[:4] == b"PK\x03\x04"
+            or _compressed_kind(head) is not None
+            or head.startswith(_OLE2_MAGIC)
+        ):
+            nested_bytes = _read_bounded_single_copy(
+                head,
+                dstream,
+                cap=_EXPORT_MAX_NESTED_BYTES if depth >= 1 else _EXPORT_MAX_ENTRY_BYTES,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+            if nested_bytes is None:
+                return "workbook export blocked: compressed archive exceeds size limit"
+            return _audit_exported_archive(
+                nested_bytes,
+                expect_ooxml or is_fodf,
+                depth=depth + 1,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+        while True:
+            chunk = dstream.read(262_144)
+            if not chunk:
+                break
+            tail.push(chunk)
+        if tail.has_eocd():
+            return "workbook export blocked: compressed file contains hidden ZIP payload"
+        return None
+    except TimeoutError as exc:
+        return f"workbook export blocked: {exc}"
+    except ValueError as exc:
+        return f"workbook export blocked: unreadable or oversized compressed archive ({exc})"
+
+
 def _audit_exported_archive(
     raw: bytes,
     expect_ooxml: bool,
@@ -232,104 +341,9 @@ def _audit_exported_archive(
 
     comp_kind = _compressed_kind(raw)
     if comp_kind is not None:
-        try:
-            dstream = _BoundedDecompressStream(
-                raw,
-                comp_kind,
-                max_bytes=_EXPORT_MAX_ENTRY_BYTES,
-                max_ratio=_EXPORT_MAX_RATIO,
-                deadline=deadline,
-                cancel_event=cancel_event,
-            )
-            head = dstream.read(512)
-            if _is_tar_bytes(head):
-                if expect_ooxml:
-                    return "workbook export blocked: file is not a valid OOXML package"
-                pstream = _PrefixStream(
-                    head,
-                    dstream,
-                    deadline=deadline,
-                    cancel_event=cancel_event,
-                    tar_guard_max_entries=_EXPORT_MAX_ENTRIES,
-                    tar_guard_max_entry_bytes=_EXPORT_MAX_ENTRY_BYTES,
-                )
-                try:
-                    with tarfile.open(fileobj=pstream, mode="r|") as tf:
-                        err, end_cursor = _audit_tar_stream(
-                            tf, depth=depth, pstream=pstream, deadline=deadline, cancel_event=cancel_event
-                        )
-                        if err:
-                            return err
-                        tar_end_offset = tf.offset
-                except _TarHeaderGuardAbort as exc:
-                    return f"workbook export blocked: {exc}"
-                except TimeoutError:
-                    raise
-                except (tarfile.TarError, EOFError, OSError):
-                    return "workbook export blocked: unreadable tar archive"
-                pad_tail = pstream.tail_from(end_cursor)
-                if b"PK\x05\x06" in pad_tail or b"PK\x03\x04" in pad_tail:
-                    return "workbook export blocked: archive contains hidden ZIP payload in tar metadata"
-                if pstream.tail_from(tar_end_offset).lstrip(b"\x00"):
-                    return "workbook export blocked: trailing data after tar archive"
-                while True:
-                    rem = pstream.read(262_144)
-                    if not rem:
-                        break
-                    if rem.lstrip(b"\x00"):
-                        return "workbook export blocked: trailing data after tar archive"
-                return None
-            if expect_tar:
-                return "workbook export blocked: unreadable tar archive"
-            tail = ZipTailBuffer(head)
-            is_fodf = not expect_ooxml and stream_looks_like_flat_odf(
-                head, dstream, on_chunk=tail.push, deadline=deadline, cancel_event=cancel_event
-            )
-            if is_fodf:
-                head = b""
-                dstream = _BoundedDecompressStream(
-                    raw,
-                    comp_kind,
-                    max_bytes=_EXPORT_MAX_ENTRY_BYTES,
-                    max_ratio=_EXPORT_MAX_RATIO,
-                    deadline=deadline,
-                    cancel_event=cancel_event,
-                )
-            if (
-                expect_ooxml
-                or is_fodf
-                or head[:4] == b"PK\x03\x04"
-                or _compressed_kind(head) is not None
-                or head.startswith(_OLE2_MAGIC)
-            ):
-                nested_bytes = _read_bounded_single_copy(
-                    head,
-                    dstream,
-                    cap=_EXPORT_MAX_NESTED_BYTES if depth >= 1 else _EXPORT_MAX_ENTRY_BYTES,
-                    deadline=deadline,
-                    cancel_event=cancel_event,
-                )
-                if nested_bytes is None:
-                    return "workbook export blocked: compressed archive exceeds size limit"
-                return _audit_exported_archive(
-                    nested_bytes,
-                    expect_ooxml or is_fodf,
-                    depth=depth + 1,
-                    deadline=deadline,
-                    cancel_event=cancel_event,
-                )
-            while True:
-                chunk = dstream.read(262_144)
-                if not chunk:
-                    break
-                tail.push(chunk)
-            if tail.has_eocd():
-                return "workbook export blocked: compressed file contains hidden ZIP payload"
-            return None
-        except TimeoutError as exc:
-            return f"workbook export blocked: {exc}"
-        except ValueError as exc:
-            return f"workbook export blocked: unreadable or oversized compressed archive ({exc})"
+        return _audit_decompressed_archive(
+            raw, expect_ooxml, expect_tar, depth, deadline, cancel_event, comp_kind
+        )
 
     if _is_tar_bytes(raw):
         if expect_ooxml:

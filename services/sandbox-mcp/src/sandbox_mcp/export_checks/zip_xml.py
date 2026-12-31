@@ -210,6 +210,101 @@ def _scan_tar_stream_dlp(
     return None, meta_cursor
 
 
+def _scan_archive_payload(
+    data: bytes,
+    extra_regex: str,
+    _depth: int,
+    max_entries: int,
+    max_entry_bytes: int,
+    max_total_bytes: int,
+    max_ratio: int,
+    deadline: float | None,
+    cancel_event: threading.Event | None,
+    strict_polyglot: bool,
+    budget,
+    is_tar,
+) -> str | None:
+    if is_tar:
+        pre_err = _precheck_tar_bytes(
+            data,
+            max_entries=max_entries,
+            max_entry_bytes=max_entry_bytes,
+            strict_polyglot=strict_polyglot,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+        if pre_err:
+            return f"export refused: {pre_err}"
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+                blocked_t, end_cursor = _scan_tar_stream_dlp(
+                    tf,
+                    extra_regex=extra_regex,
+                    depth=_depth,
+                    budget=budget,
+                    max_entries=max_entries,
+                    max_entry_bytes=max_entry_bytes,
+                    max_total_bytes=max_total_bytes,
+                    max_ratio=max_ratio,
+                    seekable_bytes=data,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                    strict_polyglot=strict_polyglot,
+                )
+                if blocked_t:
+                    return blocked_t
+                if strict_polyglot and (
+                    b"PK\x05\x06" in data[end_cursor:] or b"PK\x03\x04" in data[end_cursor:]
+                ):
+                    return "export refused: archive contains hidden ZIP payload in tar metadata"
+                trailing = data[tf.offset :]
+                if trailing.lstrip(b"\x00"):
+                    if strict_polyglot:
+                        return "export refused: trailing data after tar archive"
+                    return _scan_payload(
+                        trailing,
+                        extra_regex=extra_regex,
+                        _depth=_depth + 1,
+                        _budget=budget,
+                        max_entries=max_entries,
+                        max_entry_bytes=max_entry_bytes,
+                        max_total_bytes=max_total_bytes,
+                        max_ratio=max_ratio,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                        strict_polyglot=False,
+                    )
+            return None
+        except TimeoutError as exc:
+            return f"export refused: {exc}"
+        except (tarfile.TarError, EOFError, OSError):
+            return "export refused: unreadable archive"
+
+    if _is_zip_bytes(data):
+        outer_blocked = _scan_export_normalized(
+            data, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+        )
+        if outer_blocked:
+            return outer_blocked
+        return _scan_zip_xml(
+            data,
+            extra_regex=extra_regex,
+            _depth=_depth,
+            _budget=budget,
+            max_entries=max_entries,
+            max_entry_bytes=max_entry_bytes,
+            max_total_bytes=max_total_bytes,
+            max_ratio=max_ratio,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            strict_polyglot=strict_polyglot,
+        )
+
+    return _scan_export_normalized(
+        data, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+    )
+
+
 def _scan_payload(
     data: bytes,
     *,
@@ -431,85 +526,111 @@ def _scan_payload(
         except ValueError as exc:
             return f"export refused: unreadable or oversized compressed archive ({exc})"
 
-    if is_tar:
-        pre_err = _precheck_tar_bytes(
-            data,
-            max_entries=max_entries,
-            max_entry_bytes=max_entry_bytes,
-            strict_polyglot=strict_polyglot,
-            deadline=deadline,
-            cancel_event=cancel_event,
-        )
-        if pre_err:
-            return f"export refused: {pre_err}"
-        try:
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
-                blocked_t, end_cursor = _scan_tar_stream_dlp(
-                    tf,
+    return _scan_archive_payload(
+        data,
+        extra_regex,
+        _depth,
+        max_entries,
+        max_entry_bytes,
+        max_total_bytes,
+        max_ratio,
+        deadline,
+        cancel_event,
+        strict_polyglot,
+        budget,
+        is_tar,
+    )
+
+
+def _scan_zip_entries(
+    extra_regex: str,
+    _depth: int,
+    max_entries: int,
+    max_entry_bytes: int,
+    max_total_bytes: int,
+    max_ratio: int,
+    deadline: float | None,
+    cancel_event: threading.Event | None,
+    strict_polyglot: bool,
+    budget,
+    entries_iter,
+) -> str | None:
+    try:
+        for name, raw, info in entries_iter:
+            _check_server_abort(deadline, cancel_event)
+            budget[0] -= 1
+            if budget[0] < 0:
+                return "export refused: deliverable archive contains too many entries"
+            blocked_name = _scan_export_normalized(
+                name.encode("utf-8", errors="ignore"),
+                extra_regex=extra_regex,
+                deadline=deadline,
+                cancel_event=cancel_event,
+            )
+            if blocked_name:
+                return blocked_name
+            if info is not None:
+                if info.comment:
+                    blocked_ic = _scan_export_normalized(
+                        info.comment,
+                        extra_regex=extra_regex,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                    ) or _scan_bytes_decoded_views(
+                        info.comment,
+                        extra_regex=extra_regex,
+                        deadline=deadline,
+                        cancel_event=cancel_event,
+                    )
+                    if blocked_ic:
+                        return blocked_ic
+                if info.extra:
+                    blocked_ie = _scan_export_normalized(
+                        info.extra, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                    ) or _scan_bytes_decoded_views(
+                        info.extra, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+                    )
+                    if blocked_ie:
+                        return blocked_ie
+            if len(raw) > max_entry_bytes or len(raw) > budget[1]:
+                return "export refused: deliverable exceeds decompressed size limit"
+            budget[1] -= len(raw)
+            blocked_raw = _scan_export(raw, extra_regex=extra_regex)
+            if blocked_raw:
+                return blocked_raw
+            blocked_views = _scan_bytes_decoded_views(
+                raw, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
+            )
+            if blocked_views:
+                return blocked_views
+            first_chunk = raw[:512]
+            is_nested_archive = (
+                first_chunk[:4] == b"PK\x03\x04"
+                or _is_compressed_or_tar_bytes(first_chunk)
+                or _ZIP_EOCD_SIG in raw[-_ZIP_TAIL_SCAN_BYTES:]
+            )
+            if is_nested_archive:
+                if len(raw) > _EXPORT_MAX_NESTED_BYTES:
+                    return "export refused: nested archive entry exceeds size limit"
+                nested_blocked = _scan_payload(
+                    raw,
                     extra_regex=extra_regex,
-                    depth=_depth,
-                    budget=budget,
+                    _depth=_depth + 1,
+                    _budget=budget,
                     max_entries=max_entries,
                     max_entry_bytes=max_entry_bytes,
                     max_total_bytes=max_total_bytes,
                     max_ratio=max_ratio,
-                    seekable_bytes=data,
                     deadline=deadline,
                     cancel_event=cancel_event,
                     strict_polyglot=strict_polyglot,
                 )
-                if blocked_t:
-                    return blocked_t
-                if strict_polyglot and (
-                    b"PK\x05\x06" in data[end_cursor:] or b"PK\x03\x04" in data[end_cursor:]
-                ):
-                    return "export refused: archive contains hidden ZIP payload in tar metadata"
-                trailing = data[tf.offset :]
-                if trailing.lstrip(b"\x00"):
-                    if strict_polyglot:
-                        return "export refused: trailing data after tar archive"
-                    return _scan_payload(
-                        trailing,
-                        extra_regex=extra_regex,
-                        _depth=_depth + 1,
-                        _budget=budget,
-                        max_entries=max_entries,
-                        max_entry_bytes=max_entry_bytes,
-                        max_total_bytes=max_total_bytes,
-                        max_ratio=max_ratio,
-                        deadline=deadline,
-                        cancel_event=cancel_event,
-                        strict_polyglot=False,
-                    )
-            return None
-        except TimeoutError as exc:
-            return f"export refused: {exc}"
-        except (tarfile.TarError, EOFError, OSError):
-            return "export refused: unreadable archive"
-
-    if _is_zip_bytes(data):
-        outer_blocked = _scan_export_normalized(
-            data, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
-        )
-        if outer_blocked:
-            return outer_blocked
-        return _scan_zip_xml(
-            data,
-            extra_regex=extra_regex,
-            _depth=_depth,
-            _budget=budget,
-            max_entries=max_entries,
-            max_entry_bytes=max_entry_bytes,
-            max_total_bytes=max_total_bytes,
-            max_ratio=max_ratio,
-            deadline=deadline,
-            cancel_event=cancel_event,
-            strict_polyglot=strict_polyglot,
-        )
-
-    return _scan_export_normalized(
-        data, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
-    )
+                if nested_blocked:
+                    return nested_blocked
+                continue
+    except TimeoutError as exc:
+        return f"export refused: {exc}"
+    return None
 
 
 def _scan_zip_xml(
@@ -560,82 +681,19 @@ def _scan_zip_xml(
             if preloaded_infos is not None
             else [(name, raw, None) for name, raw in preloaded_parts.items()]
         )
-        try:
-            for name, raw, info in entries_iter:
-                _check_server_abort(deadline, cancel_event)
-                budget[0] -= 1
-                if budget[0] < 0:
-                    return "export refused: deliverable archive contains too many entries"
-                blocked_name = _scan_export_normalized(
-                    name.encode("utf-8", errors="ignore"),
-                    extra_regex=extra_regex,
-                    deadline=deadline,
-                    cancel_event=cancel_event,
-                )
-                if blocked_name:
-                    return blocked_name
-                if info is not None:
-                    if info.comment:
-                        blocked_ic = _scan_export_normalized(
-                            info.comment,
-                            extra_regex=extra_regex,
-                            deadline=deadline,
-                            cancel_event=cancel_event,
-                        ) or _scan_bytes_decoded_views(
-                            info.comment,
-                            extra_regex=extra_regex,
-                            deadline=deadline,
-                            cancel_event=cancel_event,
-                        )
-                        if blocked_ic:
-                            return blocked_ic
-                    if info.extra:
-                        blocked_ie = _scan_export_normalized(
-                            info.extra, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
-                        ) or _scan_bytes_decoded_views(
-                            info.extra, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
-                        )
-                        if blocked_ie:
-                            return blocked_ie
-                if len(raw) > max_entry_bytes or len(raw) > budget[1]:
-                    return "export refused: deliverable exceeds decompressed size limit"
-                budget[1] -= len(raw)
-                blocked_raw = _scan_export(raw, extra_regex=extra_regex)
-                if blocked_raw:
-                    return blocked_raw
-                blocked_views = _scan_bytes_decoded_views(
-                    raw, extra_regex=extra_regex, deadline=deadline, cancel_event=cancel_event
-                )
-                if blocked_views:
-                    return blocked_views
-                first_chunk = raw[:512]
-                is_nested_archive = (
-                    first_chunk[:4] == b"PK\x03\x04"
-                    or _is_compressed_or_tar_bytes(first_chunk)
-                    or _ZIP_EOCD_SIG in raw[-_ZIP_TAIL_SCAN_BYTES:]
-                )
-                if is_nested_archive:
-                    if len(raw) > _EXPORT_MAX_NESTED_BYTES:
-                        return "export refused: nested archive entry exceeds size limit"
-                    nested_blocked = _scan_payload(
-                        raw,
-                        extra_regex=extra_regex,
-                        _depth=_depth + 1,
-                        _budget=budget,
-                        max_entries=max_entries,
-                        max_entry_bytes=max_entry_bytes,
-                        max_total_bytes=max_total_bytes,
-                        max_ratio=max_ratio,
-                        deadline=deadline,
-                        cancel_event=cancel_event,
-                        strict_polyglot=strict_polyglot,
-                    )
-                    if nested_blocked:
-                        return nested_blocked
-                    continue
-        except TimeoutError as exc:
-            return f"export refused: {exc}"
-        return None
+        return _scan_zip_entries(
+            extra_regex,
+            _depth,
+            max_entries,
+            max_entry_bytes,
+            max_total_bytes,
+            max_ratio,
+            deadline,
+            cancel_event,
+            strict_polyglot,
+            budget,
+            entries_iter,
+        )
 
     try:
         eocd = validate_zip_pre_open(archive, max_entries=max_entries)

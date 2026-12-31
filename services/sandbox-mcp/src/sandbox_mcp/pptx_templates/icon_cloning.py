@@ -37,6 +37,73 @@ def _rel_map_for_slide(parts: dict[str, bytes], slide_part: str) -> dict[str, tu
     return out
 
 
+def _clean_and_place_clone(
+    icon: HarvestedIcon,
+    x_emu: int,
+    y_emu: int,
+    w_emu: int,
+    h_emu: int,
+    next_shape_id_fn: Callable[[], int],
+    cloned,
+    added_rels: list[tuple[str, str]],
+) -> tuple[str, list[tuple[str, str]]] | None:
+    for ext_el in list(cloned.iter()):
+        if not isinstance(ext_el.tag, str):
+            continue
+        par = ext_el.getparent()
+        if (
+            par is not None
+            and isinstance(par.tag, str)
+            and par.tag.rsplit("}", 1)[-1] == "extLst"
+            and ext_el.tag.rsplit("}", 1)[-1] == "ext"
+            and ext_el.find(f".//{{{_NS_ASVG}}}svgBlip") is None
+        ):
+            par.remove(ext_el)
+    for ext_lst in list(cloned.iter()):
+        if not isinstance(ext_lst.tag, str):
+            continue
+        if ext_lst.tag.rsplit("}", 1)[-1] == "extLst" and len(ext_lst) == 0:
+            par = ext_lst.getparent()
+            if par is not None:
+                par.remove(ext_lst)
+
+    root_cnv = _el_cnvpr(cloned)
+    for cnv in cloned.findall(f".//{{{_NS_P}}}cNvPr"):
+        cnv.set("id", str(next_shape_id_fn()))
+    if root_cnv is not None:
+        if icon.alt_text and not (root_cnv.get("descr") or "").strip():
+            root_cnv.set("descr", icon.alt_text)
+        if icon.label and not (root_cnv.get("title") or "").strip():
+            root_cnv.set("title", icon.label)
+
+    src_w = max(1, icon.width_emu)
+    src_h = max(1, icon.height_emu)
+    scale = min(w_emu / float(src_w), h_emu / float(src_h))
+    fit_w = max(1, round(src_w * scale))
+    fit_h = max(1, round(src_h * scale))
+    fit_x = x_emu + (w_emu - fit_w) // 2
+    fit_y = y_emu + (h_emu - fit_h) // 2
+
+    tag = cloned.tag.rsplit("}", 1)[-1]
+    pr = cloned.find(f"{{{_NS_P}}}grpSpPr") if tag == "grpSp" else cloned.find(f"{{{_NS_P}}}spPr")
+    if pr is None:
+        return None
+    xfrm = pr.find(f"{{{_NS_A}}}xfrm")
+    if xfrm is None:
+        return None
+    off = xfrm.find(f"{{{_NS_A}}}off")
+    ext = xfrm.find(f"{{{_NS_A}}}ext")
+    if off is None or ext is None:
+        return None
+    off.set("x", str(fit_x))
+    off.set("y", str(fit_y))
+    ext.set("cx", str(fit_w))
+    ext.set("cy", str(fit_h))
+
+    xml_str = LET.tostring(cloned, encoding="unicode")
+    return xml_str, added_rels
+
+
 def clone_harvested_icon_xml(
     src_parts: dict[str, bytes],
     icon: HarvestedIcon,
@@ -146,58 +213,4 @@ def clone_harvested_icon_xml(
         for ak, av in list(el.attrib.items()):
             if "relationships" in ak.lower() and av not in valid_new_rids:
                 del el.attrib[ak]
-    for ext_el in list(cloned.iter()):
-        if not isinstance(ext_el.tag, str):
-            continue
-        par = ext_el.getparent()
-        if (
-            par is not None
-            and isinstance(par.tag, str)
-            and par.tag.rsplit("}", 1)[-1] == "extLst"
-            and ext_el.tag.rsplit("}", 1)[-1] == "ext"
-            and ext_el.find(f".//{{{_NS_ASVG}}}svgBlip") is None
-        ):
-            par.remove(ext_el)
-    for ext_lst in list(cloned.iter()):
-        if not isinstance(ext_lst.tag, str):
-            continue
-        if ext_lst.tag.rsplit("}", 1)[-1] == "extLst" and len(ext_lst) == 0:
-            par = ext_lst.getparent()
-            if par is not None:
-                par.remove(ext_lst)
-
-    root_cnv = _el_cnvpr(cloned)
-    for cnv in cloned.findall(f".//{{{_NS_P}}}cNvPr"):
-        cnv.set("id", str(next_shape_id_fn()))
-    if root_cnv is not None:
-        if icon.alt_text and not (root_cnv.get("descr") or "").strip():
-            root_cnv.set("descr", icon.alt_text)
-        if icon.label and not (root_cnv.get("title") or "").strip():
-            root_cnv.set("title", icon.label)
-
-    src_w = max(1, icon.width_emu)
-    src_h = max(1, icon.height_emu)
-    scale = min(w_emu / float(src_w), h_emu / float(src_h))
-    fit_w = max(1, round(src_w * scale))
-    fit_h = max(1, round(src_h * scale))
-    fit_x = x_emu + (w_emu - fit_w) // 2
-    fit_y = y_emu + (h_emu - fit_h) // 2
-
-    tag = cloned.tag.rsplit("}", 1)[-1]
-    pr = cloned.find(f"{{{_NS_P}}}grpSpPr") if tag == "grpSp" else cloned.find(f"{{{_NS_P}}}spPr")
-    if pr is None:
-        return None
-    xfrm = pr.find(f"{{{_NS_A}}}xfrm")
-    if xfrm is None:
-        return None
-    off = xfrm.find(f"{{{_NS_A}}}off")
-    ext = xfrm.find(f"{{{_NS_A}}}ext")
-    if off is None or ext is None:
-        return None
-    off.set("x", str(fit_x))
-    off.set("y", str(fit_y))
-    ext.set("cx", str(fit_w))
-    ext.set("cy", str(fit_h))
-
-    xml_str = LET.tostring(cloned, encoding="unicode")
-    return xml_str, added_rels
+    return _clean_and_place_clone(icon, x_emu, y_emu, w_emu, h_emu, next_shape_id_fn, cloned, added_rels)

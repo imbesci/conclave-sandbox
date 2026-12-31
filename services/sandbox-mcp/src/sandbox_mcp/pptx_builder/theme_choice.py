@@ -110,54 +110,7 @@ def theme_from_template_catalog(cat: TemplateCatalog) -> DeckTheme:
     )
 
 
-def resolve_theme(
-    name: str | dict[str, Any] | None,
-    *,
-    brand: dict[str, Any] | None = None,
-    template_catalog: TemplateCatalog | None = None,
-    saved_theme: DeckTheme | None = None,
-) -> DeckTheme:
-    """Resolve a built-in preset name, custom Brand Kit dict, and/or corporate template into a `DeckTheme`."""
-    explicit_dict: dict[str, Any] = {}
-    preset_name: str | None = None
-    if isinstance(name, dict):
-        explicit_dict.update(name)
-        if isinstance(name.get("base"), str):
-            preset_name = name["base"]
-        elif isinstance(name.get("preset"), str):
-            preset_name = name["preset"]
-    elif isinstance(name, str) and name.strip():
-        preset_name = name.strip()
-
-    if isinstance(brand, dict):
-        if isinstance(brand.get("colors"), dict):
-            explicit_dict.update(brand["colors"])
-        for k, v in brand.items():
-            if k != "colors" and v is not None:
-                explicit_dict[k] = v
-        if isinstance(brand.get("base"), str) and not preset_name:
-            preset_name = brand["base"]
-        if isinstance(brand.get("preset"), str) and not preset_name:
-            preset_name = brand["preset"]
-
-    if isinstance(explicit_dict.get("colors"), dict):
-        nested = explicit_dict.pop("colors")
-        explicit_dict = {**nested, **explicit_dict}
-
-    if saved_theme is not None and (not preset_name or preset_name.lower() in ("auto", "template")):
-        base = saved_theme
-        if template_catalog is not None:
-            base = replace(base, slide_w=template_catalog.slide_w, slide_h=template_catalog.slide_h)
-    elif template_catalog is not None and (
-        not preset_name or preset_name.lower() in ("auto", "template", "institutional")
-    ):
-        base = theme_from_template_catalog(template_catalog)
-    else:
-        key = _PRESET_ALIASES.get((preset_name or "institutional").strip().lower(), "institutional")
-        base = THEMES[key]
-        if template_catalog is not None:
-            base = replace(base, slide_w=template_catalog.slide_w, slide_h=template_catalog.slide_h)
-
+def _apply_theme_overrides(explicit_dict: dict[str, Any], base) -> DeckTheme:
     if not explicit_dict:
         return base
 
@@ -263,3 +216,54 @@ def resolve_theme(
         slide_w=base.slide_w,
         slide_h=base.slide_h,
     )
+
+
+def resolve_theme(
+    name: str | dict[str, Any] | None,
+    *,
+    brand: dict[str, Any] | None = None,
+    template_catalog: TemplateCatalog | None = None,
+    saved_theme: DeckTheme | None = None,
+) -> DeckTheme:
+    """Resolve a built-in preset name, custom Brand Kit dict, and/or corporate template into a `DeckTheme`."""
+    explicit_dict: dict[str, Any] = {}
+    preset_name: str | None = None
+    if isinstance(name, dict):
+        explicit_dict.update(name)
+        if isinstance(name.get("base"), str):
+            preset_name = name["base"]
+        elif isinstance(name.get("preset"), str):
+            preset_name = name["preset"]
+    elif isinstance(name, str) and name.strip():
+        preset_name = name.strip()
+
+    if isinstance(brand, dict):
+        if isinstance(brand.get("colors"), dict):
+            explicit_dict.update(brand["colors"])
+        for k, v in brand.items():
+            if k != "colors" and v is not None:
+                explicit_dict[k] = v
+        if isinstance(brand.get("base"), str) and not preset_name:
+            preset_name = brand["base"]
+        if isinstance(brand.get("preset"), str) and not preset_name:
+            preset_name = brand["preset"]
+
+    if isinstance(explicit_dict.get("colors"), dict):
+        nested = explicit_dict.pop("colors")
+        explicit_dict = {**nested, **explicit_dict}
+
+    if saved_theme is not None and (not preset_name or preset_name.lower() in ("auto", "template")):
+        base = saved_theme
+        if template_catalog is not None:
+            base = replace(base, slide_w=template_catalog.slide_w, slide_h=template_catalog.slide_h)
+    elif template_catalog is not None and (
+        not preset_name or preset_name.lower() in ("auto", "template", "institutional")
+    ):
+        base = theme_from_template_catalog(template_catalog)
+    else:
+        key = _PRESET_ALIASES.get((preset_name or "institutional").strip().lower(), "institutional")
+        base = THEMES[key]
+        if template_catalog is not None:
+            base = replace(base, slide_w=template_catalog.slide_w, slide_h=template_catalog.slide_h)
+
+    return _apply_theme_overrides(explicit_dict, base)

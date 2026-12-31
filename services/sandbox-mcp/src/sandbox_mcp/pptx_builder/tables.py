@@ -23,6 +23,114 @@ def _is_numeric_col(rows: list[list[Any]], col_idx: int) -> bool:
     return hits >= max(1, int(len(non_empty) * 0.7))
 
 
+def _table_rows_xml(
+    theme: DeckTheme,
+    s,
+    columns,
+    ncols,
+    rows: list[list[str]],
+    has_total,
+    numeric_cols,
+    nrows,
+    mar_lr,
+    mar_tb,
+    hdr_sz,
+    body_sz,
+    hdr_h,
+    row_heights: list[int],
+) -> list[str]:
+    hdr_font = _esc_attr(theme.heading_font)
+    body_font = _esc_attr(theme.body_font)
+    bg_is_tinted = (not theme.is_dark) and (relative_luminance(theme.bg) < 0.86)
+    row_base_bg = theme.surface if bg_is_tinted else theme.bg
+    ln_hdr_w = _sc(19_050, s)
+    ln_row_w = _sc(9_525, s)
+
+    def _cell(
+        val: str,
+        *,
+        align: str,
+        fill: str,
+        fg: str,
+        sz: int,
+        font_esc: str,
+        bold: bool = False,
+        top_border: str | None = None,
+        bot_border: str | None = None,
+        bot_w: int = ln_row_w,
+    ) -> str:
+        b_attr = ' b="1"' if bold else ""
+        ln_t = (
+            f'<a:lnT w="{ln_hdr_w}"><a:solidFill><a:srgbClr val="{top_border}"/></a:solidFill></a:lnT>'
+            if top_border
+            else "<a:lnT><a:noFill/></a:lnT>"
+        )
+        ln_b = (
+            f'<a:lnB w="{bot_w}"><a:solidFill><a:srgbClr val="{bot_border}"/></a:solidFill></a:lnB>'
+            if bot_border
+            else "<a:lnB><a:noFill/></a:lnB>"
+        )
+        return (
+            "<a:tc>"
+            '<a:txBody><a:bodyPr wrap="square" anchor="ctr"/><a:lstStyle/>'
+            f'<a:p><a:pPr algn="{align}"/>'
+            "<a:r>"
+            f'<a:rPr lang="en-US" sz="{sz}"{b_attr} dirty="0">'
+            f'<a:solidFill><a:srgbClr val="{fg}"/></a:solidFill>'
+            f'<a:latin typeface="{font_esc}"/><a:cs typeface="{font_esc}"/></a:rPr>'
+            f"<a:t>{_esc_text(val)}</a:t>"
+            "</a:r></a:p></a:txBody>"
+            f'<a:tcPr marL="{mar_lr}" marR="{mar_lr}" marT="{mar_tb}" marB="{mar_tb}" anchor="ctr">'
+            "<a:lnL><a:noFill/></a:lnL><a:lnR><a:noFill/></a:lnR>"
+            f"{ln_t}{ln_b}"
+            f'<a:solidFill><a:srgbClr val="{fill}"/></a:solidFill>'
+            "</a:tcPr>"
+            "</a:tc>"
+        )
+
+    tr_xml: list[str] = [
+        f'<a:tr h="{hdr_h}">'
+        + "".join(
+            _cell(
+                columns[ci],
+                align="r" if numeric_cols[ci] else "l",
+                fill=theme.table_hdr_bg,
+                fg=theme.table_hdr_fg,
+                sz=hdr_sz,
+                font_esc=hdr_font,
+                bold=True,
+                bot_border=theme.accent,
+                bot_w=ln_hdr_w,
+            )
+            for ci in range(ncols)
+        )
+        + "</a:tr>"
+    ]
+    for ri, row in enumerate(rows):
+        is_tot = has_total and ri == nrows - 1
+        bg = theme.table_total_bg if is_tot else (theme.table_zebra if ri % 2 == 1 else row_base_bg)
+        fg = theme.title if is_tot else theme.text
+        tr_xml.append(
+            f'<a:tr h="{row_heights[ri]}">'
+            + "".join(
+                _cell(
+                    row[ci],
+                    align="r" if numeric_cols[ci] else "l",
+                    fill=bg,
+                    fg=fg,
+                    sz=body_sz,
+                    font_esc=body_font,
+                    bold=is_tot or (ci == 0 and nrows <= 12),
+                    top_border=theme.accent if is_tot else None,
+                    bot_border=theme.border,
+                )
+                for ci in range(ncols)
+            )
+            + "</a:tr>"
+        )
+    return tr_xml
+
+
 def _table_shape_sized(
     seq: _ShapeSeq,
     name: str,
@@ -145,95 +253,22 @@ def _table_shape_sized(
             row_heights = [rh + per_r for rh in row_heights]
             total_h = hdr_h + sum(row_heights)
 
-    hdr_font = _esc_attr(theme.heading_font)
-    body_font = _esc_attr(theme.body_font)
-    bg_is_tinted = (not theme.is_dark) and (relative_luminance(theme.bg) < 0.86)
-    row_base_bg = theme.surface if bg_is_tinted else theme.bg
-    ln_hdr_w = _sc(19_050, s)
-    ln_row_w = _sc(9_525, s)
-
-    def _cell(
-        val: str,
-        *,
-        align: str,
-        fill: str,
-        fg: str,
-        sz: int,
-        font_esc: str,
-        bold: bool = False,
-        top_border: str | None = None,
-        bot_border: str | None = None,
-        bot_w: int = ln_row_w,
-    ) -> str:
-        b_attr = ' b="1"' if bold else ""
-        ln_t = (
-            f'<a:lnT w="{ln_hdr_w}"><a:solidFill><a:srgbClr val="{top_border}"/></a:solidFill></a:lnT>'
-            if top_border
-            else "<a:lnT><a:noFill/></a:lnT>"
-        )
-        ln_b = (
-            f'<a:lnB w="{bot_w}"><a:solidFill><a:srgbClr val="{bot_border}"/></a:solidFill></a:lnB>'
-            if bot_border
-            else "<a:lnB><a:noFill/></a:lnB>"
-        )
-        return (
-            "<a:tc>"
-            '<a:txBody><a:bodyPr wrap="square" anchor="ctr"/><a:lstStyle/>'
-            f'<a:p><a:pPr algn="{align}"/>'
-            "<a:r>"
-            f'<a:rPr lang="en-US" sz="{sz}"{b_attr} dirty="0">'
-            f'<a:solidFill><a:srgbClr val="{fg}"/></a:solidFill>'
-            f'<a:latin typeface="{font_esc}"/><a:cs typeface="{font_esc}"/></a:rPr>'
-            f"<a:t>{_esc_text(val)}</a:t>"
-            "</a:r></a:p></a:txBody>"
-            f'<a:tcPr marL="{mar_lr}" marR="{mar_lr}" marT="{mar_tb}" marB="{mar_tb}" anchor="ctr">'
-            "<a:lnL><a:noFill/></a:lnL><a:lnR><a:noFill/></a:lnR>"
-            f"{ln_t}{ln_b}"
-            f'<a:solidFill><a:srgbClr val="{fill}"/></a:solidFill>'
-            "</a:tcPr>"
-            "</a:tc>"
-        )
-
-    tr_xml: list[str] = [
-        f'<a:tr h="{hdr_h}">'
-        + "".join(
-            _cell(
-                columns[ci],
-                align="r" if numeric_cols[ci] else "l",
-                fill=theme.table_hdr_bg,
-                fg=theme.table_hdr_fg,
-                sz=hdr_sz,
-                font_esc=hdr_font,
-                bold=True,
-                bot_border=theme.accent,
-                bot_w=ln_hdr_w,
-            )
-            for ci in range(ncols)
-        )
-        + "</a:tr>"
-    ]
-    for ri, row in enumerate(rows):
-        is_tot = has_total and ri == nrows - 1
-        bg = theme.table_total_bg if is_tot else (theme.table_zebra if ri % 2 == 1 else row_base_bg)
-        fg = theme.title if is_tot else theme.text
-        tr_xml.append(
-            f'<a:tr h="{row_heights[ri]}">'
-            + "".join(
-                _cell(
-                    row[ci],
-                    align="r" if numeric_cols[ci] else "l",
-                    fill=bg,
-                    fg=fg,
-                    sz=body_sz,
-                    font_esc=body_font,
-                    bold=is_tot or (ci == 0 and nrows <= 12),
-                    top_border=theme.accent if is_tot else None,
-                    bot_border=theme.border,
-                )
-                for ci in range(ncols)
-            )
-            + "</a:tr>"
-        )
+    tr_xml = _table_rows_xml(
+        theme,
+        s,
+        columns,
+        ncols,
+        rows,
+        has_total,
+        numeric_cols,
+        nrows,
+        mar_lr,
+        mar_tb,
+        hdr_sz,
+        body_sz,
+        hdr_h,
+        row_heights,
+    )
 
     actual_h = min(cy, total_h)
     xml = (

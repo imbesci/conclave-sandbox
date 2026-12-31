@@ -77,6 +77,605 @@ class _FirstViolationError(Exception):
     """Internal fast-abort sentinel so streaming audits stop at the first definite violation in O(1) RAM (H-2)."""
 
 
+def _describe_tag(
+    seen_tags: set[Any] | None, tag_cache: dict[Any, tuple[str, str, bool, bool, bool]], raw_tag
+):
+    if raw_tag not in seen_tags:
+        _check_xml_name_len(raw_tag)
+        seen_tags.add(raw_tag)
+        if len(seen_tags) > _MAX_DISTINCT_XML_TAGS:
+            raise ValueError("excessive distinct XML tag names")
+    loc = _local_name(raw_tag)
+    uri = _ns_uri(raw_tag)
+    ulow = uri.lower()
+    is_odf_ns = (
+        "opendocument" in ulow
+        or "calc/ext" in ulow
+        or "calcext" in ulow
+        or "openoffice" in ulow
+        or "libreoffice" in ulow
+    )
+    cached = (loc, uri, _is_spreadsheet_ns(uri), "wordprocessingml" in ulow, is_odf_ns)
+    if len(tag_cache) < 256:
+        tag_cache[raw_tag] = cached
+    return cached
+
+
+def _check_odf_element(
+    pname: str,
+    defined_entries: list[tuple[str, str, str]],
+    declared_names: set[str],
+    declared_names_lower: set[str] | None,
+    odf_script_depth,
+    odf_script_has_content,
+    el,
+    loc,
+    uri,
+    _record_violation,
+):
+    if loc == "script":
+        odf_script_depth += 1
+        if odf_script_depth == 1:
+            odf_script_has_content = any(
+                _local_name(ak) in ("href", "src") and av.strip() for ak, av in el.attrib.items()
+            )
+        else:
+            odf_script_has_content = True
+    elif odf_script_depth > 0 and (
+        loc not in ("libraries", "library-embedded")
+        or any(_local_name(ak) in ("href", "src") and av.strip() for ak, av in el.attrib.items())
+    ):
+        odf_script_has_content = True
+    if loc in _ODF_DANGEROUS_ELEMENTS:
+        allow_pres_nav = False
+        if loc == "event-listener" and "presentation" in uri.lower():
+            act_vals: list[str] = []
+            href_vals: list[str] = []
+            has_dangerous_attr = False
+            for ak, av in el.attrib.items():
+                al = _local_name(ak)
+                av_s = (av or "").strip()
+                if al == "action" and av_s:
+                    act_vals.append(av_s.lower())
+                elif al == "href" and av_s:
+                    href_vals.append(av_s)
+                elif al in ("macro-name", "language", "src") and av_s:
+                    has_dangerous_attr = True
+            acts_safe = bool(act_vals) and all(a in _SAFE_ODF_PRESENTATION_ACTIONS for a in act_vals)
+            hrefs_safe = not href_vals or (
+                all(a in ("show", "none") for a in act_vals)
+                and all(
+                    hv.startswith("#")
+                    and len(hv) > 1
+                    and not any(ord(c) < 32 for c in hv)
+                    and not any(
+                        bad in hv.lower() for bad in ("://", "file:", "javascript:", "vnd.sun.star", "\\")
+                    )
+                    for hv in href_vals
+                )
+            )
+            if not has_dangerous_attr and acts_safe and hrefs_safe:
+                allow_pres_nav = True
+        if not allow_pres_nav:
+            _record_violation(
+                {
+                    "kind": f"odf_{loc}",
+                    "part": pname,
+                    "reason": f"disallowed ODF active element: {loc}",
+                }
+            )
+    if loc == "named-range":
+        if len(defined_entries) >= _MAX_DEFINED_NAMES or len(declared_names) >= _MAX_DEFINED_NAMES:
+            _record_violation(
+                {"kind": "ods_named_range", "part": pname, "reason": "excessive ODF named ranges"}
+            )
+        nname = ""
+        nranges: list[str] = []
+        for nk, nv in el.attrib.items():
+            nloc = _local_name(nk)
+            n_uri = _ns_uri(nk).lower()
+            if nloc == "name" and nv and (not nname or "opendocument" in n_uri):
+                nname = nv.strip()
+            elif nloc == "cell-range-address" and nv:
+                nranges.append(nv.strip())
+        for nrange in nranges:
+            if "://" in nrange or "#" in nrange or "|" in nrange:
+                _record_violation(
+                    {
+                        "kind": "ods_named_range",
+                        "name": nname,
+                        "part": pname,
+                        "reason": "disallowed external ODF named range",
+                    }
+                )
+            elif nname:
+                norm_r = _normalize_ods_formula(
+                    f"=[{nrange}]" if not nrange.startswith("[") else f"={nrange}"
+                )
+                declared_names.add(nname)
+                declared_names_lower.add(nname.lower())
+                defined_entries.append((pname, nname, norm_r.removeprefix("=")))
+    return odf_script_depth, odf_script_has_content
+
+
+def _check_odf_values(
+    pname: str,
+    deferred_formulas: list[tuple[str, str | None, str, str]],
+    seen_deferred: set[tuple[str, str]] | None,
+    safe_names_lower: set[str] | None,
+    _record_violation,
+    odf_vals: list[str],
+    has_formula_type,
+) -> None:
+    for el_odf_val in odf_vals:
+        if not has_formula_type and (
+            _PLAIN_NUMBER_RE.fullmatch(el_odf_val)
+            or el_odf_val.lower() in ("min", "max", "auto-min", "auto-max", "none", "axis", "middle")
+        ):
+            continue
+        ods_expr = _normalize_ods_formula(el_odf_val)
+        reason = explain_unsafe_excel_formula(
+            ods_expr, allowed_names_lower=safe_names_lower, require_leading_equals=True
+        )
+        if reason is not None:
+            if reason.startswith(("unknown identifier", "unexpected col reference")):
+                dkey = ("ods_formula", ods_expr)
+                if dkey not in seen_deferred:
+                    if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
+                        _record_violation(
+                            {
+                                "kind": "ods_formula",
+                                "part": pname,
+                                "reason": "too many unresolved formula references",
+                            }
+                        )
+                    seen_deferred.add(dkey)
+                    deferred_formulas.append(("ods_formula", None, pname, ods_expr.removeprefix("=")))
+            else:
+                _record_violation({"kind": "ods_formula", "part": pname, "reason": reason})
+
+
+def _defer_or_report_ods_formula(
+    pname: str,
+    deferred_formulas: list[tuple[str, str | None, str, str]],
+    seen_deferred: set[tuple[str, str]] | None,
+    _record_violation,
+    ods_expr,
+    reason,
+) -> None:
+    if reason is not None:
+        if reason.startswith(("unknown identifier", "unexpected col reference")):
+            dkey = ("ods_formula", ods_expr)
+            if dkey not in seen_deferred:
+                if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
+                    _record_violation(
+                        {
+                            "kind": "ods_formula",
+                            "part": pname,
+                            "reason": "too many unresolved formula references",
+                        }
+                    )
+                seen_deferred.add(dkey)
+                deferred_formulas.append(("ods_formula", None, pname, ods_expr.removeprefix("=")))
+        else:
+            _record_violation({"kind": "ods_formula", "part": pname, "reason": reason})
+
+
+def _check_ods_named_expression(
+    pname: str,
+    defined_entries: list[tuple[str, str, str]],
+    declared_names: set[str],
+    safe_names: set[str],
+    declared_names_lower: set[str] | None,
+    safe_names_lower: set[str] | None,
+    av,
+    _record_violation,
+    el_odf_name,
+) -> None:
+    if len(defined_entries) >= _MAX_DEFINED_NAMES or len(declared_names) >= _MAX_DEFINED_NAMES:
+        _record_violation(
+            {
+                "kind": "ods_named_expression",
+                "part": pname,
+                "reason": "excessive ODF named expressions",
+            }
+        )
+    ods_expr = _normalize_ods_formula(av)
+    nname = el_odf_name
+    if nname:
+        declared_names.add(nname)
+        declared_names_lower.add(nname.lower())
+    defined_entries.append((pname, nname, ods_expr.removeprefix("=")))
+    reason = explain_unsafe_excel_formula(
+        ods_expr,
+        allowed_names_lower=declared_names_lower,
+        require_leading_equals=True,
+        allow_multi_area=True,
+    )
+    if reason is not None and not reason.startswith(("unknown identifier", "unexpected col reference")):
+        _record_violation(
+            {
+                "kind": "ods_named_expression",
+                "name": nname,
+                "part": pname,
+                "reason": reason,
+            }
+        )
+    elif reason is None and nname:
+        safe_names.add(nname)
+        safe_names_lower.add(nname.lower())
+
+
+def _check_ods_condition(
+    pname: str,
+    deferred_formulas: list[tuple[str, str | None, str, str]],
+    seen_deferred: set[tuple[str, str]] | None,
+    safe_names_lower: set[str] | None,
+    loc,
+    av,
+    _record_violation,
+    aloc,
+) -> None:
+    if (aloc == "condition" and loc in ("content-validation", "map")) or (
+        aloc == "value" and loc == "condition"
+    ):
+        cond_deferred: list[str] = []
+        creason = _audit_ods_condition(av, safe_names_lower=safe_names_lower, deferred_out=cond_deferred)
+        if creason is not None:
+            _record_violation({"kind": "ods_condition", "part": pname, "reason": creason})
+        else:
+            for norm_body in cond_deferred:
+                dkey = ("ods_condition", norm_body)
+                if dkey not in seen_deferred:
+                    if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
+                        _record_violation(
+                            {
+                                "kind": "ods_condition",
+                                "part": pname,
+                                "reason": "too many unresolved formula references",
+                            }
+                        )
+                        break
+                    seen_deferred.add(dkey)
+                    deferred_formulas.append(("ods_condition", None, pname, norm_body.removeprefix("=")))
+    elif aloc in ("href", "image-data"):
+        av_low = av.strip().lower()
+        if loc == "a" and aloc == "href":
+            if not _is_safe_external_hyperlink(av):
+                _record_violation(
+                    {
+                        "kind": "ods_hyperlink",
+                        "part": pname,
+                        "reason": "disallowed ODF hyperlink",
+                    }
+                )
+        elif (
+            "://" in av_low
+            or av_low.startswith(
+                (
+                    "file:",
+                    "vnd.sun.star",
+                    "javascript:",
+                    "data:",
+                    "//",
+                    "\\\\",
+                    "smb:",
+                    "ftp:",
+                    "http:",
+                    "https:",
+                    "../",
+                )
+            )
+            or "/../" in av_low
+        ):
+            _record_violation(
+                {
+                    "kind": "ods_external_href",
+                    "part": pname,
+                    "reason": "disallowed external ODF href",
+                }
+            )
+
+
+def _check_formula_attributes(
+    pname: str,
+    deferred_formulas: list[tuple[str, str | None, str, str]],
+    seen_deferred: set[tuple[str, str]] | None,
+    safe_names_lower: set[str] | None,
+    pivot_allowed,
+    formula_attr_keys: set[Any],
+    el,
+    loc,
+    _record_violation,
+) -> None:
+    if loc == "cfvo":
+        for ak, av in el.attrib.items():
+            if not av or _local_name(ak) != "val":
+                continue
+            cfvo_expr = av.strip()
+            if not cfvo_expr or _PLAIN_NUMBER_RE.fullmatch(cfvo_expr):
+                continue
+            if len(cfvo_expr) > _MAX_FORMULA_TEXT_LEN:
+                _record_violation(
+                    {
+                        "kind": "conditional_formatting_formula",
+                        "part": pname,
+                        "reason": "oversized formula",
+                    }
+                )
+            else:
+                reason = explain_unsafe_excel_formula(
+                    cfvo_expr, allowed_names_lower=safe_names_lower, require_leading_equals=False
+                )
+                if reason is not None:
+                    if reason.startswith(("unknown identifier", "unexpected col reference")):
+                        dkey = ("conditional_formatting_formula", cfvo_expr)
+                        if dkey not in seen_deferred:
+                            if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
+                                _record_violation(
+                                    {
+                                        "kind": "conditional_formatting_formula",
+                                        "part": pname,
+                                        "reason": "too many unresolved formula references",
+                                    }
+                                )
+                            seen_deferred.add(dkey)
+                            deferred_formulas.append(
+                                ("conditional_formatting_formula", None, pname, cfvo_expr)
+                            )
+                    else:
+                        _record_violation(
+                            {
+                                "kind": "conditional_formatting_formula",
+                                "part": pname,
+                                "reason": reason,
+                            }
+                        )
+    if formula_attr_keys:
+        for fk in formula_attr_keys:
+            av = el.attrib.get(fk)
+            if av and av.strip():
+                attr_expr = av.strip()
+                if len(attr_expr) > _MAX_FORMULA_TEXT_LEN:
+                    _record_violation(
+                        {
+                            "kind": f"xml_{loc}_formula",
+                            "part": pname,
+                            "reason": "oversized formula",
+                        }
+                    )
+                else:
+                    is_piv_loc = loc in ("cacheField", "calculatedItem", "calculatedMember")
+                    reason = explain_unsafe_excel_formula(
+                        attr_expr,
+                        allowed_names_lower=pivot_allowed if is_piv_loc else safe_names_lower,
+                        require_leading_equals=False,
+                        allow_pivot_quoted_names=is_piv_loc,
+                    )
+                    if reason is not None:
+                        if reason.startswith(("unknown identifier", "unexpected col reference")):
+                            vkind_p = f"pivot_{loc}_formula" if is_piv_loc else f"xml_{loc}_formula"
+                            dkey = (vkind_p, attr_expr)
+                            if dkey not in seen_deferred:
+                                if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
+                                    _record_violation(
+                                        {
+                                            "kind": vkind_p,
+                                            "part": pname,
+                                            "reason": "too many unresolved formula references",
+                                        }
+                                    )
+                                seen_deferred.add(dkey)
+                                deferred_formulas.append((vkind_p, None, pname, attr_expr))
+                        else:
+                            _record_violation({"kind": f"xml_{loc}_formula", "part": pname, "reason": reason})
+
+
+def _check_simple_field(
+    pname: str,
+    word_ins_depth,
+    word_del_depth,
+    word_p_stacks: list[list[list[Any]]],
+    el,
+    loc,
+    _record_violation,
+) -> None:
+    if loc == "fldSimple":
+        for ak, av in el.attrib.items():
+            if _local_name(ak) == "instr" and _is_dangerous_word_field(av or ""):
+                _record_violation({"kind": "word_field", "part": pname, "reason": "disallowed Word field"})
+    elif loc == "fldChar" and word_p_stacks:
+        stack = word_p_stacks[-1]
+        ftype = ""
+        for ak, av in el.attrib.items():
+            if _local_name(ak) == "fldCharType":
+                a_uri_w = _ns_uri(ak).lower()
+                if not ftype or "wordprocessingml" in a_uri_w:
+                    ftype = av or ""
+        if ftype == "begin":
+            if stack and not stack[-1][3]:
+                stack[-1][4] = True
+            if len(stack) >= _MAX_WORD_FIELD_NESTING:
+                _record_violation(
+                    {
+                        "kind": "word_field",
+                        "part": pname,
+                        "reason": "excessive nested Word fields",
+                    }
+                )
+            stack.append([[], [], [], False, False, 0, 0])
+        elif ftype == "separate" and stack:
+            if word_del_depth == 0 and word_ins_depth == 0:
+                stack[-1][3] = True
+        elif ftype == "end" and stack:
+            acc_p, rej_p, all_p, _sep, nested_in_instr, _len, _cnt = stack.pop()
+            if (
+                nested_in_instr
+                or _is_dangerous_word_field("".join(acc_p))
+                or _is_dangerous_word_field("".join(rej_p))
+                or _is_dangerous_word_field("".join(all_p))
+            ):
+                _record_violation({"kind": "word_field", "part": pname, "reason": "disallowed Word field"})
+
+
+def _check_formula_text(
+    pname: str,
+    defined_entries: list[tuple[str, str, str]],
+    declared_names: set[str],
+    safe_names: set[str],
+    deferred_formulas: list[tuple[str, str | None, str, str]],
+    seen_deferred: set[tuple[str, str]] | None,
+    declared_names_lower: set[str] | None,
+    safe_names_lower: set[str] | None,
+    ancestors: list[tuple[str, str, str | None]],
+    el,
+    loc,
+    is_ss,
+    _record_violation,
+) -> None:
+    if ancestors:
+        ancestors.pop()
+    parent_loc, _parent_uri, parent_r = ancestors[-1] if ancestors else ("", "", None)
+
+    if is_ss:
+        if loc == "definedName":
+            name = str(el.get("name") or "")
+            if name.lower().startswith(_DISALLOWED_EXCEL_AUTO_PREFIXES):
+                _record_violation(
+                    {
+                        "kind": "auto_macro_defined_name",
+                        "name": name,
+                        "part": pname,
+                        "reason": "disallowed auto-macro name",
+                    }
+                )
+            else:
+                if len(defined_entries) >= _MAX_DEFINED_NAMES:
+                    _record_violation(
+                        {
+                            "kind": "xml_defined_name",
+                            "name": name,
+                            "part": pname,
+                            "reason": "excessive defined names",
+                        }
+                    )
+                if name:
+                    declared_names.add(name)
+                    declared_names_lower.add(name.lower())
+                expr = "".join(el.itertext()).strip()
+                if len(expr) > _MAX_FORMULA_TEXT_LEN:
+                    _record_violation(
+                        {
+                            "kind": "xml_defined_name",
+                            "name": name,
+                            "part": pname,
+                            "reason": "oversized formula",
+                        }
+                    )
+                elif expr:
+                    defined_entries.append((pname, name, expr))
+                    if (
+                        explain_unsafe_excel_formula(
+                            expr,
+                            allowed_names_lower=declared_names_lower,
+                            require_leading_equals=False,
+                            allow_multi_area=True,
+                        )
+                        is None
+                        and name
+                    ):
+                        safe_names.add(name)
+                        safe_names_lower.add(name.lower())
+        elif loc in ("ddeLink", "oleLink"):
+            _record_violation({"kind": f"xml_{loc}", "part": pname, "reason": f"disallowed {loc}"})
+        elif (
+            loc in ("f", "calculatedColumnFormula", "totalsRowFormula")
+            or (loc == "formula" and parent_loc == "cfRule")
+            or (loc in ("formula1", "formula2") and parent_loc == "dataValidation")
+        ):
+            expr = "".join(el.itertext()).strip()
+            if len(expr) > _MAX_FORMULA_TEXT_LEN:
+                _record_violation({"kind": f"xml_{loc}", "part": pname, "reason": "oversized formula"})
+            elif expr:
+                if loc == "formula":
+                    vkind = "conditional_formatting_formula"
+                elif loc in ("formula1", "formula2"):
+                    vkind = "data_validation_formula"
+                else:
+                    vkind = f"xml_{loc}"
+                cell_ref = (
+                    parent_r
+                    if (loc in ("f", "calculatedColumnFormula", "totalsRowFormula") and parent_loc == "c")
+                    else None
+                )
+                reason = explain_unsafe_excel_formula(
+                    expr, allowed_names_lower=safe_names_lower, require_leading_equals=False
+                )
+                if reason is not None:
+                    if reason.startswith(("unknown identifier", "unexpected col reference")):
+                        dkey = (vkind, expr)
+                        if dkey not in seen_deferred:
+                            if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
+                                _record_violation(
+                                    {
+                                        "kind": vkind,
+                                        "part": pname,
+                                        "reason": "too many unresolved formula references",
+                                    }
+                                )
+                            seen_deferred.add(dkey)
+                            deferred_formulas.append((vkind, cell_ref, pname, expr))
+                    else:
+                        v: dict[str, Any] = {"kind": vkind, "part": pname, "reason": reason}
+                        if cell_ref:
+                            v["cell"] = cell_ref
+                        _record_violation(v)
+
+
+def _collect_field_instructions(
+    pname: str,
+    word_ins_depth,
+    word_del_depth,
+    word_p_stacks: list[list[list[Any]]],
+    el,
+    loc,
+    _record_violation,
+):
+    if loc in ("instrText", "delInstrText"):
+        txt = "".join(el.itertext())
+        if len(txt) > _MAX_FORMULA_TEXT_LEN:
+            _record_violation({"kind": "word_field", "part": pname, "reason": "oversized Word field"})
+        if word_p_stacks and word_p_stacks[-1]:
+            top = word_p_stacks[-1][-1]
+            top[5] += len(txt)
+            top[6] += 1
+            if top[5] > _MAX_FORMULA_TEXT_LEN or top[6] > _MAX_WORD_FIELD_CHUNKS:
+                _record_violation({"kind": "word_field", "part": pname, "reason": "oversized Word field"})
+            if txt:
+                top[2].append(txt)
+                if loc != "delInstrText" and word_del_depth == 0:
+                    top[0].append(txt)
+                if word_ins_depth == 0:
+                    top[1].append(txt)
+        elif _is_dangerous_word_field(txt):
+            _record_violation({"kind": "word_field", "part": pname, "reason": "disallowed Word field"})
+    elif loc in ("ins", "moveTo") and word_ins_depth > 0:
+        word_ins_depth -= 1
+    elif loc in ("del", "moveFrom") and word_del_depth > 0:
+        word_del_depth -= 1
+    elif loc == "p" and word_p_stacks:
+        stack = word_p_stacks.pop()
+        for acc_p, rej_p, all_p, _sep, nested_in_instr, _len, _cnt in stack:
+            if (
+                nested_in_instr
+                or _is_dangerous_word_field("".join(acc_p))
+                or _is_dangerous_word_field("".join(rej_p))
+                or _is_dangerous_word_field("".join(all_p))
+            ):
+                _record_violation({"kind": "word_field", "part": pname, "reason": "disallowed Word field"})
+    return word_ins_depth, word_del_depth
+
+
 def _stream_audit_xml_part(
     pname: str,
     stream: Any,
@@ -172,24 +771,7 @@ def _stream_audit_xml_part(
         raw_tag = el.tag
         cached = tag_cache.get(raw_tag)
         if cached is None:
-            if raw_tag not in seen_tags:
-                _check_xml_name_len(raw_tag)
-                seen_tags.add(raw_tag)
-                if len(seen_tags) > _MAX_DISTINCT_XML_TAGS:
-                    raise ValueError("excessive distinct XML tag names")
-            loc = _local_name(raw_tag)
-            uri = _ns_uri(raw_tag)
-            ulow = uri.lower()
-            is_odf_ns = (
-                "opendocument" in ulow
-                or "calc/ext" in ulow
-                or "calcext" in ulow
-                or "openoffice" in ulow
-                or "libreoffice" in ulow
-            )
-            cached = (loc, uri, _is_spreadsheet_ns(uri), "wordprocessingml" in ulow, is_odf_ns)
-            if len(tag_cache) < 256:
-                tag_cache[raw_tag] = cached
+            cached = _describe_tag(seen_tags, tag_cache, raw_tag)
         loc, uri, is_ss, is_wml, is_odf = cached
         if ev == "start":
             for ak in el.attrib:
@@ -203,94 +785,18 @@ def _stream_audit_xml_part(
             if check_ods_formulas and odf_script_depth > 0 and not is_odf:
                 odf_script_has_content = True
             if check_ods_formulas and is_odf:
-                if loc == "script":
-                    odf_script_depth += 1
-                    if odf_script_depth == 1:
-                        odf_script_has_content = any(
-                            _local_name(ak) in ("href", "src") and av.strip() for ak, av in el.attrib.items()
-                        )
-                    else:
-                        odf_script_has_content = True
-                elif odf_script_depth > 0 and (
-                    loc not in ("libraries", "library-embedded")
-                    or any(_local_name(ak) in ("href", "src") and av.strip() for ak, av in el.attrib.items())
-                ):
-                    odf_script_has_content = True
-                if loc in _ODF_DANGEROUS_ELEMENTS:
-                    allow_pres_nav = False
-                    if loc == "event-listener" and "presentation" in uri.lower():
-                        act_vals: list[str] = []
-                        href_vals: list[str] = []
-                        has_dangerous_attr = False
-                        for ak, av in el.attrib.items():
-                            al = _local_name(ak)
-                            av_s = (av or "").strip()
-                            if al == "action" and av_s:
-                                act_vals.append(av_s.lower())
-                            elif al == "href" and av_s:
-                                href_vals.append(av_s)
-                            elif al in ("macro-name", "language", "src") and av_s:
-                                has_dangerous_attr = True
-                        acts_safe = bool(act_vals) and all(
-                            a in _SAFE_ODF_PRESENTATION_ACTIONS for a in act_vals
-                        )
-                        hrefs_safe = not href_vals or (
-                            all(a in ("show", "none") for a in act_vals)
-                            and all(
-                                hv.startswith("#")
-                                and len(hv) > 1
-                                and not any(ord(c) < 32 for c in hv)
-                                and not any(
-                                    bad in hv.lower()
-                                    for bad in ("://", "file:", "javascript:", "vnd.sun.star", "\\")
-                                )
-                                for hv in href_vals
-                            )
-                        )
-                        if not has_dangerous_attr and acts_safe and hrefs_safe:
-                            allow_pres_nav = True
-                    if not allow_pres_nav:
-                        _record_violation(
-                            {
-                                "kind": f"odf_{loc}",
-                                "part": pname,
-                                "reason": f"disallowed ODF active element: {loc}",
-                            }
-                        )
-                if loc == "named-range":
-                    if (
-                        len(defined_entries) >= _MAX_DEFINED_NAMES
-                        or len(declared_names) >= _MAX_DEFINED_NAMES
-                    ):
-                        _record_violation(
-                            {"kind": "ods_named_range", "part": pname, "reason": "excessive ODF named ranges"}
-                        )
-                    nname = ""
-                    nranges: list[str] = []
-                    for nk, nv in el.attrib.items():
-                        nloc = _local_name(nk)
-                        n_uri = _ns_uri(nk).lower()
-                        if nloc == "name" and nv and (not nname or "opendocument" in n_uri):
-                            nname = nv.strip()
-                        elif nloc == "cell-range-address" and nv:
-                            nranges.append(nv.strip())
-                    for nrange in nranges:
-                        if "://" in nrange or "#" in nrange or "|" in nrange:
-                            _record_violation(
-                                {
-                                    "kind": "ods_named_range",
-                                    "name": nname,
-                                    "part": pname,
-                                    "reason": "disallowed external ODF named range",
-                                }
-                            )
-                        elif nname:
-                            norm_r = _normalize_ods_formula(
-                                f"=[{nrange}]" if not nrange.startswith("[") else f"={nrange}"
-                            )
-                            declared_names.add(nname)
-                            declared_names_lower.add(nname.lower())
-                            defined_entries.append((pname, nname, norm_r.removeprefix("=")))
+                odf_script_depth, odf_script_has_content = _check_odf_element(
+                    pname,
+                    defined_entries,
+                    declared_names,
+                    declared_names_lower,
+                    odf_script_depth,
+                    odf_script_has_content,
+                    el,
+                    loc,
+                    uri,
+                    _record_violation,
+                )
                 odf_types: list[str] = []
                 odf_vals: list[str] = []
                 el_odf_name = ""
@@ -315,35 +821,15 @@ def _stream_audit_xml_part(
                 )
                 has_formula_type = any(t == "formula" for t in odf_types)
                 if odf_vals and (has_formula_type or is_cf_entry_loc):
-                    for el_odf_val in odf_vals:
-                        if not has_formula_type and (
-                            _PLAIN_NUMBER_RE.fullmatch(el_odf_val)
-                            or el_odf_val.lower()
-                            in ("min", "max", "auto-min", "auto-max", "none", "axis", "middle")
-                        ):
-                            continue
-                        ods_expr = _normalize_ods_formula(el_odf_val)
-                        reason = explain_unsafe_excel_formula(
-                            ods_expr, allowed_names_lower=safe_names_lower, require_leading_equals=True
-                        )
-                        if reason is not None:
-                            if reason.startswith(("unknown identifier", "unexpected col reference")):
-                                dkey = ("ods_formula", ods_expr)
-                                if dkey not in seen_deferred:
-                                    if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
-                                        _record_violation(
-                                            {
-                                                "kind": "ods_formula",
-                                                "part": pname,
-                                                "reason": "too many unresolved formula references",
-                                            }
-                                        )
-                                    seen_deferred.add(dkey)
-                                    deferred_formulas.append(
-                                        ("ods_formula", None, pname, ods_expr.removeprefix("="))
-                                    )
-                            else:
-                                _record_violation({"kind": "ods_formula", "part": pname, "reason": reason})
+                    _check_odf_values(
+                        pname,
+                        deferred_formulas,
+                        seen_deferred,
+                        safe_names_lower,
+                        _record_violation,
+                        odf_vals,
+                        has_formula_type,
+                    )
                 in_odf_spreadsheet = any(a_loc == "spreadsheet" for a_loc, _, _ in ancestors)
                 for ak, av in el.attrib.items():
                     if not av:
@@ -373,125 +859,32 @@ def _stream_audit_xml_part(
                         reason = explain_unsafe_excel_formula(
                             ods_expr, allowed_names_lower=safe_names_lower, require_leading_equals=True
                         )
-                        if reason is not None:
-                            if reason.startswith(("unknown identifier", "unexpected col reference")):
-                                dkey = ("ods_formula", ods_expr)
-                                if dkey not in seen_deferred:
-                                    if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
-                                        _record_violation(
-                                            {
-                                                "kind": "ods_formula",
-                                                "part": pname,
-                                                "reason": "too many unresolved formula references",
-                                            }
-                                        )
-                                    seen_deferred.add(dkey)
-                                    deferred_formulas.append(
-                                        ("ods_formula", None, pname, ods_expr.removeprefix("="))
-                                    )
-                            else:
-                                _record_violation({"kind": "ods_formula", "part": pname, "reason": reason})
+                        _defer_or_report_ods_formula(
+                            pname, deferred_formulas, seen_deferred, _record_violation, ods_expr, reason
+                        )
                     elif aloc == "expression" and loc == "named-expression":
-                        if (
-                            len(defined_entries) >= _MAX_DEFINED_NAMES
-                            or len(declared_names) >= _MAX_DEFINED_NAMES
-                        ):
-                            _record_violation(
-                                {
-                                    "kind": "ods_named_expression",
-                                    "part": pname,
-                                    "reason": "excessive ODF named expressions",
-                                }
-                            )
-                        ods_expr = _normalize_ods_formula(av)
-                        nname = el_odf_name
-                        if nname:
-                            declared_names.add(nname)
-                            declared_names_lower.add(nname.lower())
-                        defined_entries.append((pname, nname, ods_expr.removeprefix("=")))
-                        reason = explain_unsafe_excel_formula(
-                            ods_expr,
-                            allowed_names_lower=declared_names_lower,
-                            require_leading_equals=True,
-                            allow_multi_area=True,
+                        _check_ods_named_expression(
+                            pname,
+                            defined_entries,
+                            declared_names,
+                            safe_names,
+                            declared_names_lower,
+                            safe_names_lower,
+                            av,
+                            _record_violation,
+                            el_odf_name,
                         )
-                        if reason is not None and not reason.startswith(
-                            ("unknown identifier", "unexpected col reference")
-                        ):
-                            _record_violation(
-                                {
-                                    "kind": "ods_named_expression",
-                                    "name": nname,
-                                    "part": pname,
-                                    "reason": reason,
-                                }
-                            )
-                        elif reason is None and nname:
-                            safe_names.add(nname)
-                            safe_names_lower.add(nname.lower())
-                    elif (aloc == "condition" and loc in ("content-validation", "map")) or (
-                        aloc == "value" and loc == "condition"
-                    ):
-                        cond_deferred: list[str] = []
-                        creason = _audit_ods_condition(
-                            av, safe_names_lower=safe_names_lower, deferred_out=cond_deferred
+                    else:
+                        _check_ods_condition(
+                            pname,
+                            deferred_formulas,
+                            seen_deferred,
+                            safe_names_lower,
+                            loc,
+                            av,
+                            _record_violation,
+                            aloc,
                         )
-                        if creason is not None:
-                            _record_violation({"kind": "ods_condition", "part": pname, "reason": creason})
-                        else:
-                            for norm_body in cond_deferred:
-                                dkey = ("ods_condition", norm_body)
-                                if dkey not in seen_deferred:
-                                    if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
-                                        _record_violation(
-                                            {
-                                                "kind": "ods_condition",
-                                                "part": pname,
-                                                "reason": "too many unresolved formula references",
-                                            }
-                                        )
-                                        break
-                                    seen_deferred.add(dkey)
-                                    deferred_formulas.append(
-                                        ("ods_condition", None, pname, norm_body.removeprefix("="))
-                                    )
-                    elif aloc in ("href", "image-data"):
-                        av_low = av.strip().lower()
-                        if loc == "a" and aloc == "href":
-                            if not _is_safe_external_hyperlink(av):
-                                _record_violation(
-                                    {
-                                        "kind": "ods_hyperlink",
-                                        "part": pname,
-                                        "reason": "disallowed ODF hyperlink",
-                                    }
-                                )
-                        elif (
-                            "://" in av_low
-                            or av_low.startswith(
-                                (
-                                    "file:",
-                                    "vnd.sun.star",
-                                    "javascript:",
-                                    "data:",
-                                    "//",
-                                    "\\\\",
-                                    "smb:",
-                                    "ftp:",
-                                    "http:",
-                                    "https:",
-                                    "../",
-                                )
-                            )
-                            or "/../" in av_low
-                        ):
-                            _record_violation(
-                                {
-                                    "kind": "ods_external_href",
-                                    "part": pname,
-                                    "reason": "disallowed external ODF href",
-                                }
-                            )
             if is_ss:
                 parent_loc_s = ancestors[-1][0] if ancestors else ""
                 if loc in ("cacheField", "pivotField", "calculatedMember"):
@@ -505,91 +898,17 @@ def _stream_audit_xml_part(
                     )
                 elif loc == "item" and parent_loc_s == "items":
                     _add_pivot_name(pivot_item_names_lower, el.get("n") or "", cap=_MAX_PIVOT_ITEM_NAMES)
-                if loc == "cfvo":
-                    for ak, av in el.attrib.items():
-                        if not av or _local_name(ak) != "val":
-                            continue
-                        cfvo_expr = av.strip()
-                        if not cfvo_expr or _PLAIN_NUMBER_RE.fullmatch(cfvo_expr):
-                            continue
-                        if len(cfvo_expr) > _MAX_FORMULA_TEXT_LEN:
-                            _record_violation(
-                                {
-                                    "kind": "conditional_formatting_formula",
-                                    "part": pname,
-                                    "reason": "oversized formula",
-                                }
-                            )
-                        else:
-                            reason = explain_unsafe_excel_formula(
-                                cfvo_expr, allowed_names_lower=safe_names_lower, require_leading_equals=False
-                            )
-                            if reason is not None:
-                                if reason.startswith(("unknown identifier", "unexpected col reference")):
-                                    dkey = ("conditional_formatting_formula", cfvo_expr)
-                                    if dkey not in seen_deferred:
-                                        if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
-                                            _record_violation(
-                                                {
-                                                    "kind": "conditional_formatting_formula",
-                                                    "part": pname,
-                                                    "reason": "too many unresolved formula references",
-                                                }
-                                            )
-                                        seen_deferred.add(dkey)
-                                        deferred_formulas.append(
-                                            ("conditional_formatting_formula", None, pname, cfvo_expr)
-                                        )
-                                else:
-                                    _record_violation(
-                                        {
-                                            "kind": "conditional_formatting_formula",
-                                            "part": pname,
-                                            "reason": reason,
-                                        }
-                                    )
-                if formula_attr_keys:
-                    for fk in formula_attr_keys:
-                        av = el.attrib.get(fk)
-                        if av and av.strip():
-                            attr_expr = av.strip()
-                            if len(attr_expr) > _MAX_FORMULA_TEXT_LEN:
-                                _record_violation(
-                                    {
-                                        "kind": f"xml_{loc}_formula",
-                                        "part": pname,
-                                        "reason": "oversized formula",
-                                    }
-                                )
-                            else:
-                                is_piv_loc = loc in ("cacheField", "calculatedItem", "calculatedMember")
-                                reason = explain_unsafe_excel_formula(
-                                    attr_expr,
-                                    allowed_names_lower=pivot_allowed if is_piv_loc else safe_names_lower,
-                                    require_leading_equals=False,
-                                    allow_pivot_quoted_names=is_piv_loc,
-                                )
-                                if reason is not None:
-                                    if reason.startswith(("unknown identifier", "unexpected col reference")):
-                                        vkind_p = (
-                                            f"pivot_{loc}_formula" if is_piv_loc else f"xml_{loc}_formula"
-                                        )
-                                        dkey = (vkind_p, attr_expr)
-                                        if dkey not in seen_deferred:
-                                            if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
-                                                _record_violation(
-                                                    {
-                                                        "kind": vkind_p,
-                                                        "part": pname,
-                                                        "reason": "too many unresolved formula references",
-                                                    }
-                                                )
-                                            seen_deferred.add(dkey)
-                                            deferred_formulas.append((vkind_p, None, pname, attr_expr))
-                                    else:
-                                        _record_violation(
-                                            {"kind": f"xml_{loc}_formula", "part": pname, "reason": reason}
-                                        )
+                _check_formula_attributes(
+                    pname,
+                    deferred_formulas,
+                    seen_deferred,
+                    safe_names_lower,
+                    pivot_allowed,
+                    formula_attr_keys,
+                    el,
+                    loc,
+                    _record_violation,
+                )
             cell_r = el.get("r") if loc == "c" else None
             ancestors.append((loc, uri, cell_r))
             if in_text_el_depth > 0:
@@ -616,185 +935,32 @@ def _stream_audit_xml_part(
                     word_ins_depth += 1
                 elif loc in ("del", "moveFrom"):
                     word_del_depth += 1
-                elif loc == "fldSimple":
-                    for ak, av in el.attrib.items():
-                        if _local_name(ak) == "instr" and _is_dangerous_word_field(av or ""):
-                            _record_violation(
-                                {"kind": "word_field", "part": pname, "reason": "disallowed Word field"}
-                            )
-                elif loc == "fldChar" and word_p_stacks:
-                    stack = word_p_stacks[-1]
-                    ftype = ""
-                    for ak, av in el.attrib.items():
-                        if _local_name(ak) == "fldCharType":
-                            a_uri_w = _ns_uri(ak).lower()
-                            if not ftype or "wordprocessingml" in a_uri_w:
-                                ftype = av or ""
-                    if ftype == "begin":
-                        if stack and not stack[-1][3]:
-                            stack[-1][4] = True
-                        if len(stack) >= _MAX_WORD_FIELD_NESTING:
-                            _record_violation(
-                                {
-                                    "kind": "word_field",
-                                    "part": pname,
-                                    "reason": "excessive nested Word fields",
-                                }
-                            )
-                        stack.append([[], [], [], False, False, 0, 0])
-                    elif ftype == "separate" and stack:
-                        if word_del_depth == 0 and word_ins_depth == 0:
-                            stack[-1][3] = True
-                    elif ftype == "end" and stack:
-                        acc_p, rej_p, all_p, _sep, nested_in_instr, _len, _cnt = stack.pop()
-                        if (
-                            nested_in_instr
-                            or _is_dangerous_word_field("".join(acc_p))
-                            or _is_dangerous_word_field("".join(rej_p))
-                            or _is_dangerous_word_field("".join(all_p))
-                        ):
-                            _record_violation(
-                                {"kind": "word_field", "part": pname, "reason": "disallowed Word field"}
-                            )
+                else:
+                    _check_simple_field(
+                        pname, word_ins_depth, word_del_depth, word_p_stacks, el, loc, _record_violation
+                    )
             continue
 
-        if ancestors:
-            ancestors.pop()
-        parent_loc, _parent_uri, parent_r = ancestors[-1] if ancestors else ("", "", None)
-
-        if is_ss:
-            if loc == "definedName":
-                name = str(el.get("name") or "")
-                if name.lower().startswith(_DISALLOWED_EXCEL_AUTO_PREFIXES):
-                    _record_violation(
-                        {
-                            "kind": "auto_macro_defined_name",
-                            "name": name,
-                            "part": pname,
-                            "reason": "disallowed auto-macro name",
-                        }
-                    )
-                else:
-                    if len(defined_entries) >= _MAX_DEFINED_NAMES:
-                        _record_violation(
-                            {
-                                "kind": "xml_defined_name",
-                                "name": name,
-                                "part": pname,
-                                "reason": "excessive defined names",
-                            }
-                        )
-                    if name:
-                        declared_names.add(name)
-                        declared_names_lower.add(name.lower())
-                    expr = "".join(el.itertext()).strip()
-                    if len(expr) > _MAX_FORMULA_TEXT_LEN:
-                        _record_violation(
-                            {
-                                "kind": "xml_defined_name",
-                                "name": name,
-                                "part": pname,
-                                "reason": "oversized formula",
-                            }
-                        )
-                    elif expr:
-                        defined_entries.append((pname, name, expr))
-                        if (
-                            explain_unsafe_excel_formula(
-                                expr,
-                                allowed_names_lower=declared_names_lower,
-                                require_leading_equals=False,
-                                allow_multi_area=True,
-                            )
-                            is None
-                            and name
-                        ):
-                            safe_names.add(name)
-                            safe_names_lower.add(name.lower())
-            elif loc in ("ddeLink", "oleLink"):
-                _record_violation({"kind": f"xml_{loc}", "part": pname, "reason": f"disallowed {loc}"})
-            elif (
-                loc in ("f", "calculatedColumnFormula", "totalsRowFormula")
-                or (loc == "formula" and parent_loc == "cfRule")
-                or (loc in ("formula1", "formula2") and parent_loc == "dataValidation")
-            ):
-                expr = "".join(el.itertext()).strip()
-                if len(expr) > _MAX_FORMULA_TEXT_LEN:
-                    _record_violation({"kind": f"xml_{loc}", "part": pname, "reason": "oversized formula"})
-                elif expr:
-                    if loc == "formula":
-                        vkind = "conditional_formatting_formula"
-                    elif loc in ("formula1", "formula2"):
-                        vkind = "data_validation_formula"
-                    else:
-                        vkind = f"xml_{loc}"
-                    cell_ref = (
-                        parent_r
-                        if (loc in ("f", "calculatedColumnFormula", "totalsRowFormula") and parent_loc == "c")
-                        else None
-                    )
-                    reason = explain_unsafe_excel_formula(
-                        expr, allowed_names_lower=safe_names_lower, require_leading_equals=False
-                    )
-                    if reason is not None:
-                        if reason.startswith(("unknown identifier", "unexpected col reference")):
-                            dkey = (vkind, expr)
-                            if dkey not in seen_deferred:
-                                if len(deferred_formulas) >= _MAX_DEFERRED_FORMULAS:
-                                    _record_violation(
-                                        {
-                                            "kind": vkind,
-                                            "part": pname,
-                                            "reason": "too many unresolved formula references",
-                                        }
-                                    )
-                                seen_deferred.add(dkey)
-                                deferred_formulas.append((vkind, cell_ref, pname, expr))
-                        else:
-                            v: dict[str, Any] = {"kind": vkind, "part": pname, "reason": reason}
-                            if cell_ref:
-                                v["cell"] = cell_ref
-                            _record_violation(v)
+        _check_formula_text(
+            pname,
+            defined_entries,
+            declared_names,
+            safe_names,
+            deferred_formulas,
+            seen_deferred,
+            declared_names_lower,
+            safe_names_lower,
+            ancestors,
+            el,
+            loc,
+            is_ss,
+            _record_violation,
+        )
 
         if check_word_fields and is_wml:
-            if loc in ("instrText", "delInstrText"):
-                txt = "".join(el.itertext())
-                if len(txt) > _MAX_FORMULA_TEXT_LEN:
-                    _record_violation({"kind": "word_field", "part": pname, "reason": "oversized Word field"})
-                if word_p_stacks and word_p_stacks[-1]:
-                    top = word_p_stacks[-1][-1]
-                    top[5] += len(txt)
-                    top[6] += 1
-                    if top[5] > _MAX_FORMULA_TEXT_LEN or top[6] > _MAX_WORD_FIELD_CHUNKS:
-                        _record_violation(
-                            {"kind": "word_field", "part": pname, "reason": "oversized Word field"}
-                        )
-                    if txt:
-                        top[2].append(txt)
-                        if loc != "delInstrText" and word_del_depth == 0:
-                            top[0].append(txt)
-                        if word_ins_depth == 0:
-                            top[1].append(txt)
-                elif _is_dangerous_word_field(txt):
-                    _record_violation(
-                        {"kind": "word_field", "part": pname, "reason": "disallowed Word field"}
-                    )
-            elif loc in ("ins", "moveTo") and word_ins_depth > 0:
-                word_ins_depth -= 1
-            elif loc in ("del", "moveFrom") and word_del_depth > 0:
-                word_del_depth -= 1
-            elif loc == "p" and word_p_stacks:
-                stack = word_p_stacks.pop()
-                for acc_p, rej_p, all_p, _sep, nested_in_instr, _len, _cnt in stack:
-                    if (
-                        nested_in_instr
-                        or _is_dangerous_word_field("".join(acc_p))
-                        or _is_dangerous_word_field("".join(rej_p))
-                        or _is_dangerous_word_field("".join(all_p))
-                    ):
-                        _record_violation(
-                            {"kind": "word_field", "part": pname, "reason": "disallowed Word field"}
-                        )
+            word_ins_depth, word_del_depth = _collect_field_instructions(
+                pname, word_ins_depth, word_del_depth, word_p_stacks, el, loc, _record_violation
+            )
 
         if check_ods_formulas and is_odf and odf_script_depth > 0:
             if (el.text and el.text.strip()) or (loc != "script" and el.tail and el.tail.strip()):

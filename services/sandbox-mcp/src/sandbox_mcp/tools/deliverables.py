@@ -31,6 +31,27 @@ from sandbox_mcp.tools.worker_results import _verify_and_scan_office_output, _wh
 log = logging.getLogger("conclave.sandbox.server")
 
 
+async def _report_asset_failure_for_render(
+    core: CoreClient | None, sessions, call, held, exc
+) -> CallToolResult:
+    if isinstance(exc, _AssetLoadError):
+        await sessions.taint(call, held, exc.labels or None)
+        for art_id_in, art_rec in exc.art_inputs:
+            await sessions.record_input(
+                held,
+                art_id_in,
+                str(art_rec["name"]),
+                str(art_rec["name"]),
+                list(art_rec["label_ids"]),
+            )
+        err_labels = await sessions.sync_reads(call, held)
+        return await labeled_error(core, call, err_labels, f"deliverable render failed: {exc}")
+    elif isinstance(exc, OSError) and (exc.errno is not None or exc.filename is not None):
+        return text_result("deliverable render failed: attached asset could not be read", is_error=True)
+    else:
+        return text_result(f"deliverable render failed: {exc}", is_error=True)
+
+
 def add_deliverables_tools(
     server,
     core: CoreClient | None,
@@ -225,26 +246,8 @@ def add_deliverables_tools(
                                 )
                             except (FileNotFoundError, ValueError) as exc2:
                                 return text_result(f"deliverable render failed: {exc2}", is_error=True)
-                        elif isinstance(exc, _AssetLoadError):
-                            await sessions.taint(call, held, exc.labels or None)
-                            for art_id_in, art_rec in exc.art_inputs:
-                                await sessions.record_input(
-                                    held,
-                                    art_id_in,
-                                    str(art_rec["name"]),
-                                    str(art_rec["name"]),
-                                    list(art_rec["label_ids"]),
-                                )
-                            err_labels = await sessions.sync_reads(call, held)
-                            return await labeled_error(
-                                core, call, err_labels, f"deliverable render failed: {exc}"
-                            )
-                        elif isinstance(exc, OSError) and (exc.errno is not None or exc.filename is not None):
-                            return text_result(
-                                "deliverable render failed: attached asset could not be read", is_error=True
-                            )
                         else:
-                            return text_result(f"deliverable render failed: {exc}", is_error=True)
+                            return await _report_asset_failure_for_render(core, sessions, call, held, exc)
 
                 async def _build_bytes(
                     prov_obj: DeliverableProvenance,

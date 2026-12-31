@@ -13,56 +13,7 @@ from sandbox_mcp.pptx_builder.theme_colors import _canvas_scale, _fs, _sc
 from sandbox_mcp.pptx_builder.themes import DeckTheme
 
 
-def build_modern_content_slide(
-    *,
-    section: dict[str, Any],
-    deck_title: str,
-    slide_num: int,
-    total_slides: int,
-    watermark: str,
-    theme: DeckTheme,
-    media_out: list[tuple[str, bytes]],
-    media_counter: list[int],
-    logo: BrandLogoAsset | None = None,
-    slide_image: SlideImageAsset | None = None,
-    custom_fonts: list[tuple[str, bytes]] | None = None,
-    pack_icon_ctx: PackIconContext | None = None,
-    warnings: list[str] | None = None,
-) -> tuple[str, list[tuple[str, str]]]:
-    """Build one standalone content slide, returning `(slide_xml, [(rel_id, media_rel_target), ...])`."""
-    sec = _normalize_section(section)
-    seq = _ShapeSeq()
-    s = _canvas_scale(theme)
-    extra_rels: list[tuple[str, str]] = []
-    sw, sh = theme.slide_w, theme.slide_h
-    mx = max(_sc(457_200, s), int(sw * 0.052))
-    cw = sw - 2 * mx
-    hdr_rule_y = int(sh * 0.169)
-    body_top = int(sh * 0.190)
-    body_bot = int(sh * 0.913)
-    ftr_rule_y = int(sh * 0.927)
-    ftr_text_y = int(sh * 0.935)
-
-    shapes: list[str] = [
-        _rect_shape(
-            seq, "TopAccent", 0, 0, sw, _sc(54_000, s), fill=theme.accent, fill_scheme="accent1", theme=theme
-        ),
-    ]
-
-    logo_xml, reserved_right = _place_logo(
-        seq,
-        logo,
-        extra_rels,
-        slide_w=sw,
-        slide_h=sh,
-        position=theme.logo_position,
-        width_in=theme.logo_width_in * s,
-        is_cover=False,
-    )
-    if logo_xml:
-        shapes.append(logo_xml)
-    hdr_w = max(_sc(2_500_000, s), cw - reserved_right)
-
+def _add_header(theme: DeckTheme, sec, seq, s, sh, mx, cw, hdr_rule_y, shapes: list[str], hdr_w) -> None:
     has_kicker = bool(sec["kicker"])
     has_sub = bool(sec["subtitle"])
     if has_kicker:
@@ -150,6 +101,59 @@ def build_modern_content_slide(
             )
         )
     shapes.append(_rect_shape(seq, "HeaderRule", mx, hdr_rule_y, cw, _sc(12_700, s), fill=theme.border))
+
+
+def build_modern_content_slide(
+    *,
+    section: dict[str, Any],
+    deck_title: str,
+    slide_num: int,
+    total_slides: int,
+    watermark: str,
+    theme: DeckTheme,
+    media_out: list[tuple[str, bytes]],
+    media_counter: list[int],
+    logo: BrandLogoAsset | None = None,
+    slide_image: SlideImageAsset | None = None,
+    custom_fonts: list[tuple[str, bytes]] | None = None,
+    pack_icon_ctx: PackIconContext | None = None,
+    warnings: list[str] | None = None,
+) -> tuple[str, list[tuple[str, str]]]:
+    """Build one standalone content slide, returning `(slide_xml, [(rel_id, media_rel_target), ...])`."""
+    sec = _normalize_section(section)
+    seq = _ShapeSeq()
+    s = _canvas_scale(theme)
+    extra_rels: list[tuple[str, str]] = []
+    sw, sh = theme.slide_w, theme.slide_h
+    mx = max(_sc(457_200, s), int(sw * 0.052))
+    cw = sw - 2 * mx
+    hdr_rule_y = int(sh * 0.169)
+    body_top = int(sh * 0.190)
+    body_bot = int(sh * 0.913)
+    ftr_rule_y = int(sh * 0.927)
+    ftr_text_y = int(sh * 0.935)
+
+    shapes: list[str] = [
+        _rect_shape(
+            seq, "TopAccent", 0, 0, sw, _sc(54_000, s), fill=theme.accent, fill_scheme="accent1", theme=theme
+        ),
+    ]
+
+    logo_xml, reserved_right = _place_logo(
+        seq,
+        logo,
+        extra_rels,
+        slide_w=sw,
+        slide_h=sh,
+        position=theme.logo_position,
+        width_in=theme.logo_width_in * s,
+        is_cover=False,
+    )
+    if logo_xml:
+        shapes.append(logo_xml)
+    hdr_w = max(_sc(2_500_000, s), cw - reserved_right)
+
+    _add_header(theme, sec, seq, s, sh, mx, cw, hdr_rule_y, shapes, hdr_w)
 
     shapes.extend(
         _render_slide_body_components(
