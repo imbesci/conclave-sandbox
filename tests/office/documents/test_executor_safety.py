@@ -390,7 +390,7 @@ def test_verify_office_output_invariants_rejects_hostile_executor_outputs():
 
     import json
 
-    from sandbox_mcp.export_checks.zip_scan import _scan_zip_xml
+    from sandbox_mcp.export_checks.payload_scan import scan_zip
     from sandbox_mcp.office.limits import MAX_INSPECT_JSON_BYTES
     from sandbox_mcp.tools.worker_results import _cap_server_inspect_payload
 
@@ -428,7 +428,7 @@ def test_verify_office_output_invariants_rejects_hostile_executor_outputs():
     cd_pos = enc_buf.find(b"PK\x01\x02")
     if cd_pos != -1:
         enc_buf[cd_pos + 8] |= 0x01
-    enc_res = _scan_zip_xml(bytes(enc_buf))
+    enc_res = scan_zip(bytes(enc_buf))
     assert enc_res is not None and "refused" in enc_res.lower()
 
 

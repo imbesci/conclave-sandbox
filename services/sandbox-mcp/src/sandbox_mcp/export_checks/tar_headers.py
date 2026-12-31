@@ -5,9 +5,11 @@ import threading
 
 from sandbox_mcp.export_checks.cancelling import _check_server_abort
 
-
-class _TarDlpAbort(Exception):
-    """Internal sentinel raised by `_PrefixStream` when streaming DLP catches a credential in tar bytes."""
+BLOCK = 512
+PAX_TYPES = (tarfile.XHDTYPE, tarfile.XGLTYPE)
+_METADATA_TYPES = (*PAX_TYPES, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
+_MEMBER_TYPES = (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE)
+_MAX_METADATA_BYTES = 65_536
 
 
 class _TarHeaderGuardAbort(Exception):
@@ -59,6 +61,85 @@ def _parse_pax_records(
     return None, seen_size
 
 
+class TarHeaderRules:
+    """What the 512-byte headers of a tar may say. Used before `tarfile` sees them, so that it cannot be made to
+    use a lot of memory (H-1, H-4)."""
+
+    def __init__(self, *, max_entries: int, max_entry_bytes: int) -> None:
+        self._headers_left = max_entries * 3
+        self._max_entry_bytes = max_entry_bytes
+        self._size_from_pax: int | None = None
+
+    def read_header(self, header: bytes) -> tuple[bytes, int]:
+        """The type of the member and the size of the data that follows its header."""
+        self._headers_left -= 1
+        if self._headers_left < 0:
+            raise _TarHeaderGuardAbort("archive contains too many entries")
+        try:
+            member = tarfile.TarInfo.frombuf(header, encoding="utf-8", errors="surrogateescape")
+        except (tarfile.HeaderError, ValueError, OSError) as exc:
+            raise _TarHeaderGuardAbort("unreadable tar archive") from exc
+        if member.type in _METADATA_TYPES:
+            if not 0 <= member.size <= _MAX_METADATA_BYTES:
+                raise _TarHeaderGuardAbort("archive contains oversized tar metadata header")
+            return member.type, member.size
+        if member.type in _MEMBER_TYPES:
+            return member.type, self._member_size(member)
+        if member.type in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+            raise _TarHeaderGuardAbort("archive contains unsupported link member")
+        raise _TarHeaderGuardAbort("archive contains unsupported tar member type")
+
+    def _member_size(self, member: tarfile.TarInfo) -> int:
+        size = member.size if self._size_from_pax is None else self._size_from_pax
+        self._size_from_pax = None
+        if member.type == tarfile.DIRTYPE and size != 0:
+            raise _TarHeaderGuardAbort("archive contains non-empty directory member")
+        if not 0 <= size <= self._max_entry_bytes:
+            raise _TarHeaderGuardAbort("archive exceeds decompressed size limit")
+        return size
+
+    def read_pax_records(self, member_type: bytes, records: bytes) -> None:
+        error, size = _parse_pax_records(
+            records, is_global=member_type == tarfile.XGLTYPE, max_entry_bytes=self._max_entry_bytes
+        )
+        if error:
+            raise _TarHeaderGuardAbort(error)
+        if size is not None and member_type == tarfile.XHDTYPE:
+            if self._size_from_pax is not None:
+                raise _TarHeaderGuardAbort("archive contains duplicate PAX size override")
+            self._size_from_pax = size
+
+
+def padded_size(size: int) -> int:
+    """How much room `size` bytes take in a tar, which is made of blocks of 512 bytes."""
+    return (size + BLOCK - 1) // BLOCK * BLOCK
+
+
+def _check_tar_headers(
+    raw: bytes,
+    rules: TarHeaderRules,
+    strict_polyglot: bool,
+    deadline: float | None,
+    cancel_event: threading.Event | None,
+) -> None:
+    at = 0
+    while at + BLOCK <= len(raw):
+        _check_server_abort(deadline, cancel_event)
+        header = raw[at : at + BLOCK]
+        if not any(header):
+            if strict_polyglot and raw[at:].lstrip(b"\x00"):
+                raise _TarHeaderGuardAbort("trailing data after tar archive")
+            return
+        member_type, size = rules.read_header(header)
+        at += BLOCK
+        if member_type in _METADATA_TYPES:
+            if at + size > len(raw):
+                raise _TarHeaderGuardAbort("unreadable tar archive")
+            if member_type in PAX_TYPES:
+                rules.read_pax_records(member_type, raw[at : at + size])
+        at += padded_size(size)
+
+
 def _precheck_tar_bytes(
     raw: bytes,
     *,
@@ -69,53 +150,9 @@ def _precheck_tar_bytes(
     cancel_event: threading.Event | None = None,
 ) -> str | None:
     """H-1 / H-3 / H-4 / M-2: O(headers) length-exact pre-scan of seekable tar bytes BEFORE `tarfile.open`."""
-    n = len(raw)
-    pos = 0
-    hdr_count = 0
-    max_hdrs = max_entries * 3
-    pending_pax_size: int | None = None
-    while pos + 512 <= n:
-        _check_server_abort(deadline, cancel_event)
-        hdr = raw[pos : pos + 512]
-        if not any(hdr):
-            if strict_polyglot and raw[pos:].lstrip(b"\x00"):
-                return "trailing data after tar archive"
-            return None
-        hdr_count += 1
-        if hdr_count > max_hdrs:
-            return "archive contains too many entries"
-        try:
-            ti = tarfile.TarInfo.frombuf(hdr, encoding="utf-8", errors="surrogateescape")
-        except (tarfile.HeaderError, ValueError, OSError):
-            return "unreadable tar archive"
-        size = ti.size
-        if ti.type in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
-            if size < 0 or size > 65_536:
-                return "archive contains oversized tar metadata header"
-            if pos + 512 + size > n:
-                return "unreadable tar archive"
-            payload = raw[pos + 512 : pos + 512 + size]
-            if ti.type in (tarfile.XHDTYPE, tarfile.XGLTYPE):
-                err, ov = _parse_pax_records(
-                    payload, is_global=(ti.type == tarfile.XGLTYPE), max_entry_bytes=max_entry_bytes
-                )
-                if err:
-                    return err
-                if ov is not None and ti.type == tarfile.XHDTYPE:
-                    if pending_pax_size is not None:
-                        return "archive contains duplicate PAX size override"
-                    pending_pax_size = ov
-        elif ti.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
-            eff_size = pending_pax_size if pending_pax_size is not None else size
-            pending_pax_size = None
-            if ti.type == tarfile.DIRTYPE and eff_size != 0:
-                return "archive contains non-empty directory member"
-            if eff_size < 0 or eff_size > max_entry_bytes:
-                return "archive exceeds decompressed size limit"
-            size = eff_size
-        elif ti.type in (tarfile.SYMTYPE, tarfile.LNKTYPE):
-            return "archive contains unsupported link member"
-        else:
-            return "archive contains unsupported tar member type"
-        pos += 512 + ((size + 511) // 512) * 512
+    rules = TarHeaderRules(max_entries=max_entries, max_entry_bytes=max_entry_bytes)
+    try:
+        _check_tar_headers(raw, rules, strict_polyglot, deadline, cancel_event)
+    except _TarHeaderGuardAbort as exc:
+        return str(exc)
     return None

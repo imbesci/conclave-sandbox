@@ -7,8 +7,8 @@ import httpx
 from mcp.types import CallToolResult
 
 from sandbox_mcp.export_checks.cancelling import _run_in_fresh_thread
+from sandbox_mcp.export_checks.payload_scan import ExportScan, scan_zip
 from sandbox_mcp.export_checks.xml_text import _scan_export_normalized
-from sandbox_mcp.export_checks.zip_scan import _scan_zip_xml
 from sandbox_mcp.tools.approvals import _check_gate
 from sandbox_mcp.tools.office_run import MadeFile, OfficeRun, ToolStoppedError
 from sandbox_mcp.tools.results import _redact_evidence_text, _save_refused, out
@@ -123,8 +123,10 @@ async def _finalize_office_output(
 
 
 async def _refuse_blocked_content(run: OfficeRun, made: MadeFile) -> None:
-    scanner = _scan_zip_xml if made.fmt in ("docx", "xlsx", "pptx") else _scan_export_normalized
-    blocked = await _run_in_fresh_thread(scanner, made.data, extra_regex=run.extra_rx)
+    if made.fmt in ("docx", "xlsx", "pptx"):
+        blocked = await _run_in_fresh_thread(scan_zip, made.data, ExportScan(extra_regex=run.extra_rx))
+    else:
+        blocked = await _run_in_fresh_thread(_scan_export_normalized, made.data, extra_regex=run.extra_rx)
     if blocked:
         raise await run.refusal(blocked)
 

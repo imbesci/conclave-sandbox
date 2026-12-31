@@ -4,7 +4,7 @@ import json
 import math
 from typing import Any
 
-from sandbox_mcp.export_checks.zip_scan import _scan_zip_xml
+from sandbox_mcp.export_checks.payload_scan import ExportScan, scan_opened_zip
 from sandbox_mcp.office.audit.output_checks import verify_office_output_invariants
 from sandbox_mcp.office.limits import MAX_INSPECT_JSON_BYTES
 from sandbox_mcp.office.provenance import DeliverableProvenance
@@ -225,10 +225,4 @@ def _verify_and_scan_office_output(
     )
     assert verified is not None
     parts, infos, archive_comment = verified
-    return _scan_zip_xml(
-        data,
-        extra_regex=extra_regex,
-        preloaded_parts=parts,
-        preloaded_infos=infos,
-        preloaded_comment=archive_comment,
-    )
+    return scan_opened_zip(data, parts, infos, archive_comment, ExportScan(extra_regex=extra_regex))

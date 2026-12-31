@@ -100,7 +100,7 @@ async def test_image_links_archive_headers_snapshots_and_markup() -> None:
         tb.write(ti2.tobuf(format=tarfile.PAX_FORMAT))
         tb.write(b"hi" + b"\x00" * 510 + b"\x00" * 1024)
         if is_global or b"size=0" in pax_bytes:
-            assert payload_scan._scan_payload(tb.getvalue()) is not None
+            assert payload_scan.scan_payload(tb.getvalue()) is not None
         else:
             assert (
                 tar_headers._precheck_tar_bytes(tb.getvalue(), max_entries=100, max_entry_bytes=10_000)
@@ -147,7 +147,7 @@ async def test_image_links_archive_headers_snapshots_and_markup() -> None:
         + fn
     )
     eocd_m2 = struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 1, 1, len(cd), len(lfh) + len(cdata), 0)
-    blk_m2 = payload_scan._scan_payload(lfh + cdata + cd + eocd_m2)
+    blk_m2 = payload_scan.scan_payload(lfh + cdata + cd + eocd_m2)
     assert blk_m2 is not None and "credential" in blk_m2.lower(), (
         f"M-2 ZIP truncated file_size bypassed: {blk_m2}"
     )
@@ -176,10 +176,10 @@ async def test_image_links_archive_headers_snapshots_and_markup() -> None:
         b"x" * (262_144 - 11) + b"AKIAIOSF<!-- c -->ODNN7EXAMPLE",
         b"x" * (262_144 - 1) + b"<b/>" + b"y",
     ):
-        res_m3 = payload_scan._scan_payload(m3_blob)
+        res_m3 = payload_scan.scan_payload(m3_blob)
         if b"AKIA" in m3_blob:
             assert res_m3 is not None and "credential" in res_m3.lower(), f"M-3 missed: {m3_blob[:60]!r}"
-    assert payload_scan._scan_payload(b"&#" + b"9" * 5000 + b";") is None
+    assert payload_scan.scan_payload(b"&#" + b"9" * 5000 + b";") is None
 
     def _make_ods(body: str) -> bytes:
         ob = io.BytesIO()
@@ -275,14 +275,14 @@ async def test_wide_text_large_zips_open_documents_and_word_math() -> None:
         ti = tarfile.TarInfo("matrix.csv")
         ti.size = len(big_csv)
         tf.addfile(ti, io.BytesIO(big_csv))
-    assert workspace_archives._scan_tar_gz(csv_buf.getvalue()) is None
+    assert workspace_archives._inspect_tar_gz(csv_buf.getvalue())[0] is None
 
     z_m4 = io.BytesIO()
     with zipfile.ZipFile(z_m4, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("empty.txt", b"")
         zf.writestr("zeros_262165.bin", b"\x00" * 262_165)
         zf.writestr("zeros_262300.bin", b"\x00" * 262_300)
-    assert payload_scan._scan_payload(z_m4.getvalue()) is None
+    assert payload_scan.scan_payload(z_m4.getvalue()) is None
     with zipfile.ZipFile(io.BytesIO(z_m4.getvalue()), "r") as zf:
         empty_info = zf.getinfo("empty.txt")
     fn_b = b"empty.xml"
@@ -295,7 +295,7 @@ async def test_wide_text_large_zips_open_documents_and_word_math() -> None:
     )
     eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(cd), len(lfh), 0)
     zero_raw_zip = lfh + cd + eocd
-    assert payload_scan._scan_payload(zero_raw_zip) is None
+    assert payload_scan.scan_payload(zero_raw_zip) is None
     assert empty_info.file_size == 0
 
     ods_real = io.BytesIO()
@@ -431,8 +431,8 @@ async def test_wide_text_large_zips_open_documents_and_word_math() -> None:
         b"5009 size=" + b"9" * 5000 + b"\n", is_global=False, max_entry_bytes=10_000_000
     )
     assert bad_pax_sz_err is not None
-    assert payload_scan._scan_payload(b'<?xml version="1.0" encoding="undefined"?><a/>') is None
-    assert payload_scan._scan_payload(b'<?xml version="1.0" encoding="idna"?><a/>') is None
-    assert payload_scan._scan_payload(gzip.compress(b'<?xml version="1.0" encoding="idna"?><a/>')) is None
+    assert payload_scan.scan_payload(b'<?xml version="1.0" encoding="undefined"?><a/>') is None
+    assert payload_scan.scan_payload(b'<?xml version="1.0" encoding="idna"?><a/>') is None
+    assert payload_scan.scan_payload(gzip.compress(b'<?xml version="1.0" encoding="idna"?><a/>')) is None
 
-    assert "credential" in (payload_scan._scan_payload(b'AKIAIOSF<b title="<a">ODNN7EXAMPLE" >') or "")
+    assert "credential" in (payload_scan.scan_payload(b'AKIAIOSF<b title="<a">ODNN7EXAMPLE" >') or "")

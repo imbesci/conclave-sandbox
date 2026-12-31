@@ -25,7 +25,7 @@ from sandbox_mcp.export_checks.limits import (
     _OLE2_MAGIC,
     _OOXML_EXPORT_EXTS,
 )
-from sandbox_mcp.export_checks.payload_scan import _scan_payload
+from sandbox_mcp.export_checks.payload_scan import ExportScan, scan_payload
 from sandbox_mcp.export_checks.workspace_archives import _inspect_tar_gz
 from sandbox_mcp.office.audit.flat_odf import looks_like_flat_odf_bytes
 from sandbox_mcp.sessions.errors import SessionBusy
@@ -71,9 +71,9 @@ def add_exporting_tools(
                             or _is_compressed_or_tar_bytes(data)
                             or ext_check in _ARCHIVE_EXPORT_EXTS
                         )
+                        scan = ExportScan(extra_regex=extra_rx, deadline=deadline, cancel_event=cancel_ev)
                         if is_ooxml_ext or is_archive_payload:
-                            blk = _scan_payload(
-                                data,
+                            scan = ExportScan(
                                 extra_regex=extra_rx,
                                 max_entries=_EXPORT_MAX_ENTRIES,
                                 max_entry_bytes=_EXPORT_MAX_ENTRY_BYTES,
@@ -82,10 +82,7 @@ def add_exporting_tools(
                                 deadline=deadline,
                                 cancel_event=cancel_ev,
                             )
-                        else:
-                            blk = _scan_payload(
-                                data, extra_regex=extra_rx, deadline=deadline, cancel_event=cancel_ev
-                            )
+                        blk = scan_payload(data, scan)
                         if blk:
                             return blk
                         if ext_check in _DISALLOWED_BINARY_EXCEL_EXTS or data.startswith(_OLE2_MAGIC):

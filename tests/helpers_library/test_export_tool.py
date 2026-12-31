@@ -18,7 +18,7 @@ def test_export_limits_csv_prefixes_binary_workbooks_sheet_names_and_deck_charts
 
     import pandas as pd
     from sandbox_mcp.export_checks.file_kinds import _is_zip_bytes
-    from sandbox_mcp.export_checks.payload_scan import _scan_payload
+    from sandbox_mcp.export_checks.payload_scan import ExportScan, scan_payload
     from sandbox_mcp.office.audit import xlsx_parts
     from sandbox_mcp.office.formulas import safety
     from sandbox_mcp.office.sanitizing import parts as office_parts
@@ -33,18 +33,20 @@ def test_export_limits_csv_prefixes_binary_workbooks_sheet_names_and_deck_charts
         max_entry = max(i.file_size for i in zf.infolist())
     assert max_entry > 10_000_000, f"expected >10MB entry, got {max_entry}"
     assert (
-        _scan_payload(
+        scan_payload(
             big_bytes,
-            max_entries=10_000,
-            max_entry_bytes=150_000_000,
-            max_total_bytes=250_000_000,
-            max_ratio=1_000,
+            ExportScan(
+                max_entries=10_000,
+                max_entry_bytes=150_000_000,
+                max_total_bytes=250_000_000,
+                max_ratio=1_000,
+            ),
         )
         is None
     )
 
     assert not _is_zip_bytes(b"PKR,USD\n1,2\n")
-    assert _scan_payload(b"PKR,USD\n1,2\n") is None
+    assert scan_payload(b"PKR,USD\n1,2\n") is None
 
     good_buf = io.BytesIO()
     with zipfile.ZipFile(good_buf, "w") as zf:
@@ -163,7 +165,7 @@ def test_sheet_aliases_dynamic_arrays_ratios_and_validator(tmp_path: Path) -> No
     import zipfile
 
     from sandbox_mcp.office.audit import archives
-    from sandbox_mcp.office.formulas import safety, tokens
+    from sandbox_mcp.office.formulas import new_functions, safety
 
     rep = excel_report.ExcelReport("Funds")
     name_a = "Northwind Credit Opportunities Fund II LP - Class A"
@@ -195,7 +197,7 @@ def test_sheet_aliases_dynamic_arrays_ratios_and_validator(tmp_path: Path) -> No
     )
     assert cells.Formula("=_xlfn.LET(_xlpm.x,A1+1,_xlpm.x*2)").expr == "=_xlfn.LET(_xlpm.x,A1+1,_xlpm.x*2)"
     assert cells.Formula("=ISO.CEILING(A1,5)").expr == "=ISO.CEILING(A1,5)"
-    assert tokens._normalize_xlfn_formula("=ISO.CEILING(A1,5)") == "=ISO.CEILING(A1,5)"
+    assert new_functions._normalize_xlfn_formula("=ISO.CEILING(A1,5)") == "=ISO.CEILING(A1,5)"
     assert safety.is_safe_excel_formula("=_xlfn.LET(_xlpm.x,A1+1,_xlpm.y,_xlpm.x*2,_xlpm.y+3)")
     assert not safety.is_safe_excel_formula("=_xlpm.unbound+1")
     assert not safety.is_safe_excel_formula("=SUM(B2##)")

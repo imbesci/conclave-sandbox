@@ -55,7 +55,7 @@ def test_wide_text_large_zips_character_references_and_attribute_formulas(tmp_pa
     valid_z64 = raw_z[:eocd_pos] + z64_eocd + z64_loc + raw_z[eocd_pos:]
     assert end_record.find_zip_eocd(valid_z64) is not None
     checking.validate_office_input_bounds(valid_z64)
-    assert payload_scan._scan_payload(valid_z64) is None
+    assert payload_scan.scan_payload(valid_z64) is None
     assert archive_audit._audit_exported_archive(valid_z64, False) is None
     bad_z64_eocd = struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, 0, 0, cd_sz, cd_off)
     bad_z64 = raw_z[:eocd_pos] + bad_z64_eocd + z64_loc + raw_z[eocd_pos:]
@@ -67,7 +67,7 @@ def test_wide_text_large_zips_character_references_and_attribute_formulas(tmp_pa
         b"&#" + b"0" * 100 + b"65;KIAIOSFODNN7EXAMPLE",
         b'AKIAIOSF<b title="\n<a">ODNN7EXAMPLE" >',
     ):
-        assert "credential" in (payload_scan._scan_payload(secret_payload) or ""), (
+        assert "credential" in (payload_scan.scan_payload(secret_payload) or ""), (
             f"missed: {secret_payload!r}"
         )
 
@@ -393,7 +393,7 @@ def test_namespaces_decoys_conditional_formats_and_pivots(tmp_path: Path) -> Non
 
     for blob in (b"<!---->" * 570_000, b"<?a?>" * 800_000):
         t0 = time.monotonic()
-        assert payload_scan._scan_payload(blob) is None
+        assert payload_scan.scan_payload(blob) is None
         assert (time.monotonic() - t0) < 2.5, f"quadratic slowdown on {blob[:10]!r}"
     t0 = time.monotonic()
     gs = xml_guard._SafeXmlGuardStream(io.BytesIO(b"<root>" + b"<!---->" * 250_000 + b"</root>"))
@@ -401,13 +401,13 @@ def test_namespaces_decoys_conditional_formats_and_pivots(tmp_path: Path) -> Non
         pass
     assert (time.monotonic() - t0) < 2.0
 
-    assert "credential" in (payload_scan._scan_payload(b'AKIAIOSF<b title="x>y<a">ODNN7EXAMPLE" >') or "")
-    assert "credential" in (payload_scan._scan_payload(b"AKIAIOSF<b title='x>y<a'>ODNN7EXAMPLE' >") or "")
+    assert "credential" in (payload_scan.scan_payload(b'AKIAIOSF<b title="x>y<a">ODNN7EXAMPLE" >') or "")
+    assert "credential" in (payload_scan.scan_payload(b"AKIAIOSF<b title='x>y<a'>ODNN7EXAMPLE' >") or "")
 
     key = "AKIAIOSFODNN7EXAMPLE"
     encoded_key = "".join(f"&#{'0' * 450}{ord(c)};" for c in key).encode("ascii")
     padded_secret = (b"x" * (262_144 - len(encoded_key) // 2)) + encoded_key + (b"y" * 1024)
-    assert "credential" in (payload_scan._scan_payload(padded_secret) or "")
+    assert "credential" in (payload_scan.scan_payload(padded_secret) or "")
 
     fods_long_comment = (
         b"<?xml version='1.0' encoding='UTF-8'?>"
@@ -492,7 +492,7 @@ def test_namespaces_decoys_conditional_formats_and_pivots(tmp_path: Path) -> Non
             ["bsdtar", "--format", "zip", "-cf", "-", "-C", str(tmp_path), "a.csv"]
         )
         assert end_record.find_zip_eocd(bsdtar_zip) is not None
-        assert payload_scan._scan_payload(bsdtar_zip) is None
+        assert payload_scan.scan_payload(bsdtar_zip) is None
         assert archive_audit._audit_exported_archive(bsdtar_zip, False) is None
     plain_z = io.BytesIO()
     with zipfile.ZipFile(plain_z, "w") as zf:

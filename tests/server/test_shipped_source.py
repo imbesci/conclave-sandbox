@@ -58,3 +58,9 @@ def test_every_name_a_shipped_file_uses_exists_in_it(package: str) -> None:
     known |= {symbol.get_name() for symbol in table.get_symbols() if symbol.is_namespace()}
     known |= {*dir(builtins), "__file__", "__name__"}
     assert sorted(set(_global_names(table)) - known) == []
+
+
+@pytest.mark.parametrize("package", ["sandbox_mcp.py_worker", "sandbox_mcp.sandbox_helpers"])
+def test_a_package_loads_as_text_that_python_does_not_know_as_a_module(package: str) -> None:
+    """A dataclass, for one, looks up its own module in `sys.modules`, and would break here."""
+    exec(compile(shipped_source(package), "<sandbox>", "exec"), {"__name__": "not_a_known_module"})

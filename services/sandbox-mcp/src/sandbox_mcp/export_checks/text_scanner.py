@@ -22,6 +22,13 @@ from sandbox_mcp.export_checks.text_boundaries import (
 )
 
 
+def bytes_per_unit(encoding: str) -> int:
+    name = encoding.lower()
+    if name.startswith("utf-32"):
+        return 4
+    return 2 if name.startswith("utf-16") else 1
+
+
 class _IncrementalTextScanner:
     """H-2 + M-3 + L-2 + L-4: Strictly linear O(N) hybrid C-regex + `find` incremental raw + entity + XML/HTML-tag scanner."""
 
@@ -29,11 +36,7 @@ class _IncrementalTextScanner:
         self._enc = encoding
         self._extra = extra_regex
         self._skip = byte_offset
-        self._align = (
-            4
-            if encoding.lower().startswith("utf-32")
-            else (2 if encoding.lower().startswith("utf-16") else 1)
-        )
+        self._unit = bytes_per_unit(encoding)
         self._leftover = b""
         self._boundary_carry = ""
         self._simple_in_tag = False
@@ -154,14 +157,9 @@ class _IncrementalTextScanner:
                 return None
             raw_chunk = raw_chunk[self._skip :]
             self._skip = 0
-        buf = self._leftover + raw_chunk
-        if self._align > 1:
-            rem = len(buf) % self._align
-            if rem:
-                self._leftover = buf[-rem:]
-                buf = buf[:-rem]
-            else:
-                self._leftover = b""
-        if not buf:
+        whole = self._leftover + raw_chunk
+        end = len(whole) - len(whole) % self._unit
+        self._leftover = whole[end:]
+        if not end:
             return None
-        return self.feed_text(buf.decode(self._enc, errors="ignore"))
+        return self.feed_text(whole[:end].decode(self._enc, errors="ignore"))

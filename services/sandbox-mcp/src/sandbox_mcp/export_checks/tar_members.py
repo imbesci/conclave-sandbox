@@ -2,10 +2,40 @@ from __future__ import annotations
 
 import tarfile
 import threading
+from collections.abc import Iterator
 from typing import Any
 
 from sandbox_mcp.export_checks.cancelling import _check_server_abort
+from sandbox_mcp.export_checks.limits import _MAX_TAR_META_GAP
+from sandbox_mcp.export_checks.streams import _PrefixStream
 from sandbox_mcp.export_checks.xml_text import _scan_export_normalized
+
+
+def bytes_before_member(
+    member: tarfile.TarInfo, start: int, stream: _PrefixStream | None, data: bytes | None
+) -> bytes | None:
+    """What the tar holds between `start` and the data of this member, or None if that is more than allowed."""
+    if stream is not None:
+        return stream.slice_range(start, member.offset_data)
+    assert data is not None
+    if member.offset_data - start > _MAX_TAR_META_GAP:
+        return None
+    return data[start : member.offset_data]
+
+
+def end_of_member(member: tarfile.TarInfo) -> int:
+    return member.offset_data + (member.size if member.isfile() else 0)
+
+
+def hides_zip(data: bytes) -> bool:
+    return b"PK\x05\x06" in data or b"PK\x03\x04" in data
+
+
+def chunks_after(stream: _PrefixStream, offset: int) -> Iterator[bytes]:
+    """Everything after `offset`: what the stream has already given, and then the rest of it."""
+    yield stream.tail_from(offset)
+    while chunk := stream.read(262_144):
+        yield chunk
 
 
 def _read_bounded_single_copy(
@@ -58,29 +88,21 @@ def _validate_tar_member_and_meta(
         return f"{prefix}: archive contains oversized PAX metadata"
     if meta_bytes is None:
         return f"{prefix}: archive contains oversized tar metadata or padding"
-    if b"PK\x05\x06" in meta_bytes or b"PK\x03\x04" in meta_bytes:
+    if hides_zip(meta_bytes):
         return f"{prefix}: archive contains hidden ZIP payload in tar metadata"
-    if dlp_extra_regex is not None:
+    if dlp_extra_regex is None:
+        return None
+    labels = [
+        member.name,
+        member.uname or "",
+        member.gname or "",
+        member.linkname or "",
+        *(f"{key}={value}" for key, value in (member.pax_headers or {}).items()),
+    ]
+    for data in (meta_bytes, "\n".join(labels).encode("utf-8", errors="ignore")):
         blocked = _scan_export_normalized(
-            meta_bytes, extra_regex=dlp_extra_regex, deadline=deadline, cancel_event=cancel_event
+            data, extra_regex=dlp_extra_regex, deadline=deadline, cancel_event=cancel_event
         )
         if blocked:
             return blocked
-        meta_txt = "\n".join(
-            [
-                member.name,
-                member.uname or "",
-                member.gname or "",
-                member.linkname or "",
-                *(f"{k}={v}" for k, v in (member.pax_headers or {}).items()),
-            ]
-        )
-        blocked2 = _scan_export_normalized(
-            meta_txt.encode("utf-8", errors="ignore"),
-            extra_regex=dlp_extra_regex,
-            deadline=deadline,
-            cancel_event=cancel_event,
-        )
-        if blocked2:
-            return blocked2
     return None

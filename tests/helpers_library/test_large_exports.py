@@ -16,7 +16,7 @@ def test_binary_parts_large_exports_relationships_dates_and_formulas(tmp_path: P
 
     import pandas as pd
     from sandbox_mcp.office.audit import xlsx_parts
-    from sandbox_mcp.office.formulas import safety, tokens
+    from sandbox_mcp.office.formulas import new_functions, safety
     from sandbox_mcp.office.sanitizing import parts as office_parts
     from sandbox_mcp.office.zip_files import parts
 
@@ -104,8 +104,8 @@ def test_binary_parts_large_exports_relationships_dates_and_formulas(tmp_path: P
             f"blocked: {good[:60]} ({safety.explain_unsafe_excel_formula(good)})"
         )
     assert safety.is_safe_excel_formula("Sheet1!#REF!", require_leading_equals=False)
-    assert tokens._normalize_xlfn_formula("=FILTER(A1:A5,A1:A5>0)") == "=_xlfn._xlws.FILTER(A1:A5,A1:A5>0)"
-    assert tokens._normalize_xlfn_formula("=NETWORKDAYS.INTL(A1,B1,1)") == "=NETWORKDAYS.INTL(A1,B1,1)"
+    assert new_functions._normalize_xlfn_formula("=FILTER(A1:A5,A1:A5>0)") == "=_xlfn._xlws.FILTER(A1:A5,A1:A5>0)"
+    assert new_functions._normalize_xlfn_formula("=NETWORKDAYS.INTL(A1,B1,1)") == "=NETWORKDAYS.INTL(A1,B1,1)"
 
     hdr_m5, end_m5 = rep.add_table(
         ws,

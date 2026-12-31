@@ -125,7 +125,7 @@ async def test_snapshot_zipbomb_symlink_tarslip_and_approval_gate(core, stack, t
     import io
     import tarfile
 
-    from sandbox_mcp.export_checks.workspace_archives import MAX_SNAPSHOT_FILE_BYTES, _scan_tar_gz
+    from sandbox_mcp.export_checks.workspace_archives import MAX_SNAPSHOT_FILE_BYTES, _inspect_tar_gz
 
     s = stack["session"].url
 
@@ -135,8 +135,8 @@ async def test_snapshot_zipbomb_symlink_tarslip_and_approval_gate(core, stack, t
         info = tarfile.TarInfo("zeros.bin")
         info.size = len(raw)
         tf.addfile(info, io.BytesIO(raw))
-    assert "size limit" in (_scan_tar_gz(bomb_buf.getvalue()) or "")
-    assert "unreadable" in (_scan_tar_gz(b"\x1f\x8b\x08\x00corrupt-gzip-payload") or "")
+    assert "size limit" in (_inspect_tar_gz(bomb_buf.getvalue())[0] or "")
+    assert "unreadable" in (_inspect_tar_gz(b"\x1f\x8b\x08\x00corrupt-gzip-payload")[0] or "")
 
     sym_buf = io.BytesIO()
     with tarfile.open(fileobj=sym_buf, mode="w:gz") as tf:
@@ -144,14 +144,14 @@ async def test_snapshot_zipbomb_symlink_tarslip_and_approval_gate(core, stack, t
         si.type = tarfile.SYMTYPE
         si.linkname = "/etc/passwd"
         tf.addfile(si)
-    assert "link" in (_scan_tar_gz(sym_buf.getvalue()) or "")
+    assert "link" in (_inspect_tar_gz(sym_buf.getvalue())[0] or "")
 
     slip_buf = io.BytesIO()
     with tarfile.open(fileobj=slip_buf, mode="w:gz") as tf:
         ti = tarfile.TarInfo("../../escape.txt")
         ti.size = 2
         tf.addfile(ti, io.BytesIO(b"hi"))
-    assert "unsafe path" in (_scan_tar_gz(slip_buf.getvalue()) or "")
+    assert "unsafe path" in (_inspect_tar_gz(slip_buf.getvalue())[0] or "")
 
     pol = core.post(
         f"{s}/v1/approval-policies",

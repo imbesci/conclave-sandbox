@@ -322,7 +322,7 @@ def test_formula_linear_time_and_pdf_table_wrapping_symbols():
 
 async def test_outer_dlp_scan_multipart_gzip_and_office_epoch_bounds(core, stack, world, task):
     """Opus 5.6 port audit regressions:
-    1. Outer raw bytes + multi-part gzip members + tar appended/PAX keys are ALWAYS caught by _scan_payload.
+    1. Outer raw bytes + multi-part gzip members + tar appended/PAX keys are ALWAYS caught by scan_payload.
     2. Private-room joined_epoch bounds block office_inspect, office_export_html, and office_mutate on pre-join artifacts."""
     import bz2
     import gzip
@@ -330,27 +330,27 @@ async def test_outer_dlp_scan_multipart_gzip_and_office_epoch_bounds(core, stack
     import lzma
     import tarfile
 
-    from sandbox_mcp.export_checks.payload_scan import _scan_payload
-    from sandbox_mcp.export_checks.workspace_archives import _scan_tar_gz
+    from sandbox_mcp.export_checks.payload_scan import scan_payload
+    from sandbox_mcp.export_checks.workspace_archives import _inspect_tar_gz
     from sandbox_mcp.office.docx.creating import create_docx
     from sandbox_mcp.office.provenance import DeliverableProvenance
 
     fake_key = b"AKIAIOSFODNN7EXAMPLE"
     benign = b"benign financial text\n"
 
-    assert _scan_payload(gzip.compress(benign) + fake_key) is not None
-    assert _scan_payload(bz2.compress(benign) + fake_key) is not None
-    assert _scan_payload(lzma.compress(benign) + fake_key) is not None
+    assert scan_payload(gzip.compress(benign) + fake_key) is not None
+    assert scan_payload(bz2.compress(benign) + fake_key) is not None
+    assert scan_payload(lzma.compress(benign) + fake_key) is not None
 
     tar_buf = io.BytesIO()
     with tarfile.open(fileobj=tar_buf, mode="w:") as tf:
         ti = tarfile.TarInfo("clean.txt")
         ti.size = len(benign)
         tf.addfile(ti, io.BytesIO(benign))
-    assert _scan_payload(tar_buf.getvalue() + fake_key) is not None
+    assert scan_payload(tar_buf.getvalue() + fake_key) is not None
 
     multipart_gz = gzip.compress(benign) + gzip.compress(b"second part " + fake_key)
-    assert _scan_payload(multipart_gz) is not None
+    assert scan_payload(multipart_gz) is not None
 
     snap_buf = io.BytesIO()
     with tarfile.open(fileobj=snap_buf, mode="w:gz") as tf:
@@ -358,12 +358,12 @@ async def test_outer_dlp_scan_multipart_gzip_and_office_epoch_bounds(core, stack
         ti = tarfile.TarInfo("sneaky.gz")
         ti.size = len(payload_gz)
         tf.addfile(ti, io.BytesIO(payload_gz))
-    assert _scan_tar_gz(snap_buf.getvalue()) is not None
+    assert _inspect_tar_gz(snap_buf.getvalue())[0] is not None
 
-    assert _scan_payload(gzip.compress(benign)) is None
-    assert _scan_payload(gzip.compress(benign) + gzip.compress(b"part two clean")) is None
-    assert _scan_payload(bz2.compress(benign)) is None
-    assert _scan_payload(lzma.compress(benign)) is None
+    assert scan_payload(gzip.compress(benign)) is None
+    assert scan_payload(gzip.compress(benign) + gzip.compress(b"part two clean")) is None
+    assert scan_payload(bz2.compress(benign)) is None
+    assert scan_payload(lzma.compress(benign)) is None
 
     import time
 
@@ -372,12 +372,12 @@ async def test_outer_dlp_scan_multipart_gzip_and_office_epoch_bounds(core, stack
         b'<b title=">"></b>AKIA<b title=">"></b>IOSFODNN7EXAMPLE',
         b"AKIA<!-- > -->IOSFODNN7EXAMPLE",
     ):
-        assert _scan_payload(tricky_xml) is not None, f"DLP missed {tricky_xml!r}"
+        assert scan_payload(tricky_xml) is not None, f"DLP missed {tricky_xml!r}"
 
     t_j = time.monotonic()
-    assert _scan_payload(b"eyJ" * 85_000) is None
+    assert scan_payload(b"eyJ" * 85_000) is None
     assert (time.monotonic() - t_j) < 0.5
-    assert _scan_payload(b"prefix eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhbmEifQ.sig_0123456789abcd") is not None
+    assert scan_payload(b"prefix eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhbmEifQ.sig_0123456789abcd") is not None
 
     s = stack["session"].url
     ep_room = core.post(
