@@ -449,6 +449,51 @@ def _write_built_in_deck(
     }
 
 
+def _built_in_theme(
+    theme: str | dict[str, Any] | None, brand: dict[str, Any] | None, norm_sections: list[dict[str, Any]]
+):
+    if any(norm["clone_slide"] is not None for norm in norm_sections):
+        raise ValueError("clone_slide requires template_path or template_artifact_id")
+
+    deck_theme = _resolve_pptx_theme(theme, brand=brand)
+    theme_xml = _build_pptx_theme_xml(
+        name=deck_theme.brand_name or deck_theme.name,
+        dk1=deck_theme.bg if deck_theme.is_dark else deck_theme.title,
+        lt1=deck_theme.title if deck_theme.is_dark else deck_theme.bg,
+        dk2=deck_theme.surface if deck_theme.is_dark else deck_theme.table_hdr_bg,
+        lt2=deck_theme.text if deck_theme.is_dark else deck_theme.surface,
+        accents=deck_theme.chart_palette,
+        major_font=deck_theme.heading_font,
+        minor_font=deck_theme.body_font,
+    )
+    return deck_theme, theme_xml
+
+
+def _append_provenance_slide(
+    title: str,
+    provenance: DeliverableProvenance,
+    total_slides,
+    slide_footer_wm,
+    deck_theme,
+    slide_cursor,
+    slides: list[tuple[str, str | None, list[tuple[str, str]]]],
+) -> None:
+    prov_xml, prov_rels = _build_pptx_prov_slide(
+        space_id=provenance.space_id,
+        epoch=provenance.epoch,
+        task_id=provenance.task_id,
+        root_task_id=provenance.root_task_id,
+        generated_at=provenance.generated_at,
+        sources=list(provenance.sources or []),
+        deck_title=title,
+        slide_num=slide_cursor,
+        total_slides=total_slides,
+        watermark=slide_footer_wm,
+        theme=deck_theme,
+    )
+    slides.append((prov_xml, None, prov_rels))
+
+
 def create_pptx(
     *,
     title: str,
@@ -727,20 +772,7 @@ def create_pptx(
             pack_icon_ctx,
         )
 
-    if any(norm["clone_slide"] is not None for norm in norm_sections):
-        raise ValueError("clone_slide requires template_path or template_artifact_id")
-
-    deck_theme = _resolve_pptx_theme(theme, brand=brand)
-    theme_xml = _build_pptx_theme_xml(
-        name=deck_theme.brand_name or deck_theme.name,
-        dk1=deck_theme.bg if deck_theme.is_dark else deck_theme.title,
-        lt1=deck_theme.title if deck_theme.is_dark else deck_theme.bg,
-        dk2=deck_theme.surface if deck_theme.is_dark else deck_theme.table_hdr_bg,
-        lt2=deck_theme.text if deck_theme.is_dark else deck_theme.surface,
-        accents=deck_theme.chart_palette,
-        major_font=deck_theme.heading_font,
-        minor_font=deck_theme.body_font,
-    )
+    deck_theme, theme_xml = _built_in_theme(theme, brand, norm_sections)
 
     parts = {
         "ppt/slideMasters/slideMaster1.xml": _pptx_slide_master_xml(is_dark=deck_theme.is_dark).encode(),
@@ -828,20 +860,9 @@ def create_pptx(
         slide_cursor += 1
 
     if include_provenance_slide:
-        prov_xml, prov_rels = _build_pptx_prov_slide(
-            space_id=provenance.space_id,
-            epoch=provenance.epoch,
-            task_id=provenance.task_id,
-            root_task_id=provenance.root_task_id,
-            generated_at=provenance.generated_at,
-            sources=list(provenance.sources or []),
-            deck_title=title,
-            slide_num=slide_cursor,
-            total_slides=total_slides,
-            watermark=slide_footer_wm,
-            theme=deck_theme,
+        _append_provenance_slide(
+            title, provenance, total_slides, slide_footer_wm, deck_theme, slide_cursor, slides
         )
-        slides.append((prov_xml, None, prov_rels))
 
     return _write_built_in_deck(
         title, provenance, template, build_warnings, parts, deck_theme, media_parts, slides

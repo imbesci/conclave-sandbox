@@ -84,6 +84,27 @@ def _draw_shape_box(
             draw.rectangle([px0, py0, px1, py1], fill=fill_rgba, outline=ln_rgba, width=ln_w_px)
 
 
+def _fill_table_cell(
+    draw: Any, clr_scheme: dict[str, str], clr_map: dict[str, str], emu_to_px_y, c_x0, c_y0, c_w, c_h, tc_pr
+) -> None:
+    if tc_pr is not None:
+        for btag, seg in (
+            ("lnT", [(c_x0, c_y0), (c_x0 + c_w, c_y0)]),
+            ("lnB", [(c_x0, c_y0 + c_h), (c_x0 + c_w, c_y0 + c_h)]),
+            ("lnL", [(c_x0, c_y0), (c_x0, c_y0 + c_h)]),
+            ("lnR", [(c_x0 + c_w, c_y0), (c_x0 + c_w, c_y0 + c_h)]),
+        ):
+            bel = tc_pr.find(f"{{{_NS_A}}}{btag}")
+            bf = _resolve_fill(bel, clr_scheme, clr_map) if bel is not None else None
+            if bf:
+                bw_emu = _safe_int(bel.get("w") if bel is not None else None, 9525)
+                draw.line(
+                    seg,
+                    fill=_hex_to_rgba(bf[0], bf[1]),
+                    width=max(1, min(12, round(bw_emu * emu_to_px_y))),
+                )
+
+
 def render_pptx_slides(
     data: bytes,
     *,
@@ -549,22 +570,7 @@ def render_pptx_slides(
                         draw.rectangle(
                             [c_x0, c_y0, c_x0 + c_w, c_y0 + c_h], fill=_hex_to_rgba(c_fill[0], c_fill[1])
                         )
-                    if tc_pr is not None:
-                        for btag, seg in (
-                            ("lnT", [(c_x0, c_y0), (c_x0 + c_w, c_y0)]),
-                            ("lnB", [(c_x0, c_y0 + c_h), (c_x0 + c_w, c_y0 + c_h)]),
-                            ("lnL", [(c_x0, c_y0), (c_x0, c_y0 + c_h)]),
-                            ("lnR", [(c_x0 + c_w, c_y0), (c_x0 + c_w, c_y0 + c_h)]),
-                        ):
-                            bel = tc_pr.find(f"{{{_NS_A}}}{btag}")
-                            bf = _resolve_fill(bel, clr_scheme, clr_map) if bel is not None else None
-                            if bf:
-                                bw_emu = _safe_int(bel.get("w") if bel is not None else None, 9525)
-                                draw.line(
-                                    seg,
-                                    fill=_hex_to_rgba(bf[0], bf[1]),
-                                    width=max(1, min(12, round(bw_emu * emu_to_px_y))),
-                                )
+                    _fill_table_cell(draw, clr_scheme, clr_map, emu_to_px_y, c_x0, c_y0, c_w, c_h, tc_pr)
                     ctx = tc.find(f"{{{_NS_A}}}txBody")
                     if ctx is not None:
                         mar_l = (

@@ -250,6 +250,128 @@ def _save_figure(
     return buf.getvalue()
 
 
+def _clean_series(
+    labels, raw_series, bg_c, palette, font_chain, fig, ax
+) -> list[tuple[str, list[float | None], str]]:
+    import matplotlib.pyplot as plt
+
+    fig.patch.set_facecolor(bg_c)
+    ax.set_facecolor(bg_c)
+    plt.rcParams["font.sans-serif"] = font_chain
+
+    series_clean: list[tuple[str, list[float | None], str]] = []
+    for idx, s in enumerate(raw_series):
+        if not isinstance(s, dict):
+            continue
+        vals = [_chart_number(v) for v in (s.get("values") or [])[: len(labels)]]
+        vals += [None] * (len(labels) - len(vals))
+        clr = str(s.get("color") or "").lstrip("#")
+        color_hex = f"#{clr}" if re.fullmatch(r"[0-9A-Fa-f]{6}", clr) else palette[idx % len(palette)]
+        series_clean.append((str(s.get("name") or f"Series {idx + 1}"), vals, color_hex))
+    return series_clean
+
+
+def _draw_chart(
+    chart: dict[str, Any],
+    theme: DeckTheme,
+    marks,
+    ctype,
+    labels,
+    prefix,
+    suffix,
+    cs,
+    fg_c,
+    muted_c,
+    grid_c,
+    palette,
+    ax,
+    series_clean: list[tuple[str, list[float | None], str]],
+    every,
+) -> None:
+    from sandbox_mcp.sandbox_helpers.waterfall import waterfall_totals
+
+    x_idx = list(range(len(labels)))
+    if ctype in ("horizontal_bar", "hbar"):
+        n_s = len(series_clean)
+        bar_h = 0.66 / max(1, n_s)
+        lo, hi = min(0.0, *every), max(0.0, *every)
+        span = (hi - lo) or 1.0
+        for si, (sname, vals, clr) in enumerate(series_clean):
+            given = [(i + (si - (n_s - 1) / 2) * bar_h, v) for i, v in enumerate(vals) if v is not None]
+            ax.barh(
+                [o for o, _ in given],
+                [v for _, v in given],
+                height=bar_h * 0.9,
+                label=sname,
+                color=clr,
+                zorder=3,
+            )
+            for o, v in given:
+                ax.text(
+                    v + span * (0.015 if v >= 0 else -0.015),
+                    o,
+                    _fmt_val(v, prefix, suffix),
+                    va="center",
+                    ha="left" if v >= 0 else "right",
+                    fontsize=8.5 * cs,
+                    fontweight="bold",
+                    color=fg_c,
+                )
+        ax.set_yticks(x_idx)
+        ax.set_yticklabels([lbl[:26] for lbl in labels], fontsize=9 * cs, color=fg_c)
+        ax.grid(axis="x", linestyle="--", linewidth=0.7 * cs, color=grid_c, zorder=0)
+        ax.set_ylim(len(labels) - 0.5, -0.5)
+        ax.set_xlim(lo - span * 0.22 if lo < 0 else 0, hi + span * 0.22 if hi > 0 or lo == 0 else 0)
+        if lo < 0:
+            ax.axvline(0, color=muted_c, linewidth=0.9 * cs, zorder=4)
+        ax.xaxis.set_visible(False)
+    elif ctype == "stacked_bar":
+        _draw_stacked_totals(labels, prefix, suffix, cs, fg_c, muted_c, grid_c, ax, series_clean, x_idx)
+    elif ctype == "waterfall":
+        _, steps, _ = series_clean[0]
+        vals = [v or 0.0 for v in steps]
+        n_v = len(vals)
+        given = chart.get("totals")
+        if isinstance(given, list):
+            totals = {i + n_v if i < 0 else i for i in given if isinstance(i, int) and -n_v <= i < n_v}
+        else:
+            totals = waterfall_totals(labels, vals, marks)
+        running = 0.0
+        for i, v in enumerate(vals):
+            if steps[i] is None:
+                continue
+            if i in totals:
+                bot, h = 0.0, v
+                clr = palette[0] if i == 0 else f"#{theme.table_hdr_bg}"
+                running = v
+            else:
+                bot = running if v >= 0 else running + v
+                h = abs(v)
+                clr = f"#{theme.positive}" if v >= 0 else f"#{theme.negative}"
+                running += v
+            ax.bar(i, h, bottom=bot, width=0.56, color=clr, zorder=3)
+            top_y = bot + h
+            lbl_s = ("+" if v > 0 and i not in totals else "") + _fmt_val(v, prefix, suffix)
+            ax.text(
+                i,
+                top_y + (max(abs(x) for x in vals) or 1.0) * 0.02,
+                lbl_s,
+                ha="center",
+                va="bottom",
+                fontsize=8.5 * cs,
+                fontweight="bold",
+                color=fg_c,
+            )
+        ax.set_xticks(x_idx)
+        ax.set_xticklabels([lbl[:15] for lbl in labels], fontsize=9 * cs, color=fg_c)
+        ax.set_xlim(-0.6, len(labels) - 0.4)
+        ax.grid(axis="y", linestyle="--", linewidth=0.7 * cs, color=grid_c, zorder=0)
+    else:
+        _draw_lines(ctype, labels, prefix, suffix, cs, fg_c, grid_c, ax, series_clean, every, x_idx)
+
+    _style_axes(cs, fg_c, muted_c, grid_c, ax, series_clean)
+
+
 def _render_chart_png(
     chart: dict[str, Any],
     width_emu: int,
@@ -268,8 +390,6 @@ def _render_chart_png(
         import matplotlib.pyplot as plt
     except Exception:
         return None
-
-    from sandbox_mcp.sandbox_helpers.waterfall import waterfall_totals
 
     marks, ctype, labels, raw_series = _read_chart_data(chart)
 
@@ -299,19 +419,7 @@ def _render_chart_png(
 
     fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=220)
     try:
-        fig.patch.set_facecolor(bg_c)
-        ax.set_facecolor(bg_c)
-        plt.rcParams["font.sans-serif"] = font_chain
-
-        series_clean: list[tuple[str, list[float | None], str]] = []
-        for idx, s in enumerate(raw_series):
-            if not isinstance(s, dict):
-                continue
-            vals = [_chart_number(v) for v in (s.get("values") or [])[: len(labels)]]
-            vals += [None] * (len(labels) - len(vals))
-            clr = str(s.get("color") or "").lstrip("#")
-            color_hex = f"#{clr}" if re.fullmatch(r"[0-9A-Fa-f]{6}", clr) else palette[idx % len(palette)]
-            series_clean.append((str(s.get("name") or f"Series {idx + 1}"), vals, color_hex))
+        series_clean = _clean_series(labels, raw_series, bg_c, palette, font_chain, fig, ax)
 
         every = [v for _, vs, _ in series_clean for v in vs if v is not None]
         if not every:
@@ -360,92 +468,23 @@ def _render_chart_png(
                 ax.text(0, -0.14, "Total", ha="center", va="center", fontsize=8.5 * cs, color=muted_c)
             ax.set_aspect("equal")
         else:
-            x_idx = list(range(len(labels)))
-            if ctype in ("horizontal_bar", "hbar"):
-                n_s = len(series_clean)
-                bar_h = 0.66 / max(1, n_s)
-                lo, hi = min(0.0, *every), max(0.0, *every)
-                span = (hi - lo) or 1.0
-                for si, (sname, vals, clr) in enumerate(series_clean):
-                    given = [
-                        (i + (si - (n_s - 1) / 2) * bar_h, v) for i, v in enumerate(vals) if v is not None
-                    ]
-                    ax.barh(
-                        [o for o, _ in given],
-                        [v for _, v in given],
-                        height=bar_h * 0.9,
-                        label=sname,
-                        color=clr,
-                        zorder=3,
-                    )
-                    for o, v in given:
-                        ax.text(
-                            v + span * (0.015 if v >= 0 else -0.015),
-                            o,
-                            _fmt_val(v, prefix, suffix),
-                            va="center",
-                            ha="left" if v >= 0 else "right",
-                            fontsize=8.5 * cs,
-                            fontweight="bold",
-                            color=fg_c,
-                        )
-                ax.set_yticks(x_idx)
-                ax.set_yticklabels([lbl[:26] for lbl in labels], fontsize=9 * cs, color=fg_c)
-                ax.grid(axis="x", linestyle="--", linewidth=0.7 * cs, color=grid_c, zorder=0)
-                ax.set_ylim(len(labels) - 0.5, -0.5)
-                ax.set_xlim(lo - span * 0.22 if lo < 0 else 0, hi + span * 0.22 if hi > 0 or lo == 0 else 0)
-                if lo < 0:
-                    ax.axvline(0, color=muted_c, linewidth=0.9 * cs, zorder=4)
-                ax.xaxis.set_visible(False)
-            elif ctype == "stacked_bar":
-                _draw_stacked_totals(
-                    labels, prefix, suffix, cs, fg_c, muted_c, grid_c, ax, series_clean, x_idx
-                )
-            elif ctype == "waterfall":
-                _, steps, _ = series_clean[0]
-                vals = [v or 0.0 for v in steps]
-                n_v = len(vals)
-                given = chart.get("totals")
-                if isinstance(given, list):
-                    totals = {
-                        i + n_v if i < 0 else i for i in given if isinstance(i, int) and -n_v <= i < n_v
-                    }
-                else:
-                    totals = waterfall_totals(labels, vals, marks)
-                running = 0.0
-                for i, v in enumerate(vals):
-                    if steps[i] is None:
-                        continue
-                    if i in totals:
-                        bot, h = 0.0, v
-                        clr = palette[0] if i == 0 else f"#{theme.table_hdr_bg}"
-                        running = v
-                    else:
-                        bot = running if v >= 0 else running + v
-                        h = abs(v)
-                        clr = f"#{theme.positive}" if v >= 0 else f"#{theme.negative}"
-                        running += v
-                    ax.bar(i, h, bottom=bot, width=0.56, color=clr, zorder=3)
-                    top_y = bot + h
-                    lbl_s = ("+" if v > 0 and i not in totals else "") + _fmt_val(v, prefix, suffix)
-                    ax.text(
-                        i,
-                        top_y + (max(abs(x) for x in vals) or 1.0) * 0.02,
-                        lbl_s,
-                        ha="center",
-                        va="bottom",
-                        fontsize=8.5 * cs,
-                        fontweight="bold",
-                        color=fg_c,
-                    )
-                ax.set_xticks(x_idx)
-                ax.set_xticklabels([lbl[:15] for lbl in labels], fontsize=9 * cs, color=fg_c)
-                ax.set_xlim(-0.6, len(labels) - 0.4)
-                ax.grid(axis="y", linestyle="--", linewidth=0.7 * cs, color=grid_c, zorder=0)
-            else:
-                _draw_lines(ctype, labels, prefix, suffix, cs, fg_c, grid_c, ax, series_clean, every, x_idx)
-
-            _style_axes(cs, fg_c, muted_c, grid_c, ax, series_clean)
+            _draw_chart(
+                chart,
+                theme,
+                marks,
+                ctype,
+                labels,
+                prefix,
+                suffix,
+                cs,
+                fg_c,
+                muted_c,
+                grid_c,
+                palette,
+                ax,
+                series_clean,
+                every,
+            )
 
         return _save_figure(theme, ctype, ctitle, cs, bg_c, fig, ax, series_clean)
     except Exception:

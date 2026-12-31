@@ -448,6 +448,299 @@ def _add_plain_text_body(
         )
 
 
+def _add_image_and_side_content(
+    seq: _ShapeSeq,
+    box_x: int,
+    box_w: int,
+    theme: DeckTheme,
+    media_out: list[tuple[str, bytes]],
+    media_counter: list[int],
+    extra_rels: list[tuple[str, str]],
+    slide_image: SlideImageAsset | None,
+    s,
+    shapes: list[str],
+    cur_y,
+    table,
+    bullets,
+    text,
+    avail_h,
+) -> None:
+    has_side = bool(bullets or text or table)
+    pos = (slide_image.position or "right").strip().lower()
+    cap_h = _sc(250_000, s) if slide_image.caption else 0
+    if has_side and pos in ("right", "left"):
+        img_w = int(box_w * 0.48)
+        gap = _sc(220_000, s)
+        txt_w = box_w - img_w - gap
+        img_x = (box_x + txt_w + gap) if pos == "right" else box_x
+        txt_x = box_x if pos == "right" else (box_x + img_w + gap)
+        img_y, img_h = cur_y, avail_h - cap_h
+        txt_y, txt_h = cur_y, avail_h
+    elif has_side and pos == "top":
+        img_w, img_x = box_w, box_x
+        img_h = int(avail_h * 0.56) - cap_h
+        img_y = cur_y
+        txt_x, txt_w = box_x, box_w
+        txt_y = cur_y + img_h + cap_h + _sc(140_000, s)
+        txt_h = max(_sc(500_000, s), (cur_y + avail_h) - txt_y)
+    else:
+        img_x, img_y, img_w, img_h = box_x, cur_y, box_w, avail_h - cap_h
+        txt_x = txt_y = txt_w = txt_h = 0
+
+    media_counter[0] += 1
+    m_ext = "jpg" if slide_image.ext == "jpeg" else "png"
+    m_name = f"slide_img{media_counter[0]}.{m_ext}"
+    media_out.append((f"ppt/media/{m_name}", slide_image.data))
+    rid = _next_extra_rid(extra_rels)
+    extra_rels.append((rid, f"../media/{m_name}"))
+    shapes.append(
+        _rect_shape(
+            seq,
+            "ImageFrame",
+            img_x,
+            img_y,
+            img_w,
+            img_h,
+            fill=theme.surface,
+            border=theme.border,
+            border_w=_sc(9525, s),
+            rounded=True,
+            radius_adj=2500,
+        )
+    )
+    pad_i = _sc(45_000, s)
+    px, py, pw, ph, srect = fit_image_box(
+        slide_image.width_px,
+        slide_image.height_px,
+        img_x + pad_i,
+        img_y + pad_i,
+        max(100_000, img_w - 2 * pad_i),
+        max(100_000, img_h - 2 * pad_i),
+        fit=slide_image.fit,
+    )
+    shapes.append(_pic_shape(seq, "SlideImage", rid, px, py, pw, ph, src_rect=srect))
+    if slide_image.caption:
+        shapes.append(
+            _text_shape(
+                seq,
+                "ImageCaption",
+                img_x,
+                img_y + img_h + _sc(30_000, s),
+                img_w,
+                cap_h - _sc(30_000, s),
+                [
+                    _para(
+                        slide_image.caption,
+                        sz=_fs(900, s),
+                        color=theme.muted,
+                        align="ctr",
+                        parse_bold=False,
+                        font=theme.body_font,
+                    )
+                ],
+            )
+        )
+    if has_side and txt_w > 0:
+        if table:
+            shapes.append(_table_shape(seq, "ImgSideTable", txt_x, txt_y, txt_w, txt_h, table, theme))
+        else:
+            _add_side_text_beside_chart(seq, theme, s, shapes, bullets, text, txt_w, txt_x, txt_y, txt_h)
+
+
+def _add_chart_card(
+    seq: _ShapeSeq,
+    box_x: int,
+    theme: DeckTheme,
+    s,
+    shapes: list[str],
+    cur_y,
+    avail_h,
+    chart_w,
+    chart_card_fill,
+) -> None:
+    shapes.append(
+        _rect_shape(
+            seq,
+            "ChartFrame",
+            box_x,
+            cur_y,
+            chart_w,
+            avail_h,
+            fill=chart_card_fill,
+            border=theme.border,
+            border_w=_sc(9525, s),
+            rounded=True,
+            radius_adj=3000,
+        )
+    )
+
+
+def _measure_comparison_strip(s, rem_h, strip_bar_h, left_b, right_b, half_w):
+    hdr_h = _sc(360_000, s)
+    fit_sz = _estimate_fit_font_sz(
+        left_b if len(left_b) >= len(right_b) else right_b,
+        max(300_000, half_w - _sc(180_000, s)),
+        max(_sc(400_000, s), rem_h - strip_bar_h - hdr_h - _sc(240_000, s)),
+        base_sz=_fs(1150, s),
+        min_sz=_fs(900, s),
+        extra_para_pt=5.5 * s,
+    )
+    need_l = _estimate_text_block_h_emu(
+        left_b,
+        max(300_000, half_w - _sc(180_000, s)),
+        sz_hundredths=fit_sz,
+        spc_aft_hundredths=_fs(550, s),
+    )
+    need_r = _estimate_text_block_h_emu(
+        right_b,
+        max(300_000, half_w - _sc(180_000, s)),
+        sz_hundredths=fit_sz,
+        spc_aft_hundredths=_fs(550, s),
+    )
+    strip_h = min(
+        rem_h,
+        max(_sc(1_050_000, s), strip_bar_h + hdr_h + max(need_l, need_r) + _sc(340_000, s)),
+    )
+    return hdr_h, fit_sz, strip_h
+
+
+def _add_strip_card(
+    seq: _ShapeSeq, box_x: int, box_w: int, theme: DeckTheme, s, shapes: list[str], strip_h, strip_y
+) -> None:
+    shapes.append(
+        _rect_shape(
+            seq,
+            "TblSideCard",
+            box_x,
+            strip_y,
+            box_w,
+            strip_h,
+            fill=theme.surface,
+            border=theme.border,
+            border_w=_sc(9525, s),
+            rounded=True,
+            radius_adj=3800,
+        )
+    )
+
+
+def _add_strip_bar(
+    seq: _ShapeSeq, box_x: int, box_w: int, theme: DeckTheme, s, shapes: list[str], strip_bar_h, strip_y
+) -> None:
+    shapes.append(
+        _rect_shape(
+            seq,
+            "TblSideBar",
+            box_x + _sc(95_000, s),
+            strip_y,
+            max(100_000, box_w - _sc(190_000, s)),
+            strip_bar_h,
+            fill=theme.accent,
+            fill_scheme="accent1",
+            theme=theme,
+        )
+    )
+
+
+def _add_strip_heading(
+    seq: _ShapeSeq,
+    box_x: int,
+    box_w: int,
+    theme: DeckTheme,
+    s,
+    shapes: list[str],
+    strip_bar_h,
+    hdr_sz,
+    hdr_h,
+    strip_y,
+) -> None:
+    shapes.append(
+        _text_shape(
+            seq,
+            "TblSideHdr",
+            box_x + _sc(170_000, s),
+            strip_y + strip_bar_h + _sc(85_000, s),
+            box_w - _sc(340_000, s),
+            hdr_h,
+            [
+                _para(
+                    "Key Actions & Highlights",
+                    sz=hdr_sz,
+                    color=theme.title,
+                    bold=True,
+                    parse_bold=False,
+                    font=theme.heading_font,
+                )
+            ],
+        )
+    )
+
+
+def _add_table_beside_text(
+    seq: _ShapeSeq,
+    box_x: int,
+    box_w: int,
+    theme: DeckTheme,
+    s,
+    shapes: list[str],
+    cur_y,
+    table,
+    bullets,
+    text,
+    avail_h,
+    side_by_side_tbl_w,
+) -> None:
+    tbl_w = side_by_side_tbl_w
+    gap = _sc(220_000, s)
+    side_x = box_x + tbl_w + gap
+    side_w = box_w - tbl_w - gap
+    bar_h = _sc(48_000, s)
+    side_inner_w = max(300_000, side_w - _sc(340_000, s))
+    all_s = ([text] if text else []) + bullets
+    fit_sz = _estimate_fit_font_sz(
+        all_s,
+        max(260_000, side_inner_w - _sc(160_000, s)),
+        avail_h - _sc(560_000, s),
+        base_sz=_fs(1200, s),
+        min_sz=_fs(900, s),
+        extra_para_pt=6.0 * s,
+    )
+    need_side_h = (
+        bar_h
+        + _sc(480_000, s)
+        + _estimate_text_block_h_emu(
+            all_s,
+            max(260_000, side_inner_w - _sc(160_000, s)),
+            sz_hundredths=fit_sz,
+            spc_aft_hundredths=_fs(600, s),
+        )
+        + _sc(340_000, s)
+    )
+    target_side_h = min(avail_h, max(int(avail_h * 0.46), need_side_h))
+    tbl_xml, actual_tbl_h = _table_shape_sized(
+        seq, "DataTable", box_x, cur_y, tbl_w, avail_h, table, theme, target_min_h=target_side_h
+    )
+    pair_h = min(avail_h, max(actual_tbl_h, target_side_h))
+    y_shift = max(0, (avail_h - pair_h) // 3) if pair_h < int(avail_h * 0.86) else 0
+    if y_shift > 0:
+        tbl_xml, actual_tbl_h = _table_shape_sized(
+            seq,
+            "DataTable",
+            box_x,
+            cur_y + y_shift,
+            tbl_w,
+            avail_h - y_shift,
+            table,
+            theme,
+            target_min_h=pair_h,
+        )
+    pair_y = cur_y + y_shift
+    shapes.append(tbl_xml)
+    _add_side_panel_beside_image(
+        seq, theme, s, shapes, bullets, text, fit_sz, side_x, side_w, bar_h, pair_h, pair_y
+    )
+
+
 def _render_slide_body_components(
     seq: _ShapeSeq,
     sec: dict[str, Any],
@@ -523,86 +816,23 @@ def _render_slide_body_components(
     bg_is_tinted = (not theme.is_dark) and (relative_luminance(theme.bg) < 0.86)
 
     if slide_image is not None and not chart:
-        has_side = bool(bullets or text or table)
-        pos = (slide_image.position or "right").strip().lower()
-        cap_h = _sc(250_000, s) if slide_image.caption else 0
-        if has_side and pos in ("right", "left"):
-            img_w = int(box_w * 0.48)
-            gap = _sc(220_000, s)
-            txt_w = box_w - img_w - gap
-            img_x = (box_x + txt_w + gap) if pos == "right" else box_x
-            txt_x = box_x if pos == "right" else (box_x + img_w + gap)
-            img_y, img_h = cur_y, avail_h - cap_h
-            txt_y, txt_h = cur_y, avail_h
-        elif has_side and pos == "top":
-            img_w, img_x = box_w, box_x
-            img_h = int(avail_h * 0.56) - cap_h
-            img_y = cur_y
-            txt_x, txt_w = box_x, box_w
-            txt_y = cur_y + img_h + cap_h + _sc(140_000, s)
-            txt_h = max(_sc(500_000, s), (cur_y + avail_h) - txt_y)
-        else:
-            img_x, img_y, img_w, img_h = box_x, cur_y, box_w, avail_h - cap_h
-            txt_x = txt_y = txt_w = txt_h = 0
-
-        media_counter[0] += 1
-        m_ext = "jpg" if slide_image.ext == "jpeg" else "png"
-        m_name = f"slide_img{media_counter[0]}.{m_ext}"
-        media_out.append((f"ppt/media/{m_name}", slide_image.data))
-        rid = _next_extra_rid(extra_rels)
-        extra_rels.append((rid, f"../media/{m_name}"))
-        shapes.append(
-            _rect_shape(
-                seq,
-                "ImageFrame",
-                img_x,
-                img_y,
-                img_w,
-                img_h,
-                fill=theme.surface,
-                border=theme.border,
-                border_w=_sc(9525, s),
-                rounded=True,
-                radius_adj=2500,
-            )
+        _add_image_and_side_content(
+            seq,
+            box_x,
+            box_w,
+            theme,
+            media_out,
+            media_counter,
+            extra_rels,
+            slide_image,
+            s,
+            shapes,
+            cur_y,
+            table,
+            bullets,
+            text,
+            avail_h,
         )
-        pad_i = _sc(45_000, s)
-        px, py, pw, ph, srect = fit_image_box(
-            slide_image.width_px,
-            slide_image.height_px,
-            img_x + pad_i,
-            img_y + pad_i,
-            max(100_000, img_w - 2 * pad_i),
-            max(100_000, img_h - 2 * pad_i),
-            fit=slide_image.fit,
-        )
-        shapes.append(_pic_shape(seq, "SlideImage", rid, px, py, pw, ph, src_rect=srect))
-        if slide_image.caption:
-            shapes.append(
-                _text_shape(
-                    seq,
-                    "ImageCaption",
-                    img_x,
-                    img_y + img_h + _sc(30_000, s),
-                    img_w,
-                    cap_h - _sc(30_000, s),
-                    [
-                        _para(
-                            slide_image.caption,
-                            sz=_fs(900, s),
-                            color=theme.muted,
-                            align="ctr",
-                            parse_bold=False,
-                            font=theme.body_font,
-                        )
-                    ],
-                )
-            )
-        if has_side and txt_w > 0:
-            if table:
-                shapes.append(_table_shape(seq, "ImgSideTable", txt_x, txt_y, txt_w, txt_h, table, theme))
-            else:
-                _add_side_text_beside_chart(seq, theme, s, shapes, bullets, text, txt_w, txt_x, txt_y, txt_h)
     elif chart:
         has_side_text = bool(bullets or text or table)
         if has_side_text:
@@ -623,21 +853,7 @@ def _render_slide_body_components(
             extra_rels.append((rid, f"../media/{media_name}"))
             chart_card_fill = theme.surface if bg_is_tinted else theme.bg
             pad_c = _sc(60_000, s)
-            shapes.append(
-                _rect_shape(
-                    seq,
-                    "ChartFrame",
-                    box_x,
-                    cur_y,
-                    chart_w,
-                    avail_h,
-                    fill=chart_card_fill,
-                    border=theme.border,
-                    border_w=_sc(9525, s),
-                    rounded=True,
-                    radius_adj=3000,
-                )
-            )
+            _add_chart_card(seq, box_x, theme, s, shapes, cur_y, avail_h, chart_w, chart_card_fill)
             shapes.append(
                 _pic_shape(
                     seq,
@@ -683,30 +899,8 @@ def _render_slide_body_components(
                     col_gap = _sc(240_000, s)
                     half_w = (box_w - _sc(340_000, s) - col_gap) // 2
                     hdr_sz = _fs(1300, s)
-                    hdr_h = _sc(360_000, s)
-                    fit_sz = _estimate_fit_font_sz(
-                        left_b if len(left_b) >= len(right_b) else right_b,
-                        max(300_000, half_w - _sc(180_000, s)),
-                        max(_sc(400_000, s), rem_h - strip_bar_h - hdr_h - _sc(240_000, s)),
-                        base_sz=_fs(1150, s),
-                        min_sz=_fs(900, s),
-                        extra_para_pt=5.5 * s,
-                    )
-                    need_l = _estimate_text_block_h_emu(
-                        left_b,
-                        max(300_000, half_w - _sc(180_000, s)),
-                        sz_hundredths=fit_sz,
-                        spc_aft_hundredths=_fs(550, s),
-                    )
-                    need_r = _estimate_text_block_h_emu(
-                        right_b,
-                        max(300_000, half_w - _sc(180_000, s)),
-                        sz_hundredths=fit_sz,
-                        spc_aft_hundredths=_fs(550, s),
-                    )
-                    strip_h = min(
-                        rem_h,
-                        max(_sc(1_050_000, s), strip_bar_h + hdr_h + max(need_l, need_r) + _sc(340_000, s)),
+                    hdr_h, fit_sz, strip_h = _measure_comparison_strip(
+                        s, rem_h, strip_bar_h, left_b, right_b, half_w
                     )
                 else:
                     hdr_sz = _fs(1300, s)
@@ -738,54 +932,9 @@ def _render_slide_body_components(
                     )
                 shapes.append(tbl_xml)
                 strip_y = cur_y + y_shift + actual_tbl_h + stack_gap
-                shapes.append(
-                    _rect_shape(
-                        seq,
-                        "TblSideCard",
-                        box_x,
-                        strip_y,
-                        box_w,
-                        strip_h,
-                        fill=theme.surface,
-                        border=theme.border,
-                        border_w=_sc(9525, s),
-                        rounded=True,
-                        radius_adj=3800,
-                    )
-                )
-                shapes.append(
-                    _rect_shape(
-                        seq,
-                        "TblSideBar",
-                        box_x + _sc(95_000, s),
-                        strip_y,
-                        max(100_000, box_w - _sc(190_000, s)),
-                        strip_bar_h,
-                        fill=theme.accent,
-                        fill_scheme="accent1",
-                        theme=theme,
-                    )
-                )
-                shapes.append(
-                    _text_shape(
-                        seq,
-                        "TblSideHdr",
-                        box_x + _sc(170_000, s),
-                        strip_y + strip_bar_h + _sc(85_000, s),
-                        box_w - _sc(340_000, s),
-                        hdr_h,
-                        [
-                            _para(
-                                "Key Actions & Highlights",
-                                sz=hdr_sz,
-                                color=theme.title,
-                                bold=True,
-                                parse_bold=False,
-                                font=theme.heading_font,
-                            )
-                        ],
-                    )
-                )
+                _add_strip_card(seq, box_x, box_w, theme, s, shapes, strip_h, strip_y)
+                _add_strip_bar(seq, box_x, box_w, theme, s, shapes, strip_bar_h, strip_y)
+                _add_strip_heading(seq, box_x, box_w, theme, s, shapes, strip_bar_h, hdr_sz, hdr_h, strip_y)
                 body_sy = strip_y + strip_bar_h + hdr_h + _sc(45_000, s)
                 body_sh = max(_sc(300_000, s), (strip_y + strip_h) - body_sy - _sc(95_000, s))
                 if use_two_col:
@@ -858,54 +1007,19 @@ def _render_slide_body_components(
                         )
                     )
             else:
-                tbl_w = side_by_side_tbl_w
-                gap = _sc(220_000, s)
-                side_x = box_x + tbl_w + gap
-                side_w = box_w - tbl_w - gap
-                bar_h = _sc(48_000, s)
-                side_inner_w = max(300_000, side_w - _sc(340_000, s))
-                all_s = ([text] if text else []) + bullets
-                fit_sz = _estimate_fit_font_sz(
-                    all_s,
-                    max(260_000, side_inner_w - _sc(160_000, s)),
-                    avail_h - _sc(560_000, s),
-                    base_sz=_fs(1200, s),
-                    min_sz=_fs(900, s),
-                    extra_para_pt=6.0 * s,
-                )
-                need_side_h = (
-                    bar_h
-                    + _sc(480_000, s)
-                    + _estimate_text_block_h_emu(
-                        all_s,
-                        max(260_000, side_inner_w - _sc(160_000, s)),
-                        sz_hundredths=fit_sz,
-                        spc_aft_hundredths=_fs(600, s),
-                    )
-                    + _sc(340_000, s)
-                )
-                target_side_h = min(avail_h, max(int(avail_h * 0.46), need_side_h))
-                tbl_xml, actual_tbl_h = _table_shape_sized(
-                    seq, "DataTable", box_x, cur_y, tbl_w, avail_h, table, theme, target_min_h=target_side_h
-                )
-                pair_h = min(avail_h, max(actual_tbl_h, target_side_h))
-                y_shift = max(0, (avail_h - pair_h) // 3) if pair_h < int(avail_h * 0.86) else 0
-                if y_shift > 0:
-                    tbl_xml, actual_tbl_h = _table_shape_sized(
-                        seq,
-                        "DataTable",
-                        box_x,
-                        cur_y + y_shift,
-                        tbl_w,
-                        avail_h - y_shift,
-                        table,
-                        theme,
-                        target_min_h=pair_h,
-                    )
-                pair_y = cur_y + y_shift
-                shapes.append(tbl_xml)
-                _add_side_panel_beside_image(
-                    seq, theme, s, shapes, bullets, text, fit_sz, side_x, side_w, bar_h, pair_h, pair_y
+                _add_table_beside_text(
+                    seq,
+                    box_x,
+                    box_w,
+                    theme,
+                    s,
+                    shapes,
+                    cur_y,
+                    table,
+                    bullets,
+                    text,
+                    avail_h,
+                    side_by_side_tbl_w,
                 )
         else:
             _add_table_with_footnote(seq, box_x, box_w, theme, s, shapes, cur_y, table, avail_h)

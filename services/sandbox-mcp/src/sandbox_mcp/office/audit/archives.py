@@ -249,6 +249,133 @@ def _find_dangerous_parts(
             )
 
 
+def _read_content_types(
+    max_entry_bytes: int,
+    deadline: float | None,
+    cancel_event: threading.Event | None,
+    zf,
+    info_by_low: dict[str, zipfile.ZipInfo],
+    seen_ns_prefixes: set[str],
+    seen_ns_uris: set[str],
+) -> dict[str, Any]:
+    with zf.open(info_by_low["[content_types].xml"], "r") as ctf:
+        ct_info = _parse_content_types_stream(
+            _BoundedZipStream(
+                ctf,
+                max_entry_bytes=min(max_entry_bytes, _MAX_METADATA_PART_BYTES),
+                deadline=deadline,
+                cancel_event=cancel_event,
+            ),
+            deadline=deadline,
+            cancel_event=cancel_event,
+            seen_ns_prefixes=seen_ns_prefixes,
+            seen_ns_uris=seen_ns_uris,
+        )
+    return ct_info
+
+
+def _note_relationship_target(
+    ct_info: dict[str, Any],
+    spreadsheet_rel_targets: set[str],
+    non_image_rel_targets: set[str],
+    has_binary_workbook,
+    res_low,
+    rsuffix,
+):
+    if rsuffix in _SPREADSHEET_REL_SUFFIXES:
+        spreadsheet_rel_targets.add(res_low)
+    if rsuffix != "image":
+        non_image_rel_targets.add(res_low)
+    if rsuffix in ("officedocument", "workbook"):
+        tgt_ext = posixpath.splitext(res_low)[1].lstrip(".").lower()
+        is_non_xml_wb = (
+            tgt_ext == "bin"
+            or res_low in ct_info["non_xml_parts"]
+            or (tgt_ext in ct_info["non_xml_exts"] and res_low not in ct_info["xml_parts"])
+        )
+        if is_non_xml_wb:
+            has_binary_workbook = True
+    return has_binary_workbook
+
+
+def _index_unquoted_names(info_by_low: dict[str, zipfile.ZipInfo], ct_info: dict[str, Any]):
+    from urllib.parse import unquote
+
+    unquoted_to_lows: dict[str, list[str]] = {}
+    for low in info_by_low:
+        unquoted_to_lows.setdefault(unquote(low), []).append(low)
+    declared_xml: set[str] = set()
+    for ct_p in ct_info["xml_parts"]:
+        declared_xml.add(ct_p)
+        for m_low in unquoted_to_lows.get(ct_p, ()):
+            declared_xml.add(m_low)
+    for low in info_by_low:
+        ext = posixpath.splitext(low)[1].lstrip(".").lower()
+        if ext and ext in ct_info["xml_exts"] and low not in ct_info["non_xml_parts"]:
+            declared_xml.add(low)
+    return unquoted_to_lows, unquote, declared_xml
+
+
+def _may_hold_nested_zip(
+    max_entry_bytes: int,
+    deadline: float | None,
+    cancel_event: threading.Event | None,
+    is_known_nested,
+    head,
+    mf_chk,
+):
+    bs2 = _BoundedZipStream(
+        mf_chk,
+        max_entry_bytes=max_entry_bytes,
+        deadline=deadline,
+        cancel_event=cancel_event,
+    )
+    zip_tail = ZipTailBuffer()
+    while True:
+        chunk = bs2.read(262_144)
+        if not chunk:
+            break
+        zip_tail.push(chunk)
+    may_be_nested = is_known_nested or zip_tail.has_eocd() or _looks_like_nested_archive(head, head)
+    return may_be_nested
+
+
+def _finish_formula_audit(
+    deadline: float | None,
+    cancel_event: threading.Event | None,
+    violations: list[dict[str, Any]],
+    defined_entries: list[tuple[str, str, str]],
+    declared_names: set[str],
+    safe_names: set[str],
+    deferred_formulas: list[tuple[str, str | None, str, str]],
+    pivot_field_names_lower: set[str],
+    pivot_item_names_lower: set[str],
+) -> str | None:
+    _finalize_xml_formula_audit(
+        defined_entries,
+        declared_names,
+        safe_names,
+        deferred_formulas,
+        violations,
+        deadline=deadline,
+        cancel_event=cancel_event,
+        pivot_field_names_lower=pivot_field_names_lower,
+        pivot_item_names_lower=pivot_item_names_lower,
+    )
+    if violations:
+        first = violations[0]
+        if first.get("kind") == "word_field":
+            return f"Office export blocked: disallowed active content or external relationships ({first.get('part')}:fields)"
+        loc = first.get("part") or first.get("sheet") or "workbook"
+        if first.get("cell"):
+            loc = f"{loc}!{first['cell']}"
+        elif first.get("name"):
+            loc = f"{loc} definedName={first['name']}"
+        detail = first.get("reason") or first.get("kind") or "disallowed formula"
+        return f"workbook export blocked: disallowed Excel formula at {loc} ({detail})"
+    return None
+
+
 def audit_ooxml_zip_stream(
     raw: bytes,
     *,
@@ -348,19 +475,15 @@ def audit_ooxml_zip_stream(
             }
             if "[content_types].xml" in info_by_low:
                 try:
-                    with zf.open(info_by_low["[content_types].xml"], "r") as ctf:
-                        ct_info = _parse_content_types_stream(
-                            _BoundedZipStream(
-                                ctf,
-                                max_entry_bytes=min(max_entry_bytes, _MAX_METADATA_PART_BYTES),
-                                deadline=deadline,
-                                cancel_event=cancel_event,
-                            ),
-                            deadline=deadline,
-                            cancel_event=cancel_event,
-                            seen_ns_prefixes=seen_ns_prefixes,
-                            seen_ns_uris=seen_ns_uris,
-                        )
+                    ct_info = _read_content_types(
+                        max_entry_bytes,
+                        deadline,
+                        cancel_event,
+                        zf,
+                        info_by_low,
+                        seen_ns_prefixes,
+                        seen_ns_uris,
+                    )
                 except TimeoutError:
                     raise
                 except Exception as exc:
@@ -430,22 +553,14 @@ def audit_ooxml_zip_stream(
                                 ("ppt/embeddings/", "word/embeddings/")
                             ):
                                 non_chart_emb_targets.add(res_low)
-                            if rsuffix in _SPREADSHEET_REL_SUFFIXES:
-                                spreadsheet_rel_targets.add(res_low)
-                            if rsuffix != "image":
-                                non_image_rel_targets.add(res_low)
-                            if rsuffix in ("officedocument", "workbook"):
-                                tgt_ext = posixpath.splitext(res_low)[1].lstrip(".").lower()
-                                is_non_xml_wb = (
-                                    tgt_ext == "bin"
-                                    or res_low in ct_info["non_xml_parts"]
-                                    or (
-                                        tgt_ext in ct_info["non_xml_exts"]
-                                        and res_low not in ct_info["xml_parts"]
-                                    )
-                                )
-                                if is_non_xml_wb:
-                                    has_binary_workbook = True
+                            has_binary_workbook = _note_relationship_target(
+                                ct_info,
+                                spreadsheet_rel_targets,
+                                non_image_rel_targets,
+                                has_binary_workbook,
+                                res_low,
+                                rsuffix,
+                            )
                 except TimeoutError:
                     raise
                 except Exception as exc:
@@ -463,20 +578,7 @@ def audit_ooxml_zip_stream(
                     "save and export as .xlsx instead"
                 )
 
-            from urllib.parse import unquote
-
-            unquoted_to_lows: dict[str, list[str]] = {}
-            for low in info_by_low:
-                unquoted_to_lows.setdefault(unquote(low), []).append(low)
-            declared_xml: set[str] = set()
-            for ct_p in ct_info["xml_parts"]:
-                declared_xml.add(ct_p)
-                for m_low in unquoted_to_lows.get(ct_p, ()):
-                    declared_xml.add(m_low)
-            for low in info_by_low:
-                ext = posixpath.splitext(low)[1].lstrip(".").lower()
-                if ext and ext in ct_info["xml_exts"] and low not in ct_info["non_xml_parts"]:
-                    declared_xml.add(low)
+            unquoted_to_lows, unquote, declared_xml = _index_unquoted_names(info_by_low, ct_info)
             spreadsheet_rel_matched: set[str] = set()
             for res_low in spreadsheet_rel_targets:
                 matched_lows = [res_low] if res_low in info_by_low else unquoted_to_lows.get(res_low, [])
@@ -614,22 +716,8 @@ def audit_ooxml_zip_stream(
 
                     if fell_through_to_nested:
                         with zf.open(info, "r") as mf_chk:
-                            bs2 = _BoundedZipStream(
-                                mf_chk,
-                                max_entry_bytes=max_entry_bytes,
-                                deadline=deadline,
-                                cancel_event=cancel_event,
-                            )
-                            zip_tail = ZipTailBuffer()
-                            while True:
-                                chunk = bs2.read(262_144)
-                                if not chunk:
-                                    break
-                                zip_tail.push(chunk)
-                            may_be_nested = (
-                                is_known_nested
-                                or zip_tail.has_eocd()
-                                or _looks_like_nested_archive(head, head)
+                            may_be_nested = _may_hold_nested_zip(
+                                max_entry_bytes, deadline, cancel_event, is_known_nested, head, mf_chk
                             )
                     else:
                         may_be_nested = is_known_nested or _looks_like_nested_archive(head, head)
@@ -657,29 +745,17 @@ def audit_ooxml_zip_stream(
                         if err:
                             return err
 
-            _finalize_xml_formula_audit(
+            return _finish_formula_audit(
+                deadline,
+                cancel_event,
+                violations,
                 defined_entries,
                 declared_names,
                 safe_names,
                 deferred_formulas,
-                violations,
-                deadline=deadline,
-                cancel_event=cancel_event,
-                pivot_field_names_lower=pivot_field_names_lower,
-                pivot_item_names_lower=pivot_item_names_lower,
+                pivot_field_names_lower,
+                pivot_item_names_lower,
             )
-            if violations:
-                first = violations[0]
-                if first.get("kind") == "word_field":
-                    return f"Office export blocked: disallowed active content or external relationships ({first.get('part')}:fields)"
-                loc = first.get("part") or first.get("sheet") or "workbook"
-                if first.get("cell"):
-                    loc = f"{loc}!{first['cell']}"
-                elif first.get("name"):
-                    loc = f"{loc} definedName={first['name']}"
-                detail = first.get("reason") or first.get("kind") or "disallowed formula"
-                return f"workbook export blocked: disallowed Excel formula at {loc} ({detail})"
-            return None
     except TimeoutError as exc:
         return f"workbook export blocked: {exc}"
     except ValueError as exc:

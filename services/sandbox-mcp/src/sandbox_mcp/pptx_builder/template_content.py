@@ -314,6 +314,44 @@ def _add_template_footer(
                 )
 
 
+def _add_kicker_pill(seq, s, shapes: list[str], eff_theme, mx, hdr_cur_y, pill_h) -> None:
+    shapes.append(
+        _rect_shape(
+            seq,
+            "HeaderAccentPill",
+            mx,
+            hdr_cur_y,
+            _sc(720_000, s),
+            pill_h,
+            fill=eff_theme.accent,
+            fill_scheme="accent1",
+            theme=eff_theme,
+        )
+    )
+
+
+def _add_subheading(sec, seq, shapes: list[str], eff_theme, bx, by, bw, sub_h, sub_sz) -> None:
+    shapes.append(
+        _text_shape(
+            seq,
+            "SlideSubtitle",
+            bx,
+            by,
+            bw,
+            sub_h,
+            [
+                _para(
+                    sec["subtitle"],
+                    sz=sub_sz,
+                    color=eff_theme.muted,
+                    parse_bold=False,
+                    font=eff_theme.body_font,
+                )
+            ],
+        )
+    )
+
+
 def build_template_content_slide(
     *,
     layout: LayoutSpec,
@@ -378,19 +416,7 @@ def build_template_content_slide(
                 seq, "HeaderRule", mx, hdr_cur_y + (pill_h - rule_h) // 2, cw, rule_h, fill=eff_theme.border
             )
         )
-        shapes.append(
-            _rect_shape(
-                seq,
-                "HeaderAccentPill",
-                mx,
-                hdr_cur_y,
-                _sc(720_000, s),
-                pill_h,
-                fill=eff_theme.accent,
-                fill_scheme="accent1",
-                theme=eff_theme,
-            )
-        )
+        _add_kicker_pill(seq, s, shapes, eff_theme, mx, hdr_cur_y, pill_h)
         synth_header_bottom = hdr_cur_y + pill_h + _sc(145_000, s)
 
     if logo is not None:
@@ -473,25 +499,7 @@ def build_template_content_slide(
                     line_mult=1.18,
                     extra_para_pt=0.0,
                 )
-                shapes.append(
-                    _text_shape(
-                        seq,
-                        "SlideSubtitle",
-                        bx,
-                        by,
-                        bw,
-                        sub_h,
-                        [
-                            _para(
-                                sec["subtitle"],
-                                sz=sub_sz,
-                                color=eff_theme.muted,
-                                parse_bold=False,
-                                font=eff_theme.body_font,
-                            )
-                        ],
-                    )
-                )
+                _add_subheading(sec, seq, shapes, eff_theme, bx, by, bw, sub_h, sub_sz)
                 by += sub_h + _sc(75_000, s)
                 bh = max(_sc(800_000, s), bot_limit - by)
 

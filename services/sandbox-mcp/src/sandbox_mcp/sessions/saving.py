@@ -18,6 +18,33 @@ from sandbox_mcp.worker import WorkerGone
 log = logging.getLogger("conclave.sandbox.sessions")
 
 
+def _update_held_lease(
+    new_files: dict[str, dict],
+    held_lease: SessionLease | None,
+    unsaved_final,
+    save_state,
+    save_error,
+    manifest_uri,
+    manifest_sha,
+    total_manifest_bytes,
+    committed_seq,
+) -> None:
+    if held_lease is not None:
+        held_lease.session.update(
+            {
+                "save_seq": committed_seq,
+                "save_state": save_state,
+                "save_error": save_error,
+                "unsaved_files": unsaved_final,
+                "snapshot_uri": manifest_uri,
+                "snapshot_sha": manifest_sha,
+                "snapshot_bytes": total_manifest_bytes,
+                "snapshot_files": len(new_files),
+                "snapshot_manifest": new_files,
+            }
+        )
+
+
 class WorkspaceSaving:
     @staticmethod
     def _format_save_warning(
@@ -272,6 +299,85 @@ class WorkspaceSaving:
             uploaded_blobs += 1
         return already, uploaded_blobs, storage_errors
 
+    def _choose_files_to_save(
+        self,
+        known: dict[str, dict],
+        unstable_set: set[str],
+        scan,
+        over_limit_reasons: dict[str, str],
+        hashed_changed: list[dict],
+    ):
+        new_files: dict[str, dict] = dict(scan["unchanged"])
+        for p in unstable_set:
+            if p in known:
+                new_files[p] = known[p]
+
+        total_bytes = sum(int(m["bytes"]) for m in new_files.values())
+        to_include: dict[str, dict] = {}
+        for entry in sorted(hashed_changed, key=lambda e: (int(e["bytes"]), str(e["path"]))):
+            p = entry["path"]
+            sz = int(entry["bytes"])
+            if total_bytes + sz > self.limits.snapshot_max_bytes:
+                over_limit_reasons[p] = (
+                    f"exceeds {self.limits.snapshot_max_bytes // 1_000_000} MB workspace save limit"
+                )
+                continue
+            to_include[p] = entry
+            total_bytes += sz
+        return new_files, to_include
+
+    def _drop_unstored_files(
+        self,
+        unstable_set: set[str],
+        new_files: dict[str, dict],
+        to_include: dict[str, dict],
+        already,
+        storage_errors,
+    ) -> None:
+        for p, entry in to_include.items():
+            if p in storage_errors or p in unstable_set:
+                continue
+            if entry["sha256"] in already:
+                item_meta: dict = {
+                    "sha256": entry["sha256"],
+                    "bytes": int(entry["bytes"]),
+                    "mtime_ns": int(entry["mtime_ns"]),
+                    "mode": int(entry["mode"]),
+                }
+                b_nonce = self.snapshots.blob_nonce_from_uri(already[entry["sha256"]])
+                if b_nonce:
+                    item_meta["nonce"] = b_nonce
+                new_files[p] = item_meta
+
+    async def _report_storage_failure(
+        self,
+        session_id,
+        sandbox_id,
+        info,
+        t0,
+        expected_seq,
+        known: dict[str, dict],
+        uploaded_blobs,
+        storage_errors,
+        over_limit_reasons: dict[str, str],
+    ) -> SaveReport:
+        unsaved = sorted(set(storage_errors.keys()) | set(over_limit_reasons.keys()))
+        err_msg = next(iter(storage_errors.values()))
+        await self.store.record_save_failure(session_id, sandbox_id, err_msg, unsaved)
+        warning = self._format_save_warning("failed", unsaved, err_msg)
+        return SaveReport(
+            state="failed",
+            changed=True,
+            uploaded_blobs=uploaded_blobs,
+            saved_files=len(known),
+            saved_bytes=info.snapshot_bytes,
+            unsaved=unsaved,
+            error=err_msg,
+            warning=warning,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
+            save_seq=expected_seq,
+        )
+
     async def _save_workspace(
         self,
         held_or_sess: SessionLease | dict,
@@ -407,23 +513,9 @@ class WorkspaceSaving:
                 else:
                     hashed_changed.append({"path": entry["path"], **hashed})
 
-            new_files: dict[str, dict] = dict(scan["unchanged"])
-            for p in unstable_set:
-                if p in known:
-                    new_files[p] = known[p]
-
-            total_bytes = sum(int(m["bytes"]) for m in new_files.values())
-            to_include: dict[str, dict] = {}
-            for entry in sorted(hashed_changed, key=lambda e: (int(e["bytes"]), str(e["path"]))):
-                p = entry["path"]
-                sz = int(entry["bytes"])
-                if total_bytes + sz > self.limits.snapshot_max_bytes:
-                    over_limit_reasons[p] = (
-                        f"exceeds {self.limits.snapshot_max_bytes // 1_000_000} MB workspace save limit"
-                    )
-                    continue
-                to_include[p] = entry
-                total_bytes += sz
+            new_files, to_include = self._choose_files_to_save(
+                known, unstable_set, scan, over_limit_reasons, hashed_changed
+            )
 
             if interim and not to_include and not scan["deleted"] and not over_limit_reasons:
                 return SaveReport(
@@ -447,40 +539,22 @@ class WorkspaceSaving:
                 to_include,
             )
 
-            for p, entry in to_include.items():
-                if p in storage_errors or p in unstable_set:
-                    continue
-                if entry["sha256"] in already:
-                    item_meta: dict = {
-                        "sha256": entry["sha256"],
-                        "bytes": int(entry["bytes"]),
-                        "mtime_ns": int(entry["mtime_ns"]),
-                        "mode": int(entry["mode"]),
-                    }
-                    b_nonce = self.snapshots.blob_nonce_from_uri(already[entry["sha256"]])
-                    if b_nonce:
-                        item_meta["nonce"] = b_nonce
-                    new_files[p] = item_meta
+            self._drop_unstored_files(unstable_set, new_files, to_include, already, storage_errors)
 
             for p in storage_errors:
                 if p in known:
                     new_files[p] = known[p]
             if storage_errors and new_files == known:
-                unsaved = sorted(set(storage_errors.keys()) | set(over_limit_reasons.keys()))
-                err_msg = next(iter(storage_errors.values()))
-                await self.store.record_save_failure(session_id, sandbox_id, err_msg, unsaved)
-                warning = self._format_save_warning("failed", unsaved, err_msg)
-                return SaveReport(
-                    state="failed",
-                    changed=True,
-                    uploaded_blobs=uploaded_blobs,
-                    saved_files=len(known),
-                    saved_bytes=info.snapshot_bytes,
-                    unsaved=unsaved,
-                    error=err_msg,
-                    warning=warning,
-                    elapsed_ms=round((time.perf_counter() - t0) * 1000, 2),
-                    save_seq=expected_seq,
+                return await self._report_storage_failure(
+                    session_id,
+                    sandbox_id,
+                    info,
+                    t0,
+                    expected_seq,
+                    known,
+                    uploaded_blobs,
+                    storage_errors,
+                    over_limit_reasons,
                 )
 
             if (interim or other_active) and new_files == known and not over_limit_reasons:
@@ -575,20 +649,17 @@ class WorkspaceSaving:
                     save_seq=expected_seq,
                 )
 
-            if held_lease is not None:
-                held_lease.session.update(
-                    {
-                        "save_seq": committed_seq,
-                        "save_state": save_state,
-                        "save_error": save_error,
-                        "unsaved_files": unsaved_final,
-                        "snapshot_uri": manifest_uri,
-                        "snapshot_sha": manifest_sha,
-                        "snapshot_bytes": total_manifest_bytes,
-                        "snapshot_files": len(new_files),
-                        "snapshot_manifest": new_files,
-                    }
-                )
+            _update_held_lease(
+                new_files,
+                held_lease,
+                unsaved_final,
+                save_state,
+                save_error,
+                manifest_uri,
+                manifest_sha,
+                total_manifest_bytes,
+                committed_seq,
+            )
             warning = self._format_save_warning(save_state, unsaved_final, save_error, reasons)
             return SaveReport(
                 state=save_state,

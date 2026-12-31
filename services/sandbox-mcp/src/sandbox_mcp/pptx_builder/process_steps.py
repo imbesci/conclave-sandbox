@@ -11,6 +11,126 @@ from sandbox_mcp.pptx_builder.themes import DeckTheme
 from sandbox_mcp.pptx_templates.colors import contrast_ratio, ensure_contrast
 
 
+def _measure_step_cards(
+    stages, s, bar_h, t_ins, b_ins, date_sz, hdr_sz, base_body_sz, needed_card_hs: list[int], inner_w
+) -> None:
+    for st in stages:
+        date_lbl = str(st.get("date") or st.get("timeframe") or st.get("timing") or "").strip()
+        hdr = str(st.get("heading") or st.get("title") or st.get("label") or "Phase").strip()
+        desc = str(st.get("text") or st.get("body") or st.get("description") or "").strip()
+        raw_b = st.get("bullets") or st.get("points") or []
+        bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
+        est = bar_h + t_ins + b_ins + _sc(160_000, s)
+        if date_lbl:
+            est += _estimate_text_block_h_emu([date_lbl], inner_w, sz_hundredths=date_sz, bold=True) + _sc(
+                70_000, s
+            )
+        est += _estimate_text_block_h_emu([hdr], inner_w, sz_hundredths=hdr_sz, bold=True) + _sc(110_000, s)
+        if desc:
+            est += _estimate_text_block_h_emu([desc], inner_w, sz_hundredths=base_body_sz) + _sc(80_000, s)
+        if bullets:
+            est += _estimate_text_block_h_emu(
+                bullets, max(200_000, inner_w - _sc(180_000, s)), sz_hundredths=base_body_sz
+            )
+        needed_card_hs.append(est)
+
+
+def _add_track(
+    seq: _ShapeSeq, x: int, theme: DeckTheme, s, n, gap, col_w, track_y, shapes: list[str]
+) -> None:
+    if n > 1:
+        first_cx = x + col_w // 2
+        last_cx = x + (n - 1) * (col_w + gap) + col_w // 2
+        shapes.append(
+            _rect_shape(
+                seq,
+                "ProcessTrack",
+                first_cx,
+                track_y,
+                max(100_000, last_cx - first_cx),
+                _sc(32_000, s),
+                fill=theme.border,
+            )
+        )
+
+
+def _add_step_card(
+    seq: _ShapeSeq, theme: DeckTheme, s, col_w, card_h, card_y, shapes: list[str], i, cx
+) -> None:
+    shapes.append(
+        _rect_shape(
+            seq,
+            f"StepCard_{i}",
+            cx,
+            card_y,
+            col_w,
+            card_h,
+            fill=theme.surface,
+            border=theme.border,
+            border_w=_sc(9525, s),
+            rounded=True,
+            radius_adj=4500,
+        )
+    )
+
+
+def _step_heading_paragraphs(
+    theme: DeckTheme, s, date_sz, hdr_sz, inner_w, date_lbl, hdr, tone_clr, tone_sch
+):
+    paras: list[str] = []
+    hdr_used_h = _sc(120_000, s)
+    if date_lbl:
+        date_clr = ensure_contrast(tone_clr, theme.surface, min_ratio=4.6)
+        date_sch = tone_sch if date_clr == tone_clr else None
+        paras.append(
+            _para(
+                date_lbl.upper(),
+                sz=date_sz,
+                color=date_clr,
+                bold=True,
+                spc_aft=_fs(400, s),
+                parse_bold=False,
+                font=theme.heading_font,
+                scheme_slot=date_sch,
+                theme=theme,
+            )
+        )
+        hdr_used_h += _estimate_text_block_h_emu([date_lbl], inner_w, sz_hundredths=date_sz, bold=True) + _sc(
+            60_000, s
+        )
+    paras.append(
+        _para(
+            hdr,
+            sz=hdr_sz,
+            color=theme.title,
+            bold=True,
+            spc_aft=_fs(700, s),
+            parse_bold=False,
+            font=theme.heading_font,
+        )
+    )
+    hdr_used_h += _estimate_text_block_h_emu([hdr], inner_w, sz_hundredths=hdr_sz, bold=True) + _sc(90_000, s)
+    return paras, hdr_used_h
+
+
+def _add_step_bullets(theme: DeckTheme, s, bullets, tone_clr, tone_sch, paras: list[str], fit_sz) -> None:
+    for b in bullets:
+        paras.append(
+            _para(
+                b,
+                sz=fit_sz,
+                color=theme.text,
+                bold_color=theme.title,
+                spc_aft=_fs(450, s),
+                ln_spc_pct=116_000,
+                bullet_color=tone_clr,
+                bullet_scheme=tone_sch,
+                font=theme.body_font,
+                theme=theme,
+            )
+        )
+
+
 def _render_process_steps(
     seq: _ShapeSeq,
     steps: list[dict[str, Any]],
@@ -50,25 +170,9 @@ def _render_process_steps(
     max_card_avail = max(_sc(1_200_000, s), h - node_sz - node_gap - _sc(120_000, s))
     needed_card_hs: list[int] = []
     inner_w = max(240_000, col_w - l_ins - r_ins)
-    for st in stages:
-        date_lbl = str(st.get("date") or st.get("timeframe") or st.get("timing") or "").strip()
-        hdr = str(st.get("heading") or st.get("title") or st.get("label") or "Phase").strip()
-        desc = str(st.get("text") or st.get("body") or st.get("description") or "").strip()
-        raw_b = st.get("bullets") or st.get("points") or []
-        bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
-        est = bar_h + t_ins + b_ins + _sc(160_000, s)
-        if date_lbl:
-            est += _estimate_text_block_h_emu([date_lbl], inner_w, sz_hundredths=date_sz, bold=True) + _sc(
-                70_000, s
-            )
-        est += _estimate_text_block_h_emu([hdr], inner_w, sz_hundredths=hdr_sz, bold=True) + _sc(110_000, s)
-        if desc:
-            est += _estimate_text_block_h_emu([desc], inner_w, sz_hundredths=base_body_sz) + _sc(80_000, s)
-        if bullets:
-            est += _estimate_text_block_h_emu(
-                bullets, max(200_000, inner_w - _sc(180_000, s)), sz_hundredths=base_body_sz
-            )
-        needed_card_hs.append(est)
+    _measure_step_cards(
+        stages, s, bar_h, t_ins, b_ins, date_sz, hdr_sz, base_body_sz, needed_card_hs, inner_w
+    )
 
     tallest_need = max(needed_card_hs, default=max_card_avail)
     card_h = max(int(max_card_avail * 0.44), min(max_card_avail, tallest_need + _sc(220_000, s)))
@@ -79,20 +183,7 @@ def _render_process_steps(
     card_y = node_y + node_sz + node_gap
     shapes: list[str] = []
 
-    if n > 1:
-        first_cx = x + col_w // 2
-        last_cx = x + (n - 1) * (col_w + gap) + col_w // 2
-        shapes.append(
-            _rect_shape(
-                seq,
-                "ProcessTrack",
-                first_cx,
-                track_y,
-                max(100_000, last_cx - first_cx),
-                _sc(32_000, s),
-                fill=theme.border,
-            )
-        )
+    _add_track(seq, x, theme, s, n, gap, col_w, track_y, shapes)
 
     for i, st in enumerate(stages):
         cx = x + i * (col_w + gap)
@@ -187,21 +278,7 @@ def _render_process_steps(
                 )
             )
 
-        shapes.append(
-            _rect_shape(
-                seq,
-                f"StepCard_{i}",
-                cx,
-                card_y,
-                col_w,
-                card_h,
-                fill=theme.surface,
-                border=theme.border,
-                border_w=_sc(9525, s),
-                rounded=True,
-                radius_adj=4500,
-            )
-        )
+        _add_step_card(seq, theme, s, col_w, card_h, card_y, shapes, i, cx)
         shapes.append(
             _rect_shape(
                 seq,
@@ -216,40 +293,8 @@ def _render_process_steps(
             )
         )
 
-        paras: list[str] = []
-        hdr_used_h = _sc(120_000, s)
-        if date_lbl:
-            date_clr = ensure_contrast(tone_clr, theme.surface, min_ratio=4.6)
-            date_sch = tone_sch if date_clr == tone_clr else None
-            paras.append(
-                _para(
-                    date_lbl.upper(),
-                    sz=date_sz,
-                    color=date_clr,
-                    bold=True,
-                    spc_aft=_fs(400, s),
-                    parse_bold=False,
-                    font=theme.heading_font,
-                    scheme_slot=date_sch,
-                    theme=theme,
-                )
-            )
-            hdr_used_h += _estimate_text_block_h_emu(
-                [date_lbl], inner_w, sz_hundredths=date_sz, bold=True
-            ) + _sc(60_000, s)
-        paras.append(
-            _para(
-                hdr,
-                sz=hdr_sz,
-                color=theme.title,
-                bold=True,
-                spc_aft=_fs(700, s),
-                parse_bold=False,
-                font=theme.heading_font,
-            )
-        )
-        hdr_used_h += _estimate_text_block_h_emu([hdr], inner_w, sz_hundredths=hdr_sz, bold=True) + _sc(
-            90_000, s
+        paras, hdr_used_h = _step_heading_paragraphs(
+            theme, s, date_sz, hdr_sz, inner_w, date_lbl, hdr, tone_clr, tone_sch
         )
 
         fit_sz = _estimate_fit_font_sz(
@@ -272,21 +317,7 @@ def _render_process_steps(
                     font=theme.body_font,
                 )
             )
-        for b in bullets:
-            paras.append(
-                _para(
-                    b,
-                    sz=fit_sz,
-                    color=theme.text,
-                    bold_color=theme.title,
-                    spc_aft=_fs(450, s),
-                    ln_spc_pct=116_000,
-                    bullet_color=tone_clr,
-                    bullet_scheme=tone_sch,
-                    font=theme.body_font,
-                    theme=theme,
-                )
-            )
+        _add_step_bullets(theme, s, bullets, tone_clr, tone_sch, paras, fit_sz)
 
         shapes.append(
             _text_shape(

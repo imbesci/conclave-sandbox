@@ -50,6 +50,99 @@ async def _report_asset_failure_for_create(
         return text_result(f"office create failed: {exc}", is_error=True)
 
 
+async def _report_second_asset_failure(core: CoreClient | None, sessions, call, held, exc2) -> CallToolResult:
+    await sessions.taint(call, held, exc2.labels or None)
+    for art_id_in, art_rec in exc2.art_inputs:
+        await sessions.record_input(
+            held,
+            art_id_in,
+            str(art_rec["name"]),
+            str(art_rec["name"]),
+            list(art_rec["label_ids"]),
+        )
+    err_labels = await sessions.sync_reads(call, held)
+    return await labeled_error(core, call, err_labels, f"office create failed: {exc2}")
+
+
+async def _record_pack_labels(
+    core: CoreClient | None, call, resolved_slide_pack: dict[str, Any] | None
+) -> None:
+    if resolved_slide_pack is not None:
+        pack_labels_rec = sorted({int(x) for x in (resolved_slide_pack.get("label_ids") or [])})
+        if pack_labels_rec:
+            await core.record_reads(
+                call.claims.task_id,
+                SERVER,
+                [
+                    {
+                        "label_id": lid,
+                        "object_ref": f"slide_pack:{resolved_slide_pack.get('pack_id')}@v{resolved_slide_pack.get('version', 1)}",
+                    }
+                    for lid in pack_labels_rec
+                ],
+            )
+
+
+def _continue_without_default_pack(
+    resolved_slide_pack: dict[str, Any] | None, auto_pack_warnings: list[str], exc
+):
+    log.warning(
+        "default corporate slide pack %s failed rendering; falling back to built-in theme",
+        resolved_slide_pack.get("pack_id"),
+    )
+    resolved_slide_pack = None
+    template_bytes = None
+    if "exceeds maximum Office package size" in str(exc):
+        auto_pack_warnings.append(
+            "default corporate slide pack combined with attached images exceeded the 10 MB presentation size limit; used built-in theme"
+        )
+    else:
+        auto_pack_warnings.append(
+            "default corporate slide pack could not be applied and was skipped; used built-in theme"
+        )
+    return template_bytes, resolved_slide_pack
+
+
+def _describe_created_file(
+    template_path: str | None,
+    template_artifact_id: str | None,
+    export_artifact: bool,
+    artifact_name: str | None,
+    dest,
+    fmt,
+    resolved_slide_pack: dict[str, Any] | None,
+):
+    fname = _name(dest, artifact_name)
+    if not fname.lower().endswith(f".{fmt}"):
+        fname = f"{fname}.{fmt}"
+    gate_args_create: dict[str, Any] = {
+        "path": dest,
+        "name": fname,
+        "format": fmt,
+        "export_artifact": bool(export_artifact),
+    }
+    if template_artifact_id:
+        gate_args_create["template_artifact_id"] = template_artifact_id
+    elif template_path:
+        gate_args_create["template_path"] = template_path
+    elif resolved_slide_pack is not None:
+        gate_args_create["slide_pack"] = str(
+            resolved_slide_pack.get("slug") or resolved_slide_pack.get("pack_id")
+        )
+    slide_pack_summary = (
+        {
+            "pack_id": resolved_slide_pack.get("pack_id"),
+            "slug": resolved_slide_pack.get("slug"),
+            "name": resolved_slide_pack.get("name"),
+            "scope": resolved_slide_pack.get("scope"),
+            "version": int(resolved_slide_pack.get("version") or 1),
+        }
+        if resolved_slide_pack is not None
+        else None
+    )
+    return fname, gate_args_create, slide_pack_summary
+
+
 def add_creating_tools(
     server,
     core: CoreClient | None,
@@ -277,19 +370,7 @@ def add_creating_tools(
                                     slide_pack_rec=None,
                                 )
                             except _AssetLoadError as exc2:
-                                await sessions.taint(call, held, exc2.labels or None)
-                                for art_id_in, art_rec in exc2.art_inputs:
-                                    await sessions.record_input(
-                                        held,
-                                        art_id_in,
-                                        str(art_rec["name"]),
-                                        str(art_rec["name"]),
-                                        list(art_rec["label_ids"]),
-                                    )
-                                err_labels = await sessions.sync_reads(call, held)
-                                return await labeled_error(
-                                    core, call, err_labels, f"office create failed: {exc2}"
-                                )
+                                return await _report_second_asset_failure(core, sessions, call, held, exc2)
                             except (FileNotFoundError, ValueError) as exc2:
                                 return text_result(f"office create failed: {exc2}", is_error=True)
                         else:
@@ -315,20 +396,7 @@ def add_creating_tools(
                         str(art_rec["name"]),
                         list(art_rec["label_ids"]),
                     )
-                if resolved_slide_pack is not None:
-                    pack_labels_rec = sorted({int(x) for x in (resolved_slide_pack.get("label_ids") or [])})
-                    if pack_labels_rec:
-                        await core.record_reads(
-                            call.claims.task_id,
-                            SERVER,
-                            [
-                                {
-                                    "label_id": lid,
-                                    "object_ref": f"slide_pack:{resolved_slide_pack.get('pack_id')}@v{resolved_slide_pack.get('version', 1)}",
-                                }
-                                for lid in pack_labels_rec
-                            ],
-                        )
+                await _record_pack_labels(core, call, resolved_slide_pack)
                 labels = await sessions.sync_reads(call, held)
                 created_iso = await _task_created_iso(core, _task_created_cache, call)
                 snap_key = (
@@ -365,21 +433,9 @@ def add_creating_tools(
                     )
                 except (ValueError, OfficeWorkerError) as exc:
                     if is_auto_default_pack and fmt == "pptx" and resolved_slide_pack is not None:
-                        log.warning(
-                            "default corporate slide pack %s failed rendering; falling back to built-in theme",
-                            resolved_slide_pack.get("pack_id"),
+                        template_bytes, resolved_slide_pack = _continue_without_default_pack(
+                            resolved_slide_pack, auto_pack_warnings, exc
                         )
-                        resolved_slide_pack = None
-                        is_auto_default_pack = False
-                        template_bytes = None
-                        if "exceeds maximum Office package size" in str(exc):
-                            auto_pack_warnings.append(
-                                "default corporate slide pack combined with attached images exceeded the 10 MB presentation size limit; used built-in theme"
-                            )
-                        else:
-                            auto_pack_warnings.append(
-                                "default corporate slide pack could not be applied and was skipped; used built-in theme"
-                            )
                         try:
                             (
                                 fb_extras,
@@ -462,33 +518,14 @@ def add_creating_tools(
                             existing_w.append(aw)
                     meta_info["warnings"] = existing_w[:50]
 
-                fname = _name(dest, artifact_name)
-                if not fname.lower().endswith(f".{fmt}"):
-                    fname = f"{fname}.{fmt}"
-                gate_args_create: dict[str, Any] = {
-                    "path": dest,
-                    "name": fname,
-                    "format": fmt,
-                    "export_artifact": bool(export_artifact),
-                }
-                if template_artifact_id:
-                    gate_args_create["template_artifact_id"] = template_artifact_id
-                elif template_path:
-                    gate_args_create["template_path"] = template_path
-                elif resolved_slide_pack is not None:
-                    gate_args_create["slide_pack"] = str(
-                        resolved_slide_pack.get("slug") or resolved_slide_pack.get("pack_id")
-                    )
-                slide_pack_summary = (
-                    {
-                        "pack_id": resolved_slide_pack.get("pack_id"),
-                        "slug": resolved_slide_pack.get("slug"),
-                        "name": resolved_slide_pack.get("name"),
-                        "scope": resolved_slide_pack.get("scope"),
-                        "version": int(resolved_slide_pack.get("version") or 1),
-                    }
-                    if resolved_slide_pack is not None
-                    else None
+                fname, gate_args_create, slide_pack_summary = _describe_created_file(
+                    template_path,
+                    template_artifact_id,
+                    export_artifact,
+                    artifact_name,
+                    dest,
+                    fmt,
+                    resolved_slide_pack,
                 )
                 return await _finalize_office_output(
                     core,

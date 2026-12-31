@@ -125,6 +125,82 @@ async def _check_operation_assets(
     return op_art_meta, pre_op_bytes
 
 
+def _take_image_source(op_copy):
+    op_copy.pop("image_b64", None)
+    op_copy.pop("image_bytes", None)
+    op_copy.pop("image_key", None)
+    op_name = str(op_copy.get("op") or "").strip().lower()
+    img_p = op_copy.pop("image_path", None)
+    img_aid = op_copy.pop("image_artifact_id", None)
+    if img_p is None and img_aid is None and isinstance(op_copy.get("image"), dict):
+        img_spec = op_copy["image"]
+        if img_spec.get("path") or img_spec.get("artifact_id"):
+            img_p = img_spec.get("path")
+            img_aid = img_spec.get("artifact_id")
+    if (
+        img_p is None
+        and img_aid is None
+        and op_name in ("replace_image", "add_image")
+        and (op_copy.get("path") or op_copy.get("artifact_id"))
+    ):
+        img_p = op_copy.pop("path", None)
+        img_aid = op_copy.pop("artifact_id", None)
+    return img_p, img_aid
+
+
+async def _fetch_pack_and_images(
+    artifacts: ArtifactStore | None,
+    unique_op_fetches: dict[tuple[str, str], dict[str, Any]],
+    mut_pack_rec: dict[str, Any] | None,
+    op_fetched: dict[tuple[str, str], Any],
+    mp_result: Any,
+    has_mp_fetch,
+    mut_sem,
+    _fetch_op_img,
+) -> Any:
+    async def _fetch_mut_pack() -> Any:
+        assert mut_pack_rec is not None
+        async with mut_sem:
+            try:
+                return await _fetch_slide_pack_blob_raw(
+                    artifacts,
+                    str(mut_pack_rec["template_uri"]),
+                    max_bytes=MAX_PPTX_AUX_ASSETS_BYTES,
+                    kind_label="corporate slide pack template",
+                )
+            except Exception as exc:
+                return exc
+
+    pending_op = [(k, v) for k, v in unique_op_fetches.items() if k not in op_fetched]
+    img_coros = [_fetch_op_img(k, v) for k, v in pending_op]
+    if has_mp_fetch:
+        all_res = await asyncio.gather(*img_coros, _fetch_mut_pack())
+        mp_result = all_res[-1]
+        for fkey, res in all_res[:-1]:
+            op_fetched[fkey] = res
+    elif img_coros:
+        for fkey, res in await asyncio.gather(*img_coros):
+            op_fetched[fkey] = res
+    return mp_result
+
+
+async def _record_pack_labels(core: CoreClient | None, call, mut_pack_rec: dict[str, Any] | None) -> None:
+    if mut_pack_rec is not None:
+        mp_labels_rec = sorted({int(x) for x in (mut_pack_rec.get("label_ids") or [])})
+        if mp_labels_rec:
+            await core.record_reads(
+                call.claims.task_id,
+                SERVER,
+                [
+                    {
+                        "label_id": lid,
+                        "object_ref": f"slide_pack:{mut_pack_rec.get('pack_id')}@v{mut_pack_rec.get('version', 1)}",
+                    }
+                    for lid in mp_labels_rec
+                ],
+            )
+
+
 def add_editing_tools(
     server,
     core: CoreClient | None,
@@ -239,25 +315,7 @@ def add_editing_tools(
                             sorted(prospective_set),
                             "office mutate failed: pass image_path or image_artifact_id instead of inline image_b64/image_bytes",
                         )
-                    op_copy.pop("image_b64", None)
-                    op_copy.pop("image_bytes", None)
-                    op_copy.pop("image_key", None)
-                    op_name = str(op_copy.get("op") or "").strip().lower()
-                    img_p = op_copy.pop("image_path", None)
-                    img_aid = op_copy.pop("image_artifact_id", None)
-                    if img_p is None and img_aid is None and isinstance(op_copy.get("image"), dict):
-                        img_spec = op_copy["image"]
-                        if img_spec.get("path") or img_spec.get("artifact_id"):
-                            img_p = img_spec.get("path")
-                            img_aid = img_spec.get("artifact_id")
-                    if (
-                        img_p is None
-                        and img_aid is None
-                        and op_name in ("replace_image", "add_image")
-                        and (op_copy.get("path") or op_copy.get("artifact_id"))
-                    ):
-                        img_p = op_copy.pop("path", None)
-                        img_aid = op_copy.pop("artifact_id", None)
+                    img_p, img_aid = _take_image_source(op_copy)
                     if img_p or img_aid:
                         op_img_count += 1
                         if op_img_count > MAX_PPTX_IMAGES:
@@ -373,29 +431,16 @@ def add_editing_tools(
                             except Exception as exc:
                                 return fkey, exc
 
-                    async def _fetch_mut_pack() -> Any:
-                        assert mut_pack_rec is not None
-                        async with mut_sem:
-                            try:
-                                return await _fetch_slide_pack_blob_raw(
-                                    artifacts,
-                                    str(mut_pack_rec["template_uri"]),
-                                    max_bytes=MAX_PPTX_AUX_ASSETS_BYTES,
-                                    kind_label="corporate slide pack template",
-                                )
-                            except Exception as exc:
-                                return exc
-
-                    pending_op = [(k, v) for k, v in unique_op_fetches.items() if k not in op_fetched]
-                    img_coros = [_fetch_op_img(k, v) for k, v in pending_op]
-                    if has_mp_fetch:
-                        all_res = await asyncio.gather(*img_coros, _fetch_mut_pack())
-                        mp_result = all_res[-1]
-                        for fkey, res in all_res[:-1]:
-                            op_fetched[fkey] = res
-                    elif img_coros:
-                        for fkey, res in await asyncio.gather(*img_coros):
-                            op_fetched[fkey] = res
+                    mp_result = await _fetch_pack_and_images(
+                        artifacts,
+                        unique_op_fetches,
+                        mut_pack_rec,
+                        op_fetched,
+                        mp_result,
+                        has_mp_fetch,
+                        mut_sem,
+                        _fetch_op_img,
+                    )
 
                 for _, _, fkey, _, img_aid in op_img_slots:
                     res = op_fetched.get(fkey)
@@ -479,20 +524,7 @@ def add_editing_tools(
                         str(art_rec["name"]),
                         list(art_rec["label_ids"]),
                     )
-                if mut_pack_rec is not None:
-                    mp_labels_rec = sorted({int(x) for x in (mut_pack_rec.get("label_ids") or [])})
-                    if mp_labels_rec:
-                        await core.record_reads(
-                            call.claims.task_id,
-                            SERVER,
-                            [
-                                {
-                                    "label_id": lid,
-                                    "object_ref": f"slide_pack:{mut_pack_rec.get('pack_id')}@v{mut_pack_rec.get('version', 1)}",
-                                }
-                                for lid in mp_labels_rec
-                            ],
-                        )
+                await _record_pack_labels(core, call, mut_pack_rec)
                 labels = await sessions.sync_reads(call, held)
 
                 created_iso = await _task_created_iso(core, _task_created_cache, call)

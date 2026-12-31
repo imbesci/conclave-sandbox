@@ -305,6 +305,121 @@ def _scan_archive_payload(
     )
 
 
+def _scan_decompressed_payload(
+    data: bytes,
+    extra_regex: str,
+    _depth: int,
+    max_entries: int,
+    max_entry_bytes: int,
+    max_total_bytes: int,
+    max_ratio: int,
+    deadline: float | None,
+    cancel_event: threading.Event | None,
+    strict_polyglot: bool,
+    budget,
+    comp_kind,
+    cap,
+    dstream,
+    head,
+) -> str | None:
+    if head[:4] == b"PK\x03\x04" or _compressed_kind(head) is not None:
+        inner = _read_bounded_single_copy(
+            head,
+            dstream,
+            cap=min(_EXPORT_MAX_NESTED_BYTES, cap) if _depth >= 1 else cap,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        )
+        if inner is None:
+            return "export refused: deliverable exceeds decompressed size limit"
+        budget[1] -= len(inner)
+        b_in = _scan_payload(
+            inner,
+            extra_regex=extra_regex,
+            _depth=_depth + 1,
+            _budget=budget,
+            max_entries=max_entries,
+            max_entry_bytes=max_entry_bytes,
+            max_total_bytes=max_total_bytes,
+            max_ratio=max_ratio,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            strict_polyglot=strict_polyglot,
+        )
+        if b_in:
+            return b_in
+        if not strict_polyglot and dstream.trailing_offset is not None:
+            return _scan_payload(
+                data[dstream.trailing_offset :],
+                extra_regex=extra_regex,
+                _depth=_depth + 1,
+                _budget=budget,
+                max_entries=max_entries,
+                max_entry_bytes=max_entry_bytes,
+                max_total_bytes=max_total_bytes,
+                max_ratio=max_ratio,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                strict_polyglot=False,
+            )
+        return None
+    blocked_s, nread, saw_eocd = _scan_stream_normalized(
+        _PrefixStream(head, dstream, keep_tail=0, deadline=deadline, cancel_event=cancel_event),
+        cap=cap,
+        extra_regex=extra_regex,
+        deadline=deadline,
+        cancel_event=cancel_event,
+    )
+    if blocked_s:
+        return blocked_s
+    budget[1] -= nread
+    if saw_eocd:
+        if strict_polyglot:
+            return "export refused: compressed file contains hidden ZIP payload"
+        if nread <= _EXPORT_MAX_NESTED_BYTES:
+            d2 = _BoundedDecompressStream(
+                data,
+                comp_kind,
+                max_bytes=nread,
+                max_ratio=max_ratio,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                strict_polyglot=False,
+            )
+            inner_z = d2.read(nread + 1)
+            if _is_zip_bytes(inner_z):
+                b_z = _scan_zip_xml(
+                    inner_z,
+                    extra_regex=extra_regex,
+                    _depth=_depth + 1,
+                    _budget=budget,
+                    max_entries=max_entries,
+                    max_entry_bytes=max_entry_bytes,
+                    max_total_bytes=max_total_bytes,
+                    max_ratio=max_ratio,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                    strict_polyglot=False,
+                )
+                if b_z:
+                    return b_z
+    if not strict_polyglot and dstream.trailing_offset is not None:
+        return _scan_payload(
+            data[dstream.trailing_offset :],
+            extra_regex=extra_regex,
+            _depth=_depth + 1,
+            _budget=budget,
+            max_entries=max_entries,
+            max_entry_bytes=max_entry_bytes,
+            max_total_bytes=max_total_bytes,
+            max_ratio=max_ratio,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            strict_polyglot=False,
+        )
+    return None
+
+
 def _scan_payload(
     data: bytes,
     *,
@@ -421,102 +536,23 @@ def _scan_payload(
                         strict_polyglot=False,
                     )
                 return None
-            if head[:4] == b"PK\x03\x04" or _compressed_kind(head) is not None:
-                inner = _read_bounded_single_copy(
-                    head,
-                    dstream,
-                    cap=min(_EXPORT_MAX_NESTED_BYTES, cap) if _depth >= 1 else cap,
-                    deadline=deadline,
-                    cancel_event=cancel_event,
-                )
-                if inner is None:
-                    return "export refused: deliverable exceeds decompressed size limit"
-                budget[1] -= len(inner)
-                b_in = _scan_payload(
-                    inner,
-                    extra_regex=extra_regex,
-                    _depth=_depth + 1,
-                    _budget=budget,
-                    max_entries=max_entries,
-                    max_entry_bytes=max_entry_bytes,
-                    max_total_bytes=max_total_bytes,
-                    max_ratio=max_ratio,
-                    deadline=deadline,
-                    cancel_event=cancel_event,
-                    strict_polyglot=strict_polyglot,
-                )
-                if b_in:
-                    return b_in
-                if not strict_polyglot and dstream.trailing_offset is not None:
-                    return _scan_payload(
-                        data[dstream.trailing_offset :],
-                        extra_regex=extra_regex,
-                        _depth=_depth + 1,
-                        _budget=budget,
-                        max_entries=max_entries,
-                        max_entry_bytes=max_entry_bytes,
-                        max_total_bytes=max_total_bytes,
-                        max_ratio=max_ratio,
-                        deadline=deadline,
-                        cancel_event=cancel_event,
-                        strict_polyglot=False,
-                    )
-                return None
-            blocked_s, nread, saw_eocd = _scan_stream_normalized(
-                _PrefixStream(head, dstream, keep_tail=0, deadline=deadline, cancel_event=cancel_event),
-                cap=cap,
-                extra_regex=extra_regex,
-                deadline=deadline,
-                cancel_event=cancel_event,
+            return _scan_decompressed_payload(
+                data,
+                extra_regex,
+                _depth,
+                max_entries,
+                max_entry_bytes,
+                max_total_bytes,
+                max_ratio,
+                deadline,
+                cancel_event,
+                strict_polyglot,
+                budget,
+                comp_kind,
+                cap,
+                dstream,
+                head,
             )
-            if blocked_s:
-                return blocked_s
-            budget[1] -= nread
-            if saw_eocd:
-                if strict_polyglot:
-                    return "export refused: compressed file contains hidden ZIP payload"
-                if nread <= _EXPORT_MAX_NESTED_BYTES:
-                    d2 = _BoundedDecompressStream(
-                        data,
-                        comp_kind,
-                        max_bytes=nread,
-                        max_ratio=max_ratio,
-                        deadline=deadline,
-                        cancel_event=cancel_event,
-                        strict_polyglot=False,
-                    )
-                    inner_z = d2.read(nread + 1)
-                    if _is_zip_bytes(inner_z):
-                        b_z = _scan_zip_xml(
-                            inner_z,
-                            extra_regex=extra_regex,
-                            _depth=_depth + 1,
-                            _budget=budget,
-                            max_entries=max_entries,
-                            max_entry_bytes=max_entry_bytes,
-                            max_total_bytes=max_total_bytes,
-                            max_ratio=max_ratio,
-                            deadline=deadline,
-                            cancel_event=cancel_event,
-                            strict_polyglot=False,
-                        )
-                        if b_z:
-                            return b_z
-            if not strict_polyglot and dstream.trailing_offset is not None:
-                return _scan_payload(
-                    data[dstream.trailing_offset :],
-                    extra_regex=extra_regex,
-                    _depth=_depth + 1,
-                    _budget=budget,
-                    max_entries=max_entries,
-                    max_entry_bytes=max_entry_bytes,
-                    max_total_bytes=max_total_bytes,
-                    max_ratio=max_ratio,
-                    deadline=deadline,
-                    cancel_event=cancel_event,
-                    strict_polyglot=False,
-                )
-            return None
         except TimeoutError as exc:
             return f"export refused: {exc}"
         except _TarDlpAbort as exc:

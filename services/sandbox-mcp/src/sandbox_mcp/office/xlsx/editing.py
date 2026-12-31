@@ -504,19 +504,7 @@ def _finish_edited_workbook(
     return final_bytes, meta_out
 
 
-def mutate_xlsx(
-    data: bytes,
-    operations: list[dict[str, Any]],
-    *,
-    provenance: DeliverableProvenance | None = None,
-    title: str | None = None,
-    update_provenance_sheet: bool = True,
-) -> tuple[bytes, dict[str, Any]]:
-    """Mutate an existing Excel workbook via Extend-HQ DukeSheets with lexical + XML-level formula auditing
-    (including defined names, conditional formatting & data validation), safe rename/remove/add_sheet handling,
-    Purview/MIP label preservation, and live recalculation (C1, H3, H5, M4, N1, N4, N8, N10)."""
-    validate_office_input_bounds(data)
-    operations = [_OpSpec(i, spec) for i, spec in enumerate(operations)]
+def _open_workbook(data: bytes):
     if data[:4] == b"PK\x03\x04":
         input_parts = _read_zip_parts(data)
         if _audit_xlsx_xml_formulas(input_parts):
@@ -532,6 +520,84 @@ def mutate_xlsx(
             existing_safe_names.add(nr_name)
         else:
             raise ValueError("workbook contains disallowed formulas")
+    return wb, existing_safe_names
+
+
+def _apply_column_width(
+    internal_to_final: dict[str, str], applied: list[dict[str, Any]], idx, op_spec, op, _resolve_logical_sheet
+) -> None:
+    ws = _resolve_logical_sheet(op_spec.get("sheet"))
+    col = int(op_spec["col"])
+    width = float(op_spec["width"])
+    ws.set_column_width(col, width)
+    applied.append(
+        {
+            "index": idx,
+            "op": op,
+            "sheet": internal_to_final.get(ws.name, ws.name),
+            "col": col,
+            "width": width,
+        }
+    )
+
+
+def _apply_row_height(
+    internal_to_final: dict[str, str], applied: list[dict[str, Any]], idx, op_spec, op, _resolve_logical_sheet
+) -> None:
+    ws = _resolve_logical_sheet(op_spec.get("sheet"))
+    row = int(op_spec["row"])
+    height = float(op_spec["height"])
+    ws.set_row_height(row, height)
+    applied.append(
+        {
+            "index": idx,
+            "op": op,
+            "sheet": internal_to_final.get(ws.name, ws.name),
+            "row": row,
+            "height": height,
+        }
+    )
+
+
+def _recalculate_and_save(
+    provenance: DeliverableProvenance | None,
+    title: str | None,
+    update_provenance_sheet: bool,
+    wb,
+    _effective_sheet_names,
+):
+    violations = _audit_workbook_formulas(wb)
+    if violations:
+        raise ValueError("workbook contains disallowed formulas")
+
+    if provenance is not None and update_provenance_sheet:
+        _write_provenance_sheet(
+            wb,
+            title or "Workbook",
+            provenance,
+            prefer_existing_provenance=False,
+            reserved_names=_effective_sheet_names(),
+        )
+
+    calc_stats = _calc_stats_dict(wb.calculate())
+    raw_bytes = _duke_save_bytes(wb)
+    return calc_stats, raw_bytes
+
+
+def mutate_xlsx(
+    data: bytes,
+    operations: list[dict[str, Any]],
+    *,
+    provenance: DeliverableProvenance | None = None,
+    title: str | None = None,
+    update_provenance_sheet: bool = True,
+) -> tuple[bytes, dict[str, Any]]:
+    """Mutate an existing Excel workbook via Extend-HQ DukeSheets with lexical + XML-level formula auditing
+    (including defined names, conditional formatting & data validation), safe rename/remove/add_sheet handling,
+    Purview/MIP label preservation, and live recalculation (C1, H3, H5, M4, N1, N4, N8, N10)."""
+    validate_office_input_bounds(data)
+    operations = [_OpSpec(i, spec) for i, spec in enumerate(operations)]
+    wb, existing_safe_names = _open_workbook(data)
 
     rename_new_to_internal: dict[str, str] = {}
     internal_to_final: dict[str, str] = {}
@@ -658,33 +724,9 @@ def mutate_xlsx(
                 {"index": idx, "op": op, "sheet": internal_to_final.get(ws.name, ws.name), "range": rng}
             )
         elif op == "set_column_width":
-            ws = _resolve_logical_sheet(op_spec.get("sheet"))
-            col = int(op_spec["col"])
-            width = float(op_spec["width"])
-            ws.set_column_width(col, width)
-            applied.append(
-                {
-                    "index": idx,
-                    "op": op,
-                    "sheet": internal_to_final.get(ws.name, ws.name),
-                    "col": col,
-                    "width": width,
-                }
-            )
+            _apply_column_width(internal_to_final, applied, idx, op_spec, op, _resolve_logical_sheet)
         elif op == "set_row_height":
-            ws = _resolve_logical_sheet(op_spec.get("sheet"))
-            row = int(op_spec["row"])
-            height = float(op_spec["height"])
-            ws.set_row_height(row, height)
-            applied.append(
-                {
-                    "index": idx,
-                    "op": op,
-                    "sheet": internal_to_final.get(ws.name, ws.name),
-                    "row": row,
-                    "height": height,
-                }
-            )
+            _apply_row_height(internal_to_final, applied, idx, op_spec, op, _resolve_logical_sheet)
         else:
             sheet_freezes = _apply_layout_operation(
                 wb,
@@ -701,21 +743,9 @@ def mutate_xlsx(
                 _effective_sheet_names,
             )
 
-    violations = _audit_workbook_formulas(wb)
-    if violations:
-        raise ValueError("workbook contains disallowed formulas")
-
-    if provenance is not None and update_provenance_sheet:
-        _write_provenance_sheet(
-            wb,
-            title or "Workbook",
-            provenance,
-            prefer_existing_provenance=False,
-            reserved_names=_effective_sheet_names(),
-        )
-
-    calc_stats = _calc_stats_dict(wb.calculate())
-    raw_bytes = _duke_save_bytes(wb)
+    calc_stats, raw_bytes = _recalculate_and_save(
+        provenance, title, update_provenance_sheet, wb, _effective_sheet_names
+    )
 
     if internal_to_final or sheet_freezes:
         raw_bytes = _patch_saved_workbook(internal_to_final, formula_rename_map, sheet_freezes, raw_bytes)

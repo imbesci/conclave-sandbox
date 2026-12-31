@@ -38,6 +38,44 @@ def _measure_card_heights(cols, s, col_w, l_ins, r_ins, bar_h, needed_heights: l
         needed_heights.append(bar_h + hdr_h_est + body_h_est + _sc(420_000, s))
 
 
+def _add_card_background(
+    seq: _ShapeSeq, theme: DeckTheme, s, col_w, eff_h, y_off, shapes: list[str], i, cx
+) -> None:
+    shapes.append(
+        _rect_shape(
+            seq,
+            f"ColCard_{i}",
+            cx,
+            y_off,
+            col_w,
+            eff_h,
+            fill=theme.surface,
+            border=theme.border,
+            border_w=_sc(9525, s),
+            rounded=True,
+            radius_adj=4000,
+        )
+    )
+
+
+def _add_card_bullets(theme: DeckTheme, s, tone_clr, tone_sch, bullets, paras: list[str], b_sz) -> None:
+    for b in bullets:
+        paras.append(
+            _para(
+                b,
+                sz=b_sz,
+                color=theme.text,
+                bold_color=theme.title,
+                spc_aft=_fs(600, s),
+                ln_spc_pct=118_000,
+                bullet_color=tone_clr,
+                bullet_scheme=tone_sch,
+                font=theme.body_font,
+                theme=theme,
+            )
+        )
+
+
 def _render_column_cards(
     seq: _ShapeSeq,
     columns: list[dict[str, Any]],
@@ -87,21 +125,7 @@ def _render_column_cards(
         bullets = [str(b).strip() for b in raw_b if str(b).strip()] if isinstance(raw_b, list) else []
         raw_icon = col.get("icon")
 
-        shapes.append(
-            _rect_shape(
-                seq,
-                f"ColCard_{i}",
-                cx,
-                y_off,
-                col_w,
-                eff_h,
-                fill=theme.surface,
-                border=theme.border,
-                border_w=_sc(9525, s),
-                rounded=True,
-                radius_adj=4000,
-            )
-        )
+        _add_card_background(seq, theme, s, col_w, eff_h, y_off, shapes, i, cx)
         shapes.append(
             _rect_shape(
                 seq,
@@ -210,21 +234,7 @@ def _render_column_cards(
                     font=theme.body_font,
                 )
             )
-        for b in bullets:
-            paras.append(
-                _para(
-                    b,
-                    sz=b_sz,
-                    color=theme.text,
-                    bold_color=theme.title,
-                    spc_aft=_fs(600, s),
-                    ln_spc_pct=118_000,
-                    bullet_color=tone_clr,
-                    bullet_scheme=tone_sch,
-                    font=theme.body_font,
-                    theme=theme,
-                )
-            )
+        _add_card_bullets(theme, s, tone_clr, tone_sch, bullets, paras, b_sz)
         shapes.append(
             _text_shape(
                 seq,

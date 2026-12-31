@@ -347,92 +347,19 @@ def _mark_icon_sheets(
             )
 
 
-def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
-    """Inspect a `.pptx`/`.potx` archive's parts to extract all Slide Masters, Themes, Layouts, and styling signals."""
-    slide_w, slide_h = 12_192_000, 6_858_000
-    is_template = False
-
-    if "[Content_Types].xml" in parts:
-        try:
-            ct_root = _parse_xml(parts["[Content_Types].xml"])
-            for ov in ct_root.findall(f"{{{_NS_CT}}}Override"):
-                if (ov.get("ContentType") or "").lower() in _TEMPLATE_MAIN_CTS:
-                    is_template = True
-                    break
-        except Exception:
-            pass
-
-    pres_root: LET._Element | None = None
-    pres_rels: dict[str, tuple[str, str]] = {}
-    if "ppt/presentation.xml" in parts:
-        try:
-            pres_root = _parse_xml(parts["ppt/presentation.xml"])
-            sld_sz = pres_root.find(f"{{{_NS_P}}}sldSz")
-            if sld_sz is not None:
-                cw = int(sld_sz.get("cx", str(slide_w)))
-                ch = int(sld_sz.get("cy", str(slide_h)))
-                if 1_000_000 <= cw <= 50_000_000 and 1_000_000 <= ch <= 50_000_000:
-                    slide_w, slide_h = cw, ch
-        except Exception:
-            pass
-
-    ordered_masters, default_theme_part, master_info, ordered_layout_parts, seen_layouts = _read_masters(
-        parts, slide_h, pres_root, pres_rels
-    )
-
-    master_part = ordered_masters[0] if ordered_masters else None
-    primary_m = master_info.get(master_part or "", {})
-    theme_part = primary_m.get("theme_part") or default_theme_part
-    if primary_m:
-        theme_name = primary_m["theme_name"]
-        clr_scheme = primary_m["clr_scheme"]
-        clr_map = primary_m["clr_map"]
-        major_font = primary_m["major_font"]
-        minor_font = primary_m["minor_font"]
-        master_bg_hex = primary_m["bg_hex"]
-    elif theme_part and theme_part in parts:
-        theme_name, clr_scheme, major_font, minor_font = _parse_theme_xml(parts[theme_part])
-        clr_map = _default_clr_map()
-        master_bg_hex = None
-    else:
-        theme_name, clr_scheme, major_font, minor_font = "Office", {}, "Calibri", "Calibri"
-        clr_map = _default_clr_map()
-        master_bg_hex = None
-
-    extra_layouts = sorted(
-        (
-            k
-            for k in parts
-            if re.fullmatch(r"ppt/slideLayouts/slideLayout\d+\.xml", k) and k not in seen_layouts
-        ),
-        key=lambda p: int(re.search(r"(\d+)\.xml$", p).group(1)),
-    )
-    for k in extra_layouts:
-        seen_layouts.add(k)
-        ordered_layout_parts.append((k, master_part or ""))
-
-    layouts, layout_by_part = _read_layouts(
-        parts,
-        slide_w,
-        slide_h,
-        master_info,
-        ordered_layout_parts,
-        primary_m,
-        clr_scheme,
-        clr_map,
-        major_font,
-        minor_font,
-        master_bg_hex,
-    )
-
-    ordered_slides: list[str] = []
-    if pres_root is not None:
-        for sid_el in pres_root.findall(f"{{{_NS_P}}}sldIdLst/{{{_NS_P}}}sldId"):
-            rid = sid_el.get(f"{{{_NS_OREL}}}id", "")
-            if rid in pres_rels and pres_rels[rid][1] in parts:
-                ordered_slides.append(pres_rels[rid][1])
-
-    sample_slides: list[dict[str, Any]] = []
+def _detect_deck_style(
+    parts: dict[str, bytes],
+    theme_name,
+    clr_scheme,
+    clr_map,
+    major_font,
+    minor_font,
+    master_bg_hex,
+    layouts,
+    layout_by_part,
+    ordered_slides: list[str],
+    sample_slides: list[dict[str, Any]],
+):
     bg_counter: Counter[str] = Counter()
     content_bg_counter: Counter[str] = Counter()
     fill_counter: Counter[str] = Counter()
@@ -523,6 +450,117 @@ def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
         styling_mode = "slide_shapes"
     else:
         styling_mode = "theme_master"
+    return (
+        detected_palette,
+        detected_bg,
+        detected_fonts,
+        detected_text_hex,
+        detected_surface_hex,
+        styling_mode,
+    )
+
+
+def inspect_pptx_template(parts: dict[str, bytes]) -> TemplateCatalog:
+    """Inspect a `.pptx`/`.potx` archive's parts to extract all Slide Masters, Themes, Layouts, and styling signals."""
+    slide_w, slide_h = 12_192_000, 6_858_000
+    is_template = False
+
+    if "[Content_Types].xml" in parts:
+        try:
+            ct_root = _parse_xml(parts["[Content_Types].xml"])
+            for ov in ct_root.findall(f"{{{_NS_CT}}}Override"):
+                if (ov.get("ContentType") or "").lower() in _TEMPLATE_MAIN_CTS:
+                    is_template = True
+                    break
+        except Exception:
+            pass
+
+    pres_root: LET._Element | None = None
+    pres_rels: dict[str, tuple[str, str]] = {}
+    if "ppt/presentation.xml" in parts:
+        try:
+            pres_root = _parse_xml(parts["ppt/presentation.xml"])
+            sld_sz = pres_root.find(f"{{{_NS_P}}}sldSz")
+            if sld_sz is not None:
+                cw = int(sld_sz.get("cx", str(slide_w)))
+                ch = int(sld_sz.get("cy", str(slide_h)))
+                if 1_000_000 <= cw <= 50_000_000 and 1_000_000 <= ch <= 50_000_000:
+                    slide_w, slide_h = cw, ch
+        except Exception:
+            pass
+
+    ordered_masters, default_theme_part, master_info, ordered_layout_parts, seen_layouts = _read_masters(
+        parts, slide_h, pres_root, pres_rels
+    )
+
+    master_part = ordered_masters[0] if ordered_masters else None
+    primary_m = master_info.get(master_part or "", {})
+    theme_part = primary_m.get("theme_part") or default_theme_part
+    if primary_m:
+        theme_name = primary_m["theme_name"]
+        clr_scheme = primary_m["clr_scheme"]
+        clr_map = primary_m["clr_map"]
+        major_font = primary_m["major_font"]
+        minor_font = primary_m["minor_font"]
+        master_bg_hex = primary_m["bg_hex"]
+    elif theme_part and theme_part in parts:
+        theme_name, clr_scheme, major_font, minor_font = _parse_theme_xml(parts[theme_part])
+        clr_map = _default_clr_map()
+        master_bg_hex = None
+    else:
+        theme_name, clr_scheme, major_font, minor_font = "Office", {}, "Calibri", "Calibri"
+        clr_map = _default_clr_map()
+        master_bg_hex = None
+
+    extra_layouts = sorted(
+        (
+            k
+            for k in parts
+            if re.fullmatch(r"ppt/slideLayouts/slideLayout\d+\.xml", k) and k not in seen_layouts
+        ),
+        key=lambda p: int(re.search(r"(\d+)\.xml$", p).group(1)),
+    )
+    for k in extra_layouts:
+        seen_layouts.add(k)
+        ordered_layout_parts.append((k, master_part or ""))
+
+    layouts, layout_by_part = _read_layouts(
+        parts,
+        slide_w,
+        slide_h,
+        master_info,
+        ordered_layout_parts,
+        primary_m,
+        clr_scheme,
+        clr_map,
+        major_font,
+        minor_font,
+        master_bg_hex,
+    )
+
+    ordered_slides: list[str] = []
+    if pres_root is not None:
+        for sid_el in pres_root.findall(f"{{{_NS_P}}}sldIdLst/{{{_NS_P}}}sldId"):
+            rid = sid_el.get(f"{{{_NS_OREL}}}id", "")
+            if rid in pres_rels and pres_rels[rid][1] in parts:
+                ordered_slides.append(pres_rels[rid][1])
+
+    sample_slides: list[dict[str, Any]] = []
+    detected_palette, detected_bg, detected_fonts, detected_text_hex, detected_surface_hex, styling_mode = (
+        _detect_deck_style(
+            parts,
+            theme_name,
+            clr_scheme,
+            clr_map,
+            major_font,
+            minor_font,
+            master_bg_hex,
+            layouts,
+            layout_by_part,
+            ordered_slides,
+            sample_slides,
+        )
+    )
 
     icons, icon_sheet_counts = harvest_pptx_icons(parts, ordered_slides, slide_w, slide_h)
     sample_by_idx = {int(s["slide_index"]): s for s in sample_slides}

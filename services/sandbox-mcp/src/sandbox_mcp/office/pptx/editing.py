@@ -430,6 +430,50 @@ def _finish_edited_deck(
     }
 
 
+def _set_shape_text(deck_cat, op_spec, root, target_sp) -> None:
+    if target_sp is None:
+        raise ValueError("target shape not found on slide")
+    snap_b = _shape_text_snapshot(target_sp)
+    txbody = target_sp.find(f"{{{_NS_P}}}txBody")
+    if txbody is None:
+        txbody = LET.Element(f"{{{_NS_P}}}txBody")
+        ext_lst = target_sp.find(f"{{{_NS_P}}}extLst")
+        if ext_lst is not None:
+            target_sp.insert(target_sp.index(ext_lst), txbody)
+        else:
+            target_sp.append(txbody)
+    if "paragraphs" in op_spec and isinstance(op_spec["paragraphs"], list):
+        paras = [str(x) for x in op_spec["paragraphs"]]
+    else:
+        paras = str(op_spec.get("text") or "").splitlines() or [""]
+    _pptx_replace_txbody(txbody, paras)
+    _autofit_edited_pptx_shape(
+        target_sp,
+        orig_paras=snap_b,
+        slide_root=root,
+        slide_w=deck_cat.slide_w,
+        slide_h=deck_cat.slide_h,
+    )
+
+
+def _insert_cloned_icon(
+    parts, sp_tree, s_rels_path, s_rels_root, add_m: list[tuple[str, bytes]], cloned_ic
+) -> None:
+    ic_xml_str, added_rels = cloned_ic
+    for mp, mb in add_m:
+        parts[mp] = mb
+    for new_rid, rel_tgt in added_rels:
+        LET.SubElement(
+            s_rels_root,
+            f"{{{_NS_REL}}}Relationship",
+            {"Id": new_rid, "Type": _REL_IMAGE, "Target": rel_tgt},
+        )
+    if added_rels:
+        parts[s_rels_path] = _to_xml_bytes(s_rels_root)
+        _ensure_pptx_media_content_types(parts)
+    _insert_into_sp_tree(sp_tree, _parse_xml(ic_xml_str.encode()))
+
+
 def mutate_pptx(
     data: bytes,
     operations: list[dict[str, Any]],
@@ -548,29 +592,7 @@ def mutate_pptx(
                 if sname is not None and cnv.get("name") == str(sname):
                     target_sp = sp
                     break
-            if target_sp is None:
-                raise ValueError("target shape not found on slide")
-            snap_b = _shape_text_snapshot(target_sp)
-            txbody = target_sp.find(f"{{{_NS_P}}}txBody")
-            if txbody is None:
-                txbody = LET.Element(f"{{{_NS_P}}}txBody")
-                ext_lst = target_sp.find(f"{{{_NS_P}}}extLst")
-                if ext_lst is not None:
-                    target_sp.insert(target_sp.index(ext_lst), txbody)
-                else:
-                    target_sp.append(txbody)
-            if "paragraphs" in op_spec and isinstance(op_spec["paragraphs"], list):
-                paras = [str(x) for x in op_spec["paragraphs"]]
-            else:
-                paras = str(op_spec.get("text") or "").splitlines() or [""]
-            _pptx_replace_txbody(txbody, paras)
-            _autofit_edited_pptx_shape(
-                target_sp,
-                orig_paras=snap_b,
-                slide_root=root,
-                slide_w=deck_cat.slide_w,
-                slide_h=deck_cat.slide_h,
-            )
+            _set_shape_text(deck_cat, op_spec, root, target_sp)
             parts[spath] = _to_xml_bytes(root)
             touched_slide_parts.add(spath)
             applied.append(
@@ -726,19 +748,7 @@ def mutate_pptx(
                     media_cache=pack_icon_ctx.media_cache,
                 )
                 if cloned_ic is not None:
-                    ic_xml_str, added_rels = cloned_ic
-                    for mp, mb in add_m:
-                        parts[mp] = mb
-                    for new_rid, rel_tgt in added_rels:
-                        LET.SubElement(
-                            s_rels_root,
-                            f"{{{_NS_REL}}}Relationship",
-                            {"Id": new_rid, "Type": _REL_IMAGE, "Target": rel_tgt},
-                        )
-                    if added_rels:
-                        parts[s_rels_path] = _to_xml_bytes(s_rels_root)
-                        _ensure_pptx_media_content_types(parts)
-                    _insert_into_sp_tree(sp_tree, _parse_xml(ic_xml_str.encode()))
+                    _insert_cloned_icon(parts, sp_tree, s_rels_path, s_rels_root, add_m, cloned_ic)
                     parts[spath] = _to_xml_bytes(root)
                     if matched_pack_ic.icon_id not in pack_icon_ctx.used_icons:
                         pack_icon_ctx.used_icons.append(matched_pack_ic.icon_id)

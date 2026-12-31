@@ -220,6 +220,99 @@ def _score_layout(
     return res
 
 
+def _find_layout_and_master(parts: dict[str, bytes], cat, layout_by_part, spath, _get_xml):
+    layout_part: str | None = None
+    sr_path = _rel_path_for(spath)
+    if sr_path in parts:
+        rroot = _get_xml(sr_path)
+        if rroot is not None:
+            for rel in rroot.findall(f"{{{_NS_REL}}}Relationship"):
+                if rel.get("Type") == _REL_SLIDE_LAYOUT:
+                    layout_part = _resolve_part_key(parts, spath, rel.get("Target", "")) or None
+                    break
+    lay_spec = layout_by_part.get(layout_part or "")
+    master_part = lay_spec.master_part if lay_spec else cat.master_part
+    lroot = _get_xml(layout_part)
+    mroot = _get_xml(master_part)
+    return lay_spec, lroot, mroot
+
+
+def _slide_background_and_placeholders(cat, sroot, lay_spec, clr_scheme, clr_map):
+    slide_bg = (
+        _extract_bg_hex(sroot, clr_scheme, clr_map)
+        or (lay_spec.bg_hex if lay_spec else None)
+        or cat.master_bg_hex
+        or clr_scheme.get(clr_map.get("bg1", "lt1"))
+        or "FFFFFF"
+    )
+
+    ph_bounds: dict[tuple[str, str | None], tuple[int, int, int, int]] = {}
+    if lay_spec:
+        for ph in lay_spec.placeholders:
+            if ph.cx > 0 and ph.cy > 0:
+                ph_bounds[(ph.ph_type, ph.idx)] = (ph.x, ph.y, ph.cx, ph.cy)
+                ph_bounds.setdefault((ph.ph_type, None), (ph.x, ph.y, ph.cx, ph.cy))
+    return slide_bg, ph_bounds
+
+
+def _paragraph_spacing(p_el):
+    ppr = p_el.find(f"{{{_NS_A}}}pPr")
+    mar_l = max(0, _safe_int(ppr.get("marL") if ppr is not None else None, 0))
+    spc_aft_pt = 0.0
+    if ppr is not None:
+        sa = ppr.find(f"{{{_NS_A}}}spcAft/{{{_NS_A}}}spcPts")
+        if sa is not None:
+            spc_aft_pt = max(0, _safe_int(sa.get("val"), 0)) / 100.0
+    ln_mult = 1.20
+    if ppr is not None:
+        lp = ppr.find(f"{{{_NS_A}}}lnSpc/{{{_NS_A}}}spcPct")
+        if lp is not None:
+            ln_val = _safe_int(lp.get("val"), 120_000)
+            if ln_val > 0:
+                ln_mult = max(1.05, min(1.5, ln_val / 100_000.0))
+    return mar_l, spc_aft_pt, ln_mult
+
+
+def _report_low_contrast(
+    slide_h, s_idx, sname, y, _add_issue, sample_fg: str | None, eff_bg, cr, is_large
+) -> None:
+    if cr < 3.0:
+        _add_issue(
+            s_idx,
+            "high",
+            "low_contrast",
+            sname,
+            f"Text #{sample_fg} on #{eff_bg} has poor contrast ({cr:.2f}:1)",
+        )
+    elif not is_large and cr < 3.8 and y < int(slide_h * 0.88):
+        _add_issue(
+            s_idx,
+            "medium",
+            "low_contrast",
+            sname,
+            f"Body text #{sample_fg} on #{eff_bg} has low contrast ({cr:.2f}:1)",
+        )
+
+
+def _report_table_problems(s_idx, _add_issue, tname, cramped_cols, overflow_rows) -> None:
+    if cramped_cols:
+        _add_issue(
+            s_idx,
+            "medium",
+            "table_cramped",
+            tname,
+            f"{cramped_cols} narrow column(s) below readable width",
+        )
+    if overflow_rows:
+        _add_issue(
+            s_idx,
+            "medium",
+            "table_overflow",
+            tname,
+            f"{overflow_rows} table row(s) have wrapped text taller than row height",
+        )
+
+
 def audit_pptx_layout(
     parts: dict[str, bytes],
     *,
@@ -279,38 +372,13 @@ def audit_pptx_layout(
         if sroot is None:
             continue
 
-        layout_part: str | None = None
-        sr_path = _rel_path_for(spath)
-        if sr_path in parts:
-            rroot = _get_xml(sr_path)
-            if rroot is not None:
-                for rel in rroot.findall(f"{{{_NS_REL}}}Relationship"):
-                    if rel.get("Type") == _REL_SLIDE_LAYOUT:
-                        layout_part = _resolve_part_key(parts, spath, rel.get("Target", "")) or None
-                        break
-        lay_spec = layout_by_part.get(layout_part or "")
-        master_part = lay_spec.master_part if lay_spec else cat.master_part
-        lroot = _get_xml(layout_part)
-        mroot = _get_xml(master_part)
+        lay_spec, lroot, mroot = _find_layout_and_master(parts, cat, layout_by_part, spath, _get_xml)
 
         clr_scheme = lay_spec.clr_scheme if lay_spec else cat.clr_scheme
         base_map = lay_spec.clr_map if lay_spec else cat.clr_map
         clr_map = _apply_clr_map_override(base_map, sroot)
 
-        slide_bg = (
-            _extract_bg_hex(sroot, clr_scheme, clr_map)
-            or (lay_spec.bg_hex if lay_spec else None)
-            or cat.master_bg_hex
-            or clr_scheme.get(clr_map.get("bg1", "lt1"))
-            or "FFFFFF"
-        )
-
-        ph_bounds: dict[tuple[str, str | None], tuple[int, int, int, int]] = {}
-        if lay_spec:
-            for ph in lay_spec.placeholders:
-                if ph.cx > 0 and ph.cy > 0:
-                    ph_bounds[(ph.ph_type, ph.idx)] = (ph.x, ph.y, ph.cx, ph.cy)
-                    ph_bounds.setdefault((ph.ph_type, None), (ph.x, ph.y, ph.cx, ph.cy))
+        slide_bg, ph_bounds = _slide_background_and_placeholders(cat, sroot, lay_spec, clr_scheme, clr_map)
 
         bg_shapes: list[tuple[str, tuple[int, int, int, int], str, bool]] = []
         slide_occluders: list[tuple[int, int, int, int]] = []
@@ -435,20 +503,7 @@ def audit_pptx_layout(
                                 sample_fg = c_hx
                                 break
 
-                    ppr = p_el.find(f"{{{_NS_A}}}pPr")
-                    mar_l = max(0, _safe_int(ppr.get("marL") if ppr is not None else None, 0))
-                    spc_aft_pt = 0.0
-                    if ppr is not None:
-                        sa = ppr.find(f"{{{_NS_A}}}spcAft/{{{_NS_A}}}spcPts")
-                        if sa is not None:
-                            spc_aft_pt = max(0, _safe_int(sa.get("val"), 0)) / 100.0
-                    ln_mult = 1.20
-                    if ppr is not None:
-                        lp = ppr.find(f"{{{_NS_A}}}lnSpc/{{{_NS_A}}}spcPct")
-                        if lp is not None:
-                            ln_val = _safe_int(lp.get("val"), 120_000)
-                            if ln_val > 0:
-                                ln_mult = max(1.05, min(1.5, ln_val / 100_000.0))
+                    mar_l, spc_aft_pt, ln_mult = _paragraph_spacing(p_el)
 
                     p_h_pt, p_min_sz, p_max_sz = _estimate_paragraph_height_pt(
                         p_el,
@@ -513,22 +568,9 @@ def audit_pptx_layout(
                                     break
                         cr = contrast_ratio(sample_fg, eff_bg)
                         is_large = (max_eff_sz / 100.0) >= (18.0 * scale)
-                        if cr < 3.0:
-                            _add_issue(
-                                s_idx,
-                                "high",
-                                "low_contrast",
-                                sname,
-                                f"Text #{sample_fg} on #{eff_bg} has poor contrast ({cr:.2f}:1)",
-                            )
-                        elif not is_large and cr < 3.8 and y < int(slide_h * 0.88):
-                            _add_issue(
-                                s_idx,
-                                "medium",
-                                "low_contrast",
-                                sname,
-                                f"Body text #{sample_fg} on #{eff_bg} has low contrast ({cr:.2f}:1)",
-                            )
+                        _report_low_contrast(
+                            slide_h, s_idx, sname, y, _add_issue, sample_fg, eff_bg, cr, is_large
+                        )
 
                 text_boxes.append(
                     {
@@ -572,22 +614,7 @@ def audit_pptx_layout(
                         tname,
                         f"Table extends {over_in:.2f} in outside slide bounds",
                     )
-                if cramped_cols:
-                    _add_issue(
-                        s_idx,
-                        "medium",
-                        "table_cramped",
-                        tname,
-                        f"{cramped_cols} narrow column(s) below readable width",
-                    )
-                if overflow_rows:
-                    _add_issue(
-                        s_idx,
-                        "medium",
-                        "table_overflow",
-                        tname,
-                        f"{overflow_rows} table row(s) have wrapped text taller than row height",
-                    )
+                _report_table_problems(s_idx, _add_issue, tname, cramped_cols, overflow_rows)
 
         _report_overlaps(s_idx, slide_occluders, text_boxes, table_boxes, _add_issue)
 

@@ -11,6 +11,26 @@ from sandbox_mcp.office.formulas.function_names import (
 from sandbox_mcp.office.formulas.tokens import _tokenize_excel_formula
 
 
+def _open_function(tokens, frames: list[dict[str, Any]], expect_operand, idx, total, val):
+    if not expect_operand:
+        return f"unexpected function call {val}"
+    if val.startswith("_XLFN._XLWS."):
+        base_fn = val.removeprefix("_XLFN._XLWS.")
+        if base_fn not in _XLWS_SAFE_FUNCTIONS:
+            return f"disallowed function {val!r}"
+    elif val.startswith("_XLFN."):
+        base_fn = val.removeprefix("_XLFN.")
+        if base_fn not in _XLFN_SAFE_FUNCTIONS:
+            return f"disallowed function {val!r}"
+    else:
+        base_fn = val
+        if val not in _SAFE_EXCEL_FUNCTION_NAMES:
+            return f"disallowed function {val!r}"
+    if idx + 1 >= total or tokens[idx + 1][0] != "LPAREN":
+        return f"missing '(' after {val!r}"
+    frames.append({"kind": "FUNC", "fn": base_fn, "arg_idx": 0, "locals": set()})
+
+
 def explain_unsafe_excel_formula(
     expr: str,
     *,
@@ -91,23 +111,9 @@ def explain_unsafe_excel_formula(
         if kind in ("RBRACE", "SEMI"):
             return f"unexpected {val!r}"
         if kind == "FUNC":
-            if not expect_operand:
-                return f"unexpected function call {val}"
-            if val.startswith("_XLFN._XLWS."):
-                base_fn = val.removeprefix("_XLFN._XLWS.")
-                if base_fn not in _XLWS_SAFE_FUNCTIONS:
-                    return f"disallowed function {val!r}"
-            elif val.startswith("_XLFN."):
-                base_fn = val.removeprefix("_XLFN.")
-                if base_fn not in _XLFN_SAFE_FUNCTIONS:
-                    return f"disallowed function {val!r}"
-            else:
-                base_fn = val
-                if val not in _SAFE_EXCEL_FUNCTION_NAMES:
-                    return f"disallowed function {val!r}"
-            if idx + 1 >= total or tokens[idx + 1][0] != "LPAREN":
-                return f"missing '(' after {val!r}"
-            frames.append({"kind": "FUNC", "fn": base_fn, "arg_idx": 0, "locals": set()})
+            decided = _open_function(tokens, frames, expect_operand, idx, total, val)
+            if decided is not None:
+                return decided
             expect_operand = True
             idx += 2
             continue

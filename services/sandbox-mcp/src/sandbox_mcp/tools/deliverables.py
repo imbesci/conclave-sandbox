@@ -52,6 +52,63 @@ async def _report_asset_failure_for_render(
         return text_result(f"deliverable render failed: {exc}", is_error=True)
 
 
+async def _report_second_asset_failure(core: CoreClient | None, sessions, call, held, exc2) -> CallToolResult:
+    await sessions.taint(call, held, exc2.labels or None)
+    for art_id_in, art_rec in exc2.art_inputs:
+        await sessions.record_input(
+            held,
+            art_id_in,
+            str(art_rec["name"]),
+            str(art_rec["name"]),
+            list(art_rec["label_ids"]),
+        )
+    err_labels = await sessions.sync_reads(call, held)
+    return await labeled_error(core, call, err_labels, f"deliverable render failed: {exc2}")
+
+
+async def _record_pack_labels(
+    core: CoreClient | None, call, resolved_slide_pack: dict[str, Any] | None
+) -> None:
+    if resolved_slide_pack is not None:
+        pack_labels_rec = sorted({int(x) for x in (resolved_slide_pack.get("label_ids") or [])})
+        if pack_labels_rec:
+            await core.record_reads(
+                call.claims.task_id,
+                SERVER,
+                [
+                    {
+                        "label_id": lid,
+                        "object_ref": f"slide_pack:{resolved_slide_pack.get('pack_id')}@v{resolved_slide_pack.get('version', 1)}",
+                    }
+                    for lid in pack_labels_rec
+                ],
+            )
+
+
+def _summarize_slide_pack(
+    resolved_slide_pack: dict[str, Any] | None, auto_pack_warnings: list[str], render_meta: dict[str, Any]
+):
+    if auto_pack_warnings:
+        existing_rw = list(render_meta.get("warnings") or [])
+        for aw in auto_pack_warnings:
+            if aw not in existing_rw:
+                existing_rw.append(aw)
+        render_meta["warnings"] = existing_rw[:50]
+
+    slide_pack_summary_rd = (
+        {
+            "pack_id": resolved_slide_pack.get("pack_id"),
+            "slug": resolved_slide_pack.get("slug"),
+            "name": resolved_slide_pack.get("name"),
+            "scope": resolved_slide_pack.get("scope"),
+            "version": int(resolved_slide_pack.get("version") or 1),
+        }
+        if resolved_slide_pack is not None
+        else None
+    )
+    return slide_pack_summary_rd
+
+
 def add_deliverables_tools(
     server,
     core: CoreClient | None,
@@ -231,19 +288,7 @@ def add_deliverables_tools(
                                     slide_pack_rec=None,
                                 )
                             except _AssetLoadError as exc2:
-                                await sessions.taint(call, held, exc2.labels or None)
-                                for art_id_in, art_rec in exc2.art_inputs:
-                                    await sessions.record_input(
-                                        held,
-                                        art_id_in,
-                                        str(art_rec["name"]),
-                                        str(art_rec["name"]),
-                                        list(art_rec["label_ids"]),
-                                    )
-                                err_labels = await sessions.sync_reads(call, held)
-                                return await labeled_error(
-                                    core, call, err_labels, f"deliverable render failed: {exc2}"
-                                )
+                                return await _report_second_asset_failure(core, sessions, call, held, exc2)
                             except (FileNotFoundError, ValueError) as exc2:
                                 return text_result(f"deliverable render failed: {exc2}", is_error=True)
                         else:
@@ -308,20 +353,7 @@ def add_deliverables_tools(
                         str(art_rec["name"]),
                         list(art_rec["label_ids"]),
                     )
-                if resolved_slide_pack is not None:
-                    pack_labels_rec = sorted({int(x) for x in (resolved_slide_pack.get("label_ids") or [])})
-                    if pack_labels_rec:
-                        await core.record_reads(
-                            call.claims.task_id,
-                            SERVER,
-                            [
-                                {
-                                    "label_id": lid,
-                                    "object_ref": f"slide_pack:{resolved_slide_pack.get('pack_id')}@v{resolved_slide_pack.get('version', 1)}",
-                                }
-                                for lid in pack_labels_rec
-                            ],
-                        )
+                await _record_pack_labels(core, call, resolved_slide_pack)
                 labels = await sessions.sync_reads(call, held)
                 created_iso = await _task_created_iso(core, _task_created_cache, call)
                 snap_key = (
@@ -412,23 +444,8 @@ def add_deliverables_tools(
                 if dlp_blocked_rd:
                     return await labeled_error(core, call, labels, dlp_blocked_rd)
 
-                if auto_pack_warnings:
-                    existing_rw = list(render_meta.get("warnings") or [])
-                    for aw in auto_pack_warnings:
-                        if aw not in existing_rw:
-                            existing_rw.append(aw)
-                    render_meta["warnings"] = existing_rw[:50]
-
-                slide_pack_summary_rd = (
-                    {
-                        "pack_id": resolved_slide_pack.get("pack_id"),
-                        "slug": resolved_slide_pack.get("slug"),
-                        "name": resolved_slide_pack.get("name"),
-                        "scope": resolved_slide_pack.get("scope"),
-                        "version": int(resolved_slide_pack.get("version") or 1),
-                    }
-                    if resolved_slide_pack is not None
-                    else None
+                slide_pack_summary_rd = _summarize_slide_pack(
+                    resolved_slide_pack, auto_pack_warnings, render_meta
                 )
                 dest_rel = safe_user_path(f"deliverables/{fname}")
                 return await _finalize_office_output(
