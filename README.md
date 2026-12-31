@@ -3,6 +3,8 @@
 The sandbox namespace of Conclave: a computer for each task, offered to agents as MCP tools (the approach Ramp
 describes for Laminar), running on Agent Sandbox warm pools on EKS Fargate.
 
+Writing code here? Follow [AGENTS.md](AGENTS.md).
+
 ## Tools (`sandbox.*`)
 
 | Tool | What it does |
