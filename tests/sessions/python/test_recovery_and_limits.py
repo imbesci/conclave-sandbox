@@ -420,11 +420,19 @@ async def test_background_runs_yield_expiry_legacy_and_supervisor_recovery(
 
     mgr.limits = limits.with_(max_total=4, max_per_person=4, retention_days=7)
     from session_svc.app import db as core_db
-    from session_svc.tasks.creation import _create_task_in_tx
+    from session_svc.tasks.creation.creating import create_task_in_tx
+    from session_svc.tasks.creation.new_task import NewTask
 
     with core_db.tx() as conn:
-        bg_task = _create_task_in_tx(
-            conn, agent_role="analyst", space_id=room, requested_by="ana", purpose="monitor", purpose_ref="m1"
+        bg_task = create_task_in_tx(
+            conn,
+            NewTask(
+                agent_role="analyst",
+                space_id=room,
+                requested_by="ana",
+                purpose="monitor",
+                purpose_ref="m1",
+            ),
         )["task_id"]
     t_chat = _new_task(core, s, room)
     p_chat = _payload(await _call(core, b, served.url, t_chat, "python", {"code": "chat_v = 1; chat_v"}))
