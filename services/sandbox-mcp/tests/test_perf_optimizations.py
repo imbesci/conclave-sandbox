@@ -2008,18 +2008,18 @@ async def test_docker_backend_does_not_misclassify_user_stderr_as_handshake_erro
 async def test_sandbox_iam_connection_evicts_cached_token_and_retries(monkeypatch):
     """LOW 9: _IamAsyncConnection evicts a stale cached IAM token on OperationalError and retries once."""
     import psycopg
-    from sandbox_mcp import store
+    from sandbox_mcp import store as store_mod
 
     monkeypatch.setenv("CONCLAVE_STORE_IAM", "1")
     url = "postgresql://sbx@db.example:5432/conclave_sandbox"
-    store._evict_iam_token(url)
+    store_mod._evict_iam_token(url)
     minted = iter(["tok_stale", "tok_fresh"])
 
     class _FakeRds:
         def generate_db_auth_token(self, *_a):
             return next(minted)
 
-    monkeypatch.setattr(store, "_rds_client", lambda _r: _FakeRds())
+    monkeypatch.setattr(store_mod, "_rds_client", lambda _r: _FakeRds())
     seen_passwords: list[str] = []
 
     async def _fake_super_connect(cls, conninfo="", **kwargs):
@@ -2029,10 +2029,10 @@ async def test_sandbox_iam_connection_evicts_cached_token_and_retries(monkeypatc
         return "ok_conn"
 
     monkeypatch.setattr(psycopg.AsyncConnection, "connect", classmethod(_fake_super_connect))
-    conn = await store._IamAsyncConnection.connect(url)
+    conn = await store_mod._IamAsyncConnection.connect(url)
     assert conn == "ok_conn"
     assert seen_passwords == ["tok_stale", "tok_fresh"]
-    store._evict_iam_token(url)
+    store_mod._evict_iam_token(url)
 
 
 def test_bomless_utf32_secret_blocked_across_all_dlp_paths():
